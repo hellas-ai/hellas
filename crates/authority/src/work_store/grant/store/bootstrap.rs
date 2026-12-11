@@ -469,8 +469,18 @@ fn read_marker(
     )?;
     let marker: Marker = decode(&bytes)?;
     if marker.namespace != IDENTITY_NAMESPACE {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
-            "incompatible node home format: this binary requires hellas.node.identity.v2 / journal.v8; no automatic migration or reset is supported").into());
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "incompatible node home format at {}: found {}, this version reads \
+                 {IDENTITY_NAMESPACE}. Settle or close its paid channels and grants with \
+                 the earlier release, then remove the store directory {} and start again",
+                path.display(),
+                marker.namespace,
+                directory.display(),
+            ),
+        )
+        .into());
     }
     if marker.network != network {
         return Err(NodeStoreError::Malformed);

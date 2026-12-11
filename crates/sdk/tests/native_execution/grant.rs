@@ -5,9 +5,7 @@ use hellas_authority::model::grant::budget::{Limit, Meter, Window};
 use hellas_authority::model::grant::records::{Offer, SignedOffer};
 use hellas_authority::test_support::{common_node, definition};
 use hellas_channel::test_support::backend::{Backend, Completion, Reply};
-use hellas_channel::test_support::{
-    network, principal, software_enrollment, test_responses_contract,
-};
+use hellas_channel::test_support::{network, principal, software_enrollment};
 use hellas_client::ProviderTrustAnchor;
 use hellas_private::StoreLocation;
 use hellas_rpc::Assurance;
@@ -233,12 +231,19 @@ async fn local_grant_session_executes_without_http() {
             hellas_sdk::identity::assertion_counters(root.path()),
         ))
         .unwrap();
-    let contract = test_responses_contract();
+    let request = hellas_authority::test_support::http_body(
+        grant.policies[0].http().unwrap(),
+        br#"{"model":"fixture","input":"fixture","max_tokens":8}"#,
+    );
     let input = hellas_sdk::job::JobInput::Fetch {
-        contract,
-        service: "openai".into(),
-        method: "responses".into(),
-        request: br#"{"model":"fixture","input":"fixture","max_output_tokens":8}"#.to_vec(),
+        target: hellas_rpc::fetch::FetchTarget::Resource {
+            resource: grant.policies[0].resource,
+            operation: 0,
+        },
+        contract: hellas_rpc::FetchContract::http().unwrap(),
+        service: "http".into(),
+        method: "fetch".into(),
+        request: serde_json::to_vec(&request).unwrap(),
         assurance: Assurance::ProducerSigned,
     };
     let terms = hellas_sdk::execution::ExecutionTerms::Grant {
@@ -564,7 +569,8 @@ fn attempt_identity_and_exclusive_lock_are_enforced() {
         .as_ref()
         .map_or_else(|| root.path().join("attempt"), std::path::PathBuf::from);
     let input = hellas_sdk::job::JobInput::Fetch {
-        contract: test_responses_contract(),
+        target: hellas_rpc::fetch::FetchTarget::Generic,
+        contract: hellas_rpc::FetchContract::http().unwrap(),
         service: "fixture".into(),
         method: "responses".into(),
         request: br#"{"model":"fixture","input":"one"}"#.to_vec(),

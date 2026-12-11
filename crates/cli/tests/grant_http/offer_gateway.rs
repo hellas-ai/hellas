@@ -37,7 +37,6 @@ impl OfferHost {
         metrics_address: Option<String>,
         client_identity: Option<&Path>,
     ) -> Self {
-        let invocation_policy = http_invocation_policy();
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         hellas_private::restrict_directory(root).unwrap();
@@ -115,22 +114,33 @@ impl OfferHost {
         let client_profile = profile(&control, "reader", authority, reader_grant, &client_secret);
         let socket = control.join("control.sock");
         control_tls(&control);
-        use hellas_authority::model::grant::{
-            configuration::{ConfiguredBudget, NodeConfiguration},
-            records::GrantPolicy,
-        };
+        use hellas_authority::model::grant::configuration::{ConfiguredBudget, NodeConfiguration};
         use hellas_sdk::daemon_config::{
             Backend, BackendKind, Credential, Document, Listener, Upstream,
         };
-        let resource: GrantPolicy = serde_json::from_value(json!({
-            "resource": hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"test resource")),
-            "account": hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"test account")),
-            "revision": 1, "pricing": {"revision":1,"rates":null}, "name":"glm", "invocation_policy":invocation_policy.canonical_bytes().unwrap(),
-            "http":{"origin":https.origin,"paths":["/v1/chat/completions"],"methods":["POST"],"account_backed":true,
-                "tls":{"roots":{"mode":"certificates","der_base64":[https.root_der]},"spki_sha256":[]},
-                "dialect":"openai-chat","max_output_tokens":8,"max_response_bytes":65536,
-                "model_policy":[{"path":"/v1/chat/completions","models":["m"]}]}
-        })).unwrap();
+        let roots = hellas_fetch::HttpTrustRoots::Certificates {
+            der_base64: vec![https.root_der.clone()],
+        };
+        let mut operation = hellas_fetch::resource::Operation::profiled(
+            "/v1/chat/completions",
+            hellas_fetch::profile::Profile::OpenaiChatV1 {
+                max_output_tokens: 8,
+            },
+            65536,
+        );
+        operation.max_response_bytes = 65536;
+        operation.models = Some(vec!["m".into()].into());
+        operation.replace = vec!["authorization".into()];
+        let http = hellas_fetch::HttpResource {
+            origin: https.origin.clone(),
+            tls: Some(hellas_fetch::HttpTls {
+                roots: roots.clone(),
+                spki_sha256: vec![],
+            }),
+            operations: vec![operation],
+        };
+        let account =
+            hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"test account"));
         let document = Document {
             listeners: [
                 (
@@ -163,45 +173,37 @@ impl OfferHost {
                             allowed_hosts: vec!["localhost".into()],
                             allow_private_addresses: true,
                             credentials: vec![Credential {
-                                trust_roots: hellas_fetch::HttpTrustRoots::Certificates {
-                                    der_base64: vec![https.root_der.clone()],
-                                },
-                                allowed_origins: vec![https.origin.clone()],
-                                allowed_paths: vec!["/v1/chat/completions".into()],
-                                allowed_methods: vec!["POST".into()],
+                                trust_roots: roots,
+                                origin: https.origin.clone(),
                                 header_name: "authorization".into(),
                                 source: hellas_providers::HttpSecretConfig::bearer(
                                     "fixture-key".into(),
                                 ),
                             }],
+                            resource: None,
                         },
                     },
                 },
             )]
             .into(),
             resources: vec![hellas_sdk::daemon_config::Resource {
-                name: resource.name.clone(),
+                name: "glm".into(),
                 backend: "http".into(),
-                resource: resource.resource,
-                account: resource.account,
+                resource: hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(
+                    b"test resource",
+                )),
+                account,
                 config_change: Default::default(),
-                rates: resource.pricing.rates.clone(),
-                max_job_millis: resource
-                    .invocation_policy
-                    .limits
-                    .execution_timeout_ms
-                    .try_into()
-                    .unwrap(),
-                kind: hellas_sdk::daemon_config::ResourceKind::Http {
-                    http: resource.http.clone().unwrap(),
-                },
+                rates: None,
+                max_job_millis: 10_000.try_into().unwrap(),
+                kind: hellas_sdk::daemon_config::ResourceKind::Http { http },
             }],
             machine: Some(ConfiguredBudget {
                 max_in_flight: 2.try_into().unwrap(),
                 limits: vec![],
             }),
             budgets: vec![(
-                resource.account,
+                account,
                 ConfiguredBudget {
                     max_in_flight: 256.try_into().unwrap(),
                     limits: vec![],
@@ -209,6 +211,9 @@ impl OfferHost {
             )],
             ..Default::default()
         };
+        let resource = document.resources[0]
+            .fetch_policy(&document.backends["http"])
+            .unwrap();
         let (echo, secrets) = document.redacted();
         coordinator
             .configure(
@@ -578,7 +583,9 @@ async fn generic_fetch_through_a_grant_uses_the_provider_sealed_credential_witho
     caller_credential.extend(["-H", "Authorization: Bearer caller-secret"]);
     let refused = host.client.output(&caller_credential).await;
     assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("invalid request headers"));
+    // The seller's credential header is replaced, never caller-set.
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("header policy"), "{stderr}");
     let mut attested = arguments.clone();
     attested.extend(["--assurance", "apple-app-attest"]);
     let refused = host.client.output(&attested).await;
@@ -1197,7 +1204,12 @@ async fn an_access_bundle_shares_allowances_with_one_contact_device() {
         }),
         max_response_bytes: 65536,
     };
+    let policy = &access.offers[0].offer().grant.policies[0];
     let job = hellas_sdk::job::Job::fetch(
+        hellas_rpc::fetch::FetchTarget::Resource {
+            resource: policy.resource,
+            operation: policy.http().unwrap().route(&request).unwrap().0,
+        },
         20,
         hellas_rpc::FetchContract::http().unwrap(),
         "http".into(),

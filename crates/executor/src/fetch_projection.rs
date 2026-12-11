@@ -9,27 +9,7 @@ pub enum ProjectedFetch {
     Terminal(Vec<u8>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FetchRequestView {
-    pub service: String,
-    pub method: String,
-    pub model: Option<String>,
-    pub max_output_units: Option<u64>,
-}
-
-impl FetchRequestView {
-    pub fn from_call(request: &FetchCall) -> Self {
-        Self {
-            service: request.service.clone(),
-            method: request.method.clone(),
-            model: None,
-            max_output_units: None,
-        }
-    }
-}
-
 pub struct FetchAdaptorSession {
-    pub request_view: FetchRequestView,
     /// Provider-only request constructed inside the trusted Fetch app.
     pub provider_request: PreparedFetchRequest,
     pub projector: Box<dyn FetchProjector>,

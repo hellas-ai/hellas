@@ -1,7 +1,7 @@
 use crate::{HttpRoute, HttpTarget, Presentation, WorkEvent, WorkFetchRequest};
 use axum::{body::Body, http::Request};
 use base64::Engine as _;
-use hellas_adaptors::seller::{Dialect, Quirks, Seller};
+use hellas_adaptors::seller::{Dialect, Quirk, Seller};
 use hellas_fetch::http::{HttpFetchRequest, HttpResponseEvent};
 use hellas_rpc::output::{AdaptorEvent, OutputEvent, StopReason};
 use serde_json::{Value, json};
@@ -35,6 +35,7 @@ impl crate::WorkExecutionBackend for Vendor {
         let http = |event| WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(event)));
         let events = vec![
             http(HttpResponseEvent::Head {
+                dropped_non_ascii: true,
                 status: 200,
                 headers: vec![("content-type".into(), "text/event-stream".into())],
             }),
@@ -117,52 +118,96 @@ fn messages(blocks: &[Value]) -> String {
 }
 
 async fn app(seller: Seller, reply: String) -> (axum::Router, Arc<Vendor>) {
+    formats(vec![seller], reply).await
+}
+
+/// A seller whose operations accept each of `sellers`' formats in turn.
+async fn formats(sellers: Vec<Seller>, reply: String) -> (axum::Router, Arc<Vendor>) {
+    formats_with(sellers, reply, |_| {}).await
+}
+async fn formats_with(
+    sellers: Vec<Seller>,
+    reply: String,
+    configure: impl Fn(&mut HttpRoute),
+) -> (axum::Router, Arc<Vendor>) {
     let vendor = Arc::new(Vendor {
         reply,
         requests: Mutex::default(),
     });
-    let upstream = path(seller.dialect);
+    (serve(vendor.clone(), sellers, configure).await, vendor)
+}
+
+/// The translated route over `sellers`, answered by `backend`.
+async fn serve(
+    backend: Arc<dyn crate::WorkExecutionBackend>,
+    sellers: Vec<Seller>,
+    configure: impl Fn(&mut HttpRoute),
+) -> axum::Router {
+    let route = |dialect| {
+        let upstream = path(dialect);
+        let mut route = HttpRoute {
+            path: upstream.into(),
+            method: "POST".into(),
+            url: format!("https://seller.example{upstream}"),
+            tls: None,
+            headers: vec![],
+            max_response_bytes: hellas_fetch::http::MAX_HTTP_RESPONSE_BYTES,
+            models: Some(vec!["m".into()]),
+            operation: None,
+        };
+        configure(&mut route);
+        route
+    };
     let route = crate::test_support::route(Presentation::Http {
         targets: [(
             "test".into(),
             HttpTarget {
                 service: "http".into(),
                 method: "request".into(),
-                route: HttpRoute {
-                    path: upstream.into(),
-                    method: "POST".into(),
-                    url: format!("https://seller.example{upstream}"),
-                    tls: None,
-                    headers: vec![],
-                    max_response_bytes: hellas_fetch::http::MAX_HTTP_RESPONSE_BYTES,
-                    models: Some(vec!["m".into()]),
-                },
-                seller: Some(seller),
+                route: route(sellers[0].dialect),
+                formats: sellers
+                    .into_iter()
+                    .map(|seller| crate::Format {
+                        route: route(seller.dialect),
+                        seller,
+                    })
+                    .collect(),
             },
         )]
         .into(),
     });
-    let app = crate::router::router(
+    crate::router::router(
         vec![route],
-        vendor.clone(),
+        backend,
         crate::test_support::jobs(),
         Default::default(),
     )
     .await
-    .unwrap();
-    (app, vendor)
+    .unwrap()
+}
+
+async fn post_response(app: axum::Router, path: &str, body: Value) -> axum::response::Response {
+    app.oneshot(
+        Request::post(path)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn translated_responses_carry_the_signed_header_drop_marker() {
+    let dialect = Dialect::AnthropicMessages;
+    let (app, _) = app(seller(dialect), hello(dialect)).await;
+    let response = post_response(app, "/v1/responses", json!({"model": "m", "input": "hi"})).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["x-hellas-dropped-non-ascii"], "true");
 }
 
 async fn post(app: axum::Router, path: &str, body: Value) -> (u16, String) {
-    let response = app
-        .oneshot(
-            Request::post(path)
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = post_response(app, path, body).await;
     let status = response.status().as_u16();
     let body = axum::body::to_bytes(response.into_body(), 1 << 20)
         .await
@@ -186,7 +231,7 @@ fn sent(vendor: &Vendor, dialect: Dialect) -> Value {
 fn seller(dialect: Dialect) -> Seller {
     Seller {
         dialect,
-        quirks: Quirks::default(),
+        quirks: Default::default(),
     }
 }
 
@@ -222,6 +267,10 @@ async fn every_client_protocol_reaches_every_seller_protocol() {
             assert!(body.contains("Hello"), "{client} to {dialect:?}: {body}");
             let sent = sent(&vendor, dialect);
             assert_eq!(sent["model"], "m");
+            if *client == path(dialect) {
+                assert_eq!(&sent, request);
+                continue;
+            }
             assert_eq!(sent["stream"], true);
             match dialect {
                 Dialect::OpenaiChat => {
@@ -231,34 +280,6 @@ async fn every_client_protocol_reaches_every_seller_protocol() {
                 Dialect::AnthropicMessages => {}
             }
         }
-    }
-    // The seller's own protocol is sent as it came, in its canonical shape,
-    // with the stream forced.
-    for (dialect, (client, request), expected) in [
-        (
-            Dialect::OpenaiChat,
-            &clients[0],
-            json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
-                "stream": true, "stream_options": {"include_usage": true}}),
-        ),
-        (
-            Dialect::OpenaiResponses,
-            &clients[1],
-            json!({"model": "m", "input": [{"type": "message", "role": "user",
-                "content": [{"type": "input_text", "text": "hi"}]}],
-                "stream": true, "store": false}),
-        ),
-        (
-            Dialect::AnthropicMessages,
-            &clients[2],
-            json!({"model": "m", "max_tokens": 16,
-                "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
-                "stream": true}),
-        ),
-    ] {
-        let (app, vendor) = app(seller(dialect), hello(dialect)).await;
-        assert_eq!(post(app, client, request.clone()).await.0, 200);
-        assert_eq!(sent(&vendor, dialect), expected, "{dialect:?}");
     }
 }
 
@@ -391,9 +412,7 @@ async fn namespaces_are_flattened_for_a_vendor_that_refuses_them() {
     ]);
     let seller = Seller {
         dialect: Dialect::OpenaiResponses,
-        quirks: Quirks {
-            no_namespaces: true,
-        },
+        quirks: [Quirk::NoNamespaces].into(),
     };
     let (app, vendor) = app(seller, reply).await;
     let (status, body) = post(
@@ -511,4 +530,288 @@ async fn prompt_cache_hints_reach_the_seller() {
             .get("prompt_cache_key")
             .is_none()
     );
+}
+
+/// A seller whose operations accept two formats is sent a request in the
+/// client's own format when one accepts it, and in the first otherwise.
+#[tokio::test]
+async fn the_operation_in_the_clients_format_is_chosen() {
+    let sellers = || {
+        vec![
+            seller(Dialect::OpenaiChat),
+            seller(Dialect::AnthropicMessages),
+        ]
+    };
+    let messages = json!({"model": "m", "max_tokens": 16,
+        "messages": [{"role": "user", "content": "hi"}]});
+    let (app, vendor) = formats(sellers(), hello(Dialect::AnthropicMessages)).await;
+    let (status, body) = post(app, "/v1/messages", messages).await;
+    assert_eq!(status, 200, "{body}");
+    sent(&vendor, Dialect::AnthropicMessages);
+    let (app, vendor) = formats(sellers(), hello(Dialect::OpenaiChat)).await;
+    let (status, body) = post(app, "/v1/responses", json!({"model": "m", "input": "hi"})).await;
+    assert_eq!(status, 200, "{body}");
+    sent(&vendor, Dialect::OpenaiChat);
+}
+
+#[tokio::test]
+async fn same_protocol_preserves_raw_bytes_and_checks_beta_before_dispatch() {
+    use hellas_fetch::{
+        profile::Profile,
+        resource::{HeaderRule, HeaderValues, Operation},
+    };
+    let dialect = Dialect::AnthropicMessages;
+    let (app, vendor) = formats_with(vec![seller(dialect)], hello(dialect), |route| {
+        let mut op = Operation::profiled(
+            "/v1/messages",
+            Profile::AnthropicMessagesV1 {
+                max_output_tokens: 16,
+            },
+            4096,
+        );
+        op.headers.push(HeaderRule {
+            name: "anthropic-beta".into(),
+            required: false,
+            values: HeaderValues::OneOf(vec!["allowed".into()]),
+        });
+        route.operation = Some(op);
+        route.tls = Some(hellas_fetch::HttpTls {
+            roots: hellas_fetch::HttpTrustRoots::WebPki,
+            spki_sha256: vec![],
+        });
+    })
+    .await;
+    let raw =
+        r#"{  "messages": [ { "role":"user","content":"hi" } ], "max_tokens":8, "model":"m" }"#;
+    for (beta, expected) in [("forbidden", 400), ("allowed", 200)] {
+        let request = Request::post("/v1/messages")
+            .header("content-type", "application/json")
+            .header("anthropic-beta", beta)
+            .body(Body::from(raw))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status().as_u16(), expected);
+    }
+    let sent = vendor.requests.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].body().unwrap(), raw.as_bytes());
+    assert!(
+        sent[0]
+            .headers
+            .contains(&("anthropic-beta".into(), "allowed".into()))
+    );
+}
+
+#[tokio::test]
+async fn failed_translation_tries_the_next_signed_format_before_proposing() {
+    let (app, vendor) = formats(
+        vec![
+            seller(Dialect::OpenaiResponses),
+            seller(Dialect::AnthropicMessages),
+        ],
+        hello(Dialect::AnthropicMessages),
+    )
+    .await;
+    let (status, body) = post(
+        app,
+        "/v1/chat/completions",
+        json!({"model":"m","stop":["END"],"messages":[{"role":"user","content":"hi"}]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        sent(&vendor, Dialect::AnthropicMessages)["stop_sequences"],
+        json!(["END"])
+    );
+}
+
+/// A Messages client sends its normal version header. Under production
+/// operation policies for Chat and Responses, which list no
+/// `anthropic-version`, the request is translated and sent with the
+/// destination's headers only; an unsupported version or a beta is refused
+/// before anything is sent.
+#[tokio::test]
+async fn messages_clients_reach_openai_operations_with_their_version_header() {
+    use hellas_fetch::{profile::Profile, resource::Operation};
+    for dialect in [Dialect::OpenaiChat, Dialect::OpenaiResponses] {
+        let (app, vendor) = formats_with(vec![seller(dialect)], hello(dialect), |route| {
+            let profile = match dialect {
+                Dialect::OpenaiChat => Profile::OpenaiChatV1 {
+                    max_output_tokens: 16,
+                },
+                _ => Profile::OpenaiResponsesV1 {
+                    max_output_tokens: 16,
+                },
+            };
+            let mut op = Operation::profiled(path(dialect), profile, 4096);
+            op.replace = vec!["authorization".into()];
+            route.operation = Some(op);
+            route.tls = Some(hellas_fetch::HttpTls {
+                roots: hellas_fetch::HttpTrustRoots::WebPki,
+                spki_sha256: vec![],
+            });
+        })
+        .await;
+        let send = |name: &'static str, value: &'static str| {
+            let request = Request::post("/v1/messages")
+                .header("content-type", "application/json")
+                .header(
+                    "anthropic-version",
+                    hellas_fetch::profile::ANTHROPIC_VERSION,
+                )
+                .header(name, value)
+                .body(Body::from(
+                    json!({"model": "m", "max_tokens": 8,
+                        "messages": [{"role": "user", "content": "hi"}]})
+                    .to_string(),
+                ))
+                .unwrap();
+            app.clone().oneshot(request)
+        };
+        for (name, value) in [
+            ("anthropic-version", "2020-01-01"),
+            ("anthropic-beta", "files-api-2025-04-14"),
+        ] {
+            let response = send(name, value).await.unwrap();
+            assert_eq!(response.status(), 400, "{dialect:?} {name}");
+            assert!(vendor.requests.lock().unwrap().is_empty());
+        }
+        let response = send("user-agent", "claude-cli/2").await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(status, 200, "{dialect:?}: {body:?}");
+        assert!(String::from_utf8_lossy(&body).contains("Hello"));
+        assert_eq!(sent(&vendor, dialect)["model"], "m");
+        let requests = vendor.requests.lock().unwrap();
+        assert!(
+            requests[0]
+                .headers
+                .iter()
+                .all(|(name, _)| !name.starts_with("anthropic-")),
+            "{:?}",
+            requests[0].headers
+        );
+    }
+}
+
+/// A paid response the caller's response cap cut: the head, `prefix` as
+/// body, the signed transcript, then the cut.
+struct Cut {
+    content_type: &'static str,
+    prefix: String,
+}
+
+impl crate::WorkExecutionBackend for Cut {
+    crate::test_support::no_run!();
+    fn backends(&self) -> Vec<crate::BackendInfo> {
+        crate::test_support::backend(None)
+    }
+    fn drain(&self) -> futures::future::BoxFuture<'_, Result<(), crate::WorkShutdownError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn fetch(
+        &self,
+        _: &str,
+        _: Arc<crate::jobs::Job>,
+        _: WorkFetchRequest,
+    ) -> Result<crate::WorkFetchStream, crate::WorkGatewayError> {
+        let http = |event| {
+            Ok(WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
+                event,
+            ))))
+        };
+        let mut events = vec![http(HttpResponseEvent::Head {
+            dropped_non_ascii: false,
+            status: 200,
+            headers: vec![("content-type".into(), self.content_type.into())],
+        })];
+        if !self.prefix.is_empty() {
+            events.push(http(HttpResponseEvent::Body {
+                base64: base64::engine::general_purpose::STANDARD.encode(&self.prefix),
+            }));
+        }
+        events.push(Ok(WorkEvent::Transcript(vec![1, 2, 3])));
+        events.push(Err(crate::WorkGatewayError::Cut));
+        Ok(Box::pin(futures::stream::iter(events)))
+    }
+}
+
+/// A paid response cut by the caller's cap reaches every client protocol
+/// as what was paid for and an error it does not retry: a stream forwards
+/// the prefix and ends with the protocol's error event, and a whole
+/// response is a 4xx error in the protocol's shape. Never a 5xx.
+#[tokio::test]
+async fn a_paid_response_cut_by_the_callers_cap_is_a_client_error() {
+    const CUT: &str = "response cut by your cap";
+    for dialect in DIALECTS {
+        let request = |stream: bool| match dialect {
+            Dialect::OpenaiChat => json!({"model": "m", "stream": stream,
+                "messages": [{"role": "user", "content": "hi"}]}),
+            Dialect::OpenaiResponses => json!({"model": "m", "stream": stream, "input": "hi"}),
+            Dialect::AnthropicMessages => json!({"model": "m", "max_tokens": 16,
+                "stream": stream, "messages": [{"role": "user", "content": "hi"}]}),
+        };
+        let hello = hello(dialect);
+        let end = hello.find("Hello").unwrap();
+        let sse_prefix = hello[..end + hello[end..].find("\n\n").unwrap() + 2].to_owned();
+        let app = |content_type, prefix: &str| {
+            serve(
+                Arc::new(Cut {
+                    content_type,
+                    prefix: prefix.into(),
+                }),
+                vec![seller(dialect)],
+                |_| {},
+            )
+        };
+
+        let streamed = app("text/event-stream", &sse_prefix).await;
+        let (status, body) = post(streamed, path(dialect), request(true)).await;
+        assert_eq!(status, 200, "{dialect:?}: {body}");
+        let (paid, error) = body.split_at(
+            body.find(CUT)
+                .unwrap_or_else(|| panic!("{dialect:?}: {body}")),
+        );
+        assert!(paid.contains("Hello"), "{dialect:?}: {body}");
+        assert!(
+            !error.contains("server_error") && !error.contains("api_error"),
+            "{dialect:?}: {body}"
+        );
+
+        for (content_type, prefix) in [
+            ("application/json", r#"{"id":"partial","choices":[{"mess"#),
+            ("text/event-stream", sse_prefix.as_str()),
+            ("application/json", ""),
+        ] {
+            for stream in [false, true] {
+                // A stream with a prefix is checked above.
+                if !prefix.is_empty() && stream {
+                    continue;
+                }
+                let response = post_response(
+                    app(content_type, prefix).await,
+                    path(dialect),
+                    request(stream),
+                )
+                .await;
+                let status = response.status().as_u16();
+                let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(
+                    status, 422,
+                    "{dialect:?} {content_type} stream={stream}: {body}"
+                );
+                let message = body["error"]["message"].as_str().unwrap();
+                assert!(message.contains(CUT), "{dialect:?}: {body}");
+                if dialect == Dialect::AnthropicMessages {
+                    assert_eq!(body["type"], "error");
+                    assert_eq!(body["error"]["type"], "invalid_request_error");
+                }
+            }
+        }
+    }
 }

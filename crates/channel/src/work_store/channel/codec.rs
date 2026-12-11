@@ -74,12 +74,14 @@ impl ChannelRecord {
                 put_option(&mut out, pending.as_ref(), put_pending);
             }
             Self::JobProposed {
+                selection,
                 authorization,
                 client_signature,
                 prepared_input,
                 retained_tree,
             } => {
                 out.push(tag::PROPOSED);
+                put_option(&mut out, selection.as_ref(), put_selection);
                 out.extend_from_slice(&authorization.encode());
                 out.extend_from_slice(client_signature.as_bytes());
                 put_option(&mut out, retained_tree.as_ref(), put_content);
@@ -200,6 +202,7 @@ impl ChannelRecord {
                 pending: take_option(&mut cursor, ChannelStateError::Malformed, take_pending)?,
             },
             tag::PROPOSED => Self::JobProposed {
+                selection: take_option(&mut cursor, ChannelStateError::Malformed, take_selection)?,
                 authorization: private_record(&mut cursor)?,
                 client_signature: signature(&mut cursor)?,
                 retained_tree: take_option(
@@ -527,6 +530,7 @@ impl Channel<PaymentFunding> {
         put_u64(&mut out, jobs.len() as u64);
         for job in jobs.values() {
             let JobState {
+                selection,
                 authorization,
                 work_id,
                 prepared_input,
@@ -536,6 +540,7 @@ impl Channel<PaymentFunding> {
                 result,
                 transcript,
             } = job;
+            put_option(&mut out, selection.as_ref(), put_selection);
             out.extend_from_slice(&authorization.encode());
             out.extend_from_slice(work_id.as_bytes());
             out.extend_from_slice(client_signature.as_bytes());
@@ -559,6 +564,7 @@ impl Channel<PaymentFunding> {
                 proposal,
             } = terminal;
             out.push(phase.code());
+            put_option(&mut out, proposal.selection.as_ref(), put_selection);
             out.extend_from_slice(&encode_kernel(&proposal.authorization));
             out.extend_from_slice(proposal.payer_signature.as_bytes());
             put_option(&mut out, proposal.worker_signature.as_ref(), |out, sig| {
@@ -655,6 +661,7 @@ impl Channel<PaymentFunding> {
         let jobs_len = cursor.u64().ok_or(ChannelStateError::Malformed)?;
         let mut jobs = BTreeMap::new();
         for _ in 0..jobs_len {
+            let selection = take_option(&mut cursor, ChannelStateError::Malformed, take_selection)?;
             let authorization = private_record(&mut cursor)?;
             let work_id = digest(&mut cursor)?;
             let client_signature = signature(&mut cursor)?;
@@ -665,6 +672,7 @@ impl Channel<PaymentFunding> {
                 Ok((private_record(cursor)?, signature(cursor)?))
             })?;
             let job = JobState {
+                selection,
                 authorization,
                 work_id,
                 client_signature,
@@ -851,12 +859,66 @@ impl Channel<PaymentFunding> {
     }
 }
 
+fn put_selection(out: &mut Vec<u8>, selection: &FetchSelection) {
+    out.extend_from_slice(selection.terms.as_bytes());
+    out.extend_from_slice(selection.input.as_bytes());
+    put_u64(out, selection.admission as u64);
+    match selection.product {
+        FetchProduct::Generic => out.push(0),
+        FetchProduct::Resource {
+            operation,
+            model,
+            output_cap,
+            request_bytes,
+        } => {
+            out.push(1);
+            put_u64(out, operation as u64);
+            put_option(out, model.as_ref(), |out, id| {
+                out.extend_from_slice(id.as_bytes())
+            });
+            put_u64(out, output_cap);
+            put_u64(out, request_bytes);
+        }
+    }
+}
+
+fn take_selection(cursor: &mut Cursor<'_>) -> Result<FetchSelection, ChannelStateError> {
+    let bad = ChannelStateError::Malformed;
+    let id = |c: &mut Cursor<'_>| {
+        c.array::<32>()
+            .map(hellas_rpc::ContentId::from_bytes)
+            .ok_or(ChannelStateError::Malformed)
+    };
+    let terms = id(cursor)?;
+    let input = id(cursor)?;
+    let admission = usize::try_from(cursor.u64().ok_or(ChannelStateError::Malformed)?)
+        .map_err(|_| ChannelStateError::Malformed)?;
+    let product = match cursor.byte() {
+        Some(0) => FetchProduct::Generic,
+        Some(1) => FetchProduct::Resource {
+            operation: usize::try_from(cursor.u64().ok_or(ChannelStateError::Malformed)?)
+                .map_err(|_| ChannelStateError::Malformed)?,
+            model: take_option(cursor, ChannelStateError::Malformed, id)?,
+            output_cap: cursor.u64().ok_or(ChannelStateError::Malformed)?,
+            request_bytes: cursor.u64().ok_or(ChannelStateError::Malformed)?,
+        },
+        _ => return Err(bad),
+    };
+    Ok(FetchSelection {
+        terms,
+        input,
+        admission,
+        product,
+    })
+}
+
 fn take_terminal(
     cursor: &mut Cursor<'_>,
     channel: &PaidChannel,
 ) -> Result<JobTerminal, ChannelStateError> {
     let phase = JobPhase::from_code(cursor.byte().ok_or(ChannelStateError::Malformed)?)?;
     let proposal = ArchivedProposal {
+        selection: take_option(cursor, ChannelStateError::Malformed, take_selection)?,
         authorization: cursor.field().ok_or(ChannelStateError::Malformed)?,
         payer_signature: signature(cursor)?,
         worker_signature: take_option(cursor, ChannelStateError::Malformed, signature)?,

@@ -43,6 +43,21 @@ where
         Ok(stream) => stream,
         Err(err) => return backend_error(&adaptor, surface, err),
     };
+    render(adaptor, parsed, backend_stream, stream, context, surface).await
+}
+
+pub(super) async fn render<A: WireAdaptor + Send + 'static>(
+    adaptor: A,
+    parsed: A::ParsedRequest,
+    backend_stream: BackendStream,
+    stream: bool,
+    context: RenderContext,
+    surface: &'static str,
+) -> Response
+where
+    A::ParsedRequest: Send + 'static,
+    A::StreamState: Send + 'static,
+{
     if stream {
         stream_response(adaptor, parsed, backend_stream, context, surface).await
     } else {
@@ -165,7 +180,11 @@ where
     response
 }
 
-fn adaptor_error<A: WireAdaptor>(adaptor: &A, surface: &str, error: AdaptorError) -> Response {
+pub(super) fn adaptor_error<A: WireAdaptor>(
+    adaptor: &A,
+    surface: &str,
+    error: AdaptorError,
+) -> Response {
     let status = match error {
         AdaptorError::InvalidJson(_)
         | AdaptorError::InvalidRequest(_)
@@ -176,7 +195,11 @@ fn adaptor_error<A: WireAdaptor>(adaptor: &A, surface: &str, error: AdaptorError
     error_response(adaptor, status, format!("{surface}: {error}"))
 }
 
-fn backend_error<A: WireAdaptor>(adaptor: &A, surface: &str, error: BackendError) -> Response {
+pub(super) fn backend_error<A: WireAdaptor>(
+    adaptor: &A,
+    surface: &str,
+    error: BackendError,
+) -> Response {
     let status = super::backend_status(&error);
     super::payment_header(
         error_response(adaptor, status, format!("{surface}: {error}")),

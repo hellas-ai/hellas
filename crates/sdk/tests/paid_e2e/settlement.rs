@@ -457,8 +457,9 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
             }
             let mut case = paid_fixture(runtime).await;
             let job = hellas_sdk::job::Job::fetch(
+                shared_http_target(),
                 PRICE,
-                test_responses_contract(),
+                hellas_rpc::FetchContract::http().unwrap(),
                 "openai".into(),
                 "responses".into(),
                 BODY.to_vec(),
@@ -1635,8 +1636,9 @@ fn cli_buys_a_paid_job_end_to_end() {
             std::fs::create_dir_all(&state).unwrap();
             let (passkey, chain_path) = write_cli_home(&case, &state);
             let job = hellas_sdk::job::Job::fetch(
+                shared_http_target(),
                 PRICE,
-                test_responses_contract(),
+                hellas_rpc::FetchContract::http().unwrap(),
                 "openai".into(),
                 "responses".into(),
                 BODY.to_vec(),
@@ -1720,11 +1722,7 @@ fn cli_gateway_buys_paid_fetch_through_a_model_on_a_paid_backend() {
             let mock = Mock::start(reply).await;
             let mut case = paid_fixture_for(
                 runtime,
-                Some(PaidHttp {
-                    backend: mock.backend(&[PATH]),
-                    queries: Default::default(),
-                    max_response_bytes: 65536,
-                }),
+                Some(mock.backend(vec![super::http_fixture::operation(PATH, &[], 65536)])),
             )
             .await;
             let root = case.root.path().to_path_buf();

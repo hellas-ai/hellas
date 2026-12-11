@@ -25,7 +25,7 @@ futures.workspace = true
 getrandom = "0.4"
 hellas-admission.workspace = true
 hellas-auth.workspace = true
-hellas-fetch.workspace = true
+hellas-fetch = { workspace = true, features = ["usage"] }
 hellas-kernel = { workspace = true, features = ["secp256k1", "webauthn"] }
 hellas-private.workspace = true
 hellas-rpc = { workspace = true, features = ["fetch", "work"] }
@@ -48,6 +48,7 @@ url = "2"
 
 [dev-dependencies]
 bytes.workspace = true
+flate2 = "1"
 hellas-channel = { workspace = true, features = ["test-support"] }
 hellas-wire = { workspace = true, features = ["mux"] }
 proptest = "1.11"

@@ -13,7 +13,7 @@ use hellas_channel::work::{
 use hellas_rpc::{
     OutputEventEnvelope,
     protocol::invocation::{
-        Admission, InvocationPolicy, Limits, PreparedInvocation, fetch,
+        InvocationPolicy, Limits, PreparedInvocation, fetch,
         output::{FailureReason, OutputStream},
     },
 };
@@ -214,7 +214,10 @@ impl ExecutorHandle {
             .await?;
         #[cfg(feature = "compute")]
         let setup_entries = input.pure_setup_entries().clone();
+        let facts = input.facts();
         let (prepared, limits, content, admission) = input.into_parts_and_admission();
+        #[cfg(not(feature = "compute"))]
+        let _content = content;
         if prepared.request.runner_public_key != self.inner.config.producer_key.public_key() {
             return Err(BackendFault::caused_by(ExecutorError::PolicyDenied(
                 "invocation names a different provider".into(),
@@ -371,8 +374,19 @@ impl ExecutorHandle {
                             "execution deadline overflow".into(),
                         ))
                     })?;
-                self.run_fetch(prepared, limits, content, running, deadline, progress)
-                    .await
+                self.run_fetch(
+                    prepared,
+                    limits,
+                    facts.ok_or_else(|| {
+                        BackendFault::caused_by(ExecutorError::InvalidInput(
+                            "missing Fetch admission".into(),
+                        ))
+                    })?,
+                    running,
+                    deadline,
+                    progress,
+                )
+                .await
             }
         }
     }
@@ -380,10 +394,7 @@ impl ExecutorHandle {
         &self,
         prepared: PreparedInvocation,
         limits: Limits,
-        _content: (
-            hellas_store::content::LocalStore,
-            hellas_store::content::Scope,
-        ),
+        bounds: hellas_rpc::protocol::invocation::AdmissionFacts,
         running: Arc<RunningWork>,
         deadline: SystemTime,
         progress: Option<PaidProgress>,
@@ -402,36 +413,11 @@ impl ExecutorHandle {
             hellas_rpc::value::decode_canonical_dag_cbor(artifact.bytes.as_bytes())
                 .map_err(|e| invalid(&e))?;
         let request = hellas_rpc::fetch::verify_input_events(&events).map_err(|e| invalid(&e))?;
-        let caller = request.caller_key;
-        let manifest = prepared.manifest();
-        let bounds = policy.admit(&prepared, &caller).map_err(|e| invalid(&e))?;
-        let admissions = policy
-            .admissions
-            .iter()
-            .filter_map(|a| match a {
-                Admission::Fetch { admission }
-                    if fetch::validate_input(
-                        &prepared,
-                        admission,
-                        limits.max_output_bytes,
-                        &caller,
-                    )
-                    .is_ok() =>
-                {
-                    Some((a, admission))
-                }
-                _ => None,
-            })
-            .map(|(a, admission)| {
-                let bounds = InvocationPolicy {
-                    admissions: vec![a.clone()],
-                    limits,
-                }
-                .classify_manifest(manifest)?;
-                Ok((admission, bounds))
-            })
-            .collect::<Result<Vec<_>, hellas_rpc::value::CanonicalDecodeError>>()
-            .map_err(|e| invalid(&e))?;
+        let selection = bounds
+            .fetch()
+            .filter(|s| s.input == prepared.request.input)
+            .ok_or_else(|| invalid(&"missing accepted Fetch selection"))?;
+        let (admission, credentials) = selection.dispatch(&policy).map_err(|e| invalid(&e))?;
         let entry = self
             .inner
             .config
@@ -446,14 +432,11 @@ impl ExecutorHandle {
             request.method,
             request.body,
             request.input_commitment,
-        );
+        )
+        .with_credentials(credentials);
         let session = entry
             .adaptor_factory
             .create(&call)
-            .map_err(|e| invalid(&e))?;
-        entry
-            .capabilities
-            .validate(&session.request_view)
             .map_err(|e| invalid(&e))?;
         let projected = crate::fetch_execution::project_fetch(
             entry.provider.clone(),
@@ -472,7 +455,7 @@ impl ExecutorHandle {
             .fail(FailureReason::ExecutionTimeout)
             .map_err(|e| invalid(&e))?;
         prepared
-            .verify_output(&policy, &caller, &key.public_key(), &failure)
+            .verify_admitted_output(&policy, bounds, &key.public_key(), &failure)
             .map_err(|e| invalid(&e))?;
         let failure_frame = hellas_rpc::canonical_dag_cbor(&failure[0])
             .map_err(|e| invalid(&e))?
@@ -487,13 +470,11 @@ impl ExecutorHandle {
         };
         let failure_heap = retained(&failure[0]);
         let fits = |logical: u64, envelopes: u64, frame: u64, encoded: u64, heap: u64| {
-            admissions.iter().any(|(admission, bounds)| {
-                logical <= u64::from(admission.limits.max_output_events)
-                    && envelopes <= bounds.max_output_events
-                    && frame.max(failure_frame) <= u64::from(bounds.max_encoded_result_frame)
-                    && encoded.saturating_add(failure_frame) <= bounds.max_spool_bytes
-                    && heap.saturating_add(failure_heap) <= bounds.max_spool_bytes
-            })
+            logical <= u64::from(admission.limits.max_output_events)
+                && envelopes <= bounds.max_output_events
+                && frame.max(failure_frame) <= u64::from(bounds.max_encoded_result_frame)
+                && encoded.saturating_add(failure_frame) <= bounds.max_spool_bytes
+                && heap.saturating_add(failure_heap) <= bounds.max_spool_bytes
         };
         if !fits(1, 1, 0, 9, 0) {
             return Err(invalid(&"Fetch bounds cannot hold a signed failure"));
@@ -588,7 +569,7 @@ impl ExecutorHandle {
         };
         let (_, events) = output.map_err(|e| invalid(&e))?;
         if prepared
-            .verify_output(&policy, &caller, &key.public_key(), &events)
+            .verify_admitted_output(&policy, bounds, &key.public_key(), &events)
             .is_err()
         {
             return OutputStream::resume(&prepared.request, key, published, budget)

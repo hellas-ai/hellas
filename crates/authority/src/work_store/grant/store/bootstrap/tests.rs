@@ -1115,11 +1115,69 @@ async fn previous_home_format_is_rejected_before_journal_replay_or_rotation() {
             .await
             .err()
             .unwrap();
+        let message = error.to_string();
         assert!(
-            error.to_string().contains("incompatible node home format"),
-            "{error}"
+            message.contains("incompatible node home format"),
+            "{message}"
         );
+        assert!(
+            message.contains("found hellas.node.identity.v1"),
+            "{message}"
+        );
+        assert!(
+            message.contains("reads hellas.node.identity.v2"),
+            "{message}"
+        );
+        let remove = format!("remove the store directory {}", root.path().display());
+        assert!(message.contains(&remove), "{message}");
         assert_eq!(std::fs::read(marker_path).unwrap(), previous);
+    }
+}
+
+/// A grant journal written by the previous release, with only frames or
+/// with a checkpoint, names the store to remove instead of failing to
+/// decode either.
+#[tokio::test]
+async fn a_previous_format_grant_journal_names_the_store_to_reset() {
+    use hellas_channel::work_store::journal::{Journal, JournalError, JournalKind};
+    use sqlx::Connection as _;
+    for rotated in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut store, _) = bootstrap(root.path()).await;
+        if rotated {
+            store.rotate().await.unwrap();
+        }
+        store.close().await;
+        let location = StoreLocation::for_test(root.path());
+        let path = Journal::path(&location, "grants");
+        let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&path);
+        let mut connection = sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .unwrap();
+        sqlx::raw_sql("UPDATE journal SET kind = 4")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        connection.close().await.unwrap();
+        let error = NodeStore::open(&location, network(), None, UnixMillis(2))
+            .await
+            .err()
+            .unwrap();
+        let NodeStoreError::Journal(
+            error @ JournalError::Retired {
+                kind: JournalKind::Grant,
+                found: 4,
+                expected: 8,
+                ..
+            },
+        ) = error
+        else {
+            panic!("a previous-format grant journal was not refused by format: {error:?}");
+        };
+        let message = error.to_string();
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        let remove = format!("remove the store directory {}", root.path().display());
+        assert!(message.contains(&remove), "{message}");
     }
 }
 

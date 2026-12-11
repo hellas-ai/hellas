@@ -2,6 +2,7 @@
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hellas_authority::{node::NodeCoordinator, work_store::grant::NodeStore};
+use hellas_fetch::resource::Operation;
 use hellas_fetch::{HttpTls, HttpTrustRoots};
 use hellas_sdk::daemon_config::{Backend, BackendKind, Credential, Upstream};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -144,7 +145,8 @@ impl Mock {
             task,
         }
     }
-    pub(super) fn backend(&self, paths: &[&str]) -> Backend {
+    /// A seller of `operations` here, filling each one's credential header.
+    pub(super) fn backend(&self, operations: Vec<Operation>) -> Backend {
         Backend {
             max_in_flight: std::num::NonZeroUsize::MIN,
             kind: BackendKind::Fetch {
@@ -156,19 +158,32 @@ impl Mock {
                     allow_private_addresses: true,
                     credentials: vec![Credential {
                         trust_roots: self.tls.roots.clone(),
-                        allowed_origins: vec![self.origin.clone()],
-                        allowed_paths: paths.iter().map(|path| (*path).into()).collect(),
-                        allowed_methods: vec!["POST".into()],
+                        origin: self.origin.clone(),
                         header_name: "x-hosted-key".into(),
                         source: hellas_providers::HttpSecretConfig {
                             secret: Some(SECRET.into()),
                             ..Default::default()
                         },
                     }],
+                    resource: Some(hellas_fetch::HttpResource {
+                        origin: self.origin.clone(),
+                        tls: Some(self.tls.clone()),
+                        operations,
+                    }),
                 },
             },
         }
     }
+}
+
+/// A POST of `path` with exactly `queries`, priced per request; the seller
+/// fills `x-hosted-key`.
+pub(super) fn operation(path: &str, queries: &[&str], max_response_bytes: u32) -> Operation {
+    let mut operation = Operation::plain("POST", path, 64 << 10, &["content-type", "accept"]);
+    operation.queries = queries.iter().map(|query| (*query).into()).collect();
+    operation.max_response_bytes = max_response_bytes;
+    operation.replace = vec!["x-hosted-key".into()];
+    operation
 }
 
 pub(super) async fn access(

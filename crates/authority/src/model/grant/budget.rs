@@ -95,11 +95,12 @@ pub(crate) fn overran(mut actual: Charge, reserved: Charge) -> bool {
     actual.exceeds(reserved)
 }
 /// Accounting evidence and backend attribution travel together until journal encoding.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum UsageObservation {
     Observed(Charge),
-    /// A metered generation settled without verified usage; the charge raises
-    /// the input to the request's size (`store::unverified_charge`).
+    Fetch(hellas_fetch::outcome::Outcome),
+    /// A metered generation settled without verified usage: an accounting
+    /// fault, or no result at all (`store::unverified_charge`).
     Unverified(Charge),
     /// Incomplete usage attributable to the caller or upstream rejection.
     Unknown,
@@ -109,8 +110,23 @@ pub(crate) enum UsageObservation {
 impl UsageObservation {
     /// The charge, if not the reservation, and whether the settlement had no
     /// verified usage (which counts against the grant's daily allowance).
-    pub(crate) const fn journal_fields(self) -> (Option<Charge>, bool) {
+    pub(crate) fn journal_fields(self) -> (Option<Charge>, bool) {
         match self {
+            Self::Fetch(outcome) => {
+                use hellas_fetch::outcome::{Health, Payment};
+                let mut charge = Charge::default();
+                charge.set(Meter::Requests, u64::from(outcome.payment != Payment::Zero));
+                if let Payment::Usage(t) = outcome.payment {
+                    charge.set(Meter::InputTokens, t.input);
+                    charge.set(Meter::CachedInputTokens, t.cached);
+                    charge.set(Meter::CacheWriteTokens, t.cache_write);
+                    charge.set(Meter::OutputTokens, t.output);
+                }
+                (
+                    Some(charge),
+                    outcome.health == Some(Health::Fault) || outcome.row == 13,
+                )
+            }
             Self::Observed(charge) => (Some(charge), false),
             Self::Unverified(charge) => (Some(charge), true),
             Self::Unknown => (None, false),

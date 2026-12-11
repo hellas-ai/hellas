@@ -59,7 +59,7 @@ async fn both_listeners_keep_admitted_backends_when_fetch_configuration_changes(
                 call.unwrap();
             }
         });
-        let mut allowance = Allowance::responses(ids::ALLOWANCE, FRIEND);
+        let mut allowance = Allowance::chat(ids::ALLOWANCE, FRIEND);
         use_http(&mut allowance.definition.policies[0], template.clone());
         let mut document = Document {
             resources: vec![crate::daemon_config::Resource {
@@ -88,6 +88,7 @@ async fn both_listeners_keep_admitted_backends_when_fetch_configuration_changes(
                         allowed_hosts: vec!["localhost".into()],
                         allow_private_addresses: true,
                         credentials: Default::default(),
+                        resource: None,
                     },
                 },
             },
@@ -120,15 +121,19 @@ async fn both_listeners_keep_admitted_backends_when_fetch_configuration_changes(
                                 service: "openai".into(),
                                 method: "responses".into(),
                                 route: hellas_gateway::HttpRoute {
-                                    path: template.paths[0].clone(),
+                                    path: template.operations[0].path.clone(),
                                     method: "POST".into(),
-                                    url: format!("{}{}", template.origin, template.paths[0]),
+                                    url: format!(
+                                        "{}{}",
+                                        template.origin, template.operations[0].path
+                                    ),
                                     tls: template.tls.clone(),
                                     headers: vec![],
-                                    max_response_bytes: template.max_response_bytes,
+                                    max_response_bytes: template.operations[0].max_response_bytes,
                                     models: None,
+                                    operation: Some(template.operations[0].clone()),
                                 },
-                                seller: None,
+                                formats: vec![],
                             },
                         )
                     })
@@ -229,14 +234,14 @@ async fn both_listeners_keep_admitted_backends_when_fetch_configuration_changes(
             let url = format!(
                 "http://{}{}",
                 core.http_addresses()["api"],
-                template.paths[0]
+                template.operations[0].path
             );
             let bearer = access.bearer();
             async move {
                 let response = reqwest::Client::new()
                     .post(url)
                     .bearer_auth(bearer)
-                    .json(&serde_json::json!({"messages":[],"max_tokens":6,"stream":false}))
+                    .json(&serde_json::json!({"model":"fixture","messages":[],"max_tokens":6,"stream":false}))
                     .send()
                     .await
                     .unwrap();
@@ -338,14 +343,14 @@ async fn both_listeners_keep_admitted_backends_when_fetch_configuration_changes(
             let url = format!(
                 "http://{}{}",
                 consumer.http_addresses()["api"],
-                template.paths[0]
+                template.operations[0].path
             );
             let bearer = consumer_access.bearer();
             async move {
                 reqwest::Client::new()
                     .post(url)
                     .bearer_auth(bearer)
-                    .json(&serde_json::json!({"messages":[], "max_tokens":6, "stream":false}))
+                    .json(&serde_json::json!({"model":"fixture","messages":[],"max_tokens":6,"stream":false}))
                     .send()
                     .await
                     .unwrap()

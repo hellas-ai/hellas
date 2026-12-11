@@ -278,9 +278,10 @@ fn composition_policies() -> Vec<hellas_authority::model::grant::records::GrantP
     .policies
     .remove(0);
     http.name = "http".into();
-    let mut template = hellas_authority::test_support::chat_resource("https://provider.fixture", 4);
-    template.dialect = hellas_fetch::dialect::Dialect::None;
-    hellas_authority::test_support::use_http(&mut http, template);
+    hellas_authority::test_support::use_http(
+        &mut http,
+        hellas_authority::test_support::unmetered_resource("https://provider.fixture"),
+    );
     vec![compute, http]
 }
 

@@ -23,7 +23,7 @@ mod prepared;
 mod runtime;
 #[cfg(any(test, feature = "integration-tests"))]
 pub mod testing;
-pub use runtime::{OpenUpstream, Options};
+pub use runtime::Options;
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 type Result<T> = std::result::Result<T, Error>;
 type ListenerExit = (String, std::sync::Weak<BoundListener>, Result<()>);
@@ -856,7 +856,6 @@ mod tests {
         let home = hellas_private::StoreLocation::for_test(root.path());
         let core = Core::open(
             Options {
-                open_upstream: None,
                 discovery: false,
                 endpoint: None,
                 remote_control: Default::default(),

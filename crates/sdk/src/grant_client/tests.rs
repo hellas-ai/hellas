@@ -84,12 +84,6 @@ fn backend(slots: Arc<Semaphore>, calls: Arc<AtomicUsize>) -> Backend {
         calls,
         finish: Completion::Immediate,
         reply: Reply::text("sdk-private-output", 1),
-        usage: Some(hellas_rpc::output::Usage {
-            input_tokens: Some(1),
-            output_tokens: Some(1),
-            total_tokens: Some(2),
-            cached_input_tokens: None,
-        }),
         ..Backend::default()
     }
 }
@@ -158,11 +152,15 @@ impl Fixture {
         .unwrap()
     }
     fn input(&self) -> PreparedInvocation {
-        let contract = &test_responses_contract();
+        let contract = &hellas_rpc::FetchContract::http().unwrap();
         let events = hellas_rpc::fetch::build_input_events_with_retention(
-            "openai",
-            "responses",
-            br#"{"model":"fixture","input":"sdk-private-input","max_output_tokens":8}"#,
+            hellas_rpc::fetch::FetchTarget::Resource {
+                resource: self.grant.policies[0].resource,
+                operation: 0,
+            },
+            "http",
+            "fetch",
+            &request(),
             contract.manifest_id(),
             Assurance::ProducerSigned,
             &principal(1).1,
@@ -194,7 +192,7 @@ async fn local_sessions_keep_authenticated_payloads_out_of_journals() {
     let seen = progress.clone();
     let result = session
         .run(
-            "responses",
+            "chat",
             f.input(),
             &hellas_channel::test_support::channel::program_content().await,
             Some(Arc::new(move |_| {
@@ -266,16 +264,19 @@ async fn lost_acceptance_waits_for_the_acceptance_deadline_without_replaying_inp
             // The provider decides on the real clock.
             acceptance_deadline_ms: UnixMillis(live + 20_000),
             request_commitment: input.request.commitment().unwrap(),
-            environment_commitment: test_responses_contract().manifest_id(),
+            environment_commitment: hellas_rpc::FetchContract::http().unwrap().manifest_id(),
             terminal_deadline_ms: UnixMillis(live + 40_000),
             delivery_deadline_ms: UnixMillis(live + 45_000),
         };
         let tracking_input = crate::job::JobInput::Fetch {
-            contract: test_responses_contract(),
-            service: "openai".into(),
-            method: "responses".into(),
-            request: br#"{"model":"fixture","input":"sdk-private-input","max_output_tokens":8}"#
-                .to_vec(),
+            target: hellas_rpc::fetch::FetchTarget::Resource {
+                resource: a.resource_id,
+                operation: 0,
+            },
+            contract: hellas_rpc::FetchContract::http().unwrap(),
+            service: "http".into(),
+            method: "fetch".into(),
+            request: request(),
             assurance: Assurance::ProducerSigned,
         };
         let terms = crate::execution::ExecutionTerms::Grant {
@@ -337,7 +338,7 @@ async fn lost_acceptance_waits_for_the_acceptance_deadline_without_replaying_inp
         assert!(matches!(
             resumed
                 .run(
-                    "responses",
+                    "chat",
                     f.input(),
                     &hellas_channel::test_support::channel::program_content().await,
                     None,
@@ -420,7 +421,7 @@ async fn remote_grant_session_authenticates_an_independent_client_transport() {
             .unwrap();
     let result = session
         .run(
-            "responses",
+            "chat",
             f.input(),
             &hellas_channel::test_support::channel::program_content().await,
             None,
@@ -453,7 +454,7 @@ async fn completed_jobs_reconcile_ram_before_the_delivery_window_expires() {
         assert_eq!(
             session
                 .run(
-                    "responses",
+                    "chat",
                     f.input(),
                     &hellas_channel::test_support::channel::program_content().await,
                     None,
@@ -477,7 +478,7 @@ async fn recovered_metadata_is_bound_to_the_requested_job_channel_and_provider()
     let mut session = f.session().await;
     let output = session
         .run(
-            "responses",
+            "chat",
             f.input(),
             &hellas_channel::test_support::channel::program_content().await,
             None,
@@ -648,7 +649,15 @@ async fn failed_open_never_discloses_standing_or_creates_a_client_journal() {
     }
 }
 
-use hellas_channel::test_support::test_responses_contract;
+/// The signed request to the test resource; its body's input is
+/// `sdk-private-input`.
+fn request() -> Vec<u8> {
+    serde_json::to_vec(&hellas_authority::test_support::http_body(
+        policy().http().unwrap(),
+        br#"{"model":"fixture","input":"sdk-private-input","max_tokens":8}"#,
+    ))
+    .unwrap()
+}
 
 /// Open while the journal holds its first durable acknowledgement.
 pub(crate) async fn delayed_open_keeps_response_arrival_clock(

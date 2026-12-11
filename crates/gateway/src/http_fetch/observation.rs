@@ -133,7 +133,7 @@ impl Observation {
         self.span.record("http.response.status_code", status);
     }
     pub(crate) fn content(&mut self, value: Option<&str>, encoding: Option<&str>) {
-        self.usage.content(value, encoding);
+        self.usage.content(self.status, value, encoding);
     }
 
     pub(crate) fn chunk(&mut self, bytes: &[u8]) {

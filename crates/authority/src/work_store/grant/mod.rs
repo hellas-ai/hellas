@@ -69,13 +69,24 @@ pub enum NodeStoreError {
     #[error("admission refused: {}", .0.why)]
     Refused(hellas_admission::Refusal),
     #[error(transparent)]
-    Resource(#[from] hellas_fetch::template::TemplateError),
+    Resource(#[from] hellas_fetch::resource::TemplateError),
     #[error(transparent)]
-    Input(#[from] hellas_channel::model::work::PaidWorkError),
+    Input(hellas_channel::model::work::PaidWorkError),
     #[error(transparent)]
     PaidResource(#[from] PaidResourceError),
     #[error("malformed grant journal state")]
     Malformed,
+}
+
+impl From<hellas_channel::model::work::PaidWorkError> for NodeStoreError {
+    fn from(error: hellas_channel::model::work::PaidWorkError) -> Self {
+        if let hellas_channel::model::work::PaidWorkError::Body(cause) = &error
+            && let Some(resource) = cause.resource
+        {
+            return Self::Resource(resource);
+        }
+        Self::Input(error)
+    }
 }
 
 /// Comparable error categories; the error retains the detailed cause and context.

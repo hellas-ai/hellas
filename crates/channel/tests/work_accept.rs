@@ -1782,6 +1782,7 @@ async fn a_crash_between_the_two_commits_co_signs_on_retry() {
     hellas_channel::test_support::channel::commit(
         &mut store,
         ChannelRecord::JobProposed {
+            selection: None,
             authorization,
             client_signature: signature,
             prepared_input: bundle_bytes(1).into(),

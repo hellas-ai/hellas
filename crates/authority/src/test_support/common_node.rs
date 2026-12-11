@@ -463,3 +463,75 @@ async fn configure(
         .await
         .unwrap();
 }
+
+pub fn fixed_price_offer(
+    invocation_policy: hellas_rpc::protocol::invocation::InvocationPolicy,
+) -> hellas_channel::model::paid_policy::PaidPolicy {
+    use hellas_channel::model::paid_policy::{OneWayTerms, Stake};
+    use hellas_channel::model::{
+        paid_policy::{OfferPolicy, PaidPolicy},
+        work::PaidChannelPolicy,
+    };
+    use hellas_kernel::ChannelTiming;
+    let [a, b] = OneWayTerms {
+        price: 10,
+        jobs: 10,
+        buyer: Stake {
+            deposit: 101,
+            understate: 101,
+            miss: 0,
+        },
+        provider: Stake::default(),
+        violation: 0,
+    }
+    .sides()
+    .unwrap();
+    PaidPolicy {
+        timing: ChannelTiming {
+            admission: 1,
+            dispatch: 4,
+            delivery: 2,
+            grace: 6,
+            response: 8,
+            filing: 0,
+            evidence: 0,
+        }
+        .into(),
+        channel_policy: PaidChannelPolicy::one_way(40, 40),
+        invocation_policy,
+        fixed_price: 10,
+        offers: OfferPolicy {
+            fee_payer: OneWayTerms::FEE_PAYER,
+            a,
+            b,
+            channel_lifetime_blocks: 200,
+            max_open_offers: 2,
+            min_response_wait_ms: 7_500,
+            redelegate_payout: true,
+        },
+    }
+}
+
+pub async fn publish_fixed_price_offer(
+    path: &std::path::Path,
+    resource: crate::model::grant::records::GrantPolicy,
+    invocation_policy: hellas_rpc::protocol::invocation::InvocationPolicy,
+) -> Result<(), NodeStoreError> {
+    let (store, secret) = super::setup_with_credential(path).await;
+    let service = crate::grant_service::GrantService::new(
+        store,
+        std::sync::Arc::new(hellas_channel::test_support::principal(2).1),
+        NoBackend,
+        vec![],
+        hellas_channel::test_support::context(),
+        crate::test_support::content_store(path).await,
+    )
+    .unwrap();
+    let admin = WorkAdmin::new(service.clone(), &secret, vec![resource]).await;
+    let offer = fixed_price_offer(invocation_policy);
+    service
+        .node()
+        .reconcile_paid_policy(&admin.caller, auth::GrantId([0; 16]), Some(offer))
+        .await
+        .map(|_| ())
+}

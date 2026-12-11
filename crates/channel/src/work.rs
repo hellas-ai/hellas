@@ -729,6 +729,7 @@ impl PaidEndpoint {
         self.store
             .commit(
                 ChannelRecord::JobProposed {
+                    selection: None,
                     authorization,
                     client_signature,
                     prepared_input: prepared_input.clone(),
@@ -866,12 +867,19 @@ impl PaidEndpoint {
             crate::content::MAX_CONTENT_BYTES,
         )
         .map_err(PaidWorkError::from)?;
-        let facts = crate::job::check_paid_input(
-            ready.channel(),
-            &authorization,
-            ready.invocation_policy(),
-            &bundle,
-        )?;
+        let facts = if let Some(selection) = job.selection {
+            ready
+                .invocation_policy()
+                .accepted_fetch(&bundle, selection)
+                .map_err(PaidWorkError::from)?
+        } else {
+            crate::job::check_paid_input(
+                ready.channel(),
+                &authorization,
+                ready.invocation_policy(),
+                &bundle,
+            )?
+        };
         let content = self.store.invocation_content(work_id)?;
         let admission = RunAdmission::Invoke(Box::new(
             Admitted::checked(
@@ -941,21 +949,17 @@ impl PaidEndpoint {
         // upstream work that the client may still pay for. Release and
         // payment still require a fresh observation.
         let channel = ready.channel();
-        let result = crate::job::paid_terminal_result(
-            channel,
-            &authorization,
-            ready.invocation_policy(),
+        let (policy, facts) = self.state().accepted_facts(job, &input)?;
+        let (result, _) = crate::job::paid_admitted_result(
+            &crate::job::WorkContext::paid(channel, authorization.worker),
+            work_id,
+            &policy,
             &input,
             transcript,
+            facts,
         )
         .map_err(RunError::Transcript)?;
         let spool = encode_transcript(transcript).map_err(RunError::Transcript)?;
-        let facts = crate::job::check_paid_input(
-            channel,
-            &authorization,
-            ready.invocation_policy(),
-            &input,
-        )?;
         let signature = self
             .signer
             .sign(signing_hash(result_digest(channel, &result)));
@@ -1481,6 +1485,7 @@ pub async fn run_admitted<B: WorkBackend>(
     backend: &B,
     input: PreparedInvocation,
     policy: &hellas_rpc::protocol::invocation::InvocationPolicy,
+    facts: hellas_rpc::protocol::invocation::AdmissionFacts,
     content: (
         hellas_store::content::LocalStore,
         hellas_store::content::Scope,
@@ -1488,10 +1493,6 @@ pub async fn run_admitted<B: WorkBackend>(
     admission: WorkAdmission,
     progress: PaidProgress,
 ) -> Result<Vec<OutputEventEnvelope>, BackendFault> {
-    let manifest = input.manifest();
-    let facts = policy
-        .classify_manifest(manifest)
-        .map_err(BackendFault::caused_by)?;
     let input = Admitted::checked(input, policy, facts, content, admission)?;
     execute(backend, input, progress).await
 }
@@ -1672,18 +1673,9 @@ where
     } else {
         input
     };
-    let facts = ready
-        .invocation_policy()
-        .admit(
-            input.invocation(),
-            &hellas_auth::PublicKey::Secp256k1(
-                service
-                    .with_state(|s| s.channel().signer(s.side().other()))
-                    .await?
-                    .to_bytes(),
-            ),
-        )
-        .map_err(PaidWorkError::from)?;
+    let facts = input.facts().ok_or(PaidWorkError::Mismatch {
+        field: "accepted invocation facts",
+    })?;
     let progress_service = service.clone();
     let progress: PaidProgress =
         Arc::new(move |event| progress_service.publish_progress(work_id, &facts, event));
@@ -3036,7 +3028,11 @@ impl PaidEndpoint {
         self.store.check_authority()?;
         self.observation.check(now)?;
         let (cursor_height, payload) = self.state().cursor();
-        let ready = self.ready.as_ref().ok_or(EndpointError::NotAdmitting)?;
+        let ready = self
+            .ready
+            .as_ref()
+            .ok_or(EndpointError::NotAdmitting)?
+            .clone();
         let policy = ready.invocation_policy();
 
         let mut retry = None;
@@ -3099,7 +3095,7 @@ impl PaidEndpoint {
             ready.fixed_price(),
             cursor_height,
         )?;
-        crate::job::check_paid_input(
+        let facts = crate::job::check_paid_input(
             self.state().channel(),
             &authorization,
             policy,
@@ -3118,8 +3114,15 @@ impl PaidEndpoint {
         let result = async {
             // Keep this preparation polled until its Core effects have handed
             // ownership back, then cancel before creating a signed proposal.
-            self.retain_proposal(work_id, &authorization, &proposal.prepared_input, content)
-                .await?;
+            self.retain_proposal(
+                work_id,
+                &authorization,
+                &proposal.prepared_input,
+                policy,
+                facts,
+                content,
+            )
+            .await?;
             if cancellation.is_cancelled() {
                 return Err(ProposeError::Content(hellas_store::content::Error::Denied));
             }
@@ -3134,6 +3137,7 @@ impl PaidEndpoint {
             self.store
                 .commit(
                     ChannelRecord::JobProposed {
+                        selection: None,
                         authorization,
                         client_signature: signature,
                         prepared_input: prepared_input.clone().into(),
@@ -3194,18 +3198,10 @@ impl PaidEndpoint {
             .state()
             .job_by_id(work)
             .ok_or(ChannelStateError::Malformed)?;
-        let policy = hellas_rpc::protocol::invocation::InvocationPolicy::from_canonical_bytes(
-            input.application_policy.as_bytes(),
-        )
-        .map_err(PaidWorkError::from)
-        .map_err(ChannelStateError::from)?;
-        let facts = crate::job::check_paid_input(
-            self.state().channel(),
-            job.authorization(),
-            &policy,
-            input,
-        )
-        .map_err(ChannelStateError::from)?;
+        let (_, facts) = self
+            .state()
+            .accepted_facts(job, input)
+            .map_err(ChannelStateError::from)?;
         self.store
             .load_retained_transcript(work, facts.max_spool_bytes, false)
             .await

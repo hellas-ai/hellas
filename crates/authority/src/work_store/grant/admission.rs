@@ -1,14 +1,12 @@
 //! Persisted execution authority is audit data, never a reusable permission.
 use super::{NodeStoreError, State};
-use crate::model::grant::{
-    GrantJobAuthorizationV1,
-    budget::{Charge, Meter},
-};
+use crate::model::grant::{GrantJobAuthorizationV1, budget::Charge};
 use hellas_admission::Revision;
 use hellas_auth::authority::UnixMillis;
 use hellas_auth::authority::{
     AuthenticatedCaller, CallerRecord, GrantId, MAX_DELEGATION_DEPTH, Permission,
 };
+use hellas_rpc::protocol::invocation::Admission;
 use serde::{Deserialize, Serialize};
 
 /// The exact caller and live grant lineage checked for one journal transition.
@@ -26,7 +24,7 @@ impl ExecutionRecord {
         &self.lineage
     }
 
-    pub(super) fn capture(
+    pub(crate) fn capture(
         state: &State,
         application: (&AuthenticatedCaller, GrantId),
         allowance: GrantId,
@@ -106,9 +104,8 @@ pub struct AdmissionRecord {
     pub(super) accepted: ExecutionRecord,
     pub(super) dispatched: Option<ExecutionRecord>,
     pub(super) reserved: Charge,
-    /// Decoded request length for metered work, absent on older journal entries.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) request_bytes: Option<u64>,
+    pub exchange: Option<hellas_fetch::outcome::Outcome>,
+    pub selection: Option<hellas_rpc::protocol::invocation::fetch::FetchSelection>,
 }
 impl AdmissionRecord {
     pub fn accepted(&self) -> &ExecutionRecord {
@@ -117,12 +114,23 @@ impl AdmissionRecord {
     pub fn dispatched(&self) -> Option<&ExecutionRecord> {
         self.dispatched.as_ref()
     }
+    /// Replayable health decision for the seller that dispatched this work. The
+    /// account owner resolves the selection against the account pinned to the job.
+    pub fn seller_health(
+        &self,
+    ) -> Option<(
+        hellas_rpc::protocol::invocation::fetch::FetchSelection,
+        hellas_fetch::outcome::Health,
+    )> {
+        Some((self.selection?, self.exchange?.health?))
+    }
     pub fn reserved(&self) -> Charge {
         self.reserved
     }
     pub(super) fn recovery_charge(&self) -> Option<Charge> {
-        self.request_bytes
-            .map(|size| super::store::charge_for_request_size(self.reserved, size))
+        self.selection
+            .and_then(|s| s.metered())
+            .map(|(_, size)| super::store::charge_for_request_size(self.reserved, size))
     }
     pub(super) fn validate_history(
         &self,
@@ -132,14 +140,7 @@ impl AdmissionRecord {
     ) -> Result<(), NodeStoreError> {
         self.accepted.validate_history(state)?;
         if self.accepted.caller.at() > a.acceptance_deadline_ms
-            || self.reserved.get(Meter::Requests) != 1
-            || (self.request_bytes.is_some() && self.reserved.get(Meter::InputTokens) == 0)
-            || state
-                .policy_for(a)?
-                .pricing
-                .reserve(self.reserved)
-                .map_err(|_| NodeStoreError::Malformed)?
-                != self.reserved
+            || reserve_for_selection(state.policy_for(a)?, self.selection, a)? != self.reserved
             || self.dispatched.is_some() != dispatched
         {
             return Err(NodeStoreError::Malformed);
@@ -156,6 +157,30 @@ impl AdmissionRecord {
         }
         Ok(())
     }
+}
+
+pub(super) fn reserve_for_selection(
+    policy: &crate::model::grant::records::GrantPolicy,
+    selection: Option<hellas_rpc::protocol::invocation::fetch::FetchSelection>,
+    auth: &GrantJobAuthorizationV1,
+) -> Result<Charge, NodeStoreError> {
+    if let Some(selected) = selection {
+        let (admission, _) = selected
+            .resolve(&policy.invocation_policy)
+            .map_err(|_| NodeStoreError::Malformed)?;
+        if admission.contract.manifest_id() != auth.environment_commitment {
+            return Err(NodeStoreError::Malformed);
+        }
+    } else if policy.invocation_policy.admissions.iter().any(|entry| {
+        matches!(entry, Admission::Fetch { admission }
+            if admission.contract.manifest_id() == auth.environment_commitment)
+    }) {
+        return Err(NodeStoreError::Malformed);
+    }
+    policy
+        .pricing
+        .reserve(super::store::resource_charge(selection))
+        .map_err(|_| crate::model::grant::records::GrantError::Limits.into())
 }
 
 #[cfg(test)]

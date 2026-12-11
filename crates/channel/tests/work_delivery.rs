@@ -94,6 +94,7 @@ async fn accept_input(
         commit(
             store,
             ChannelRecord::JobProposed {
+                selection: None,
                 authorization: a,
                 client_signature: client().sign(
                     hellas_channel::test_support::channel::job_consent(id, hellas_kernel::Side::A),

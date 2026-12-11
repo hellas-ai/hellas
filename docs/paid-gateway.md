@@ -299,9 +299,14 @@ HTTP resource has no model allow-list, so `MODEL@shop` keys its routes by the
 model the buyer names; the client's requests must still match the upstream's
 wire protocol.
 
-For paid HTTP Fetch, a complete response that verifies against the signed job
-terms is eligible for payment regardless of HTTP status, including 4xx and 5xx.
-Signed execution failures and incomplete responses are unpaid. Producer-signed
+For paid HTTP Fetch, a verified result pays the fixed job price when its row
+in the outcome table (`crates/fetch/src/outcome.md`) permits payment; a
+zero-payment row (credential refusals, 429, 5xx, an exhausted account) retires
+it unpaid. A response the caller's signed response cap cut
+after its head is paid; the gateway forwards the paid prefix of a stream and
+ends it with the client protocol's error event, or answers a whole response with
+a 422 error in the client's protocol, both saying "response cut by your cap", so
+a client does not retry and pay again. Producer-signed
 mode authenticates the producer and the transcript it signed. A provider can
 fabricate the status or body, so the signature alone cannot establish what the
 origin sent.
@@ -319,7 +324,14 @@ The provider reserves delivery credit before streaming signed output prefixes.
 The gateway verifies each prefix as it arrives, then authenticates and journals
 the complete result and obtains the provider's durable payment acknowledgement
 before reporting completion. One open subscription replaces repeated result
-polls. Payment is an accumulating channel certificate. An established, healthy
+polls. Payment is an accumulating channel certificate. A paid Fetch result is
+payable when its row in the outcome table (`crates/fetch/src/outcome.md`) pays
+usage or a request fee; it then pays the job's fixed price. A row that pays
+zero (a credential refusal, a 429, a 5xx, an exhausted account) retires the
+job unpaid. The caller still receives the provider-signed response. Both ends
+and journal replay derive this from the signed exchange, never from the HTTP
+status alone. The classifier never decodes a body, so a profiled response in
+another encoding than identity pays nothing. An established, healthy
 channel performs no validator RPCs on its request or streaming paths. Requests
 use local credit checks, signatures and journal commits. Channels settle through
 the existing close protocol; nothing refills them automatically.
@@ -460,3 +472,8 @@ The driver submits Contested once the evidence period matures and every turn
 has resolved or defaulted. An Agreed settlement can close earlier when both
 sides consent to the current contest facts. After finalized inclusion, inspect
 the ordered side payouts and any nonzero penalty remainders.
+
+Paid channel journals written by an earlier release are refused by format, not
+migrated. Settle or close each channel with that release before upgrading, then
+remove the `channels` store the error names (see "Node home format" in
+`docs/nix.md`).

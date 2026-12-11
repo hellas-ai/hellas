@@ -65,11 +65,17 @@ pub enum JournalKind {
     /// The signed channel Open and its setup recovery state.
     Setup = 1,
     /// Metadata-only channel accounting, with content retained separately per
-    /// job, and the compute and delivery lost to unpaid jobs.
-    Channel = 6,
-    /// Provider-wide, metadata-only grant tree and channel books.
-    Grant = 4,
+    /// job, the compute and delivery lost to unpaid jobs, and each job's Fetch
+    /// selection.
+    Channel = 7,
+    /// Provider-wide, metadata-only grant tree and channel books, and the
+    /// buyer's grant channel, with each job's Fetch selection.
+    Grant = 8,
 }
+
+/// Codes of earlier formats of a kind, which this version refuses with how
+/// to reset the store.
+const RETIRED: [(i64, JournalKind); 2] = [(6, JournalKind::Channel), (4, JournalKind::Grant)];
 
 /// What an endpoint does in one job: pay for it (`Client`) or execute it
 /// (`Provider`). A paid journal derives it per job from the job's worker
@@ -123,6 +129,21 @@ pub enum JournalError {
          it was written by another version of Hellas"
     )]
     UnknownKind { path: PathBuf, kind: i64 },
+    /// A journal in an earlier format of a kind this version reads. There is
+    /// no migration: the store is settled with the earlier release, then
+    /// removed.
+    #[error(
+        "the {kind:?} journal at {path} is format {found}; this version reads format \
+         {expected}. Settle or close its paid channels and grants with the earlier \
+         release, then remove the store directory {store} and start again"
+    )]
+    Retired {
+        path: PathBuf,
+        store: PathBuf,
+        kind: JournalKind,
+        found: i64,
+        expected: i64,
+    },
     #[error("journal record of {len} bytes exceeds the {MAX_RECORD_BYTES}-byte maximum")]
     RecordTooLarge { len: usize },
     /// A write failed, so the durable state is unknown to this handle.
@@ -341,23 +362,24 @@ impl Journal {
             } else if version != SCHEMA_VERSION {
                 return Err(JournalError::Version { found: version });
             }
-            let (found, generation, checkpoint) = match read_head(&mut connection, &path).await? {
-                Some(head) => head,
-                None if create => {
-                    let (key, kind, role) = (&id.key[..], id.kind as i64, id.side as i64);
-                    sqlx::query!(
-                        "INSERT INTO journal (key, kind, role, generation) VALUES (?, ?, ?, 0)",
-                        key,
-                        kind,
-                        role,
-                    )
-                    .execute(&mut connection)
-                    .await
-                    .map_err(sqlx_error)?;
-                    (id, 0, None)
-                }
-                None => return Err(missing()),
-            };
+            let (found, generation, checkpoint) =
+                match read_head(&mut connection, directory, &path).await? {
+                    Some(head) => head,
+                    None if create => {
+                        let (key, kind, role) = (&id.key[..], id.kind as i64, id.side as i64);
+                        sqlx::query!(
+                            "INSERT INTO journal (key, kind, role, generation) VALUES (?, ?, ?, 0)",
+                            key,
+                            kind,
+                            role,
+                        )
+                        .execute(&mut connection)
+                        .await
+                        .map_err(sqlx_error)?;
+                        (id, 0, None)
+                    }
+                    None => return Err(missing()),
+                };
             if found != id {
                 return Err(JournalError::HeaderMismatch {
                     path: path.clone(),
@@ -425,7 +447,8 @@ impl Journal {
             .await
             .map_err(sqlx_error)?;
         let result = async {
-            let Some((id, _, checkpoint)) = read_head(&mut connection, &path).await? else {
+            let Some((id, _, checkpoint)) = read_head(&mut connection, directory, &path).await?
+            else {
                 return Err(JournalError::NotAJournal { path: path.clone() });
             };
             let records = read_records(&mut connection, &path).await?;
@@ -622,6 +645,7 @@ type Head = (JournalId, u64, Option<Vec<u8>>);
 /// nearby value.
 async fn read_head(
     connection: &mut SqliteConnection,
+    directory: &StoreLocation,
     path: &Path,
 ) -> Result<Option<Head>, JournalError> {
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
@@ -648,6 +672,15 @@ async fn read_head(
         .into_iter()
         .find(|k| *k as i64 == row.kind)
     else {
+        if let Some((_, kind)) = RETIRED.iter().find(|(code, _)| *code == row.kind) {
+            return Err(JournalError::Retired {
+                path: path.into(),
+                store: directory.to_path_buf(),
+                kind: *kind,
+                found: row.kind,
+                expected: *kind as i64,
+            });
+        }
         return Err(JournalError::UnknownKind {
             path: path.into(),
             kind: row.kind,

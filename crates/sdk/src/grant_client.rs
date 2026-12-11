@@ -1130,7 +1130,7 @@ impl GrantSession {
                 tracker,
             )
             .await?;
-        let completed = delivery.collect(progress, accepted).await?;
+        let completed = delivery.collect(progress, accepted, None).await?;
         self.complete(completed).await
     }
 
@@ -1172,7 +1172,11 @@ impl GrantSession {
             .job_by_id(id)
             .and_then(|job| job.provider_signature())
             .ok_or(GrantProtocolError::AcceptanceIdentity)?;
+        let facts = self
+            .store
+            .accepted_facts(id, &policy.invocation_policy, &input)?;
         Ok(GrantDelivery {
+            facts,
             policy,
             id,
             link,
@@ -1181,13 +1185,14 @@ impl GrantSession {
             input,
             channel: self.store.channel().id,
             target: self.target.clone(),
-            signer: self.options.signer.clone(),
             context: self.options.context.clone(),
         })
     }
 
     pub(crate) async fn complete(&mut self, completed: GrantCollected) -> Result<GrantWorkResult> {
         let GrantCollected {
+            facts,
+            observe,
             policy,
             input,
             result,
@@ -1205,6 +1210,9 @@ impl GrantSession {
                 self.now(),
             )
             .await?;
+        if let Some(observe) = observe {
+            observe(&policy.invocation_policy, facts, &result.output);
+        }
         Ok(result)
     }
 
@@ -1397,10 +1405,12 @@ pub(crate) struct GrantDelivery {
     input: PreparedInvocation,
     channel: ChannelId,
     target: GrantTarget,
-    signer: Arc<ProducerSigningKey>,
+    facts: hellas_rpc::protocol::invocation::AdmissionFacts,
     context: Arc<commonware_runtime::tokio::Context>,
 }
 pub(crate) struct GrantCollected {
+    facts: hellas_rpc::protocol::invocation::AdmissionFacts,
+    observe: Option<crate::execution::VerifiedExecution>,
     policy: GrantPolicy,
     input: PreparedInvocation,
     result: GrantWorkResult,
@@ -1410,6 +1420,7 @@ impl GrantDelivery {
         self,
         progress: Option<PaidProgress>,
         accepted: Option<crate::transact::Accepted>,
+        observe: Option<crate::execution::VerifiedExecution>,
     ) -> Result<GrantCollected> {
         let Self {
             policy,
@@ -1420,7 +1431,7 @@ impl GrantDelivery {
             input,
             channel,
             target,
-            signer,
+            facts,
             context,
         } = self;
         let delivery = StreamResultRequest {
@@ -1428,9 +1439,6 @@ impl GrantDelivery {
             work_id: id.as_bytes().to_vec(),
             client_signature: Vec::new(),
         };
-        let facts = policy
-            .invocation_policy
-            .admit(&input, &signer.public_key())?;
         let producer = PublicKey::Secp256k1(grant_producer(&target.provider)?.to_bytes());
         let delivered = async {
             let mut stream = link.stream(delivery).await?;
@@ -1521,9 +1529,9 @@ impl GrantDelivery {
                         }
                         let (_, events) = verifier.finish()?;
                         let output = input
-                            .verify_output(
+                            .verify_admitted_output(
                                 &policy.invocation_policy,
-                                &signer.public_key(),
+                                facts,
                                 &producer,
                                 &events,
                             )?
@@ -1547,6 +1555,8 @@ impl GrantDelivery {
             }
         };
         Ok(GrantCollected {
+            facts,
+            observe,
             policy,
             input,
             result: GrantWorkResult {

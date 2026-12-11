@@ -532,30 +532,7 @@ fn apple_offer_pin_verifies_static_root_policy_then_open_and_result() {
     );
     let client = hellas_channel::test_support::principal(1).0;
     let producer = ProducerSigningKey::from_secret_bytes([2; 32]).unwrap();
-    let policy = GrantPolicy {
-        backend_evaluator: None,
-        config_change: Default::default(),
-        resource: hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"test resource")),
-        account: hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"test account")),
-        revision: hellas_admission::Revision(1),
-        name: "responses".into(),
-        http: None,
-        pricing: hellas_admission::Pricing {
-            revision: hellas_admission::Revision(1),
-            rates: None,
-        },
-        responses: Some(
-            hellas_rpc::protocol::invocation::responses::ResponsesResource {
-                model: "fixture".into(),
-                max_output_tokens: 8,
-                settings:
-                    hellas_rpc::protocol::invocation::responses::ResponsesSettings::Unrestricted(
-                        Default::default(),
-                    ),
-            },
-        ),
-        invocation_policy: hellas_authority::test_support::policy().invocation_policy,
-    };
+    let policy = hellas_authority::test_support::policy();
     let offer = SignedOffer::sign(
         Offer {
             network: grant_network(),

@@ -284,6 +284,10 @@ pub struct PaidWorkResult {
     pub acceptance_signature: hellas_kernel::Sig,
     pub credited_cumulative: u64,
     pub job_price: u64,
+    /// Whether the outcome classifier makes this result payable. An unpaid
+    /// result still carries the provider-signed response, such as a vendor's
+    /// error.
+    pub payable: bool,
     pub provider_key: hellas_auth::PublicKey,
     pub input: hellas_rpc::InputCommitment,
 }
@@ -1045,7 +1049,10 @@ impl PaidWorkSession {
     }
 
     pub(crate) async fn pay(&mut self, mut result: PaidWorkResult) -> Result<PaidWorkResult> {
-        result.credited_cumulative = pay_on(&self.dialer, &mut self.client, result.work_id).await?;
+        if result.payable {
+            result.credited_cumulative =
+                pay_on(&self.dialer, &mut self.client, result.work_id).await?;
+        }
         Ok(result)
     }
 
@@ -1482,11 +1489,13 @@ async fn execute_paid_job(
     .await?;
     let mut purchase = purchase;
     let mut result = delivery
-        .collect(progress, accepted, purchase.as_deref_mut())
+        .collect(progress, accepted, None, purchase.as_deref_mut())
         .await?;
-    result.credited_cumulative = pay_on(dialer, client, result.work_id).await?;
-    if let Some(purchase) = purchase {
-        purchase.paid(result.work_id)?;
+    if result.payable {
+        result.credited_cumulative = pay_on(dialer, client, result.work_id).await?;
+        if let Some(purchase) = purchase {
+            purchase.paid(result.work_id)?;
+        }
     }
     Ok(result)
 }
@@ -1621,6 +1630,7 @@ impl PaidDelivery {
         self,
         progress: Option<&hellas_channel::work::PaidProgress>,
         accepted: Option<&crate::transact::Accepted>,
+        observe: Option<&crate::execution::VerifiedExecution>,
         mut purchase: Option<&mut crate::transact::Purchase>,
     ) -> Result<PaidWorkResult> {
         let Self {
@@ -1689,19 +1699,49 @@ impl PaidDelivery {
             check_payment_window(client, work_id).await?;
             delivery.transcript.to_vec()
         };
+        let policy = ready.invocation_policy();
+        let selection = client
+            .with_state(|state| state.job_by_id(work_id).map(|job| job.selection))
+            .await?
+            .ok_or(PaidClientError::MissingState("accepted job"))?;
+        let facts = match selection {
+            Some(selected) => policy.accepted_fetch(&prepared, selected)?,
+            None => policy.admit(
+                &prepared,
+                &hellas_auth::PublicKey::Secp256k1(
+                    ready.channel().signer(hellas_kernel::Side::A).to_bytes(),
+                ),
+            )?,
+        };
         let verified = verify_transcript(
             &prepared,
-            ready.invocation_policy(),
-            &hellas_auth::PublicKey::Secp256k1(
-                ready.channel().signer(hellas_kernel::Side::A).to_bytes(),
-            ),
+            policy,
+            facts,
             &hellas_auth::PublicKey::Secp256k1(
                 ready.channel().signer(hellas_kernel::Side::B).to_bytes(),
             ),
             &transcript,
         )?;
+        if let Some(observe) = observe {
+            observe(policy, facts, &verified.output);
+        }
         let output = verified.output;
-        if let hellas_rpc::protocol::invocation::output::Outcome::Failed(reason) = output.outcome {
+        // The journal checked the signed result against this transcript, so
+        // its outcome is the classifier's payment decision.
+        let (payable, job_price) = client
+            .with_state(|state| {
+                let job = state.job_by_id(work_id)?;
+                let (result, _) = job.result()?;
+                Some((
+                    result.outcome == hellas_channel::model::work::WorkResultOutcome::Finished,
+                    job.authorization().price,
+                ))
+            })
+            .await?
+            .ok_or(PaidClientError::MissingState("delivered result"))?;
+        if payable {
+            client.client().await?.verified(work_id, &prepared).await?;
+        } else {
             client
                 .client()
                 .await?
@@ -1710,17 +1750,12 @@ impl PaidDelivery {
             if let Some(purchase) = purchase {
                 purchase.unpaid(work_id)?;
             }
-            return Err(PaidClientError::InvocationFailed { work_id, reason });
+            if let hellas_rpc::protocol::invocation::output::Outcome::Failed(reason) =
+                output.outcome
+            {
+                return Err(PaidClientError::InvocationFailed { work_id, reason });
+            }
         }
-        client.client().await?.verified(work_id, &prepared).await?;
-        let job_price = client
-            .with_state(|state| {
-                state
-                    .job_by_id(work_id)
-                    .map(|job| job.authorization().price)
-            })
-            .await?
-            .ok_or(PaidClientError::MissingState("accepted job price"))?;
         Ok(PaidWorkResult {
             setup_id,
             edge: ready.channel().edge(),
@@ -1729,6 +1764,7 @@ impl PaidDelivery {
             acceptance_signature,
             job_price,
             credited_cumulative: 0,
+            payable,
             transcript,
             output,
             provider_key: hellas_auth::PublicKey::Secp256k1(
@@ -1799,14 +1835,13 @@ async fn submit_retained_violation(
 fn verify_transcript(
     prepared: &PreparedInvocation,
     policy: &hellas_rpc::protocol::invocation::InvocationPolicy,
-    caller: &hellas_auth::PublicKey,
+    facts: hellas_rpc::protocol::invocation::AdmissionFacts,
     provider: &hellas_auth::PublicKey,
     transcript: &[u8],
 ) -> Result<hellas_rpc::protocol::invocation::VerifiedOutput> {
-    let facts = policy.admit(prepared, caller)?;
     let events =
         hellas_channel::model::work::decode_transcript(transcript, facts.max_spool_bytes as usize)?;
-    Ok(prepared.verify_output(policy, caller, provider, &events)?)
+    Ok(prepared.verify_admitted_output(policy, facts, provider, &events)?)
 }
 
 pub(crate) fn check_request(

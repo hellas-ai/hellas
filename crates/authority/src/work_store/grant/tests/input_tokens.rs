@@ -156,24 +156,10 @@ async fn crash_recovery_charges_metered_work_once_and_consumes_unverified_slots(
             jobs.push(running(&mut node, nonce).await);
         }
         if checkpoint {
-            // Older checkpoints do not contain the request-size field. Its
-            // reservation still applies and it counts as unverified work.
-            node.store
-                .state
-                .admissions
-                .get_mut(&jobs[0].work())
-                .unwrap()
-                .request_bytes = None;
             node.store.rotate().await.unwrap();
         }
-        let input_bytes =
-            br#"{"model":"fixture","input":"never-journal-this-body","max_output_tokens":8}"#.len()
-                as u64;
-        let (expected_input, expected_cached) = if checkpoint {
-            (2 * input_bytes + 1, 1)
-        } else {
-            (3 * input_bytes, 0)
-        };
+        let expected_input = 3 * crate::test_support::PROPOSAL_BODY.len() as u64;
+        let expected_cached = 0;
 
         for _ in 0..2 {
             node = node.reopen().await;

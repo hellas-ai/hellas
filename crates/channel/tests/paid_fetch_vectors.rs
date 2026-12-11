@@ -1,7 +1,6 @@
 //! Fetch is one application inside the generic paid invocation and result records.
 //! The inner request nonce and outer invocation nonce are fixed for these vectors.
 use hellas_auth::ProducerSigningKey;
-use hellas_channel::test_support::test_responses_contract;
 use hellas_channel::{
     job,
     model::work::{
@@ -14,10 +13,9 @@ use hellas_kernel::{
     BlockHeight, ChannelTerms, EdgeId, NetworkId, Parties, PartyKeys, Secp256k1Signer, Side,
 };
 use hellas_rpc::fetch::{
-    build_input_events_with_retention, encode_fetch_event_payload, encode_fetch_terminal_payload,
-    input_canonicalization,
+    build_input_events_with_retention, encode_fetch_event_payload, input_canonicalization,
 };
-use hellas_rpc::output::{OutputEvent, StopReason, TextChannel, Usage};
+use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent, OutputEvent};
 use hellas_rpc::{
     Assurance, ContentId, InputEventEnvelope, InputTranscriptBuilder, Operation,
     OutputEventEnvelope, Retention,
@@ -37,7 +35,8 @@ const NONCE: [u8; 32] = [7; 32];
 const PROPOSAL_NONCE: u64 = 0x0102_0304_0506_0708;
 const SERVICE: &str = "openai";
 const METHOD: &str = "responses";
-const REQUEST_BODY: &[u8] = br#"{"model":"gpt-5.2","input":"paid fetch"}"#;
+/// An HTTP request whose body is `{"model":"gpt-5.2","input":"paid fetch"}`.
+const REQUEST_BODY: &[u8] = br#"{"url":"https://api.openai.com/v1/responses","method":"POST","headers":[],"body_base64":"eyJtb2RlbCI6ImdwdC01LjIiLCJpbnB1dCI6InBhaWQgZmV0Y2gifQ==","tls":{"roots":{"mode":"web_pki"},"spki_sha256":[]},"max_response_bytes":4096}"#;
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -130,7 +129,7 @@ fn channel_on(network: NetworkId, edge: EdgeId) -> PaidChannel {
 }
 
 fn environment() -> hellas_rpc::FetchContract {
-    test_responses_contract()
+    hellas_rpc::FetchContract::http().unwrap()
 }
 
 fn route() -> FetchRoutePolicy {
@@ -172,6 +171,7 @@ fn signed_input(
         )
         .unwrap();
     builder.push("request.body", body.to_vec()).unwrap();
+    builder.push("request.target", vec![0]).unwrap();
     builder.push("input.end", Vec::new()).unwrap();
     builder.finish().unwrap().0
 }
@@ -187,26 +187,30 @@ fn input_events() -> Vec<InputEventEnvelope> {
     )
 }
 
-fn event_payload(delta: &str) -> Vec<u8> {
-    encode_fetch_event_payload(&OutputEvent::TextDelta {
-        index: 0,
-        delta: delta.to_string(),
-        channel: TextChannel::Output,
-    })
+fn head_payload() -> Vec<u8> {
+    encode_fetch_event_payload(&OutputEvent::Adaptor(AdaptorEvent::Http(
+        HttpResponseEvent::Head {
+            dropped_non_ascii: false,
+            status: 200,
+            headers: vec![("content-type".into(), "text/plain".into())],
+        },
+    )))
+    .expect("a legal event payload")
+}
+
+fn event_payload(body: &str) -> Vec<u8> {
+    use base64::Engine as _;
+    encode_fetch_event_payload(&OutputEvent::Adaptor(AdaptorEvent::Http(
+        HttpResponseEvent::Body {
+            base64: base64::engine::general_purpose::STANDARD.encode(body),
+        },
+    )))
     .expect("a legal event payload")
 }
 
 fn terminal_payload() -> Vec<u8> {
-    encode_fetch_terminal_payload(&OutputEvent::Finished {
-        stop_reason: StopReason::EndOfText,
-        usage: Some(Usage {
-            input_tokens: Some(12),
-            output_tokens: Some(2),
-            total_tokens: Some(14),
-            cached_input_tokens: None,
-        }),
-    })
-    .expect("a legal terminal payload")
+    hellas_rpc::fetch::encode_http_terminal(hellas_rpc::output::HttpFraming::Length)
+        .expect("a legal terminal payload")
 }
 
 fn fixed_price() -> u64 {
@@ -272,6 +276,9 @@ fn propose(
     );
     authorization.prepared_input_digest = job::prepared_input_digest(channel, input).unwrap();
     authorization.request_commitment = input.request.commitment().unwrap().digest();
+    if let Ok(facts) = policy.admit(input, &caller_key().public_key()) {
+        authorization.route_commitment = facts.fetch().unwrap().commitment().unwrap();
+    }
     authorization.environment_commitment = input.request.execution_environment.digest();
     authorization
 }
@@ -280,7 +287,11 @@ fn authorization() -> WorkAuthorization {
 }
 fn output() -> InvocationOutput {
     invocation_fetch::output(
-        &[event_payload("paid "), event_payload("fetch")],
+        &[
+            head_payload(),
+            event_payload("paid "),
+            event_payload("fetch"),
+        ],
         &terminal_payload(),
     )
     .unwrap()
@@ -338,14 +349,14 @@ fn golden_fetch_invocation_digests_are_pinned() {
         ("result", result_digest(&channel(), &r).to_string()),
     ];
     let expected = [
-        "f0c12dd9f31848e98f2954978f843751cae96064cd92f13a5e33a6e8e6d8cdf6",
-        "4e56b8846ef9ed640603ddbd90bef8ba1f829b6b564abdca67e38f6a3f087e9c",
-        "49de467ef4334be374b748326d015ed07fb439b7b8f16df04f8b9a3a41100198",
-        "aa49541c28982ea369fa43f39029f85af2d0b0d59193b364b5afb07dc10cca02",
-        "35b6f38134628753d6faa2a7f02902a67b6f49b385bddcca99c3008ba729ba8b",
-        "52f4cb2f8620b666c38afb460f169e5f7d5d5cf7abff11e711fc1a1c5240edad",
-        "472acf93224e41814da21f13dbb2027a64d821712d2e8d8b7409e854e1ce34d2",
-        "a4ab51ecbdd661521fd2de42c8b7e4af61105571a649df3766458822c1ed15b6",
+        "9b7a3e91bd0d0e47ecfa65b249dc70de5664b3c892003931d65fdb2f323fdbd7",
+        "d385cdd4e7ad7049c2e878e3fdaa63cfa1da53c5360c6a3d329c63601e6f28e8",
+        "15ec2d92be598764cc2340df6c69c227d8d140e46b8c3f4e771e4f9eab19717a",
+        "bfb13d607011604b23924ed09ad114ac34aadb755ac50553f84a75bb8856544c",
+        "43baad2aa7d1403997f61e99f3738cf359db25fbaad7cb82059189f14061655c",
+        "4baef3099d6e3cb63880a62398a338286d4fd0672f902caa59579b5262a69bb1",
+        "0fa2c5f31e2fa6f642fefe16ddcd5be7bef468dc9f98297577374f7bf288d0ce",
+        "46d4dcfc1d8354397d623757a42978e3fdc62af8d11a0626f03ef5a506130828",
     ];
     assert_eq!(
         values.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>(),
@@ -529,6 +540,7 @@ fn request_caller_assurance_route_contract_and_retention_are_checked() {
         assert!(job::check_paid_input(&channel(), &auth, &policy, &input).is_err());
     }
     let retained = build_input_events_with_retention(
+        hellas_rpc::fetch::FetchTarget::Generic,
         SERVICE,
         METHOD,
         REQUEST_BODY,
@@ -649,7 +661,11 @@ fn artifact_chunk_boundaries_preserve_normalized_output_but_bind_exact_transcrip
         b.terminal_transcript_commitment
     );
     assert_ne!(a.transcript_content, b.transcript_content);
-    let changed = invocation_fetch::output(&[event_payload("other")], &terminal_payload()).unwrap();
+    let changed = invocation_fetch::output(
+        &[head_payload(), event_payload("other")],
+        &terminal_payload(),
+    )
+    .unwrap();
     let c = result(
         &input,
         &changed.sign(&input.request, &producer_key(), 1024).unwrap(),
@@ -689,6 +705,7 @@ fn failed_terminals_are_authenticated_but_never_payable() {
 #[test]
 fn the_real_input_constructor_passes_the_whole_pipeline() {
     let events = build_input_events_with_retention(
+        hellas_rpc::fetch::FetchTarget::Generic,
         SERVICE,
         METHOD,
         REQUEST_BODY,
@@ -857,4 +874,170 @@ fn route_policy_refusals() {
         vec!["a.example".to_string(), "b.example".to_string()],
     );
     assert_eq!(shuffled, sorted);
+}
+
+/// A paid Responses operation sold by a credentialed resource.
+fn responses_policy() -> InvocationPolicy {
+    let mut operation = hellas_fetch::resource::Operation::profiled(
+        "/v1/responses",
+        hellas_fetch::profile::Profile::OpenaiResponsesV1 {
+            max_output_tokens: 64,
+        },
+        4096,
+    );
+    operation.replace = vec!["authorization".into()];
+    operation.max_response_bytes = 4096;
+    let mut policy = fetch_policy();
+    let Admission::Fetch { admission } = &mut policy.admissions[0] else {
+        unreachable!()
+    };
+    admission.resource = Some(Box::new(invocation_fetch::SharedResource {
+        resource: hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"responses")),
+        terms: hellas_fetch::HttpResource {
+            origin: "https://api.openai.com".into(),
+            tls: Some(hellas_fetch::HttpTls {
+                roots: hellas_fetch::HttpTrustRoots::WebPki,
+                spki_sha256: vec![],
+            }),
+            operations: vec![operation],
+        },
+    }));
+    policy
+}
+
+/// The fixed price is paid exactly when the outcome classifier's row pays:
+/// a completed response with usage and a buyer's own 400 pay; a
+/// credential refusal, a rate limit, a server error and an exhausted
+/// account pay nothing, though each is a well-framed signed HTTP response.
+/// A gzip 400 is never decoded, so it cannot show the buyer caused it and
+/// pays nothing.
+#[test]
+fn a_paid_fetch_pays_the_fixed_price_only_when_its_outcome_row_pays() {
+    use base64::Engine as _;
+    let policy = responses_policy();
+    let Admission::Fetch { admission } = &policy.admissions[0] else {
+        unreachable!()
+    };
+    let resource = admission.resource.as_ref().unwrap().resource;
+    let body = br#"{"model":"gpt-5.2","input":"paid fetch","max_output_tokens":16,"store":false}"#;
+    let request = hellas_fetch::http::HttpFetchRequest {
+        url: "https://api.openai.com/v1/responses".into(),
+        method: "POST".into(),
+        headers: vec![
+            ("content-type".into(), "application/json".into()),
+            ("accept-encoding".into(), "identity".into()),
+        ],
+        body_base64: base64::engine::general_purpose::STANDARD.encode(body),
+        tls: Some(hellas_fetch::HttpTls {
+            roots: hellas_fetch::HttpTrustRoots::WebPki,
+            spki_sha256: vec![],
+        }),
+        max_response_bytes: 4096,
+    };
+    let events = build_input_events_with_retention(
+        hellas_rpc::fetch::FetchTarget::Resource {
+            resource,
+            operation: 0,
+        },
+        SERVICE,
+        METHOD,
+        &serde_json::to_vec(&request).unwrap(),
+        environment().manifest_id(),
+        Assurance::ProducerSigned,
+        &caller_key(),
+        Retention::Ephemeral,
+    )
+    .unwrap();
+    let input = prepare(&events, &policy);
+    let authorization = propose(&channel(), &policy, &input);
+    let invalid = r#"{"error":{"code":"invalid_value","message":"bad"}}"#;
+    for (status, encoding, response, payable) in [
+        (
+            200,
+            "identity",
+            r#"{"status":"completed","usage":{"input_tokens":3,"output_tokens":2}}"#,
+            true,
+        ),
+        (400, "identity", invalid, true),
+        (400, "gzip", invalid, false),
+        (
+            401,
+            "identity",
+            r#"{"error":{"code":"invalid_api_key"}}"#,
+            false,
+        ),
+        (
+            429,
+            "identity",
+            r#"{"error":{"code":"rate_limit_exceeded"}}"#,
+            false,
+        ),
+        (
+            500,
+            "identity",
+            r#"{"error":{"code":"server_error"}}"#,
+            false,
+        ),
+        (
+            402,
+            "identity",
+            r#"{"error":{"message":"payment required"}}"#,
+            false,
+        ),
+        (
+            429,
+            "identity",
+            r#"{"error":{"code":"insufficient_quota"}}"#,
+            false,
+        ),
+    ] {
+        let head = encode_fetch_event_payload(&OutputEvent::Adaptor(AdaptorEvent::Http(
+            HttpResponseEvent::Head {
+                dropped_non_ascii: false,
+                status,
+                headers: vec![
+                    ("content-type".into(), "application/json".into()),
+                    ("content-encoding".into(), encoding.into()),
+                ],
+            },
+        )))
+        .unwrap();
+        let bytes = if encoding == "gzip" {
+            use std::io::Write as _;
+            let mut gzip =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            gzip.write_all(response.as_bytes()).unwrap();
+            gzip.finish().unwrap()
+        } else {
+            response.as_bytes().to_vec()
+        };
+        let body = encode_fetch_event_payload(&OutputEvent::Adaptor(AdaptorEvent::Http(
+            HttpResponseEvent::Body {
+                base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+            },
+        )))
+        .unwrap();
+        let transcript = invocation_fetch::output(&[head, body], &terminal_payload())
+            .unwrap()
+            .sign(&input.request, &producer_key(), 4096)
+            .unwrap();
+        let result =
+            job::paid_terminal_result(&channel(), &authorization, &policy, &input, &transcript)
+                .unwrap();
+        assert_eq!(
+            result.outcome,
+            if payable {
+                WorkResultOutcome::Finished
+            } else {
+                WorkResultOutcome::Failed
+            },
+            "{status} {encoding} {response}"
+        );
+        let payment = next_payment(&channel(), &authorization, &result, 0);
+        assert_eq!(
+            payment.map(|(certificate, _)| certificate.cumulative).ok(),
+            payable.then_some(fixed_price()),
+            "{status} {encoding} {response}"
+        );
+    }
 }

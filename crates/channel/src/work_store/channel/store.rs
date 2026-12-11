@@ -362,9 +362,10 @@ impl ChannelStore {
                         .state()
                         .job_by_id(*work_id)
                         .ok_or(ChannelStateError::Malformed)?;
-                    let (_, facts) =
-                        crate::job::job_facts(self.state().channel(), job.authorization(), input)
-                            .map_err(ChannelStateError::from)?;
+                    let (_, facts) = self
+                        .state()
+                        .accepted_facts(job, input)
+                        .map_err(ChannelStateError::from)?;
                     if self.state().retained_roots().contains_key(work_id)
                         && let Some(job) = self.state.book.jobs.get_mut(work_id)
                     {
@@ -420,6 +421,18 @@ impl ChannelStore {
                 }
                 self.rotate_if_full(record.is_new_work()).await?;
                 self.stage_record(&record, staged).await?;
+                if let ChannelRecord::JobProposed {
+                    authorization,
+                    selection,
+                    ..
+                } = &mut record
+                {
+                    let id = work_id(next.channel(), authorization);
+                    *selection = next
+                        .job_by_id(id)
+                        .ok_or(ChannelStateError::Malformed)?
+                        .selection;
+                }
                 self.journal.append(&record.encode_for_storage()).await?;
                 self.state = next;
                 self.reconcile_content(false).await?;

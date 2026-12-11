@@ -427,7 +427,13 @@ impl ChannelStore {
                 )
                 .map_err(PaidWorkError::from)
                 .map_err(ChannelStateError::from)?;
-                crate::job::job_facts(self.state().channel(), &authorization, &prepared)
+                self.state()
+                    .accepted_facts(
+                        self.state()
+                            .job_by_id(work)
+                            .ok_or(ChannelStateError::Malformed)?,
+                        &prepared,
+                    )
                     .map_err(ChannelStateError::from)
             }?;
             // Unfinished retained roots contain exactly the admitted input leaves.
@@ -505,7 +511,6 @@ impl ChannelStore {
         let Some(job) = self.state().job_by_id(work) else {
             return Ok(());
         };
-        let authorization = *job.authorization();
         if job.transcript().is_empty() && job.result().is_some() {
             let input = PreparedInvocation::from_canonical_bytes(
                 job.prepared_input(),
@@ -513,7 +518,9 @@ impl ChannelStore {
             )
             .map_err(PaidWorkError::from)
             .map_err(ChannelStateError::from)?;
-            let (_, facts) = crate::job::job_facts(self.state().channel(), &authorization, &input)
+            let (_, facts) = self
+                .state()
+                .accepted_facts(job, &input)
                 .map_err(ChannelStateError::from)?;
             self.load_retained_transcript(work, facts.max_spool_bytes, true)
                 .await?;

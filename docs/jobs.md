@@ -188,7 +188,7 @@ intentionally have different trust boundaries:
 | Application | Root and trusted computation | Outside that guarantee |
 | --- | --- | --- |
 | `hellas/catena-dfad87438018-<runtime>-<arch>` (the id a GPU runtime registers for the device it opened, such as `-hip-gfx1151` or `-cuda-sm_120`), `compute-0.0.1` | The GPU runtime and device architecture the program is compiled for, exact Catena Hex sources, named content-addressed assets, inputs, the call plan (calls, optional step loop and stop rule) and declared outputs | Where sources and weights come from, tokenizer, chat template, text decoding, and API presentation |
-| `hellas/fetch-0.0.2`, the contract's adaptor (`http-0.0.1` or `openai-responses-0.0.3`) | HTTP request and response validation under the signed URL and TLS terms. The sealed Responses adaptor also validates its stateless fields, reconstructs the request with `stream=true` and `store=false`, and projects SSE from the fixed OpenAI HTTPS endpoint without redirects. | The truth, correctness, and availability of the adversarial upstream service; provider route label; credentials/auth-file location; and access policy |
+| `hellas/fetch-0.0.2`, the contract's adaptor (`http-0.0.2`) | HTTP request and response validation under the signed URL and TLS terms, and, under a shared resource, the one operation the signed request matches. The adaptor version also covers the outcome table, the vendor profiles' error codes and the wire rules, so a change to any of them ships under a new version. | The truth, correctness, and availability of the adversarial upstream service; provider route label; credentials/auth-file location; and access policy |
 
 Fetch's purpose is to attest the exact transformation around a
 remote request, so structuring and destructuring are inside that application's
@@ -197,11 +197,10 @@ checks and transformation ran, not that the remote service's claims are true.
 
 A platform-backed Assurance authenticates the Fetch application. The
 `ProducerSigned` mode authenticates only the producer key and signed transcript;
-it does not authenticate a running binary. The sealed Responses adaptor sends
-`store=false` upstream and accepts text and client-executed function tools.
+it does not authenticate a running binary.
 
 Work is the execution protocol for payment-funded channels and owner, principal
-and delegated grants, including gateways and sealed Fetch. Accepted
+and delegated grants, including gateways and Fetch. Accepted
 paid inputs and results remain in the channel's recovery/evidence journal,
 independently of gateway archive settings.
 
@@ -430,18 +429,21 @@ format = "hellas.job.v1"
 
 [application]
 evaluator = "hellas/fetch-0.0.2"
-adaptor = "http-0.0.1"
+adaptor = "http-0.0.2"
 
 [payment]
 price = 20
 
 [fetch]
+target = "generic"
 contract = "contract.json"
 service = "http"
 method = "request"
 request = "request.json"
 assurance = "producer-signed"
 ```
+
+For a bound operation, set `target = { resource = { resource = "RESOURCE_ID", operation = 0 } }` with its index in the signed policy. The target is included in the signed transcript and saved job identity.
 
 Use the exact evaluator/adaptor pair from the contract's manifest. The Fetch
 helper requires `--contract`: `http`, the HTTPS contract built into this
@@ -475,17 +477,17 @@ require_apple_app_id = ["TEAMID.com.example.provider"]
 Omit `require_apple_app_id` to accept the built-in Gate app ID. Set
 `require_apple_cdhash` to an array of full CDHashes to restrict accepted builds.
 
-### Sealed Fetch
+### Fetch backends
 
-Fetch route names are operator-defined routing labels. The sealed destination
-selects the trusted adaptor, fixed official endpoint, no-redirect HTTP driver,
-and response projector as one unit. A configuration cannot supply a URL or
-claim a different adaptor identity.
+Fetch route names are operator-defined routing labels. Every Fetch backend runs
+the HTTP contract: the signed request carries its URL and TLS terms, and a
+shared resource's operations bound what it may be (see
+[node administration](admin.md)).
 
 A provider's daemon document contains Fetch backend entries with a service,
 method, upstream and write-only credentials. `backend add` and `route add`
-create OpenAI-compatible HTTP entries; embedding applications can also select
-a sealed Responses backend. Work authorization comes from the mounted grant
+create OpenAI-compatible HTTP entries, and `backend add-responses` an OpenAI
+Responses resource. Work authorization comes from the mounted grant
 or paid channel. There is no separate Fetch configuration file.
 See [paid Work](../crates/channel/README.md) for channel configuration and
 [HTTPS Fetch](../crates/providers/HTTPS.md) for provider credentials and egress.

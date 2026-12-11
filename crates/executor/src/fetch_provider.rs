@@ -20,6 +20,8 @@ pub struct FetchProviderResponseHead {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HttpResponseHead {
+    pub framing: hellas_rpc::output::HttpFraming,
+    pub dropped_non_ascii: bool,
     pub status: u16,
     pub headers: Vec<(String, String)>,
 }
@@ -45,6 +47,8 @@ pub trait FetchProvider: Send + Sync + 'static {
     fn run(&self, request: PreparedFetchRequest) -> FetchProviderFuture<'_>;
 }
 
+use hellas_rpc::protocol::invocation::fetch::CredentialSelection;
+
 /// Caller-signed adaptor input bound into a Work input. It is never accepted by
 /// a [`FetchProvider`]; only a trusted adaptor can turn it into provider wire.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,6 +58,8 @@ pub struct FetchCall {
     pub body: JsonBytes,
     /// Commitment over the complete caller-signed input transcript.
     pub input_commitment: InputCommitment,
+    /// Seller credential headers admission authorised for this request.
+    pub credentials: Option<CredentialSelection>,
 }
 
 impl FetchCall {
@@ -68,7 +74,15 @@ impl FetchCall {
             method: method.into(),
             body,
             input_commitment,
+            credentials: None,
         }
+    }
+
+    /// The seller credential headers the matched operation names.
+    #[must_use]
+    pub fn with_credentials(mut self, credentials: Option<CredentialSelection>) -> Self {
+        self.credentials = credentials;
+        self
     }
 }
 
@@ -81,6 +95,9 @@ pub struct PreparedFetchRequest {
     pub method: String,
     pub body: JsonBytes,
     input_commitment: InputCommitment,
+    /// The only seller credential headers the sender may resolve. Empty for
+    /// generic egress.
+    pub credentials: Option<CredentialSelection>,
 }
 
 impl PreparedFetchRequest {
@@ -91,6 +108,7 @@ impl PreparedFetchRequest {
             method: call.method.clone(),
             body,
             input_commitment: call.input_commitment,
+            credentials: call.credentials.clone(),
         }
     }
 

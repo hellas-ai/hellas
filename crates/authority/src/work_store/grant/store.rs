@@ -7,7 +7,6 @@ use super::{
     ChannelId, GrantId, GrantJobAuthorizationV1, GrantOutcome, NodeStoreError, Serialize,
     SignedResult, ledger,
 };
-use crate::model::grant::records::GrantPolicy;
 use crate::model::grant::records::grant_producer;
 use crate::model::grant::standing::{CounterAllowance, NodeAllowance, Standing, StandingLocator};
 use crate::model::grant::{
@@ -18,12 +17,14 @@ use crate::model::grant::{
 use hellas_admission::Revision;
 use hellas_auth::authority::UnixMillis;
 use hellas_auth::{Digest, ProducerSigningKey, PublicKey, Signature};
+#[cfg(any(test, feature = "test-support"))]
 use hellas_channel::job::WorkContext;
 use hellas_channel::work_store::journal::{Journal, JournalId, JournalKind, MAX_RECORD_BYTES};
 use hellas_channel::work_store::{Applied, JobPhase};
 use hellas_kernel::NetworkId;
 use hellas_private::StoreLocation;
 use hellas_rpc::ProviderEnrollmentBundle;
+#[cfg(any(test, feature = "test-support"))]
 use hellas_rpc::protocol::invocation::PreparedInvocation;
 use hellas_rpc::protocol::value::{decode_canonical_bounded, encode_bounded};
 use std::path::Path;
@@ -35,7 +36,9 @@ mod tests;
 // Includes a maximum-depth dispatch audit record and terminal/accounting
 // growth: every budget ancestor's calendar counters may grow to nine-byte
 // CBOR integers.
+// A Fetch terminal also persists its classifier row, observed tokens, payment and health.
 pub(super) const TERMINAL_HEADROOM: usize = 2736
+    + 256
     + crate::model::grant::budget::MAX_BUDGET_PATH_LEN
         * Meter::ALL.len()
         * Window::CALENDAR.len()
@@ -100,8 +103,8 @@ impl NodeStore {
             })
             .collect();
         for (channel, work, phase) in pending {
-            let (outcome, usage, fault) = if phase == JobPhase::Accepted {
-                (GrantOutcome::Released, None, false)
+            let (outcome, observation) = if phase == JobPhase::Accepted {
+                (GrantOutcome::Released, UsageObservation::Unknown)
             } else {
                 let admission = store
                     .state
@@ -109,8 +112,9 @@ impl NodeStore {
                     .ok_or(NodeStoreError::Malformed)?;
                 (
                     GrantOutcome::Indeterminate,
-                    admission.recovery_charge(),
-                    admission.reserved.get(Meter::InputTokens) > 0,
+                    admission
+                        .recovery_charge()
+                        .map_or(UsageObservation::Unknown, UsageObservation::Unverified),
                 )
             };
             store
@@ -121,8 +125,7 @@ impl NodeStore {
                         work,
                         outcome,
                         result: None,
-                        usage,
-                        fault,
+                        observation,
                     },
                     false,
                 )
@@ -297,6 +300,7 @@ impl NodeStore {
     /// Verifies the signed request and exact current policy before committing
     /// Accepted plus ancestor reserves. Duplicate retries return the original
     /// signature without extending deadlines or reserving again.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) async fn accept(
         &mut self,
         application: (&hellas_auth::authority::AuthenticatedCaller, GrantId),
@@ -321,7 +325,6 @@ impl NodeStore {
         {
             return Ok(signature);
         }
-        let id = grant_work_id(self.state.network(), &a);
         let context = WorkContext {
             network: self.state.network(),
             channel: a.channel_id.0,
@@ -329,13 +332,28 @@ impl NodeStore {
             provider: grant_producer(self.state.provider()?)?,
         };
         let policy = self.state.policy_for(&a)?;
-        hellas_channel::job::check_input(&context, &(&a).into(), &policy.invocation_policy, input)?;
-        let charge = resource_charge(policy, input)?;
-        let request_bytes = metered_request_bytes(policy, input, charge)?;
-        let charge = policy
-            .pricing
-            .reserve(charge)
-            .map_err(|_| GrantError::Limits)?;
+        let facts = hellas_channel::job::check_input(
+            &context,
+            &(&a).into(),
+            &policy.invocation_policy,
+            input,
+        )?;
+        self.accept_checked(a, client_signature, facts, execution, signer, now)
+            .await
+    }
+
+    pub(crate) async fn accept_checked(
+        &mut self,
+        a: GrantJobAuthorizationV1,
+        client_signature: Signature,
+        facts: hellas_rpc::protocol::invocation::AdmissionFacts,
+        execution: super::ExecutionRecord,
+        signer: &ProducerSigningKey,
+        now: UnixMillis,
+    ) -> Result<Signature, NodeStoreError> {
+        let id = grant_work_id(self.state.network(), &a);
+        let policy = self.state.policy_for(&a)?;
+        let charge = super::admission::reserve_for_selection(policy, facts.fetch(), &a)?;
         let provider_signature = signer.sign_digest(id).map_err(|_| GrantError::Signature)?;
         self.commit(
             now,
@@ -344,7 +362,7 @@ impl NodeStore {
                 client_signature,
                 provider_signature,
                 charge,
-                request_bytes,
+                selection: facts.fetch(),
                 execution,
             },
             true,
@@ -449,7 +467,6 @@ impl NodeStore {
         observation: UsageObservation,
         now: UnixMillis,
     ) -> Result<(), NodeStoreError> {
-        let (usage, fault) = observation.journal_fields();
         self.commit(
             now,
             Change::Terminal {
@@ -457,8 +474,7 @@ impl NodeStore {
                 work,
                 outcome,
                 result,
-                usage,
-                fault,
+                observation,
             },
             false,
         )
@@ -477,8 +493,7 @@ impl NodeStore {
                 work,
                 outcome: GrantOutcome::Released,
                 result: None,
-                usage: None,
-                fault: false,
+                observation: UsageObservation::Unknown,
             },
             false,
         )
@@ -653,115 +668,27 @@ fn decode<T: serde::de::DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T,
 /// input meter, so a used-up input or cached-input budget refuses the next
 /// request (see `budget::overran`).
 pub(crate) fn resource_charge(
-    policy: &GrantPolicy,
-    input: &PreparedInvocation,
-) -> Result<Charge, NodeStoreError> {
+    selection: Option<hellas_rpc::protocol::invocation::fetch::FetchSelection>,
+) -> Charge {
     let mut charge = Charge::default();
     charge.set(Meter::Requests, 1);
-    let output = match signed_request(policy, input)? {
-        Some(SignedRequest::Responses(body)) => policy
-            .responses
-            .as_ref()
-            .map_or(Ok(0), |resource| resource.matches(body.as_bytes()))?,
-        Some(SignedRequest::Http(request)) => policy
-            .http
-            .as_ref()
-            .map_or(Ok(0), |resource| resource.matches(&request))?,
-        None => 0,
-    };
+    let output = selection
+        .and_then(|s| s.metered())
+        .map_or(0, |(cap, _)| cap);
     if output > 0 {
         charge.set(Meter::OutputTokens, output);
         charge.set(Meter::InputTokens, 1);
         charge.set(Meter::CachedInputTokens, 1);
         charge.set(Meter::CacheWriteTokens, 1);
     }
-    Ok(charge)
+    charge
 }
 
-/// What a metered generation is charged when it settles without verified
-/// usage: the vendor may have processed all of its input, so the input
-/// charged is at least the request's own size in bytes (for text, tokens are
-/// never more than bytes), all of it uncached since nothing reported a cache
-/// hit. `reserved` is what admission reserved, so the request is not checked
-/// or parsed again. `None` for work that is not a metered generation.
-pub(crate) fn unverified_charge(
-    policy: &GrantPolicy,
-    input: &PreparedInvocation,
-    reserved: Charge,
-) -> Result<Option<Charge>, NodeStoreError> {
-    Ok(metered_request_bytes(policy, input, reserved)?
-        .map(|request_bytes| charge_for_request_size(reserved, request_bytes)))
-}
-
-fn metered_request_bytes(
-    policy: &GrantPolicy,
-    input: &PreparedInvocation,
-    reserved: Charge,
-) -> Result<Option<u64>, NodeStoreError> {
-    if reserved.get(Meter::InputTokens) == 0 {
-        return Ok(None);
-    }
-    let request_bytes = match signed_request(policy, input)? {
-        Some(SignedRequest::Responses(body)) => body.as_bytes().len(),
-        // A compressed body is counted at its decoded size.
-        Some(SignedRequest::Http(request)) => {
-            let body = request.body().map_err(|_| GrantError::Malformed)?;
-            hellas_fetch::usage::decode_request_body(
-                crate::model::grant::resource::request_encoding(&request)?,
-                &body,
-            )
-            .map_err(|_| GrantError::Malformed)?
-            .len()
-        }
-        None => return Ok(None),
-    };
-    Ok(Some(request_bytes as u64))
-}
-
-pub(super) fn charge_for_request_size(reserved: Charge, request_bytes: u64) -> Charge {
+pub(crate) fn charge_for_request_size(reserved: Charge, request_bytes: u64) -> Charge {
     let mut charge = reserved;
     charge.set(Meter::InputTokens, request_bytes.max(1));
     charge.set(Meter::CachedInputTokens, 0);
     charge.set(Meter::CacheWriteTokens, 0);
     charge.set(Meter::UsdMicros, 0);
     charge
-}
-
-enum SignedRequest {
-    Responses(hellas_rpc::JsonBytes),
-    Http(hellas_fetch::http::HttpFetchRequest),
-}
-
-/// The signed request of a Fetch job under a Responses or HTTP resource.
-fn signed_request(
-    policy: &GrantPolicy,
-    input: &PreparedInvocation,
-) -> Result<Option<SignedRequest>, NodeStoreError> {
-    let fetch = policy
-        .invocation_policy
-        .candidates_for(input.manifest())
-        .any(|a| matches!(a, hellas_rpc::protocol::invocation::Admission::Fetch { .. }));
-    if !fetch {
-        return Ok(None);
-    }
-    let artifact = input.input.artifacts.first().ok_or(GrantError::Malformed)?;
-    let events: Vec<hellas_rpc::InputEventEnvelope> =
-        hellas_rpc::protocol::value::decode_canonical_dag_cbor(artifact.bytes.as_bytes())
-            .map_err(|_| GrantError::Malformed)?;
-    let signed =
-        hellas_rpc::fetch::verify_input_events(&events).map_err(|_| GrantError::Malformed)?;
-    let parameters = hellas_rpc::protocol::invocation::fetch::Parameters::from_canonical_bytes(
-        input.input.parameters.as_bytes(),
-    )
-    .map_err(|_| GrantError::Malformed)?;
-    Ok(match parameters.contract.schema() {
-        hellas_rpc::FetchSchema::StatelessResponsesV1 if policy.responses.is_some() => {
-            Some(SignedRequest::Responses(signed.body))
-        }
-        hellas_rpc::FetchSchema::HttpV1 if policy.http.is_some() => Some(SignedRequest::Http(
-            hellas_fetch::http::HttpFetchRequest::decode(signed.body.as_bytes())
-                .map_err(|_| GrantError::Malformed)?,
-        )),
-        _ => None,
-    })
 }

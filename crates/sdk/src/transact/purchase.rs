@@ -657,6 +657,7 @@ mod tests {
         fixture::commit(
             &mut store,
             ChannelRecord::JobProposed {
+                selection: None,
                 authorization: auth,
                 client_signature: fixture::client()
                     .sign(ready.channel().job_consent(work, Side::A)),
@@ -813,6 +814,7 @@ mod tests {
     }
 
     fn job() -> Job {
-        Job::fetch(20, hellas_rpc::FetchContract::http().unwrap(), "http".into(), "request".into(), br#"{"url":"https://example.test/private-input-sentinel","method":"GET","tls":{"roots":{"mode":"web_pki"}},"max_response_bytes":4096}"#.to_vec(), hellas_rpc::Assurance::ProducerSigned).unwrap()
+        Job::fetch(hellas_rpc::fetch::FetchTarget::Generic,
+20, hellas_rpc::FetchContract::http().unwrap(), "http".into(), "request".into(), br#"{"url":"https://example.test/private-input-sentinel","method":"GET","tls":{"roots":{"mode":"web_pki"}},"max_response_bytes":4096}"#.to_vec(), hellas_rpc::Assurance::ProducerSigned).unwrap()
     }
 }

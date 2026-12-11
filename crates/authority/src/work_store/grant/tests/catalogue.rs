@@ -4,7 +4,7 @@ use hellas_private::StoreLocation;
 #[tokio::test]
 async fn signed_model_and_settings_limits_reject_before_client_signing_and_provider_reservation() {
     use hellas_authority::work_store::grant::{GrantChannelState, GrantClientStore};
-    use hellas_fetch::template::TemplateError;
+    use hellas_fetch::resource::TemplateError;
     let directory = tempfile::tempdir().unwrap();
     let (mut store, application) = setup(&directory.path().join("provider")).await;
     let now = UnixMillis(1000);
@@ -57,37 +57,78 @@ async fn signed_model_and_settings_limits_reject_before_client_signing_and_provi
             .await, NodeStoreError::Grant(error) if error == if revision.0 == 0 { GrantError::Malformed } else { GrantError::OutOfScope });
         assert_eq!(store.state(), &original);
     }
-    let paid = policy().paid_invocation_policy();
+    let paid = policy().invocation_policy;
     let paid_input = |input: &hellas_rpc::protocol::invocation::PreparedInvocation| {
         let mut prepared = input.clone();
         prepared.application_policy = hellas_rpc::JsonBytes(paid.canonical_bytes().unwrap());
         paid.admit(&prepared, &principal(1).1.public_key())
     };
     assert!(paid_input(&valid_input).is_ok());
+    let resource = policy().http().unwrap().clone();
     for (body, expected) in [
-        (br#"{"model":"other","input":"private","max_output_tokens":8}"#.as_slice(), TemplateError::Model),
-        (br#"{"model":"fixture","input":"private"}"#, TemplateError::GenerationCap),
-        (br#"{"model":"fixture","input":"private","max_output_tokens":9}"#, TemplateError::GenerationCap),
-        (br#"{"model":"fixture","input":"private","max_output_tokens":8,"temperature":0.5}"#, TemplateError::Settings),
-        (br#"{"model":"fixture","input":"private","max_output_tokens":8,"reasoning":{"effort":"high"}}"#, TemplateError::Settings),
-        (br#"{"model":"fixture","model":"other","input":"private","max_output_tokens":8}"#, TemplateError::Malformed),
+        (
+            br#"{"model":"other","max_tokens":8}"#.as_slice(),
+            TemplateError::Model,
+        ),
+        (br#"{"model":"fixture"}"#, TemplateError::GenerationCap),
+        (
+            br#"{"model":"fixture","max_tokens":9}"#,
+            TemplateError::GenerationCap,
+        ),
+        (
+            br#"{"model":"fixture","max_tokens":8,"n":2}"#,
+            TemplateError::GenerationCap,
+        ),
+        (
+            br#"{"model":"fixture","max_tokens":8,"stream":true}"#,
+            TemplateError::StreamUsage,
+        ),
+        (
+            br#"{"model":"fixture","model":"other","max_tokens":8}"#,
+            TemplateError::Malformed,
+        ),
     ] {
+        let contract = hellas_rpc::FetchContract::http().unwrap();
+        let request = serde_json::to_vec(&http_body(&resource, body)).unwrap();
         let events = hellas_rpc::fetch::build_input_events_with_retention(
-            "openai", "responses", body, test_responses_contract().manifest_id(),
-            Assurance::ProducerSigned, &principal(1).1, Retention::Ephemeral,
-        ).unwrap();
-        let input = hellas_rpc::protocol::invocation::fetch::prepare(&events, &test_responses_contract(), valid_input.request.runner_public_key,
-            valid_input.application_policy.0.clone(), valid_input.request.nonce).unwrap();
+            hellas_rpc::fetch::FetchTarget::Resource {
+                resource: template.resource_id,
+                operation: 0,
+            },
+            "http",
+            "fetch",
+            &request,
+            contract.manifest_id(),
+            Assurance::ProducerSigned,
+            &principal(1).1,
+            Retention::Ephemeral,
+        )
+        .unwrap();
+        let input = hellas_rpc::protocol::invocation::fetch::prepare(
+            &events,
+            &contract,
+            valid_input.request.runner_public_key,
+            valid_input.application_policy.0.clone(),
+            valid_input.request.nonce,
+        )
+        .unwrap();
         assert!(paid_input(&input).is_err());
         let mut a = template;
         a.input_content = hellas_rpc::ContentRef::for_bytes(&input.canonical_bytes().unwrap());
-        a.prepared_input_digest = hellas_channel::job::bound_prepared_input_digest(network(), a.channel_id.0, &input).unwrap();
+        a.prepared_input_digest =
+            hellas_channel::job::bound_prepared_input_digest(network(), a.channel_id.0, &input)
+                .unwrap();
         a.request_commitment = input.request.commitment().unwrap();
         assert_err!(client.propose(&offer, a, &input, &principal(1).1, now, None).await, NodeStoreError::Resource(error) if error == expected);
         assert_eq!(client.next_nonce().unwrap(), 1);
         assert!(client.book().pending_proposal().is_none());
-        let signature = principal(1).1.sign_digest(grant_work_id(network(), &a)).unwrap();
-        let error = accept(&mut store, &application, (a, signature, &input), now.0).await.unwrap_err();
+        let signature = principal(1)
+            .1
+            .sign_digest(grant_work_id(network(), &a))
+            .unwrap();
+        let error = accept(&mut store, &application, (a, signature, &input), now.0)
+            .await
+            .unwrap_err();
         assert!(matches!(error, NodeStoreError::Resource(actual) if actual == expected));
         assert_eq!(store.state(), &original);
     }
@@ -113,7 +154,7 @@ async fn signed_model_and_settings_limits_reject_before_client_signing_and_provi
 
     let mut changed = policy();
     changed.revision.0 += 1;
-    changed.responses.as_mut().unwrap().max_output_tokens = 4;
+    use_http(&mut changed, chat_resource("https://chat.test", 4));
     changed.config_change = ConfigChange::Release;
     store
         .configure_resource(changed.clone(), now)
@@ -146,44 +187,39 @@ async fn signed_model_and_settings_limits_reject_before_client_signing_and_provi
     .unwrap();
     assert_eq!(store.state().resource(changed.resource), Some(&changed));
     assert_eq!(store.state().policy_for(&template).unwrap(), &policy());
-    let checkpoint = serde_json::to_value(store.state().snapshot().unwrap()).unwrap();
-    for copy in PolicyCopy::ALL {
-        for invalid in [
-            serde_json::Value::Null,
-            serde_json::json!({"model":"fixture","max_output_tokens":0,"settings":{"unrestricted":{}}}),
-        ] {
-            let mut corrupt = checkpoint.clone();
-            let policy = copy.get_mut(&mut corrupt);
-            policy["responses"] = invalid;
-            assert_err!(
-                super::super::State::restore(serde_json::from_value(corrupt).unwrap()),
-                NodeStoreError::Grant(GrantError::Malformed)
-            );
-        }
-    }
 }
 
+/// A bound admission signs its own policy's resource; the terms are
+/// validated with the policy.
 #[test]
-fn response_limits_are_mandatory_and_only_apply_to_their_sealed_schema() {
+fn a_policy_signs_only_its_own_resource() {
     let original = policy();
     assert_eq!(original.validate(), Ok(()));
-    let mut missing = original.clone();
-    missing.responses = None;
-    assert_eq!(missing.validate(), Err(GrantError::Malformed));
-    let mut wrong_schema = original.clone();
-    if let hellas_rpc::protocol::invocation::Admission::Fetch { admission } =
-        &mut wrong_schema.invocation_policy.admissions[0]
-    {
-        admission.contract = hellas_rpc::FetchContract::http().unwrap();
-    }
-    assert_eq!(wrong_schema.validate(), Err(GrantError::Malformed));
+    let bound = |policy: &mut GrantPolicy| match &mut policy.invocation_policy.admissions[0] {
+        hellas_rpc::protocol::invocation::Admission::Fetch { admission } => {
+            admission.resource.as_mut().unwrap().clone()
+        }
+        _ => unreachable!(),
+    };
+    let mut other = original.clone();
+    other.resource = ResourceId(Digest::hash(b"other resource"));
+    assert_eq!(other.validate(), Err(GrantError::Malformed));
+    let mut twice = original.clone();
+    let mut second = bound(&mut twice);
+    second.terms.operations[0].max_response_bytes = 2048;
+    let mut admission = match &twice.invocation_policy.admissions[0] {
+        hellas_rpc::protocol::invocation::Admission::Fetch { admission } => admission.clone(),
+        _ => unreachable!(),
+    };
+    admission.resource = Some(second);
+    twice
+        .invocation_policy
+        .admissions
+        .push(hellas_rpc::protocol::invocation::Admission::Fetch { admission });
+    assert_eq!(twice.validate(), Err(GrantError::Malformed));
     let mut zero = original.clone();
-    zero.responses.as_mut().unwrap().max_output_tokens = 0;
+    use_http(&mut zero, chat_resource("https://chat.test", 0));
     assert_eq!(zero.validate(), Err(GrantError::Malformed));
-    let mut changed = original.clone();
-    changed.responses.as_mut().unwrap().model = "other-model".into();
-    assert_eq!(changed.invocation_policy, original.invocation_policy);
-    assert_ne!(changed, original);
 }
 
 #[tokio::test]
@@ -194,6 +230,7 @@ async fn identical_interpreters_keep_separate_accounts_and_exact_signed_resource
     let first = policy();
     let mut second = first.clone();
     second.resource = ResourceId(Digest::hash(b"second resource"));
+    use_http(&mut second, first.http().unwrap().clone());
     second.account = ResourceId(Digest::hash(b"second account"));
     second.name = "second".into();
     let pool = PoolId([2; 16]);
@@ -204,7 +241,8 @@ async fn identical_interpreters_keep_separate_accounts_and_exact_signed_resource
         store.configure_budget(budget, now).await.unwrap();
     }
     store.configure_resource(second.clone(), now).await.unwrap();
-    assert_eq!(first.invocation_policy, second.invocation_policy);
+    // The signed terms name their resource, so the policies differ.
+    assert_ne!(first.invocation_policy, second.invocation_policy);
     let mut grant = definition(GrantId([2; 16]), principal(1).0);
     grant.policies = vec![second.clone()];
     let before = store.state().clone();
@@ -292,67 +330,6 @@ async fn identical_interpreters_keep_separate_accounts_and_exact_signed_resource
             0
         );
     }
-}
-
-#[tokio::test]
-async fn same_work_policy_uses_the_selected_resources_https_bounds() {
-    use hellas_fetch::template::TemplateError;
-    let directory = tempfile::tempdir().unwrap();
-    let (mut store, application) = setup(directory.path()).await;
-    let now = UnixMillis(1000);
-    let mut large = policy();
-    large.revision.0 += 1;
-    if let hellas_rpc::protocol::invocation::Admission::Fetch { admission } =
-        &mut large.invocation_policy.admissions[0]
-    {
-        admission.contract = hellas_rpc::FetchContract::http().unwrap();
-    }
-    large.responses = None;
-    large.http = Some(chat_resource("https://glm.test", 8));
-    let mut small = large.clone();
-    small.resource = ResourceId(Digest::hash(b"smaller output"));
-    small.name = "small".into();
-    small.revision = Revision(1);
-    small.http.as_mut().unwrap().max_output_tokens = 4;
-    for resource in [&large, &small] {
-        store
-            .configure_resource(resource.clone(), now)
-            .await
-            .unwrap();
-    }
-    let mut grant = store.state().grant(GrantId([1; 16])).unwrap().clone();
-    grant.revision.0 += 1;
-    grant.policies = vec![large.clone(), small.clone()];
-    store.define(grant, now).await.unwrap();
-    let (a, signature, input) = proposal(&store, 1);
-    let mut changed = a;
-    changed.resource_id = small.resource;
-    changed.resource_revision = small.revision;
-    let changed_signature = principal(1)
-        .1
-        .sign_digest(grant_work_id(network(), &changed))
-        .unwrap();
-    assert_eq!(store.state().policy_for(&changed).unwrap(), &small);
-    assert_err!(
-        accept(
-            &mut store,
-            &application,
-            (changed, changed_signature, &input),
-            now.0
-        )
-        .await,
-        NodeStoreError::Resource(TemplateError::GenerationCap)
-    );
-    assert_eq!(
-        store
-            .state()
-            .ledger()
-            .reserved(BudgetNode::Machine.key(), Meter::Requests),
-        0
-    );
-    accept(&mut store, &application, (a, signature, &input), now.0)
-        .await
-        .unwrap();
 }
 
 async fn rename_resource(node: &mut TestNode, config_change: ConfigChange) -> GrantPolicy {
@@ -484,8 +461,6 @@ async fn checkpoints_bind_every_policy_copy_to_its_account() {
         }
     }
 }
-
-use hellas_channel::test_support::test_responses_contract;
 
 #[tokio::test]
 async fn keep_retains_accepted_terms_but_refuses_stale_new_proposals() {

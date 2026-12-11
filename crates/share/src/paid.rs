@@ -27,15 +27,19 @@ pub struct PaidTerms {
 impl PaidTerms {
     pub fn for_resource(self, resource: &GrantPolicy) -> Result<PaidPolicy> {
         anyhow::ensure!(
-            resource.responses.is_some(),
-            "publishing a shared offer requires a Responses resource"
+            resource
+                .invocation_policy
+                .admissions
+                .iter()
+                .any(|a| matches!(a, hellas_rpc::protocol::invocation::Admission::Fetch { .. })),
+            "publishing a shared offer requires a Fetch admission"
         );
         let policy = PaidPolicy {
             channel_policy: self.channel_policy,
             fixed_price: self.fixed_price,
             timing: self.timing,
             offers: self.offers,
-            invocation_policy: resource.paid_invocation_policy(),
+            invocation_policy: resource.invocation_policy.clone(),
         };
         policy.check()?;
         Ok(policy)

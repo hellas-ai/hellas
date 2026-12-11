@@ -5,6 +5,73 @@ use hellas_private::Durability::Crash;
 use hellas_private::StoreLocation;
 
 #[test]
+fn a_mixed_quote_signs_the_requested_http_product() {
+    use hellas_rpc::{
+        FetchContract,
+        fetch::FetchTarget,
+        protocol::invocation::{Admission, fetch::FetchRoutePolicy},
+    };
+    let grant = hellas_authority::test_support::policy();
+    let request = hellas_authority::test_support::http_body(
+        grant.http().unwrap(),
+        hellas_authority::test_support::PROPOSAL_BODY,
+    );
+    let mut policy = grant.invocation_policy;
+    let Admission::Fetch { mut admission } = policy.admissions[0].clone() else {
+        unreachable!()
+    };
+    admission.resource = None;
+    admission.route = FetchRoutePolicy::open_fetch(false, Vec::new());
+    policy.admissions.push(Admission::Fetch { admission });
+    let quote = |request, product: FetchProductArgs| {
+        quoted_fetch_job(
+            &policy,
+            &FetchContract::http().unwrap(),
+            request,
+            &product,
+            false,
+            20,
+            Assurance::ProducerSigned,
+        )
+    };
+    let error = quote(request.clone(), FetchProductArgs::default())
+        .err()
+        .expect("overlapping products require a choice")
+        .to_string();
+    assert!(
+        error.contains("--generic")
+            && error.contains(&format!("--fetch-resource {}", grant.resource))
+    );
+    let mut elsewhere = request.clone();
+    elsewhere.url = "https://other.example/file".into();
+    let job = quote(elsewhere, FetchProductArgs::default()).unwrap();
+    assert!(matches!(
+        job.input(),
+        JobInput::Fetch {
+            target: FetchTarget::Generic,
+            ..
+        }
+    ));
+    for (product, expected) in [
+        (fetch_args(&["--generic"]).product, FetchTarget::Generic),
+        (
+            fetch_args(&["--fetch-resource", &grant.resource.to_string()]).product,
+            FetchTarget::Resource {
+                resource: grant.resource,
+                operation: 0,
+            },
+        ),
+    ] {
+        let job = quote(request.clone(), product).unwrap();
+        let JobInput::Fetch { target, .. } = job.input() else {
+            unreachable!()
+        };
+        assert_eq!(*target, expected);
+        job.input().admits(&policy, false).unwrap();
+    }
+}
+
+#[test]
 fn grant_execution_requires_explicit_access_and_refuses_paid_options() {
     let base = ["hellas", "transact", "--job", "job"];
     let grant = ["--access", "shared.access"];
@@ -72,6 +139,7 @@ async fn an_expired_command_closes_the_endpoint_it_bound() {
 fn repurchase_uses_a_new_attempt_and_missing_records_do_not_reexecute() {
     let request = fetch_args(&[]).request().unwrap();
     let job = Job::fetch(
+        hellas_rpc::fetch::FetchTarget::Generic,
         20,
         hellas_rpc::FetchContract::http().unwrap(),
         "http".into(),
@@ -280,25 +348,6 @@ fn fetch_runs_only_under_a_contract_the_buyer_names() {
         fetch_args(&["--contract", &http]).contract().unwrap(),
         hellas_rpc::FetchContract::http().unwrap()
     );
-    let responses = root.path().join("responses.json");
-    std::fs::write(
-        &responses,
-        serde_json::to_vec(
-            &hellas_rpc::FetchContract::new(
-                "openai-responses-0.0.6",
-                hellas_rpc::FetchSchema::StatelessResponsesV1,
-                "openai-responses-driver-0.0.3",
-                hellas_rpc::protocol::fetch_contract::FetchEgress::FixedHttps(
-                    "https://api.openai.com/v1/responses".into(),
-                ),
-            )
-            .unwrap(),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let responses = responses.display().to_string();
-    assert!(fetch_args(&["--contract", &responses]).contract().is_err());
     let missing = root.path().join("missing.json").display().to_string();
     assert!(fetch_args(&["--contract", &missing]).contract().is_err());
 }
@@ -309,6 +358,7 @@ async fn helper_and_hand_written_folder_produce_identical_signed_input() {
     let request = args.request().unwrap();
     let contract = hellas_rpc::FetchContract::http().unwrap();
     let helper = Job::fetch(
+        hellas_rpc::fetch::FetchTarget::Generic,
         20,
         contract.clone(),
         "http".into(),
@@ -339,6 +389,7 @@ adaptor = "{}"
 [payment]
 price = 20
 [fetch]
+target = "generic"
 contract = "contract.json"
 service = "http"
 method = "request"
@@ -418,10 +469,80 @@ fn fetch_body_and_headers_are_bounded_and_validated_before_signing() {
     );
 }
 
+/// A response the buyer's signed cap cut off is still paid for: its saved
+/// output is the delivered body prefix, not a decode error.
+#[test]
+fn a_capped_response_saves_the_body_prefix_it_paid_for() {
+    use base64::Engine as _;
+    use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent, OutputEvent};
+    let args = fetch_args(&[]);
+    let job = Job::fetch(
+        hellas_rpc::fetch::FetchTarget::Generic,
+        20,
+        hellas_rpc::FetchContract::http().unwrap(),
+        "http".into(),
+        "request".into(),
+        serde_json::to_vec(&args.request().unwrap()).unwrap(),
+        Assurance::ProducerSigned,
+    )
+    .unwrap();
+    let event = |event| {
+        hellas_rpc::fetch::encode_fetch_event_payload(&OutputEvent::Adaptor(AdaptorEvent::Http(
+            event,
+        )))
+        .unwrap()
+    };
+    let chunk = |bytes: &[u8]| {
+        event(HttpResponseEvent::Body {
+            base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        })
+    };
+    let head = event(HttpResponseEvent::Head {
+        dropped_non_ascii: false,
+        status: 200,
+        headers: vec![("content-type".into(), "text/plain".into())],
+    });
+    let terminal =
+        hellas_rpc::fetch::encode_http_terminal(hellas_rpc::output::HttpFraming::Length).unwrap();
+    let mut output = hellas_rpc::protocol::invocation::fetch::output(
+        &[head, chunk(b"first "), chunk(b"second")],
+        &terminal,
+    )
+    .unwrap();
+    output.outcome = Outcome::Failed(FailureReason::CallerLimit);
+    let completed = Completed {
+        transcript: vec![],
+        output,
+        work_id: hellas_auth::Digest::from_bytes([4; 32]),
+        provider_key: ProducerSigningKey::from_secret_bytes([8; 32])
+            .unwrap()
+            .public_key(),
+        paid: Some(hellas_sdk::execution::PaidReceipt {
+            price: 20,
+            channel_id: hellas_auth::Digest::from_bytes([3; 32]),
+            setup_id: hellas_channel::model::bundle::SetupId::from_bytes([1; 32]),
+            settled: None,
+        }),
+        live: None,
+    };
+    assert!(is_cut(&job, &completed));
+    let directory = tempfile::tempdir().unwrap();
+    save_outputs(directory.path(), &job, &completed, &provider()).unwrap();
+    assert_eq!(
+        std::fs::read(directory.path().join("output-0000")).unwrap(),
+        b"first second"
+    );
+    let result: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(directory.path().join("result.json")).unwrap())
+            .unwrap();
+    assert_eq!(result["paid"], 20);
+}
+
 #[test]
 fn output_claims_only_provider_signature_and_job_binding() {
     let args = fetch_args(&[]);
     let job = Job::fetch(
+        hellas_rpc::fetch::FetchTarget::Generic,
         20,
         hellas_rpc::FetchContract::http().unwrap(),
         "http".into(),

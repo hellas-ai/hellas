@@ -37,6 +37,7 @@ fn unchecked_input_events(body: Vec<u8>) -> Vec<InputEventEnvelope> {
     builder.push("method", b"responses".to_vec()).unwrap();
     builder.push("request.retain", vec![1]).unwrap();
     builder.push("request.body", body).unwrap();
+    builder.push("request.target", vec![0]).unwrap();
     builder.push("input.end", Vec::new()).unwrap();
     builder.finish().unwrap().0
 }
@@ -59,6 +60,7 @@ fn raw_input_events(service: Vec<u8>, method: Vec<u8>) -> Vec<InputEventEnvelope
     builder.push("method", method).unwrap();
     builder.push("request.retain", vec![1]).unwrap();
     builder.push("request.body", br#"{}"#.to_vec()).unwrap();
+    builder.push("request.target", vec![0]).unwrap();
     builder.push("input.end", Vec::new()).unwrap();
     builder.finish().unwrap().0
 }
@@ -67,6 +69,7 @@ fn raw_input_events(service: Vec<u8>, method: Vec<u8>) -> Vec<InputEventEnvelope
 fn input_events_round_trip_through_shape_verifier() {
     let caller = key(1);
     let events = build_input_events(
+        crate::fetch::FetchTarget::Generic,
         "openai",
         "responses",
         br#"{"model":"gpt"}"#,
@@ -89,6 +92,7 @@ fn input_events_round_trip_through_shape_verifier() {
 #[test]
 fn input_count_is_rejected_before_chain_verification() {
     let mut events = build_input_events(
+        crate::fetch::FetchTarget::Generic,
         "openai",
         "responses",
         br#"{}"#,
@@ -98,18 +102,19 @@ fn input_count_is_rejected_before_chain_verification() {
     )
     .unwrap();
     // The appended envelope has a valid signature in isolation but cannot
-    // be a valid continuation of the finished eight-event transcript.
+    // be a valid continuation of the finished nine-event transcript.
     events.push(events[0].clone());
 
     assert!(matches!(
         verify_input_events(&events),
-        Err(FetchProtocolError::WrongInputEventCount { actual: 9 })
+        Err(FetchProtocolError::WrongInputEventCount { actual: 10 })
     ));
 }
 
 #[test]
 fn protobuf_shape_is_bounded_before_domain_conversion() {
     let events = build_input_events(
+        crate::fetch::FetchTarget::Generic,
         "openai",
         "responses",
         br#"{}"#,
@@ -138,6 +143,7 @@ fn request_body_limit_accepts_the_exact_boundary() {
     let caller = key(1);
     let body = json_string_of_size(MAX_FETCH_REQUEST_BODY_BYTES);
     let events = build_input_events(
+        crate::fetch::FetchTarget::Generic,
         "openai",
         "responses",
         &body,
@@ -155,6 +161,7 @@ fn request_body_limit_rejects_build_and_authenticated_verify_oversize() {
     let caller = key(1);
     let body = json_string_of_size(MAX_FETCH_REQUEST_BODY_BYTES + 1);
     let error = build_input_events(
+        crate::fetch::FetchTarget::Generic,
         "openai",
         "responses",
         &body,
@@ -184,6 +191,7 @@ fn request_body_limit_rejects_build_and_authenticated_verify_oversize() {
 fn ephemeral_retention_round_trips_in_signed_input() {
     let caller = key(1);
     let events = build_input_events_with_retention(
+        crate::fetch::FetchTarget::Generic,
         "openai",
         "responses",
         br#"{"store":false}"#,
@@ -221,12 +229,13 @@ fn input_retention_commitment_vector_is_pinned() {
     builder
         .push("request.body", br#"{"input":"private"}"#.to_vec())
         .unwrap();
+    builder.push("request.target", vec![0]).unwrap();
     builder.push("input.end", Vec::new()).unwrap();
     let (_events, commitment) = builder.finish().unwrap();
 
     assert_eq!(
         commitment.digest().to_string(),
-        "88391071758ee944f6f1da90c88a4e37216fe2e4764b70c2fce74e4a28181fba"
+        "2c31de97698f27ffd5e8c3ae9cee35080d8a7e48f8e979ee77a9016b9fd9f999"
     );
 }
 
@@ -234,6 +243,7 @@ fn input_retention_commitment_vector_is_pinned() {
 fn identical_requests_get_fresh_commitments() {
     let caller = key(1);
     let first = build_input_events(
+        crate::fetch::FetchTarget::Generic,
         "openai",
         "responses",
         br#"{}"#,
@@ -243,6 +253,7 @@ fn identical_requests_get_fresh_commitments() {
     )
     .unwrap();
     let second = build_input_events(
+        crate::fetch::FetchTarget::Generic,
         "openai",
         "responses",
         br#"{}"#,
@@ -272,6 +283,7 @@ fn input_builder_bounds_each_route_component() {
     let caller = key(1);
     let maximum = "x".repeat(MAX_FETCH_ROUTE_COMPONENT_BYTES);
     build_input_events(
+        crate::fetch::FetchTarget::Generic,
         &maximum,
         &maximum,
         br#"{}"#,
@@ -283,23 +295,25 @@ fn input_builder_bounds_each_route_component() {
     let overlong = "x".repeat(MAX_FETCH_ROUTE_COMPONENT_BYTES + 1);
 
     assert!(matches!(
-        build_input_events(
-            &overlong,
-            "responses",
-            br#"{}"#,
-            environment(),
-            TEST_ASSURANCE,
-            &caller,
-        )
-        .unwrap_err(),
-        FetchProtocolError::RouteComponentLimit {
-            field: "service",
-            actual,
-        } if actual == MAX_FETCH_ROUTE_COMPONENT_BYTES + 1
-    ));
+            build_input_events(
+                crate::fetch::FetchTarget::Generic,
+    &overlong,
+                "responses",
+                br#"{}"#,
+                environment(),
+                TEST_ASSURANCE,
+                &caller,
+            )
+            .unwrap_err(),
+            FetchProtocolError::RouteComponentLimit {
+                field: "service",
+                actual,
+            } if actual == MAX_FETCH_ROUTE_COMPONENT_BYTES + 1
+        ));
     assert!(matches!(
         build_input_events(
-            "openai",
+            crate::fetch::FetchTarget::Generic,
+    "openai",
             &overlong,
             br#"{}"#,
             environment(),
@@ -349,6 +363,7 @@ fn input_rejects_wrong_canonicalization() {
     builder.push("method", b"responses".to_vec()).unwrap();
     builder.push("request.retain", vec![1]).unwrap();
     builder.push("request.body", br#"{}"#.to_vec()).unwrap();
+    builder.push("request.target", vec![0]).unwrap();
     builder.push("input.end", Vec::new()).unwrap();
     let (events, _) = builder.finish().unwrap();
 

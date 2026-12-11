@@ -8,14 +8,12 @@ impl Compute {
     pub fn policy(&self) -> GrantPolicy {
         GrantPolicy {
             name: "compute".into(),
-            responses: None,
-            http: None,
             invocation_policy: hellas_channel::test_support::channel::work_policy(),
             ..policy()
         }
     }
     pub fn allowance(&self, id: GrantId, actor: Actor) -> Allowance {
-        let mut allowance = Allowance::responses(id, actor);
+        let mut allowance = Allowance::chat(id, actor);
         allowance.definition.policies = vec![self.policy()];
         allowance
     }

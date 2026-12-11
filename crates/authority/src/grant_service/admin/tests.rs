@@ -22,7 +22,7 @@ async fn service(store: NodeStore, root: &std::path::Path) -> GrantService {
 }
 fn terms() -> AllowanceTerms {
     AllowanceTerms {
-        policies: vec!["responses".into()],
+        policies: vec!["chat".into()],
         budget: budget(),
         max_job_millis: NonZeroU64::new(5000).unwrap(),
         enabled: true,
@@ -121,7 +121,7 @@ async fn queries_project_current_windows_without_persisting_time_or_usage() {
         WorkControlCommand::Catalogue,
         WorkControlCommand::Inspect { id: ALLOWANCE },
         WorkControlCommand::InspectResource {
-            policy: "responses".into(),
+            policy: "chat".into(),
         },
     ] {
         admin.command(command).await.unwrap();
@@ -180,7 +180,7 @@ async fn work_administration_requires_the_mounted_operation() {
     use {crate::test_support::ids, hellas_channel::test_support::actors::*};
     let directory = tempfile::tempdir().unwrap();
     let world = Node::bootstrap(directory.path())
-        .with_allowance(Allowance::responses(ids::ALLOWANCE, FRIEND))
+        .with_allowance(Allowance::chat(ids::ALLOWANCE, FRIEND))
         .with_grant(
             ids::OPERATOR_GRANT,
             Rights::new(authority(), OPERATOR)
@@ -308,7 +308,7 @@ async fn control_commands_require_the_current_revision() {
     );
     let WorkControlReply::Resource { revision, .. } = admin
         .command(WorkControlCommand::InspectResource {
-            policy: "responses".into(),
+            policy: "chat".into(),
         })
         .await
         .unwrap()
@@ -318,7 +318,7 @@ async fn control_commands_require_the_current_revision() {
     assert_err!(
         admin
             .command(WorkControlCommand::RepairResource {
-                policy: "responses".into(),
+                policy: "chat".into(),
                 expected_revision: revision + 1
             })
             .await,
@@ -328,7 +328,7 @@ async fn control_commands_require_the_current_revision() {
         revision: changed, ..
     } = admin
         .command(WorkControlCommand::RepairResource {
-            policy: "responses".into(),
+            policy: "chat".into(),
             expected_revision: revision,
         })
         .await

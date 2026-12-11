@@ -2,8 +2,10 @@
 //! stay with the provider.
 
 pub mod path;
+pub mod wire;
+pub use wire::{HttpBodyEnd, HttpFraming};
 
-use crate::{HttpTls, HttpTrustRoots};
+use crate::HttpTls;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +21,7 @@ pub const MAX_FETCH_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_HTTP_RESPONSE_BYTES: u32 = 8 * 1024 * 1024;
 pub const MAX_HTTP_HEADERS_BYTES: usize = 16 * 1024;
 pub const MAX_HTTP_HEADERS: usize = 64;
+pub const MAX_HTTP_RESPONSE_HEADERS: usize = 128;
 /// The largest raw HTTP body a signed request can carry: base64 inside the
 /// request's JSON, with room for its URL, headers and TLS terms.
 pub const MAX_HTTP_REQUEST_BODY_BYTES: usize = (MAX_FETCH_REQUEST_BODY_BYTES - 64 * 1024) / 4 * 3;
@@ -30,11 +33,76 @@ pub const CREDENTIAL_HEADERS: &[&str] = &[
     "x-api-key",
     "api-key",
     "x-goog-api-key",
+    "openai-organization",
+    "openai-project",
+    "chatgpt-account-id",
+    "anthropic-organization-id",
 ];
 pub fn credential_header(name: &str) -> bool {
     CREDENTIAL_HEADERS
         .iter()
         .any(|header| name.eq_ignore_ascii_case(header))
+}
+
+/// Default allowlist materialised on an HTTP resource operation.
+pub const PUBLIC_RESPONSE_HEADERS: &[&str] = &[
+    "content-type",
+    "content-encoding",
+    "content-length",
+    "retry-after",
+];
+
+pub fn attested_header(
+    method: &str,
+    status: u16,
+    name: &str,
+    allowed: Option<&[String]>,
+    private: &[String],
+    connection: &[&str],
+) -> bool {
+    wire::signed_field(method, status, name)
+        && allowed.is_none_or(|names| names.iter().any(|n| n == name))
+        && public_header(name, private, connection)
+}
+
+/// Whether a response field may be attested. Connection options are taken
+/// from the original head, before its Connection fields are removed.
+pub fn public_header(name: &str, private: &[String], connection: &[&str]) -> bool {
+    !wire::HOP_BY_HOP.contains(name, connection)
+        && !wire::forwarding(name)
+        // Proxy authentication is scoped to the next proxy (RFC 9110 §11.7).
+        && !matches!(name, "proxy-authenticate" | "proxy-authorization")
+        // Trailer announces fields in the trailer section (§6.6.2), which Fetch does not carry.
+        && !matches!(name, "host" | "trailer")
+        && !matches!(name, "set-cookie" | "set-cookie2")
+        && !credential_header(name)
+        && !private.iter().any(|header| header == name)
+}
+
+pub fn check_attested_headers(
+    method: &str,
+    status: u16,
+    headers: &[(String, String)],
+    allowed: Option<&[String]>,
+    private: &[String],
+) -> Result<(), HttpRequestError> {
+    check_headers(headers, false)?;
+    if headers
+        .iter()
+        .any(|(name, _)| !attested_header(method, status, name, allowed, private, &[]))
+    {
+        return Err(HttpRequestError("unapproved Fetch response header"));
+    }
+    let mut lengths = headers.iter().filter(|(name, _)| name == "content-length");
+    if let Some((_, value)) = lengths.next() {
+        wire::decimal_length(value)?;
+        if lengths.next().is_some() {
+            return Err(HttpRequestError(
+                "duplicate signed representation Content-Length",
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,29 +185,6 @@ impl HttpFetchRequest {
     }
 }
 
-impl HttpTls {
-    pub fn validate(&self) -> Result<(), HttpRequestError> {
-        if let HttpTrustRoots::Certificates { der_base64 } = &self.roots {
-            if der_base64.is_empty() || der_base64.len() > 16 {
-                return Err(HttpRequestError("trust anchor count"));
-            }
-            for der in der_base64 {
-                if der.is_empty() || der.len() > 32768 {
-                    return Err(HttpRequestError("trust anchor size"));
-                }
-                decode_base64(der)?;
-            }
-        }
-        if self.spki_sha256.len() > 16 {
-            return Err(HttpRequestError("SPKI pin count"));
-        }
-        for pin in &self.spki_sha256 {
-            decode_pin(pin)?;
-        }
-        Ok(())
-    }
-}
-
 pub fn decode_pin(pin: &str) -> Result<[u8; 32], HttpRequestError> {
     if pin.len() != 64 {
         return Err(HttpRequestError("SPKI pin must be 64 lowercase hex digits"));
@@ -167,7 +212,12 @@ pub fn decode_base64(encoded: &str) -> Result<Vec<u8>, HttpRequestError> {
 }
 
 pub fn check_headers(headers: &[(String, String)], request: bool) -> Result<(), HttpRequestError> {
-    if headers.len() > MAX_HTTP_HEADERS
+    let count = if request {
+        MAX_HTTP_HEADERS
+    } else {
+        MAX_HTTP_RESPONSE_HEADERS
+    };
+    if headers.len() > count
         || headers
             .iter()
             .map(|(k, v)| k.len().saturating_add(v.len()))
@@ -190,22 +240,7 @@ pub fn check_headers(headers: &[(String, String)], request: bool) -> Result<(), 
         {
             return Err(HttpRequestError("header encoding"));
         }
-        if request
-            && matches!(
-                name.as_str(),
-                "host"
-                    | "content-length"
-                    | "transfer-encoding"
-                    | "connection"
-                    | "keep-alive"
-                    | "upgrade"
-                    | "proxy-authenticate"
-                    | "proxy-authorization"
-                    | "proxy-connection"
-                    | "te"
-                    | "trailer"
-            )
-        {
+        if request && wire::FORBIDDEN_REQUEST.contains(name, value) {
             return Err(HttpRequestError("reserved request header"));
         }
     }
@@ -216,6 +251,8 @@ pub fn check_headers(headers: &[(String, String)], request: bool) -> Result<(), 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HttpResponseEvent {
     Head {
+        /// An eligible field had a value outside the signed ASCII vocabulary.
+        dropped_non_ascii: bool,
         status: u16,
         headers: Vec<(String, String)>,
     },
@@ -226,6 +263,7 @@ pub enum HttpResponseEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::HttpTrustRoots;
 
     fn request() -> HttpFetchRequest {
         HttpFetchRequest {

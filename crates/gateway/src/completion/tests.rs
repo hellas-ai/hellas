@@ -12,6 +12,7 @@ async fn fetch_completion_requires_a_bounded_verified_body_and_keeps_evidence() 
     let head = || {
         WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
             HttpResponseEvent::Head {
+                dropped_non_ascii: false,
                 status: 422,
                 headers: vec![
                     ("content-type".into(), "application/json".into()),

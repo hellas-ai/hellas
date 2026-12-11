@@ -23,7 +23,7 @@ pub use iroh;
 mod remote;
 pub use hellas_gateway as gateway;
 mod provider;
-pub use hellas_executor::{FetchRoute, FetchRouteEntry, FetchRoutePolicy, FetchRouteRegistry};
+pub use hellas_executor::{FetchRoute, FetchRouteEntry, FetchRouteRegistry};
 pub use hellas_kernel as kernel;
 pub use hellas_providers::HttpProviderConfig;
 pub use provider::{ProviderError, ProviderOpen};
@@ -60,8 +60,8 @@ pub mod daemon;
 pub mod daemon_config;
 mod gateway_work;
 pub use gateway_work::{
-    Backend, BackendEntry, BackendState, ExecutorGateway, GrantBackend, PaidBackend, RequestTerms,
-    WorkRequest, grant_routes, offered_routes,
+    Backend, BackendEntry, BackendState, ExecutorGateway, GrantBackend, PaidBackend, WorkRequest,
+    grant_routes, offered_routes,
 };
 
 #[cfg(test)]

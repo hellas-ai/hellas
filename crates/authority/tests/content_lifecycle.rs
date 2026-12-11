@@ -569,7 +569,9 @@ async fn grant_and_paid_openings_share_the_node_ram_reservation_and_close_releas
         open.object.as_ref().unwrap().bytes
     };
     let probe = Fixture::new().await;
-    let capacity = first_bytes(&frames[0]).max(first_bytes(&probe.frames[0]));
+    // Each fixture signs its input with a fresh random nonce, so its grant
+    // opening can be a few bytes longer than the probe's.
+    let capacity = first_bytes(&frames[0]).max(first_bytes(&probe.frames[0])) + 16;
     probe.node.close().await;
     drop(probe);
     let f = Fixture::with_ram_capacity(capacity).await;

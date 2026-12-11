@@ -2,8 +2,8 @@
 //! Fetch output carries. The exchange vocabulary lives in `hellas_fetch::http`.
 
 use hellas_fetch::http::{
-    HttpFetchRequest, HttpRequestError, HttpResponseEvent, MAX_HTTP_HEADERS,
-    MAX_HTTP_HEADERS_BYTES, MAX_HTTP_RESPONSE_BYTES, check_headers, decode_base64,
+    HttpFetchRequest, HttpRequestError, HttpResponseEvent, MAX_HTTP_RESPONSE_BYTES,
+    check_attested_headers, decode_base64,
 };
 
 /// Admission for the advertised raw response ceiling. Its event count is the
@@ -11,39 +11,18 @@ use hellas_fetch::http::{
 /// Fragmentation is independently bounded; streaming never buffers to EOF.
 pub fn response_bounds()
 -> Result<(crate::protocol::invocation::fetch::FetchLimits, u64), HttpRequestError> {
-    use crate::fetch::{
-        MAX_FETCH_OUTPUT_EVENTS, MAX_FETCH_OUTPUT_PAYLOAD_BYTES, encode_fetch_event_payload,
-        encode_fetch_terminal_payload,
-    };
-    use crate::output::{AdaptorEvent, OutputEvent, StopReason};
+    use crate::fetch::{MAX_FETCH_OUTPUT_EVENTS, MAX_FETCH_OUTPUT_PAYLOAD_BYTES};
     use crate::protocol::invocation::{
         MAX_INVOCATION_BYTES, fetch::FetchLimits, output::fetch_bounds,
     };
-    let encode = |event| {
-        encode_fetch_event_payload(&OutputEvent::Adaptor(AdaptorEvent::Http(event)))
-            .map_err(|_| HttpRequestError("response bounds codec"))
-    };
-    // Header syntax allows ASCII and tab; JSON escaping costs at most two
-    // bytes per source byte. Empty pairs account for separators and quotes.
-    let head = encode(HttpResponseEvent::Head {
-        status: 599,
-        headers: vec![(String::new(), String::new()); MAX_HTTP_HEADERS],
-    })?
-    .len() as u64
-        + 2 * MAX_HTTP_HEADERS_BYTES as u64;
-    let body = encode(HttpResponseEvent::Body {
-        base64: String::new(),
-    })?
-    .len() as u64;
-    let terminal = encode_fetch_terminal_payload(&OutputEvent::Finished {
-        stop_reason: StopReason::EndOfText,
-        usage: None,
-    })
-    .map_err(|_| HttpRequestError("response bounds codec"))?;
+    let terminal =
+        crate::fetch::encode_http_terminal(crate::output::HttpFraming::ChunkedTerminator)
+            .map_err(|_| HttpRequestError("response bounds codec"))?;
     let bound = |events: u64| {
-        let bodies = events - 2; // response head and terminal
-        // Allow base64 padding on every separate upstream delivery.
-        let bytes = head + 4 * u64::from(MAX_HTTP_RESPONSE_BYTES).div_ceil(3) + bodies * (body + 4);
+        let bytes = crate::protocol::invocation::fetch::http_event_bytes(
+            MAX_HTTP_RESPONSE_BYTES,
+            events as u32,
+        );
         let bounds = fetch_bounds(bytes, events - 1, &terminal)
             .map_err(|_| HttpRequestError("response bounds codec"))?;
         Ok::<_, HttpRequestError>((bytes, bounds))
@@ -69,7 +48,7 @@ pub fn response_bounds()
             max_encoded_result_frame: bounds.frame as u32,
             max_encoded_prepared_input: MAX_INVOCATION_BYTES as u32,
         },
-        bytes,
+        bytes + terminal.len() as u64,
     ))
 }
 
@@ -77,6 +56,8 @@ pub fn response_bounds()
 /// Fetch output. Callers verify signatures and the expected producer first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HttpFetchResponse {
+    pub framing: hellas_fetch::http::HttpFraming,
+    pub dropped_non_ascii: bool,
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
@@ -87,14 +68,31 @@ impl HttpFetchResponse {
         request: &HttpFetchRequest,
         output: &crate::fetch::FetchOutput,
     ) -> Result<Self, HttpRequestError> {
-        use crate::output::{AdaptorEvent, OutputEvent, StopReason};
+        // Standalone decoding has no funding policy. Admission checks the operation’s allowlist.
+        request.validate()?;
+        Self::decode(request, output, None, &[])
+    }
+
+    pub(crate) fn decode(
+        request: &HttpFetchRequest,
+        output: &crate::fetch::FetchOutput,
+        allowed: Option<&[String]>,
+        private: &[String],
+    ) -> Result<Self, HttpRequestError> {
+        use crate::output::{AdaptorEvent, OutputEvent};
         let (events, terminal) = output.output_event_payloads();
+        let Ok(crate::fetch::FetchTerminalPayload::Http { framing }) =
+            crate::fetch::decode_fetch_terminal_payload(terminal)
+        else {
+            return Err(HttpRequestError("missing HTTP body end mode"));
+        };
         let mut response = None;
         for payload in events {
             let event = crate::fetch::decode_fetch_event_payload(payload)
                 .map_err(|_| HttpRequestError("response event codec"))?;
             match event {
                 OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Head {
+                    dropped_non_ascii,
                     status,
                     headers,
                 })) if response.is_none() => {
@@ -103,8 +101,13 @@ impl HttpFetchResponse {
                     if !(200..=599).contains(&status) {
                         return Err(HttpRequestError("response status"));
                     }
-                    check_headers(&headers, false)?;
+                    check_attested_headers(&request.method, status, &headers, allowed, private)?;
+                    if !framing.can_complete(&request.method, status) {
+                        return Err(HttpRequestError("invalid HTTP body end mode"));
+                    }
                     response = Some(Self {
+                        framing,
+                        dropped_non_ascii,
                         status,
                         headers,
                         body: Vec::new(),
@@ -115,7 +118,8 @@ impl HttpFetchResponse {
                         .as_mut()
                         .ok_or(HttpRequestError("response body before head"))?;
                     let bytes = decode_base64(&base64)?;
-                    if bytes.is_empty()
+                    if hellas_fetch::http::wire::null_body(&request.method, response.status)
+                        || bytes.is_empty()
                         || response.body.len().saturating_add(bytes.len())
                             > request.max_response_bytes as usize
                     {
@@ -126,25 +130,16 @@ impl HttpFetchResponse {
                 _ => return Err(HttpRequestError("unexpected or duplicate response event")),
             }
         }
-        if !matches!(
-            crate::fetch::decode_fetch_terminal_payload(terminal),
-            Ok(crate::fetch::FetchTerminalPayload::Finished {
-                stop_reason: StopReason::EndOfText,
-                usage: None,
-                ..
-            })
-        ) {
-            return Err(HttpRequestError("HTTP terminal"));
-        }
-        response.ok_or(HttpRequestError("missing response head"))
+        let response = response.ok_or(HttpRequestError("missing response head"))?;
+        Ok(response)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fetch::{encode_fetch_event_payload, encode_fetch_terminal_payload};
-    use crate::output::{AdaptorEvent, OutputEvent, StopReason};
+    use crate::fetch::encode_fetch_event_payload;
+    use crate::output::{AdaptorEvent, OutputEvent};
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use hellas_auth::ProducerSigningKey;
     use hellas_fetch::{HttpTls, HttpTrustRoots};
@@ -174,15 +169,12 @@ mod tests {
                         .unwrap()
                 })
                 .collect(),
-            encode_fetch_terminal_payload(&OutputEvent::Finished {
-                stop_reason: StopReason::EndOfText,
-                usage: None,
-            })
-            .unwrap(),
+            crate::fetch::encode_http_terminal(crate::output::HttpFraming::Length).unwrap(),
         )
     }
     fn head() -> HttpResponseEvent {
         HttpResponseEvent::Head {
+            dropped_non_ascii: false,
             status: 200,
             headers: vec![],
         }
@@ -192,6 +184,49 @@ mod tests {
             base64: STANDARD.encode(bytes),
         }
     }
+    #[test]
+    fn bodyless_responses_ignore_content_length_and_reject_body_events() {
+        for (method, status) in [("HEAD", 200), ("GET", 204), ("GET", 205), ("GET", 304)] {
+            let mut request = request();
+            request.method = method.into();
+            let head = HttpResponseEvent::Head {
+                dropped_non_ascii: false,
+                status,
+                headers: vec![("content-length".into(), "123".into())],
+            };
+            let result = HttpFetchResponse::from_output(&request, &output(vec![head.clone()]));
+            assert_eq!(result.is_ok(), method == "HEAD" || status == 304);
+            assert!(
+                HttpFetchResponse::from_output(&request, &output(vec![head, body(b"x")])).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn buyers_require_a_single_decimal_representation_length() {
+        for (method, status) in [("HEAD", 200), ("GET", 304)] {
+            let mut request = request();
+            request.method = method.into();
+            for values in [
+                vec!["-1"],
+                vec!["1, 2"],
+                vec!["1", "1"],
+                vec![""],
+                vec!["+1"],
+            ] {
+                let head = HttpResponseEvent::Head {
+                    dropped_non_ascii: false,
+                    status,
+                    headers: values
+                        .into_iter()
+                        .map(|v| ("content-length".into(), v.into()))
+                        .collect(),
+                };
+                assert!(HttpFetchResponse::from_output(&request, &output(vec![head])).is_err());
+            }
+        }
+    }
+
     #[test]
     fn even_signed_http_responses_must_obey_structure_and_request_limit() {
         let good = output(vec![head(), body(&[0, 255, 3])]);

@@ -115,13 +115,13 @@ impl PaidEndpoint {
         work: Digest,
         authorization: &WorkAuthorization,
         prepared: &PreparedInvocation,
+        policy: &hellas_rpc::protocol::invocation::InvocationPolicy,
+        facts: hellas_rpc::protocol::invocation::AdmissionFacts,
         source: &(LocalStore, Scope),
     ) -> Result<(), ProposeError> {
         if !authorization.retention.should_retain() {
             return Ok(());
         }
-        let (policy, facts) =
-            crate::job::job_facts(self.state().channel(), authorization, prepared)?;
         let manifest = prepared.manifest();
         let root = if manifest.model().is_none() {
             bytes::Bytes::new()
@@ -129,7 +129,7 @@ impl PaidEndpoint {
             crate::content::root(&source.0, &source.1, manifest.root()).await?
         };
         let closure = crate::job::content_closure(
-            &policy,
+            policy,
             manifest,
             &root,
             crate::model::work::rpc_content(authorization.input_content),

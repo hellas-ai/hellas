@@ -38,12 +38,12 @@ impl Household {
             .with_capacity(Capacity::new(4).with_limits(requests(4)))
             .with_grant(ids::FRIEND_GRANT, rights.clone())
             .with_allowance(
-                Allowance::responses(ids::ALLOWANCE, FRIEND)
+                Allowance::chat(ids::ALLOWANCE, FRIEND)
                     .with_limits(requests(2))
                     .with_concurrency(2),
             )
             .with_allowance(
-                Allowance::responses(ids::LAPTOP_ALLOWANCE, FRIEND)
+                Allowance::chat(ids::LAPTOP_ALLOWANCE, FRIEND)
                     .with_limits(requests(2))
                     .with_concurrency(2),
             )

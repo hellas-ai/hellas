@@ -106,8 +106,9 @@ pub(crate) async fn application_profile(
         local: None,
     })
 }
-pub(crate) const BODY: &[u8] =
-    br#"{"model":"fixture","input":"sdk-private-request","max_output_tokens":8}"#;
+/// A request to the test resource exactly as the gateway re-encodes it. Its
+/// body is `{"input":"sdk-private-request","max_output_tokens":8,"model":"fixture","store":false}`.
+pub(crate) const BODY: &[u8] = br#"{"url":"https://api.openai.com/v1/responses","method":"POST","headers":[],"body_base64":"eyJpbnB1dCI6InNkay1wcml2YXRlLXJlcXVlc3QiLCJtYXhfb3V0cHV0X3Rva2VucyI6OCwibW9kZWwiOiJmaXh0dXJlIiwic3RvcmUiOmZhbHNlfQ==","tls":{"roots":{"mode":"web_pki"},"spki_sha256":[]},"max_response_bytes":4096}"#;
 const HORIZON: u64 = 500;
 
 pub(crate) struct PaidFixture {
@@ -273,10 +274,11 @@ impl PaidFixture {
 
     pub fn proposal(&self) -> JobProposal {
         let events = hellas_rpc::fetch::build_input_events_with_retention(
+            hellas_rpc::fetch::FetchTarget::Generic,
             "openai",
             "responses",
             BODY,
-            test_responses_contract().manifest_id(),
+            hellas_rpc::FetchContract::http().unwrap().manifest_id(),
             Assurance::ProducerSigned,
             &ProducerSigningKey::from_secret_bytes([1; 32]).unwrap(),
             Retention::Ephemeral,
@@ -285,7 +287,7 @@ impl PaidFixture {
         JobProposal {
             prepared_input: hellas_rpc::protocol::invocation::fetch::prepare(
                 &events,
-                &test_responses_contract(),
+                &hellas_rpc::FetchContract::http().unwrap(),
                 ProducerSigningKey::from_secret_bytes([2; 32])
                     .unwrap()
                     .public_key(),
@@ -331,7 +333,7 @@ pub(crate) fn work_policy() -> InvocationPolicy {
         admissions: vec![Admission::Fetch {
             admission: FetchAdmission {
                 resource: None,
-                contract: test_responses_contract(),
+                contract: hellas_rpc::FetchContract::http().unwrap(),
                 route: FetchRoutePolicy::sealed_route("openai", "responses").unwrap(),
                 limits: FetchLimits {
                     max_request_body_bytes: 4096,
@@ -354,8 +356,6 @@ pub(crate) fn work_policy() -> InvocationPolicy {
 fn fixed_price() -> u64 {
     PRICE
 }
-
-use hellas_channel::test_support::test_responses_contract;
 
 /// Exercise the actual generic upload path before reference-only acceptance.
 pub async fn accept_uploaded(

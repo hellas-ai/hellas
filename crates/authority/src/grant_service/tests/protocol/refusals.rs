@@ -30,12 +30,9 @@ impl Case {
     async fn arrange(self, path: &std::path::Path) -> RefusalWorld {
         let mut resource = chat_resource("https://glm.test", 8);
         if self == Self::Model {
-            resource.model_policy = Some(vec![crate::model::grant::resource::PathModelPolicy {
-                path: resource.paths[0].clone(),
-                models: vec!["allowed".into()],
-            }]);
+            resource.operations[0].models = Some(vec!["allowed".into()].into());
         }
-        let mut allowance = Allowance::responses(ids::ALLOWANCE, FRIEND);
+        let mut allowance = Allowance::chat(ids::ALLOWANCE, FRIEND);
         use_http(&mut allowance.definition.policies[0], resource.clone());
         allowance.definition.enabled = self != Self::Paused;
         let mut node = Node::bootstrap(path)
@@ -84,7 +81,10 @@ impl Case {
                 let mut http = HttpFetchRequest {
                     url: "https://glm.test/v1/chat/completions".into(),
                     method: "POST".into(),
-                    headers: vec![],
+                    headers: vec![
+                        ("content-type".into(), "application/json".into()),
+                        ("accept-encoding".into(), "identity".into()),
+                    ],
                     body_base64: "eyJtYXhfdG9rZW5zIjo4fQ==".into(),
                     tls: resource.tls,
                     max_response_bytes: 4096,
@@ -109,8 +109,12 @@ impl Case {
                 }
                 let contract = hellas_rpc::FetchContract::http().unwrap();
                 let events = hellas_rpc::fetch::build_input_events_with_retention(
-                    "openai",
-                    "responses",
+                    hellas_rpc::fetch::FetchTarget::Resource {
+                        resource: request.authorization.resource_id,
+                        operation: 0,
+                    },
+                    "http",
+                    "fetch",
                     &serde_json::to_vec(&http).unwrap(),
                     contract.manifest_id(),
                     Assurance::ProducerSigned,

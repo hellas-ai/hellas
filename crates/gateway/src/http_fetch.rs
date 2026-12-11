@@ -24,7 +24,7 @@ use axum::{
     response::Response,
 };
 use futures::StreamExt;
-use hellas_fetch::http::HttpResponseEvent;
+use hellas_fetch::http::{HttpResponseEvent, wire};
 use hellas_rpc::output::{AdaptorEvent, OutputEvent, StopReason};
 use hellas_rpc::provenance::{ExecutionProvenance, TRANSCRIPT_DIGEST_KEY, TRANSCRIPT_KEY};
 use http_body::Frame;
@@ -135,21 +135,15 @@ async fn handle(
             .targets
             .get(id)
             .ok_or(super::WorkGatewayError::Unsupported)?;
-        let mut upstream = target
+        let upstream = target
             .route
-            .request(body.clone(), &parts.headers)
+            .prepared(body.clone(), &parts.headers, parts.uri.query())
             .map_err(|e| super::WorkGatewayError::Rejected(e.into()))?;
-        if let Some(query) = parts.uri.query() {
-            upstream
-                .url
-                .push(if upstream.url.contains('?') { '&' } else { '?' });
-            upstream.url.push_str(query);
-        }
         target.work(&upstream)
     })
     .instrument(observed.span.clone())
     .await;
-    let (accepted, status, headers, first, mut events) = match result {
+    let opened = match result {
         Ok(value) => value,
         Err(failure) => {
             let error = BackendError::from(failure);
@@ -160,7 +154,8 @@ async fn handle(
                 | BackendError::Quota(_)
                 | BackendError::PaymentRequired(_)
                 | BackendError::Busy(_)
-                | BackendError::Conflict(_) => error.to_string(),
+                | BackendError::Conflict(_)
+                | BackendError::Cut(_) => error.to_string(),
                 BackendError::Timeout(_) => "authenticated Fetch timed out".into(),
                 BackendError::Unavailable(_)
                 | BackendError::Failed(_)
@@ -182,11 +177,30 @@ async fn handle(
     };
     let backend = selected.backend.as_deref().unwrap_or("");
     let route = &state.targets[backend].route;
+    relay(opened, &selected, route, &parts.method, observed)
+}
+
+pub(super) fn relay(
+    opened: Opened,
+    selected: &routing::Selection,
+    route: &crate::HttpRoute,
+    method: &axum::http::Method,
+    mut observed: observation::Observation,
+) -> Response {
+    let Opened {
+        accepted,
+        status,
+        headers,
+        dropped_non_ascii,
+        first,
+        mut events,
+    } = opened;
+    let backend = selected.backend.as_deref().unwrap_or("");
     let max_response_bytes = route.max_response_bytes;
     observed.backend(backend, selected.affinity);
     observed.bind_response(selected.response_binding(&route.path));
     observed.status(status);
-    let representation_length = if parts.method == axum::http::Method::HEAD || status == 304 {
+    let representation_length = if wire::signed_field(method.as_str(), status, "content-length") {
         headers
             .iter()
             .find(|(name, _)| name == "content-length")
@@ -195,6 +209,7 @@ async fn handle(
         None
     };
     let mut headers = response_headers(headers);
+    mark_dropped_fields(&mut headers, dropped_non_ascii);
     if let Some(length) = representation_length {
         headers.insert("content-length", length);
     }
@@ -206,8 +221,7 @@ async fn handle(
             .get("content-encoding")
             .and_then(|value| value.to_str().ok()),
     );
-    selected.observe(status, &headers);
-    if parts.method == axum::http::Method::HEAD || status == 204 || status == 304 {
+    if wire::null_body(method.as_str(), status) {
         let First::End(transcript) = first else {
             observed.status(502);
             return json_error(StatusCode::BAD_GATEWAY, "invalid bodyless HTTP completion");
@@ -314,29 +328,61 @@ fn provenanced(mut response: Response, accepted: Option<ExecutionProvenance>) ->
 
 /// The provider's acceptance, if reported, the upstream response head and
 /// what follows it up to the first body bytes.
-pub(crate) type Opened = (
-    Option<ExecutionProvenance>,
-    u16,
-    Vec<(String, String)>,
-    First,
-    super::WorkFetchStream,
-);
+pub(super) struct Opened {
+    pub accepted: Option<ExecutionProvenance>,
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub dropped_non_ascii: bool,
+    pub first: First,
+    pub events: super::WorkFetchStream,
+}
+
+pub(super) fn mark_dropped_fields(headers: &mut HeaderMap, dropped_non_ascii: bool) {
+    if dropped_non_ascii {
+        headers.insert(
+            "x-hellas-dropped-non-ascii",
+            HeaderValue::from_static("true"),
+        );
+    }
+}
+
+/// Reads a whole response before its status is sent, so a response the
+/// caller's cap cuts is answered with the cut's error, not a broken body.
+pub(crate) async fn buffered(mut opened: Opened) -> Result<Opened, super::WorkGatewayError> {
+    let mut events = Vec::new();
+    if let First::Chunk(_) = opened.first {
+        while let Some(event) = opened.events.next().await {
+            let event = event?;
+            let end = matches!(event, WorkEvent::Output(OutputEvent::Finished { .. }));
+            events.push(Ok(event));
+            if end {
+                break;
+            }
+        }
+    }
+    opened.events = Box::pin(futures::stream::iter(events));
+    Ok(opened)
+}
 
 /// Opens the job and reads it until its status can be committed: a refusal
 /// or failure that arrives before the first body byte is the response.
 pub(crate) async fn open(
     paid: &crate::route::RouteExecution,
     selection: &mut routing::Selection,
-    request: impl Fn(&str) -> Result<WorkFetchRequest, super::WorkGatewayError>,
+    request: impl FnMut(&str) -> Result<WorkFetchRequest, super::WorkGatewayError>,
 ) -> Result<Opened, HttpOpenError> {
     let mut stream = paid.fetch(selection, request).await?;
     let accepted = super::accepted(&mut stream).await;
-    let (status, headers) = match stream.next().await.transpose()? {
+    let (status, headers, dropped_non_ascii) = match stream.next().await.transpose()? {
         Some(WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
-            HttpResponseEvent::Head { status, headers },
+            HttpResponseEvent::Head {
+                status,
+                headers,
+                dropped_non_ascii,
+            },
         )))) if (200..=599).contains(&status) => {
             hellas_fetch::http::check_headers(&headers, false)?;
-            (status, headers)
+            (status, headers, dropped_non_ascii)
         }
         _ => return Err(HttpOpenError::MissingHead),
     };
@@ -360,7 +406,14 @@ pub(crate) async fn open(
             None => return Err(HttpOpenError::Ended),
         }
     };
-    Ok((accepted, status, headers, first, stream))
+    Ok(Opened {
+        accepted,
+        status,
+        headers,
+        dropped_non_ascii,
+        first,
+        events: stream,
+    })
 }
 
 pub(crate) fn response_headers(headers: Vec<(String, String)>) -> HeaderMap {
@@ -370,11 +423,10 @@ pub(crate) fn response_headers(headers: Vec<(String, String)>) -> HeaderMap {
             .iter()
             .map(|(name, value)| (name.as_str(), value.as_str())),
     );
+    let options: Vec<_> = connection.iter().map(String::as_str).collect();
     for (name, value) in headers {
-        if !hop_header(&name)
-            && !connection.contains(&name)
-            && !matches!(name.as_str(), "content-length" | "set-cookie")
-            && !name.starts_with("x-hellas-")
+        if hellas_fetch::http::public_header(&name, &[], &options)
+            && name != "content-length"
             && let (Ok(name), Ok(value)) = (
                 name.parse::<axum::http::HeaderName>(),
                 value.parse::<HeaderValue>(),
@@ -384,21 +436,6 @@ pub(crate) fn response_headers(headers: Vec<(String, String)>) -> HeaderMap {
         }
     }
     result
-}
-
-fn hop_header(name: &str) -> bool {
-    matches!(
-        name,
-        "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "proxy-connection"
-            | "te"
-            | "trailer"
-            | "transfer-encoding"
-            | "upgrade"
-    )
 }
 
 fn connection_headers<'a>(headers: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<String> {

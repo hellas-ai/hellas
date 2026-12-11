@@ -60,8 +60,9 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
             }
             let mut case = paid_fixture(runtime).await;
             let job = hellas_sdk::job::Job::fetch(
+                shared_http_target(),
                 PRICE,
-                test_responses_contract(),
+                hellas_rpc::FetchContract::http().unwrap(),
                 "openai".into(),
                 "responses".into(),
                 BODY.to_vec(),

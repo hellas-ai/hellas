@@ -1,4 +1,4 @@
-use super::{connection_headers, hop_header};
+use super::{connection_headers, wire};
 use axum::{body::Bytes, http::HeaderMap};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hellas_fetch::http::{HttpFetchRequest, credential_header};
@@ -19,6 +19,11 @@ pub struct HttpRoute {
     /// Exact model identifiers for this path, when the resource restricts it.
     #[serde(default)]
     pub models: Option<Vec<String>>,
+    /// The signed operation this route reaches. Its header rules decide
+    /// which incoming headers are forwarded; without one, every end-to-end
+    /// header is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<hellas_fetch::resource::Operation>,
 }
 
 fn default_response_bytes() -> u32 {
@@ -83,18 +88,27 @@ impl HttpRoute {
         );
         for (name, value) in incoming {
             let name = name.as_str();
-            if !hop_header(name)
+            if !wire::FORBIDDEN_REQUEST.contains(name, value.to_str().unwrap_or(""))
                 && !connection.iter().any(|token| token == name)
                 && !credential_header(name)
-                && !matches!(name, "host" | "content-length" | "forwarded")
-                && !name.starts_with("x-hellas-")
-                && !name.starts_with("x-forwarded-")
                 && !self
                     .headers
                     .iter()
                     .any(|(configured, _)| configured == name)
             {
-                headers.push((name.into(), value.to_str()?.into()));
+                let value = value.to_str()?;
+                // An incidental client header is dropped; one that would change
+                // what the vendor does, outside the operation, is refused. The
+                // body's encoding travels with it to preparation.
+                if let Some(operation) = &self.operation
+                    && name != "content-encoding"
+                    && !operation
+                        .forward(name, value)
+                        .map_err(|error| crate::routing::RoutingError(error.to_string()))?
+                {
+                    continue;
+                }
+                headers.push((name.into(), value.into()));
             }
         }
         Ok(HttpFetchRequest {
@@ -105,5 +119,34 @@ impl HttpRoute {
             tls: self.tls.clone(),
             max_response_bytes: self.max_response_bytes,
         })
+    }
+
+    /// The request this route signs: the client's request at `query`, then,
+    /// on a signed operation, completed by that operation's preparation,
+    /// which owns the final representation.
+    pub(crate) fn prepared(
+        &self,
+        body: Bytes,
+        incoming: &HeaderMap,
+        query: Option<&str>,
+    ) -> crate::GatewayResult<HttpFetchRequest> {
+        let mut request = self.request(body, incoming)?;
+        if let Some(query) = query {
+            request
+                .url
+                .push(if request.url.contains('?') { '&' } else { '?' });
+            request.url.push_str(query);
+        }
+        if let Some(operation) = &self.operation {
+            let resource = hellas_fetch::HttpResource {
+                origin: request.parsed_url()?.origin().ascii_serialization(),
+                tls: self.tls.clone(),
+                operations: vec![operation.clone()],
+            };
+            resource
+                .prepare(&mut request)
+                .map_err(|error| crate::routing::RoutingError(error.to_string()))?;
+        }
+        Ok(request)
     }
 }

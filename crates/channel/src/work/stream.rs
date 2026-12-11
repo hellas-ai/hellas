@@ -133,12 +133,8 @@ impl PaidEndpoint {
             crate::content::MAX_CONTENT_BYTES,
         )
         .map_err(PaidWorkError::from)?;
-        Ok(crate::job::check_paid_input(
-            self.state().channel(),
-            job.authorization(),
-            self.admitting(now)?.invocation_policy(),
-            &input,
-        )?)
+        self.admitting(now)?;
+        Ok(self.state().accepted_facts(job, &input)?.1)
     }
     async fn reserve_stream(
         &mut self,
@@ -399,12 +395,7 @@ where
             crate::content::MAX_CONTENT_BYTES,
         )
         .map_err(PaidWorkError::from)?;
-        let facts = crate::job::check_paid_input(
-            ready.channel(),
-            job.authorization(),
-            ready.invocation_policy(),
-            &prepared,
-        )?;
+        let (_, facts) = endpoint.state().accepted_facts(job, &prepared)?;
         (
             endpoint.request_delivery(work_id, &exporter)?,
             prepared,
@@ -479,11 +470,9 @@ where
             stream.finish()?;
             verifier.finish().map_err(PaidWorkError::from)?;
             prepared
-                .verify_output(
+                .verify_admitted_output(
                     ready.invocation_policy(),
-                    &hellas_auth::PublicKey::Secp256k1(
-                        ready.channel().signer(worker.other()).to_bytes(),
-                    ),
+                    facts,
                     &hellas_auth::PublicKey::Secp256k1(ready.channel().signer(worker).to_bytes()),
                     &events,
                 )
@@ -903,7 +892,7 @@ mod tests {
         use crate::test_support::channel as fixture;
         use base64::Engine as _;
         use hellas_fetch::http::HttpResponseEvent;
-        use hellas_rpc::output::{AdaptorEvent, OutputEvent, StopReason};
+        use hellas_rpc::output::{AdaptorEvent, OutputEvent};
         let provider_root = tempfile::tempdir().unwrap();
         let client_root = tempfile::tempdir().unwrap();
         let mut policy = fixture::work_policy();
@@ -984,6 +973,7 @@ mod tests {
         provider.begin_run(ids[1], &ready, now).await.unwrap();
         let payloads = [
             OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Head {
+                dropped_non_ascii: false,
                 status: 200,
                 headers: vec![],
             })),
@@ -994,11 +984,9 @@ mod tests {
         .iter()
         .map(|event| hellas_rpc::fetch::encode_fetch_event_payload(event).unwrap())
         .collect::<Vec<_>>();
-        let terminal = hellas_rpc::fetch::encode_fetch_terminal_payload(&OutputEvent::Finished {
-            stop_reason: StopReason::EndOfText,
-            usage: None,
-        })
-        .unwrap();
+        let terminal =
+            hellas_rpc::fetch::encode_http_terminal(hellas_rpc::output::HttpFraming::Length)
+                .unwrap();
         let output = hellas_rpc::protocol::invocation::fetch::output(&payloads, &terminal)
             .unwrap()
             .sign(&ephemeral.request, &fixture::provider_producer(), 1024)
@@ -1348,7 +1336,7 @@ mod tests {
         use crate::test_support::channel as fixture;
         use base64::Engine as _;
         use hellas_fetch::http::HttpResponseEvent;
-        use hellas_rpc::output::{AdaptorEvent, OutputEvent, StopReason};
+        use hellas_rpc::output::{AdaptorEvent, OutputEvent};
         use hellas_rpc::protocol::invocation::{Admission, fetch};
         use std::time::Duration;
 
@@ -1420,6 +1408,7 @@ mod tests {
         service.observe_ready(ready.clone()).await.unwrap();
         let payloads = [
             OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Head {
+                dropped_non_ascii: false,
                 status: 200,
                 headers: vec![],
             })),
@@ -1430,11 +1419,9 @@ mod tests {
         .iter()
         .map(|event| hellas_rpc::fetch::encode_fetch_event_payload(event).unwrap())
         .collect::<Vec<_>>();
-        let terminal = hellas_rpc::fetch::encode_fetch_terminal_payload(&OutputEvent::Finished {
-            stop_reason: StopReason::EndOfText,
-            usage: None,
-        })
-        .unwrap();
+        let terminal =
+            hellas_rpc::fetch::encode_http_terminal(hellas_rpc::output::HttpFraming::Length)
+                .unwrap();
         let transcript = fetch::output(&payloads, &terminal)
             .unwrap()
             .sign(&input.request, &fixture::provider_producer(), 8)

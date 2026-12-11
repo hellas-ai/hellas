@@ -65,7 +65,7 @@ impl ExecutorGateway {
             if !allowed.contains(id) { return None; }
             let matches = match key {
                 BackendKey::Compute(evaluator) => inner.evaluator.as_ref() == Some(evaluator),
-                BackendKey::Fetch { service, method } => inner.fetch_routes().iter().any(|(_, route)| {
+                BackendKey::Fetch { service, method } => inner.fetch_routes().iter().any(|route| {
                     matches!(route, hellas_rpc::protocol::invocation::fetch::FetchRoutePolicy::SealedRoute { service: offered_service, method: offered_method } if service == offered_service && method == offered_method)
                 }),
             };

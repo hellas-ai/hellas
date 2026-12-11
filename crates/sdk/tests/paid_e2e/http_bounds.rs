@@ -3,7 +3,7 @@ use super::*;
 use futures::StreamExt as _;
 use hellas_gateway::{HttpRoute, HttpTarget, Presentation, Route, WorkExecutionBackend as _};
 
-use super::http_fixture::{Mock, Reply, SECRET, access};
+use super::http_fixture::{Mock, Reply, SECRET, access, operation};
 const PATH: &str = "/v1/text-to-speech/voice-a";
 /// The largest response the shared resource's paid terms can deliver: its
 /// output bound holds the base64 body events.
@@ -46,13 +46,25 @@ fn route(mock: &Mock, path: &str, method: &str) -> Route {
                         headers: vec![],
                         max_response_bytes: LIMIT as u32,
                         models: None,
+                        operation: Some(signed_operation()),
                     },
-                    seller: None,
+                    formats: vec![],
                 },
             )]
             .into(),
         },
     }
+}
+/// The operation a paid offer signs, with the exact queries this test sends.
+fn signed_operation() -> hellas_fetch::resource::Operation {
+    let queries = [
+        format!("bytes={}", LIMIT - 1),
+        format!("bytes={LIMIT}"),
+        format!("bytes={}&length", LIMIT + 1),
+        format!("bytes={}", LIMIT + 1),
+    ];
+    let queries: Vec<&str> = queries.iter().map(String::as_str).collect();
+    operation(PATH, &queries, LIMIT as u32)
 }
 fn audio(size: usize) -> Vec<u8> {
     (0..size).map(|n| (n % 256) as u8).collect()
@@ -83,27 +95,8 @@ fn check_paid_http_response(size: usize, expected: ExpectedResponse) {
     run(move |runtime| {
         Box::pin(async move {
             let mock = Mock::start(reply).await;
-            let mut case = paid_fixture_for(
-                runtime,
-                Some(PaidHttp {
-                    backend: mock.backend(&[PATH]),
-                    // The exact queries this test sends; a paid offer binds them.
-                    queries: [(
-                        PATH.into(),
-                        [
-                            (LIMIT - 1, ""),
-                            (LIMIT, ""),
-                            (LIMIT + 1, "&length"),
-                            (LIMIT + 1, ""),
-                        ]
-                        .map(|(bytes, framing)| format!("bytes={bytes}{framing}"))
-                        .into(),
-                    )]
-                    .into(),
-                    max_response_bytes: LIMIT as u32,
-                }),
-            )
-            .await;
+            let mut case =
+                paid_fixture_for(runtime, Some(mock.backend(vec![signed_operation()]))).await;
             let gateway = hellas_sdk::ExecutorGateway::new(
                 [(
                     "test".into(),
@@ -168,12 +161,17 @@ fn check_paid_http_response(size: usize, expected: ExpectedResponse) {
                     assert_eq!(received, audio(size));
                 }
                 ExpectedResponse::OversizedContentLength => {
+                    // Paid, so a client error a client does not retry.
                     assert_eq!(
                         response.status(),
-                        502,
-                        "known oversize fails before a successful head"
+                        422,
+                        "known oversize is cut before a successful head"
                     );
-                    assert!(!response.bytes().await.unwrap().is_empty());
+                    let body = response.bytes().await.unwrap();
+                    assert!(
+                        String::from_utf8_lossy(&body).contains("response cut by your cap"),
+                        "{body:?}"
+                    );
                 }
                 ExpectedResponse::OversizedChunked => {
                     assert_eq!(
@@ -213,14 +211,16 @@ fn check_paid_http_response(size: usize, expected: ExpectedResponse) {
                     use hellas_channel::model::work::WorkResultOutcome;
                     use hellas_channel::work_store::TerminalOutcome;
 
-                    let paid = expected == ExpectedResponse::Complete;
+                    // An oversized response signs its sanitised head before
+                    // the caller's limit cuts it (outcome row 6), so every
+                    // case pays the fixed price.
                     assert_eq!(state.jobs().count() + state.terminals().count(), 1);
                     assert_eq!(
                         state
                             .terminals()
                             .filter(|job| matches!(job.outcome, TerminalOutcome::Certified { .. }))
                             .count(),
-                        usize::from(paid),
+                        1,
                     );
                     // A broken response body may leave a live reservation until
                     // the signed deadline. It cannot leave a successful result.
@@ -230,7 +230,7 @@ fn check_paid_http_response(size: usize, expected: ExpectedResponse) {
                     }));
                     assert_eq!(
                         state.ledger(hellas_kernel::Side::A).credited_cumulative(),
-                        if paid { PRICE } else { 0 }
+                        PRICE
                     );
                 })
                 .await

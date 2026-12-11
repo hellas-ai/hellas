@@ -15,7 +15,7 @@ impl Fixture {
         Self::with_reply(compute, None).await
     }
     fn input(&self) -> PreparedInvocation {
-        self.input_from(br#"{"model":"fixture","input":"sdk-private-input","max_output_tokens":8}"#)
+        self.input_from(br#"{"model":"fixture","input":"sdk-private-input","max_tokens":8}"#)
     }
     fn scan(&self) {
         for path in common::all_files(self.root.path()) {
@@ -49,7 +49,7 @@ async fn native_grant_session_transfers_accepts_and_delivers_without_payload_fil
     .await
     .unwrap();
     let result = session
-        .run("responses", f.input(), &content(), None, None, None)
+        .run("chat", f.input(), &content(), None, None, None)
         .await
         .unwrap();
     assert!(result.output.is_success());
@@ -135,7 +135,7 @@ async fn remote_grant_session_routes_generic_upload_through_authenticated_work_c
             .await
             .unwrap();
     let result = session
-        .run("responses", f.input(), &content(), None, None, None)
+        .run("chat", f.input(), &content(), None, None, None)
         .await
         .unwrap();
     assert!(result.output.is_success());
@@ -168,7 +168,7 @@ async fn remote_pending_upload_is_released_when_the_authenticated_work_connectio
     let input = f.input();
     let running = tokio::spawn(async move {
         let result = session
-            .run("responses", input, &content(), None, None, None)
+            .run("chat", input, &content(), None, None, None)
             .await;
         let _ = session.shutdown().await;
         result

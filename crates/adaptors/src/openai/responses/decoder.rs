@@ -1,119 +1,16 @@
-//! Sealed OpenAI Responses Fetch: the request lens, the upstream SSE
-//! projector and the contract that names them.
+//! The OpenAI Responses stream decoder: vendor SSE bytes in, standard output
+//! events out. The buyer runs it on the seller's signed vendor bytes.
 
+use crate::AdaptorError;
 use crate::{
     OutputEvent, ProviderItem, ReasoningItem, SseDecoder, StopReason, TextChannel,
     ToolCallArgumentsDelta, ToolCallEnd, ToolCallStart, Usage, WireEventData, WireStreamEvent,
 };
-use hellas_executor::{
-    FetchAdaptorError, FetchAdaptorFactory, FetchAdaptorSession, FetchCall, FetchProjector,
-    FetchRequestView, PreparedFetchRequest, ProjectedFetch,
-};
-use hellas_fetch::http::MAX_FETCH_REQUEST_BODY_BYTES;
-use hellas_rpc::fetch::{encode_fetch_event_payload, encode_fetch_terminal_payload};
-use hellas_rpc::protocol::invocation::responses::{Transport, check_fixed, force};
-use hellas_rpc::protocol::value::CanonicalDecodeError;
-use hellas_rpc::{ContentId, FetchContract, FetchEgress, FetchSchema, JsonBytes};
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const OPENAI_RESPONSES_ENDPOINT: &str = "https://api.openai.com/v1/responses";
-
-/// Exact request builder, driver, projector and egress implemented by this adapter.
-pub fn responses_contract() -> Result<FetchContract, CanonicalDecodeError> {
-    FetchContract::new(
-        "openai-responses-0.0.6",
-        FetchSchema::StatelessResponsesV1,
-        "openai-responses-driver-0.0.3",
-        FetchEgress::FixedHttps(OPENAI_RESPONSES_ENDPOINT.into()),
-    )
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct OpenAiResponsesAdaptorFactory(ContentId);
-
-impl OpenAiResponsesAdaptorFactory {
-    pub fn new() -> Result<Self, CanonicalDecodeError> {
-        Ok(Self(responses_contract()?.manifest_id()))
-    }
-}
-
-impl FetchAdaptorFactory for OpenAiResponsesAdaptorFactory {
-    fn execution_environment(&self) -> ContentId {
-        self.0
-    }
-
-    fn create(&self, request: &FetchCall) -> Result<FetchAdaptorSession, FetchAdaptorError> {
-        let prepared = prepare_streaming_request(request)?;
-        let request_view = FetchRequestView {
-            service: request.service.clone(),
-            method: request.method.clone(),
-            model: Some(prepared.model.clone()),
-            max_output_units: prepared.max_output_tokens,
-        };
-        Ok(FetchAdaptorSession {
-            request_view,
-            provider_request: PreparedFetchRequest::new(request, prepared.body),
-            projector: Box::new(ResponsesProjector::default()),
-        })
-    }
-}
-
-struct PreparedResponsesRequest {
-    body: JsonBytes,
-    model: String,
-    max_output_tokens: Option<u64>,
-}
-
-/// Forces the fields every stateless request has fixed and passes every other
-/// field and input item on unchanged. What a request may set is the resource's
-/// decision, checked on the signed request at admission
-/// (`ResponsesResource::matches`).
-fn prepare_streaming_request(
-    request: &FetchCall,
-) -> Result<PreparedResponsesRequest, FetchAdaptorError> {
-    let body = request.body.as_bytes();
-    if body.len() > MAX_FETCH_REQUEST_BODY_BYTES {
-        return Err(fetch_failed("signed Fetch request body exceeds its limit"));
-    }
-    let JsonValue::Object(mut object) = hellas_fetch::json::unique_json(body)
-        .map_err(|_| fetch_failed("invalid Responses request"))?
-    else {
-        return Err(fetch_failed("Responses request must be a JSON object"));
-    };
-    let model = object
-        .get("model")
-        .and_then(JsonValue::as_str)
-        .filter(|model| !model.is_empty())
-        .ok_or_else(|| fetch_failed("Responses model must be a nonempty string"))?
-        .to_owned();
-    let max_output_tokens = object
-        .get("max_output_tokens")
-        .map(|cap| {
-            cap.as_u64()
-                .filter(|cap| *cap > 0)
-                .ok_or_else(|| fetch_failed("max_output_tokens must be a positive integer"))
-        })
-        .transpose()?;
-    check_fixed(&object, Transport::Forced)
-        .map_err(|_| fetch_failed("Responses request sets a field no shared request may set"))?;
-    force(&mut object);
-    let body = serde_json::to_vec(&object)
-        .map_err(|_| fetch_failed("failed to rebuild Responses request"))?;
-    if body.len() > MAX_FETCH_REQUEST_BODY_BYTES {
-        return Err(fetch_failed(
-            "rebuilt upstream Responses body exceeds its limit",
-        ));
-    }
-    Ok(PreparedResponsesRequest {
-        body: JsonBytes::new(body),
-        model,
-        max_output_tokens,
-    })
-}
-
-/// The Responses stream events the projector reads: streamed text, function
+/// The Responses stream events the decoder reads: streamed text, function
 /// calls, output items that carry text the stream did not deliver, text
 /// annotations and the terminal. Any other output item, such as a built-in
 /// tool call, is carried whole with its own events. Every other event type,
@@ -246,39 +143,29 @@ pub struct ResponsesDecoder {
     terminal: Option<OutputEvent>,
 }
 
-/// Projects a Responses stream into signed events. Hellas checks the projected
-/// transcript against the signed limits and meters the terminal usage.
-#[derive(Default)]
-pub struct ResponsesProjector(ResponsesDecoder);
-
 impl ResponsesDecoder {
-    pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<OutputEvent>, FetchAdaptorError> {
+    pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<OutputEvent>, AdaptorError> {
         let frames = self
             .decoder
             .push(bytes)
-            .map_err(|_| fetch_failed("invalid Responses SSE framing"))?;
+            .map_err(|_| AdaptorError::invalid_response("invalid Responses SSE framing"))?;
         self.frames(frames)
     }
 
     /// The rest of the stream at EOF, the terminal last.
-    pub fn finish(&mut self) -> Result<Vec<OutputEvent>, FetchAdaptorError> {
+    pub fn finish(&mut self) -> Result<Vec<OutputEvent>, AdaptorError> {
         let frames = self
             .decoder
             .finish()
-            .map_err(|_| fetch_failed("invalid Responses SSE framing"))?;
+            .map_err(|_| AdaptorError::invalid_response("invalid Responses SSE framing"))?;
         let mut events = self.frames(frames)?;
-        events.push(
-            self.terminal
-                .take()
-                .ok_or_else(|| fetch_failed("Responses stream ended without a terminal"))?,
-        );
+        events.push(self.terminal.take().ok_or_else(|| {
+            AdaptorError::invalid_response("Responses stream ended without a terminal")
+        })?);
         Ok(events)
     }
 
-    fn frames(
-        &mut self,
-        frames: Vec<WireStreamEvent>,
-    ) -> Result<Vec<OutputEvent>, FetchAdaptorError> {
+    fn frames(&mut self, frames: Vec<WireStreamEvent>) -> Result<Vec<OutputEvent>, AdaptorError> {
         let mut events = Vec::new();
         for frame in frames {
             events.extend(self.frame(frame)?);
@@ -286,18 +173,18 @@ impl ResponsesDecoder {
         Ok(events)
     }
 
-    fn frame(&mut self, frame: WireStreamEvent) -> Result<Vec<OutputEvent>, FetchAdaptorError> {
+    fn frame(&mut self, frame: WireStreamEvent) -> Result<Vec<OutputEvent>, AdaptorError> {
         let value: JsonValue = match frame.data {
             WireEventData::Text(text) if text.trim() == "[DONE]" => return Ok(Vec::new()),
             WireEventData::Text(text) => serde_json::from_str(&text),
             WireEventData::Bytes(bytes) => serde_json::from_slice(&bytes),
             WireEventData::Json(value) => Ok(value),
         }
-        .map_err(|_| fetch_failed("invalid Responses SSE JSON"))?;
+        .map_err(|_| AdaptorError::invalid_response("invalid Responses SSE JSON"))?;
         let event = StreamEvent::deserialize(&value)
-            .map_err(|_| fetch_failed("malformed Responses stream event"))?;
+            .map_err(|_| AdaptorError::invalid_response("malformed Responses stream event"))?;
         if self.terminal.is_some() && !matches!(event, StreamEvent::Ignored) {
-            return Err(fetch_failed(
+            return Err(AdaptorError::invalid_response(
                 "Responses stream continued after its terminal",
             ));
         }
@@ -332,10 +219,9 @@ impl ResponsesDecoder {
                 output_index,
                 delta,
             } => {
-                let call = self
-                    .calls
-                    .get_mut(&output_index)
-                    .ok_or_else(|| fetch_failed("function arguments for an unknown call"))?;
+                let call = self.calls.get_mut(&output_index).ok_or_else(|| {
+                    AdaptorError::invalid_response("function arguments for an unknown call")
+                })?;
                 call.streamed = true;
                 call.arguments.push_str(&delta);
                 Ok(vec![OutputEvent::ToolCallArgumentsDelta(
@@ -374,7 +260,7 @@ impl ResponsesDecoder {
                     Some("max_output_tokens") => StopReason::MaxOutputTokens,
                     Some("content_filter") => StopReason::ContentFilter,
                     _ => {
-                        return Err(fetch_failed(
+                        return Err(AdaptorError::invalid_response(
                             "Responses stream is incomplete for an unknown reason",
                         ));
                     }
@@ -382,7 +268,7 @@ impl ResponsesDecoder {
                 self.finish_with(response, stop_reason)
             }
             StreamEvent::Failed {} | StreamEvent::Error {} => {
-                Err(FetchAdaptorError::upstream("upstream Responses failure"))
+                Err(AdaptorError::invalid_response("upstream Responses failure"))
             }
             // Only the item's own events (`response.<item type>.*`) are carried.
             StreamEvent::Ignored
@@ -544,7 +430,7 @@ impl ResponsesDecoder {
         &mut self,
         response: TerminalResponse,
         stop_reason: StopReason,
-    ) -> Result<Vec<OutputEvent>, FetchAdaptorError> {
+    ) -> Result<Vec<OutputEvent>, AdaptorError> {
         let usage = response
             .usage
             .filter(|usage| usage.output_tokens.is_some())
@@ -556,7 +442,9 @@ impl ResponsesDecoder {
                     .input_tokens_details
                     .and_then(|details| details.cached_tokens),
             })
-            .ok_or_else(|| fetch_failed("Responses terminal has no output token usage"))?;
+            .ok_or_else(|| {
+                AdaptorError::invalid_response("Responses terminal has no output token usage")
+            })?;
         self.terminal = Some(OutputEvent::Finished {
             stop_reason,
             usage: Some(usage),
@@ -565,80 +453,16 @@ impl ResponsesDecoder {
     }
 }
 
-fn signed(events: Vec<OutputEvent>) -> Result<Vec<ProjectedFetch>, FetchAdaptorError> {
-    events
-        .iter()
-        .map(|event| {
-            encode_fetch_event_payload(event)
-                .map(ProjectedFetch::Event)
-                .map_err(fetch_payload_error)
-        })
-        .collect()
-}
-
-impl FetchProjector for ResponsesProjector {
-    fn project(&mut self, bytes: &[u8]) -> Result<Vec<ProjectedFetch>, FetchAdaptorError> {
-        signed(self.0.push(bytes)?)
-    }
-
-    /// The terminal is released only at EOF, after every frame was read.
-    fn finish(&mut self) -> Result<Vec<ProjectedFetch>, FetchAdaptorError> {
-        let mut events = self.0.finish()?;
-        let terminal = events.pop().expect("finish ends with the terminal");
-        let mut projected = signed(events)?;
-        projected.push(ProjectedFetch::Terminal(
-            encode_fetch_terminal_payload(&terminal).map_err(fetch_payload_error)?,
-        ));
-        Ok(projected)
-    }
-}
-
 fn decode_arguments(arguments: &str) -> JsonValue {
     serde_json::from_str(arguments).unwrap_or_else(|_| JsonValue::String(arguments.to_string()))
-}
-
-fn fetch_payload_error(_: impl std::fmt::Display) -> FetchAdaptorError {
-    fetch_failed("fetch payload encoding failed")
-}
-
-fn fetch_failed(message: &'static str) -> FetchAdaptorError {
-    FetchAdaptorError::failed(message)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hellas_auth::Digest;
-    use hellas_rpc::InputCommitment;
     use serde_json::json;
 
     const TEST_MODEL: &str = "gpt-5.5-codex";
-
-    fn call(body: Vec<u8>) -> FetchCall {
-        FetchCall::new(
-            "codex",
-            "responses",
-            JsonBytes::new(body),
-            InputCommitment::from_digest(Digest::from_bytes([7; 32])),
-        )
-    }
-
-    fn basic_request() -> FetchCall {
-        call(
-            format!(r#"{{"model":"{TEST_MODEL}","input":"hi","max_output_tokens":8}}"#)
-                .into_bytes(),
-        )
-    }
-
-    fn create(
-        environment: hellas_rpc::FetchContract,
-        body: &[u8],
-    ) -> Result<FetchAdaptorSession, FetchAdaptorError> {
-        assert_eq!(environment, responses_contract().unwrap());
-        OpenAiResponsesAdaptorFactory::new()
-            .unwrap()
-            .create(&call(body.to_vec()))
-    }
 
     fn message_item(id: &str, status: &str, text: Option<&str>) -> JsonValue {
         let content = text
@@ -748,17 +572,17 @@ mod tests {
         bytes.into_bytes()
     }
 
-    fn project_all(chunks: &[&[u8]]) -> Result<Vec<ProjectedFetch>, FetchAdaptorError> {
-        let mut projector = ResponsesProjector::default();
+    fn project_all(chunks: &[&[u8]]) -> Result<Vec<OutputEvent>, AdaptorError> {
+        let mut decoder = ResponsesDecoder::default();
         let mut projected = Vec::new();
         for chunk in chunks {
-            projected.extend(projector.project(chunk)?);
+            projected.extend(decoder.push(chunk)?);
         }
-        projected.extend(projector.finish()?);
+        projected.extend(decoder.finish()?);
         Ok(projected)
     }
 
-    fn project_events(events: &[JsonValue]) -> Result<Vec<ProjectedFetch>, FetchAdaptorError> {
+    fn project_events(events: &[JsonValue]) -> Result<Vec<OutputEvent>, AdaptorError> {
         project_all(&[&sse(events)])
     }
 
@@ -770,18 +594,8 @@ mod tests {
         events
     }
 
-    fn assert_rejected(body: &[u8], expected: &str) {
-        let Err(error) = create(responses_contract().unwrap(), body) else {
-            panic!("unsafe request accepted: {}", String::from_utf8_lossy(body));
-        };
-        assert!(
-            error.to_string().contains(expected),
-            "{error} did not contain {expected:?}"
-        );
-    }
-
-    fn assert_bounded_projector_failure(error: FetchAdaptorError) -> String {
-        const PREFIX: &str = "fetch adaptor failed: ";
+    fn assert_bounded_projector_failure(error: AdaptorError) -> String {
+        const PREFIX: &str = "invalid wire response: ";
         let rendered = error.to_string();
         let diagnostic = rendered
             .strip_prefix(PREFIX)
@@ -796,144 +610,6 @@ mod tests {
     }
 
     #[test]
-    fn the_lens_forwards_every_field_and_item_and_forces_transport() {
-        let request = json!({
-            "model": TEST_MODEL,
-            "input": [
-                {"type": "message", "role": "user", "content": "find it"},
-                {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "opaque"},
-                {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
-                {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
-            ],
-            "tools": [{"type": "web_search"}, {"type": "function", "name": "lookup", "parameters": {}}],
-            "include": ["reasoning.encrypted_content"],
-            "prompt_cache_key": "session-1",
-            "reasoning": {"effort": "high", "summary": "auto"},
-            "parallel_tool_calls": true,
-            "a_future_field": {"nested": [1, 2.5, "x"]},
-            "max_output_tokens": 8,
-            "stream_options": {"include_obfuscation": true},
-            "store": false,
-            "service_tier": "priority",
-        });
-        let mut body = request.clone();
-        body["stream_options"]["include_obfuscation"] = json!(false);
-        let session = create(
-            responses_contract().unwrap(),
-            &serde_json::to_vec(&body).unwrap(),
-        )
-        .unwrap();
-        let mut expected = body;
-        expected["stream"] = json!(true);
-        // The account's default tier, whatever the request asked for.
-        expected.as_object_mut().unwrap().remove("service_tier");
-        let forwarded: JsonValue =
-            serde_json::from_slice(session.provider_request.body.as_bytes()).unwrap();
-        assert_eq!(forwarded, expected);
-        assert_eq!(session.request_view.model.as_deref(), Some(TEST_MODEL));
-        assert_eq!(session.request_view.max_output_units, Some(8));
-        assert_rejected(
-            &serde_json::to_vec(&request).unwrap(),
-            "no shared request may set",
-        );
-    }
-
-    /// A Codex CLI turn, with the cap its recipient's gateway adds, reaches
-    /// the vendor with every field and input item unchanged.
-    #[test]
-    fn the_lens_forwards_a_codex_cli_turn_intact() {
-        let mut turn: JsonValue = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/agents/codex-cli-responses.json"
-        ))
-        .unwrap();
-        turn["max_output_tokens"] = json!(8);
-        let session = create(
-            responses_contract().unwrap(),
-            &serde_json::to_vec(&turn).unwrap(),
-        )
-        .unwrap();
-        let mut expected = turn;
-        expected["stream_options"] = json!({"include_obfuscation": false});
-        let forwarded: JsonValue =
-            serde_json::from_slice(session.provider_request.body.as_bytes()).unwrap();
-        assert_eq!(forwarded, expected);
-    }
-
-    #[test]
-    fn the_lens_refuses_what_every_request_has_fixed() {
-        for fields in [
-            json!({"store": true}),
-            json!({"stream": false}),
-            json!({"stream_options": {"include_obfuscation": true}}),
-            json!({"previous_response_id": "resp_1"}),
-            json!({"conversation": "conv_1"}),
-            json!({"prompt": {"id": "pmpt_1"}}),
-            json!({"background": true}),
-        ] {
-            let mut request = json!({"model": TEST_MODEL, "input": "hi", "max_output_tokens": 8});
-            for (key, value) in fields.as_object().unwrap() {
-                request[key] = value.clone();
-            }
-            assert_rejected(
-                &serde_json::to_vec(&request).unwrap(),
-                "no shared request may set",
-            );
-        }
-        for body in [
-            br#"{"model":"","input":"hi"}"#.as_slice(),
-            br#"{"model":"m","input":"hi","max_output_tokens":0}"#,
-            br#"{"model":"m","model":"m","input":"hi"}"#,
-            br#"[]"#,
-        ] {
-            assert_rejected(body, "");
-        }
-    }
-
-    fn request_of_exact_size(size: usize, force_fields: bool) -> Vec<u8> {
-        let prefix = br#"{"model":"m","input":""#;
-        let suffix = if force_fields {
-            br#"","stream":true,"store":false,"stream_options":{"include_obfuscation":false}}"#
-                .as_slice()
-        } else {
-            br#""}"#.as_slice()
-        };
-        assert!(size >= prefix.len() + suffix.len());
-        let mut body = Vec::with_capacity(size);
-        body.extend_from_slice(prefix);
-        body.resize(size - suffix.len(), b'a');
-        body.extend_from_slice(suffix);
-        assert_eq!(body.len(), size);
-        body
-    }
-
-    #[test]
-    fn request_body_limits_accept_exact_boundary_and_reject_each_oversize_path() {
-        let exact = request_of_exact_size(MAX_FETCH_REQUEST_BODY_BYTES, true);
-        create(responses_contract().unwrap(), &exact).unwrap();
-
-        let caller_oversize = request_of_exact_size(MAX_FETCH_REQUEST_BODY_BYTES + 1, true);
-        assert_rejected(&caller_oversize, "signed Fetch request body exceeds");
-
-        let rebuilt_oversize = request_of_exact_size(MAX_FETCH_REQUEST_BODY_BYTES, false);
-        assert_rejected(&rebuilt_oversize, "rebuilt upstream Responses body exceeds");
-    }
-
-    #[test]
-    fn attacker_controlled_request_fields_never_enter_diagnostics() {
-        let hostile = format!("secret{}", "🧨".repeat(1_024));
-        let mut request = json!({"model": TEST_MODEL, "input": "hi", "store": true});
-        request[&hostile] = JsonValue::Null;
-        let error = match create(
-            responses_contract().unwrap(),
-            &serde_json::to_vec(&request).unwrap(),
-        ) {
-            Ok(_) => panic!("stored request accepted"),
-            Err(error) => error,
-        };
-        assert!(!assert_bounded_projector_failure(error).contains("secret"));
-    }
-
-    #[test]
     fn projection_is_independent_of_sse_chunk_boundaries() {
         let bytes = sse(&base_events());
         let split = [&bytes[..17], &bytes[17..103], &bytes[103..]];
@@ -942,9 +618,9 @@ mod tests {
 
         assert_eq!(projected, project_all(&split).unwrap());
         assert_eq!(projected.len(), 3);
-        assert!(matches!(projected[0], ProjectedFetch::Event(_)));
-        assert!(matches!(projected[1], ProjectedFetch::Event(_)));
-        assert!(matches!(projected[2], ProjectedFetch::Terminal(_)));
+        assert!(matches!(projected[0], OutputEvent::TextDelta { .. }));
+        assert!(matches!(projected[1], OutputEvent::TextDelta { .. }));
+        assert!(matches!(projected[2], OutputEvent::Finished { .. }));
     }
 
     #[test]
@@ -1068,19 +744,15 @@ mod tests {
     #[test]
     fn a_content_filtered_response_keeps_its_usage() {
         let projected = project_events(&incomplete(base_events(), "content_filter")).unwrap();
-        let Some(ProjectedFetch::Terminal(terminal)) = projected.last() else {
-            panic!("terminal")
-        };
         assert!(matches!(
-            hellas_rpc::fetch::decode_fetch_terminal_payload(terminal).unwrap(),
-            hellas_rpc::fetch::FetchTerminalPayload::Finished {
+            projected.last(),
+            Some(OutputEvent::Finished {
                 stop_reason: StopReason::ContentFilter,
                 usage: Some(Usage {
                     input_tokens: Some(1),
                     ..
                 }),
-                ..
-            }
+            })
         ));
     }
 
@@ -1089,13 +761,10 @@ mod tests {
         let mut events = incomplete(base_events(), "max_output_tokens");
         events[8]["response"]["usage"]["output_tokens"] = json!(9);
         let projected = project_events(&events).unwrap();
-        let ProjectedFetch::Terminal(bytes) = projected.last().unwrap() else {
+        let Some(OutputEvent::Finished { stop_reason, usage }) = projected.last() else {
             panic!("terminal");
         };
-        let hellas_rpc::fetch::FetchTerminalPayload::Finished {
-            stop_reason, usage, ..
-        } = hellas_rpc::fetch::decode_fetch_terminal_payload(bytes).unwrap();
-        assert_eq!(stop_reason, StopReason::MaxOutputTokens);
+        assert_eq!(*stop_reason, StopReason::MaxOutputTokens);
         assert_eq!(usage.unwrap().output_tokens, Some(9));
     }
 
@@ -1123,17 +792,8 @@ mod tests {
         ];
 
         let projected = project_events(&events).unwrap();
-        let decoded: Vec<OutputEvent> = projected[..projected.len() - 1]
-            .iter()
-            .map(|event| {
-                let ProjectedFetch::Event(bytes) = event else {
-                    panic!("event before terminal");
-                };
-                hellas_rpc::fetch::decode_fetch_event_payload(bytes).unwrap()
-            })
-            .collect();
         assert_eq!(
-            decoded,
+            projected[..projected.len() - 1],
             vec![
                 OutputEvent::TextDelta {
                     index: 0,
@@ -1193,16 +853,6 @@ mod tests {
             adaptor.render_stream_start(&request, &mut state).unwrap();
             let mut sent = Vec::new();
             for event in project_events(&events).unwrap() {
-                let event = match event {
-                    ProjectedFetch::Event(bytes) => {
-                        hellas_rpc::fetch::decode_fetch_event_payload(&bytes).unwrap()
-                    }
-                    ProjectedFetch::Terminal(bytes) => {
-                        hellas_rpc::fetch::decode_fetch_terminal_payload(&bytes)
-                            .unwrap()
-                            .to_output_event()
-                    }
-                };
                 for rendered in adaptor
                     .render_stream_event(&request, &mut state, event)
                     .unwrap()
@@ -1223,27 +873,5 @@ mod tests {
                 assert_eq!(item["status"], status);
             }
         }
-    }
-
-    #[test]
-    fn factory_has_one_exact_execution_environment() {
-        assert_eq!(
-            OpenAiResponsesAdaptorFactory::new()
-                .unwrap()
-                .execution_environment(),
-            responses_contract().unwrap().manifest_id()
-        );
-    }
-
-    #[test]
-    fn factory_builds_a_strict_session_for_a_basic_request() {
-        let session = OpenAiResponsesAdaptorFactory::new()
-            .unwrap()
-            .create(&basic_request())
-            .unwrap();
-        let body: JsonValue =
-            serde_json::from_slice(session.provider_request.body.as_bytes()).unwrap();
-        assert_eq!(body["stream"], true);
-        assert_eq!(body["store"], false);
     }
 }

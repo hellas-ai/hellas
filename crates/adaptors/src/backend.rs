@@ -455,6 +455,10 @@ pub enum BackendError {
     /// fails the same way again.
     #[error("unusable model output: {0}")]
     Output(String),
+    /// The response reached the response cap the caller signed. Its
+    /// delivered prefix is the paid output; retrying pays again.
+    #[error("{0}")]
+    Cut(String),
 }
 
 impl BackendError {

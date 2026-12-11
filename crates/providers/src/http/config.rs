@@ -2,7 +2,7 @@
 //! credential files or secret stores. Only a document that redacts it, such as
 //! the daemon's, carries a literal secret.
 use super::{HttpCredential, HttpEgressPolicy, HttpFetchProvider};
-use hellas_executor::{FetchProviderError, FetchRouteEntry, FetchRoutePolicy};
+use hellas_executor::{FetchProviderError, FetchRouteEntry};
 use serde::{Deserialize, Serialize};
 use std::{io::Read, path::PathBuf, sync::Arc};
 
@@ -19,12 +19,11 @@ pub struct HttpProviderConfig {
     pub credentials: Vec<HttpCredentialConfig>,
 }
 
+/// The value of one header that signed operations at `origin` replace.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpCredentialConfig {
-    pub allowed_origins: Vec<String>,
-    pub allowed_paths: Vec<String>,
-    pub allowed_methods: Vec<String>,
+    pub origin: String,
     /// Defaults to public WebPKI. Private roots must be explicitly operator-owned.
     #[serde(default)]
     pub trust_roots: Option<hellas_fetch::HttpTrustRoots>,
@@ -254,16 +253,13 @@ impl HttpSecretConfig {
 impl HttpProviderConfig {
     pub fn into_entry(
         self,
-        capabilities: FetchRoutePolicy,
         context: commonware_runtime::tokio::Context,
     ) -> Result<FetchRouteEntry, FetchProviderError> {
         let mut credentials = Vec::new();
         for config in self.credentials {
             let header_value = config.source.into_secret()?;
             credentials.push(HttpCredential {
-                allowed_origins: config.allowed_origins,
-                allowed_paths: config.allowed_paths,
-                allowed_methods: config.allowed_methods,
+                origin: config.origin,
                 trust_roots: config
                     .trust_roots
                     .unwrap_or(hellas_fetch::HttpTrustRoots::WebPki),
@@ -286,7 +282,6 @@ impl HttpProviderConfig {
                 super::HttpFetchAdaptorFactory::new()
                     .map_err(|_| super::fault("invalid HTTP execution contract"))?,
             ),
-            capabilities,
         )
         .map_err(|_| super::fault("invalid HTTP Fetch route"))
     }
@@ -373,12 +368,11 @@ mod tests {
     #[test]
     fn flattened_source_preserves_http_scope_and_rejects_ambiguous_sources() {
         let value = serde_json::json!({
-            "allowed_origins":["https://example.com"], "allowed_paths":["/exact"],
-            "allowed_methods":["POST"], "header_name":"authorization",
+            "origin":"https://example.com", "header_name":"authorization",
             "secret_file":"account.json", "secret_field":"token", "prefix":"Bearer "
         });
         let config: HttpCredentialConfig = serde_json::from_value(value.clone()).unwrap();
-        assert_eq!(config.allowed_paths, ["/exact"]);
+        assert_eq!(config.origin, "https://example.com");
         assert!(matches!(
             config.source.into_secret().unwrap(),
             HttpSecret::JsonFile { .. }

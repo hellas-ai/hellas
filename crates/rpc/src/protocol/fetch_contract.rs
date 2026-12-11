@@ -13,56 +13,18 @@ pub const FETCH_EVALUATOR: &str = "hellas/fetch-0.0.2";
 const DOMAIN: &str = "hellas.fetch.contract.v1";
 pub const MAX_FETCH_CONTRACT_BYTES: usize = 8 * 1024;
 
-/// The compiled request/result schema pairs understood by this client release.
-/// Driver and adaptor identities remain exact, independently committed terms.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FetchSchema {
-    /// Signed HTTPS request and canonical HTTP response events.
-    HttpV1,
-    /// Stateless bounded Responses JSON and canonical output events.
-    StatelessResponsesV1,
-}
-
-impl FetchSchema {
-    pub const fn id(self) -> &'static str {
-        match self {
-            Self::HttpV1 => "hellas.fetch.schema.http.v1",
-            Self::StatelessResponsesV1 => "hellas.fetch.schema.stateless-responses.v1",
-        }
-    }
-
-    fn decode(id: &str) -> Result<Self, CanonicalDecodeError> {
-        [Self::HttpV1, Self::StatelessResponsesV1]
-            .into_iter()
-            .find(|schema| schema.id() == id)
-            .ok_or_else(|| invalid("unsupported Fetch request/result schema"))
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub enum FetchEgress {
-    /// The URL, and TLS settings when it is HTTPS, are in the caller's signed request.
-    RequestUrl,
-    /// The adapter permits only this exact HTTPS URL, with no redirects.
-    FixedHttps(String),
-}
+const HTTP_SCHEMA: &str = "hellas.fetch.schema.http.v2";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FetchContract {
     application: Application,
-    schema: FetchSchema,
     driver: String,
-    egress: FetchEgress,
 }
 
 impl FetchContract {
     pub fn new(
         adaptor: impl Into<String>,
-        schema: FetchSchema,
         driver: impl Into<String>,
-        egress: FetchEgress,
     ) -> Result<Self, CanonicalDecodeError> {
         let application = Application::new(FETCH_EVALUATOR, adaptor)
             .map_err(|error| invalid(error.to_string()))?;
@@ -70,81 +32,41 @@ impl FetchContract {
         if driver.is_empty() || driver.len() > 1024 {
             return Err(invalid("Fetch driver identity must contain 1..=1024 bytes"));
         }
-        match (&egress, schema) {
-            (FetchEgress::RequestUrl, FetchSchema::HttpV1) => {}
-            (FetchEgress::RequestUrl, _) => {
-                return Err(invalid(
-                    "only the HTTP schema permits request-selected egress",
-                ));
-            }
-            (FetchEgress::FixedHttps(endpoint), _) => {
-                if endpoint.len() > 2048 {
-                    return Err(invalid("Fetch endpoint exceeds 2048 bytes"));
-                }
-                let url =
-                    url::Url::parse(endpoint).map_err(|_| invalid("invalid Fetch endpoint"))?;
-                if url.scheme() != "https"
-                    || url.host_str().is_none()
-                    || !url.username().is_empty()
-                    || url.password().is_some()
-                    || url.query().is_some()
-                    || url.fragment().is_some()
-                    || url.as_str() != endpoint
-                {
-                    return Err(invalid(
-                        "Fetch endpoint must be an exact HTTPS URL without credentials, query or fragment",
-                    ));
-                }
-            }
-        }
         Ok(Self {
             application,
-            schema,
             driver,
-            egress,
         })
     }
 
+    /// The HTTP contract. Its adaptor version, [`hellas_fetch::HTTP_ADAPTOR`],
+    /// covers the outcome table, the vendor profiles' error codes and the
+    /// wire rules, so buyer and seller classify an exchange alike exactly
+    /// when their manifest ids match.
     pub fn http() -> Result<Self, CanonicalDecodeError> {
         Self::new(
-            "http-0.0.1",
-            FetchSchema::HttpV1,
-            "https-request-roots-and-spki-no-redirect-0.0.1",
-            FetchEgress::RequestUrl,
+            hellas_fetch::HTTP_ADAPTOR,
+            "https-request-roots-and-spki-no-redirect-0.0.2",
         )
     }
 
     pub fn adaptor(&self) -> &str {
         self.application.adaptor()
     }
-    pub const fn schema(&self) -> FetchSchema {
-        self.schema
-    }
     pub fn driver(&self) -> &str {
         &self.driver
     }
-    pub const fn egress(&self) -> &FetchEgress {
-        &self.egress
-    }
 
-    /// Exact DAG-CBOR `[domain, adaptor, schema, driver, egress-kind, endpoint]`.
+    /// Exact DAG-CBOR `[domain, adaptor, schema, driver, egress-kind, endpoint]`;
+    /// request-URL egress is kind 0 with an empty endpoint.
     pub fn canonical_bytes(&self) -> Vec<u8> {
         let mut encoder = DagCborEncoder::new();
         encoder.array(6);
         encoder.str(DOMAIN);
         encoder.str(self.adaptor());
-        encoder.str(self.schema.id());
+        encoder.str(HTTP_SCHEMA);
         encoder.str(&self.driver);
-        match &self.egress {
-            FetchEgress::RequestUrl => {
-                encoder.u64(0);
-                encoder.str("");
-            }
-            FetchEgress::FixedHttps(endpoint) => {
-                encoder.u64(1);
-                encoder.str(endpoint);
-            }
-        }
+        encoder.u64(0);
+        encoder.str("");
         encoder.into_bytes()
     }
 
@@ -156,17 +78,15 @@ impl FetchContract {
         decoder.array_exact(6)?;
         decoder.expect_str(DOMAIN)?;
         let adaptor = decoder.str()?;
-        let schema = FetchSchema::decode(decoder.str()?)?;
+        decoder.expect_str(HTTP_SCHEMA)?;
         let driver = decoder.str()?;
         let kind = decoder.u64()?;
         let endpoint = decoder.str()?;
-        let egress = match (kind, endpoint) {
-            (0, "") => FetchEgress::RequestUrl,
-            (1, endpoint) => FetchEgress::FixedHttps(endpoint.into()),
-            _ => return Err(invalid("unknown Fetch egress contract")),
-        };
+        if (kind, endpoint) != (0, "") {
+            return Err(invalid("unknown Fetch egress contract"));
+        }
         decoder.finish()?;
-        let contract = Self::new(adaptor, schema, driver, egress)?;
+        let contract = Self::new(adaptor, driver)?;
         if contract.canonical_bytes() != bytes {
             return Err(invalid("noncanonical Fetch contract"));
         }
@@ -193,9 +113,9 @@ impl Serialize for FetchContract {
         use serde::ser::SerializeStruct as _;
         let mut value = serializer.serialize_struct("FetchContract", 4)?;
         value.serialize_field("adaptor", self.adaptor())?;
-        value.serialize_field("schema", &self.schema)?;
+        value.serialize_field("schema", "http_v2")?;
         value.serialize_field("driver", &self.driver)?;
-        value.serialize_field("egress", &self.egress)?;
+        value.serialize_field("egress", "request_url")?;
         value.end()
     }
 }
@@ -205,13 +125,16 @@ impl<'de> Deserialize<'de> for FetchContract {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Fields {
+            schema: String,
+            egress: String,
             adaptor: String,
-            schema: FetchSchema,
             driver: String,
-            egress: FetchEgress,
         }
         let value = Fields::deserialize(deserializer)?;
-        Self::new(value.adaptor, value.schema, value.driver, value.egress).map_err(D::Error::custom)
+        if value.schema != "http_v2" || value.egress != "request_url" {
+            return Err(D::Error::custom("unknown Fetch contract"));
+        }
+        Self::new(value.adaptor, value.driver).map_err(D::Error::custom)
     }
 }
 
@@ -219,14 +142,8 @@ impl<'de> Deserialize<'de> for FetchContract {
 mod tests {
     use super::*;
 
-    fn descriptor(adaptor: &str, driver: &str, endpoint: &str) -> FetchContract {
-        FetchContract::new(
-            adaptor,
-            FetchSchema::StatelessResponsesV1,
-            driver,
-            FetchEgress::FixedHttps(endpoint.into()),
-        )
-        .unwrap()
+    fn descriptor(adaptor: &str, driver: &str) -> FetchContract {
+        FetchContract::new(adaptor, driver).unwrap()
     }
 
     #[test]
@@ -239,39 +156,22 @@ mod tests {
             .collect();
         assert_eq!(
             hex,
-            "86781868656c6c61732e66657463682e636f6e74726163742e76316a687474702d302e302e31781b68656c6c61732e66657463682e736368656d612e687474702e7631782e68747470732d726571756573742d726f6f74732d616e642d73706b692d6e6f2d72656469726563742d302e302e310060"
+            "86781868656c6c61732e66657463682e636f6e74726163742e76316a687474702d302e302e32781b68656c6c61732e66657463682e736368656d612e687474702e7632782e68747470732d726571756573742d726f6f74732d616e642d73706b692d6e6f2d72656469726563742d302e302e320060"
         );
         assert_eq!(
             contract.manifest_id().to_string(),
-            "5c36f02c7d67c5c6ed5c83528b0cd6552bd3d2ed84a544e2b47a68e3f4b5854e"
+            "f17c3a347e085edea8705a91e544158777848e7653ec21922119b5b661dc59dd"
         );
     }
 
     #[test]
     fn contract_commits_every_execution_term_without_a_vendor_registry() {
-        let original = descriptor(
-            "example-adapter-1",
-            "driver-1",
-            "https://example.com/v1/responses",
-        );
+        let original = descriptor("example-adapter-1", "driver-1");
         for contract in [
             FetchContract::http().unwrap(),
             original.clone(),
-            descriptor(
-                "another-adapter-1",
-                "driver-1",
-                "https://example.com/v1/responses",
-            ),
-            descriptor(
-                "example-adapter-1",
-                "driver-2",
-                "https://example.com/v1/responses",
-            ),
-            descriptor(
-                "example-adapter-1",
-                "driver-1",
-                "https://example.net/v1/responses",
-            ),
+            descriptor("another-adapter-1", "driver-1"),
+            descriptor("example-adapter-1", "driver-2"),
         ] {
             let bytes = contract.canonical_bytes();
             assert_eq!(
@@ -296,14 +196,6 @@ mod tests {
                 assert_ne!(contract.manifest_id(), original.manifest_id());
             }
         }
-        let different_schema = FetchContract::new(
-            original.adaptor(),
-            FetchSchema::HttpV1,
-            original.driver(),
-            original.egress().clone(),
-        )
-        .unwrap();
-        assert_ne!(different_schema.manifest_id(), original.manifest_id());
     }
 
     #[test]
@@ -340,42 +232,9 @@ mod tests {
     }
 
     #[test]
-    fn egress_is_exact_and_cannot_hide_credentials_or_request_selected_urls() {
-        for endpoint in [
-            "http://example.com/",
-            "https://user@example.com/",
-            "https://example.com/?key=secret",
-            "https://example.com/#fragment",
-            "https://EXAMPLE.com/",
-            "https://example.com:443/",
-        ] {
-            assert!(
-                FetchContract::new(
-                    "adapter",
-                    FetchSchema::StatelessResponsesV1,
-                    "driver",
-                    FetchEgress::FixedHttps(endpoint.into())
-                )
-                .is_err(),
-                "{endpoint}"
-            );
-        }
-        assert!(
-            FetchContract::new(
-                "adapter",
-                FetchSchema::StatelessResponsesV1,
-                "driver",
-                FetchEgress::RequestUrl
-            )
-            .is_err()
-        );
-        assert!(
-            FetchContract::new("adapter", FetchSchema::HttpV1, "", FetchEgress::RequestUrl)
-                .is_err()
-        );
-        assert!(
-            FetchContract::new("", FetchSchema::HttpV1, "driver", FetchEgress::RequestUrl).is_err()
-        );
+    fn identities_must_be_nonempty_and_descriptors_load_no_code() {
+        assert!(FetchContract::new("adapter", "").is_err());
+        assert!(FetchContract::new("", "driver").is_err());
         #[cfg(feature = "fetch")]
         {
             let mut json = serde_json::to_value(FetchContract::http().unwrap()).unwrap();

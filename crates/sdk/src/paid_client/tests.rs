@@ -6,6 +6,7 @@ use hellas_kernel::{BlockHeight, Side};
 use hellas_private::StoreLocation;
 pub(crate) mod concurrency;
 mod offer;
+mod outcome;
 mod recovery;
 use hellas_auth::{ProducerSigningKey, PublicKey};
 use hellas_rpc::pb::execute::{OpenRequest, OpenResponse, open_response};
@@ -146,20 +147,32 @@ async fn paid_image_burst_is_verified_and_delivered() {
         .unwrap();
     let transcript = hellas_channel::model::work::encode_transcript(&events).unwrap();
     assert!(transcript.len() > hellas_channel::work_store::journal::MAX_RECORD_BYTES);
-    let verified =
-        verify_transcript(&prepared, &policy, &caller, &key.public_key(), &transcript).unwrap();
+    let verified = verify_transcript(
+        &prepared,
+        &policy,
+        policy.admit(&prepared, &caller).unwrap(),
+        &key.public_key(),
+        &transcript,
+    )
+    .unwrap();
     assert_eq!(verified.output, expected);
 
     let limit = policy.admit(&prepared, &caller).unwrap().max_spool_bytes as usize;
     let oversized = vec![0; limit + 1];
-    let error =
-        verify_transcript(&prepared, &policy, &caller, &key.public_key(), &oversized).unwrap_err();
+    let error = verify_transcript(
+        &prepared,
+        &policy,
+        policy.admit(&prepared, &caller).unwrap(),
+        &key.public_key(),
+        &oversized,
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("over the authorized limit"));
     assert!(
         verify_transcript(
             &prepared,
             &policy,
-            &caller,
+            policy.admit(&prepared, &caller).unwrap(),
             &ProducerSigningKey::from_secret_bytes([3; 32])
                 .unwrap()
                 .public_key(),
@@ -258,22 +271,34 @@ fn paid_image_transcript_uses_the_admitted_spool_bound() {
     let transcript = hellas_channel::model::work::encode_transcript(&events).unwrap();
     assert!(transcript.len() > hellas_channel::work_store::journal::MAX_RECORD_BYTES);
     assert_eq!(
-        verify_transcript(&prepared, &policy, &caller, &key.public_key(), &transcript)
-            .unwrap()
-            .output,
+        verify_transcript(
+            &prepared,
+            &policy,
+            policy.admit(&prepared, &caller).unwrap(),
+            &key.public_key(),
+            &transcript
+        )
+        .unwrap()
+        .output,
         expected,
     );
 
     let limit = policy.admit(&prepared, &caller).unwrap().max_spool_bytes as usize;
     let oversized = vec![0; limit + 1];
-    let error =
-        verify_transcript(&prepared, &policy, &caller, &key.public_key(), &oversized).unwrap_err();
+    let error = verify_transcript(
+        &prepared,
+        &policy,
+        policy.admit(&prepared, &caller).unwrap(),
+        &key.public_key(),
+        &oversized,
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("over the authorized limit"));
     assert!(
         verify_transcript(
             &prepared,
             &policy,
-            &caller,
+            policy.admit(&prepared, &caller).unwrap(),
             &ProducerSigningKey::from_secret_bytes([3; 32])
                 .unwrap()
                 .public_key(),
@@ -505,10 +530,11 @@ fn fetch_events(
     retention: hellas_rpc::Retention,
 ) -> Vec<hellas_rpc::InputEventEnvelope> {
     hellas_rpc::fetch::build_input_events_with_retention(
+        hellas_rpc::fetch::FetchTarget::Generic,
         "openai",
         "responses",
-        br#"{"input":"private request"}"#,
-        test_responses_contract().manifest_id(),
+        crate::test_support::BODY,
+        hellas_rpc::FetchContract::http().unwrap().manifest_id(),
         assurance,
         &ProducerSigningKey::from_secret_bytes([7; 32]).unwrap(),
         retention,
@@ -521,7 +547,7 @@ fn fetch_request(assurance: Assurance) -> (ProviderChannelPolicy, PreparedInvoca
     let invocation_policy = crate::test_support::work_policy();
     let prepared = hellas_rpc::protocol::invocation::fetch::prepare(
         &fetch_events(assurance, hellas_rpc::Retention::Ephemeral),
-        &test_responses_contract(),
+        &hellas_rpc::FetchContract::http().unwrap(),
         ProducerSigningKey::from_secret_bytes([2; 32])
             .unwrap()
             .public_key(),
@@ -569,7 +595,7 @@ fn fetch_preflight_requires_matching_trust_caller_and_ephemeral_retention() {
     assert!(
         hellas_rpc::protocol::invocation::fetch::prepare(
             &fetch_events(Assurance::ProducerSigned, Retention::Retain),
-            &test_responses_contract(),
+            &hellas_rpc::FetchContract::http().unwrap(),
             caller,
             policy.invocation_policy.canonical_bytes().unwrap(),
             [1; 32],
@@ -583,8 +609,6 @@ fn fetch_preflight_requires_matching_trust_caller_and_ephemeral_retention() {
 fn fixed_price() -> u64 {
     10
 }
-
-use hellas_channel::test_support::test_responses_contract;
 
 #[tokio::test]
 async fn client_checks_live_owner_and_own_payout_before_countersigning() {

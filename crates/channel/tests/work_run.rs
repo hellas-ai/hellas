@@ -128,6 +128,7 @@ async fn accept(store: &mut ChannelStore, nonce: u8) -> Digest {
     commit(
         store,
         ChannelRecord::JobProposed {
+            selection: None,
             authorization,
             client_signature: client().sign(hellas_channel::test_support::channel::job_consent(
                 id,
@@ -357,6 +358,12 @@ async fn admitted_progress_sees_only_the_signed_output_prefix() {
             &EveryEvent(transcript.clone()),
             bundle(1),
             &work_policy(),
+            work_policy()
+                .admit(
+                    &bundle(1),
+                    &hellas_channel::test_support::principal(1).1.public_key(),
+                )
+                .unwrap(),
             hellas_channel::test_support::channel::program_content().await,
             WorkAdmission::payment(
                 hellas_auth::ProducerSigningKey::from_secret_bytes([1; 32])
@@ -624,6 +631,7 @@ async fn a_job_that_was_never_co_signed_does_not_run() {
     commit(
         &mut store,
         ChannelRecord::JobProposed {
+            selection: None,
             authorization,
             client_signature: client().sign(hellas_channel::test_support::channel::job_consent(
                 id,

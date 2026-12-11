@@ -50,7 +50,7 @@ impl WorkBackend for Controlled {
     }
 }
 
-async fn serve_channel(
+pub(super) async fn serve_channel(
     fixture: &PaidFixture,
     endpoint: &Endpoint,
     mount: crate::paid_provider::MountedWork,
@@ -175,8 +175,9 @@ async fn paid_concurrency(cancel: bool) {
             needs_recovery: false,
         }));
         let job = crate::job::Job::fetch(
+            hellas_rpc::fetch::FetchTarget::Generic,
             PRICE,
-            hellas_channel::test_support::test_responses_contract(),
+            hellas_rpc::FetchContract::http().unwrap(),
             "openai".into(),
             "responses".into(),
             BODY.to_vec(),
@@ -210,6 +211,7 @@ async fn paid_concurrency(cancel: bool) {
                         .collect(
                             Some(&requester.progress()),
                             Some(&requester.accepted()),
+                            None,
                             None,
                         )
                         .await
@@ -276,7 +278,7 @@ async fn paid_concurrency(cancel: bool) {
         assert_eq!(starts.recv().await.unwrap(), 2);
         gates[2].add_permits(1);
         assert!(matches!(
-            delivery.collect(None, None, None).await,
+            delivery.collect(None, None, None, None).await,
             Err(PaidClientError::InvocationFailed { .. })
         ));
         session

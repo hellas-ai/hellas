@@ -70,7 +70,8 @@ async fn http_uses_the_paid_backend_and_waits_for_its_payment_completion() {
             let ack = self.ack.clone();
             Ok(Box::pin(async_stream::try_stream! {
                 yield WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Head {
-                    status: 200, headers: vec![("content-type".into(), "application/octet-stream".into())],
+                    dropped_non_ascii: false,
+                    status: 200, headers: vec![("content-type".into(), "application/octet-stream".into()), ("x-hellas-dropped-non-ascii".into(), "forged".into())],
                 })));
                 yield WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Body { base64: "AP8K".into() })));
                 ack.notified().await;
@@ -132,6 +133,11 @@ async fn http_uses_the_paid_backend_and_waits_for_its_payment_completion() {
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         } else {
             assert_eq!(response.status(), StatusCode::OK);
+            assert!(
+                !response
+                    .headers()
+                    .contains_key("x-hellas-dropped-non-ascii")
+            );
             let mut body = response.bytes_stream();
             assert_eq!(body.next().await.unwrap().unwrap(), &b"\x00\xff\n"[..]);
             paid.ack.notify_one();
@@ -153,6 +159,7 @@ fn forward_only_protocol_headers_and_keep_retry_and_quota_metadata() {
         tls: Some(public_tls()),
         headers: vec![("anthropic-version".into(), "2023-06-01".into())],
         models: None,
+        operation: None,
     };
     let incoming = HeaderMap::from_iter([
         (
@@ -196,6 +203,50 @@ fn forward_only_protocol_headers_and_keep_retry_and_quota_metadata() {
     assert_eq!(response["x-ratelimit-remaining-tokens"], "0");
 }
 
+/// A route to a signed operation forwards the headers its rules list, drops
+/// incidental client headers and refuses one that would change what the
+/// vendor does.
+#[test]
+fn a_signed_operation_decides_which_client_headers_are_sent() {
+    let operation = hellas_fetch::resource::Operation::profiled(
+        "/v1/messages",
+        hellas_fetch::profile::Profile::AnthropicMessagesV1 {
+            max_output_tokens: 8,
+        },
+        4096,
+    );
+    let route = HttpRoute {
+        max_response_bytes: hellas_fetch::http::MAX_HTTP_RESPONSE_BYTES,
+        path: "/v1/messages".into(),
+        method: "POST".into(),
+        url: "https://api.example.com/v1/messages".into(),
+        tls: Some(public_tls()),
+        headers: vec![],
+        models: None,
+        operation: Some(operation),
+    };
+    let header = |name: &'static str, value: &'static str| {
+        (name.parse().unwrap(), HeaderValue::from_static(value))
+    };
+    let incoming = HeaderMap::from_iter([
+        header("content-type", "application/json"),
+        header("anthropic-version", "2023-06-01"),
+        header("x-stainless-os", "Linux"),
+        header("user-agent", "sdk/1"),
+    ]);
+    let request = route.request(Bytes::new(), &incoming).unwrap();
+    assert_eq!(
+        request.headers,
+        vec![
+            ("content-type".into(), "application/json".into()),
+            ("anthropic-version".into(), "2023-06-01".into()),
+        ]
+    );
+    let mut beta = incoming.clone();
+    beta.insert("anthropic-beta", HeaderValue::from_static("web-search"));
+    assert!(route.request(Bytes::new(), &beta).is_err());
+}
+
 #[test]
 fn credentials_and_hop_headers_cannot_be_configured_as_static_headers() {
     for name in hellas_fetch::http::CREDENTIAL_HEADERS
@@ -211,6 +262,7 @@ fn credentials_and_hop_headers_cannot_be_configured_as_static_headers() {
             tls: Some(public_tls()),
             headers: vec![(name.into(), "secret".into())],
             models: None,
+            operation: None,
         };
         assert!(config.validate().is_err());
     }
@@ -283,6 +335,7 @@ impl WorkExecutionBackend for Proxied {
             }),
             WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
                 HttpResponseEvent::Head {
+                    dropped_non_ascii: true,
                     status: self.status,
                     // A provider cannot speak for the gateway.
                     headers: vec![("x-hellas-provider".into(), "forged".into())],
@@ -458,6 +511,11 @@ async fn https_responses_carry_provenance_in_headers_and_the_transcript_in_trail
             "{head}"
         );
         assert!(!head.contains("forged"), "{head}");
+        assert!(
+            head.lines()
+                .any(|line| line == "x-hellas-dropped-non-ascii: true"),
+            "{head}"
+        );
         match body {
             Some(body) => {
                 assert!(
@@ -551,6 +609,7 @@ impl WorkExecutionBackend for ContinuationBackend {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(Box::pin(async_stream::try_stream! {
             yield WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Head {
+                dropped_non_ascii: false,
                 status: 200, headers: vec![("content-type".into(), "application/json".into())],
             })));
             yield WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Body {
@@ -740,8 +799,9 @@ fn http(path: &str, models: Option<Vec<String>>) -> crate::Route {
                             headers: vec![],
                             max_response_bytes: hellas_fetch::http::MAX_HTTP_RESPONSE_BYTES,
                             models: models.clone(),
+                            operation: None,
                         },
-                        seller: None,
+                        formats: vec![],
                     },
                 )
             })
@@ -898,6 +958,7 @@ async fn a_refusal_before_the_first_body_byte_is_the_response() {
             let refusal = self.0;
             Ok(Box::pin(async_stream::try_stream! {
                 yield WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Head {
+                    dropped_non_ascii: false,
                     status: 200, headers: vec![("content-type".into(), "text/event-stream".into())],
                 })));
                 Err::<(), _>(refusal())?;

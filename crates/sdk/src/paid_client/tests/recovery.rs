@@ -2,8 +2,8 @@ use super::*;
 use crate::test_support::{BODY, PRICE, PaidFixture, signer};
 use hellas_channel::work::{BackendFault, WorkBackend, run_accepted_work};
 use hellas_channel::work_close::CloseChannel as _;
-use hellas_rpc::fetch::{encode_fetch_event_payload, encode_fetch_terminal_payload};
-use hellas_rpc::output::{OutputEvent, StopReason, TextChannel};
+use hellas_rpc::fetch::encode_fetch_event_payload;
+use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent, OutputEvent};
 use hellas_rpc::services::work::{Work, WorkServer};
 use hellas_wire::Dispatcher;
 use std::sync::Arc;
@@ -50,18 +50,23 @@ impl WorkBackend for Backend {
             .dispatch(hellas_channel::test_support::current())
             .await?;
         let key = ProducerSigningKey::from_secret_bytes([2; 32]).unwrap();
+        use base64::Engine as _;
+        let http = |event| {
+            encode_fetch_event_payload(&OutputEvent::Adaptor(AdaptorEvent::Http(event))).unwrap()
+        };
         Ok(hellas_rpc::protocol::invocation::fetch::output(
-            &[encode_fetch_event_payload(&OutputEvent::TextDelta {
-                index: 0,
-                delta: RESPONSE.into(),
-                channel: TextChannel::Output,
-            })
-            .unwrap()],
-            &encode_fetch_terminal_payload(&OutputEvent::Finished {
-                stop_reason: StopReason::EndOfText,
-                usage: None,
-            })
-            .unwrap(),
+            &[
+                http(HttpResponseEvent::Head {
+                    dropped_non_ascii: false,
+                    status: 200,
+                    headers: vec![],
+                }),
+                http(HttpResponseEvent::Body {
+                    base64: base64::engine::general_purpose::STANDARD.encode(RESPONSE),
+                }),
+            ],
+            &hellas_rpc::fetch::encode_http_terminal(hellas_rpc::output::HttpFraming::Length)
+                .unwrap(),
         )
         .unwrap()
         .sign(&prepared.request, &key, 65536)
@@ -76,7 +81,9 @@ fn assert_no_payloads(root: &std::path::Path) {
             assert_no_payloads(&path);
         } else {
             let bytes = std::fs::read(&path).unwrap();
-            for payload in [BODY, RESPONSE.as_bytes()] {
+            use base64::Engine as _;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(RESPONSE);
+            for payload in [BODY, RESPONSE.as_bytes(), encoded.as_bytes()] {
                 assert!(
                     !bytes.windows(payload.len()).any(|window| window == payload),
                     "payload in {}",

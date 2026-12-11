@@ -6,12 +6,9 @@ use hellas_authority::authenticator::Authenticator;
 use hellas_client::model::ModelSpec;
 use hellas_gateway::{Presentation, Route};
 use hellas_private::StoreLocation;
-use hellas_rpc::protocol::invocation::responses::{
-    FeeBearingTools, ResponsesResource, ResponsesSettings, UnrestrictedSettings, max_output_cap,
-};
 use hellas_sdk::daemon::{Core, Options};
 use hellas_sdk::daemon_config::{
-    Backend, BackendKind, Document, Listener, Resource, ResourceKind, ResponsesLimits, Upstream,
+    Backend, BackendKind, Credential, Document, Listener, Resource, ResourceKind, Upstream,
 };
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::{
@@ -110,30 +107,18 @@ pub enum BackendCommand {
         #[arg(long)]
         key_file: PathBuf,
     },
-    /// Share a bounded OpenAI Platform Responses resource over Work.
+    /// Share one model of the OpenAI Platform Responses API over Work.
     AddResponses {
         name: String,
         #[arg(long)]
         key_file: PathBuf,
         #[arg(long)]
         model: String,
-        /// The output-token cap every request must state and stay within; at
-        /// most 31/32 of the event limit, so a full answer fits its events.
-        /// A job without verified usage is charged it.
-        #[arg(long, default_value_t = NonZeroU32::new(max_output_cap(ResponsesLimits::default().max_output_events.get())).unwrap())]
+        /// The output-token cap every request must state and stay within.
+        #[arg(long, default_value_t = NonZeroU32::new(32_768).unwrap())]
         max_output_tokens: NonZeroU32,
-        #[arg(long, default_value_t = ResponsesLimits::default().max_request_body_bytes)]
+        #[arg(long, default_value_t = NonZeroU32::new(hellas_fetch::http::MAX_HTTP_REQUEST_BODY_BYTES as u32).unwrap())]
         max_request_body_bytes: NonZeroU32,
-        #[arg(long, default_value_t = ResponsesLimits::default().max_output_events)]
-        max_output_events: NonZeroU32,
-        /// `unrestricted` admits any tools, reasoning, formats and earlier
-        /// turns; `restricted` admits plain text requests only.
-        #[arg(long, value_enum, default_value_t = Settings::Unrestricted)]
-        settings: Settings,
-        /// Let unrestricted requests use built-in tools that bill more than
-        /// tokens (image generation, code-interpreter containers, ...).
-        #[arg(long)]
-        allow_fee_bearing_tools: bool,
         /// Jobs the account runs at once across every share, for example a
         /// coding agent and its subagents; each share's own limit applies within.
         #[arg(long, default_value_t = NonZeroUsize::new(16).unwrap())]
@@ -142,11 +127,6 @@ pub enum BackendCommand {
     Rm {
         name: String,
     },
-}
-#[derive(Clone, Copy, clap::ValueEnum)]
-pub enum Settings {
-    Unrestricted,
-    Restricted,
 }
 #[derive(clap::Subcommand)]
 pub enum RouteCommand {
@@ -246,7 +226,7 @@ impl ModelContext {
                     .offered_policy(&backend)
                     .await
                     .map_err(anyhow::Error::from_boxed)?;
-                let routes = hellas_sdk::offered_routes(&policy, None, id, Some(name))?;
+                let routes = hellas_sdk::offered_routes(&policy, id, Some(name))?;
                 ensure!(
                     !routes.is_empty(),
                     "paid backend {id} offers no route for {name}"
@@ -350,20 +330,13 @@ impl ModelContext {
                         matches.push((policy, Some(evaluator.clone())));
                     }
                 }
-            } else if policy
-                .responses
-                .as_ref()
-                .is_some_and(|resource| resource.model == name)
-                || policy
-                    .http
-                    .as_ref()
-                    .and_then(|resource| resource.model_policy.as_ref())
-                    .is_some_and(|paths| {
-                        paths
-                            .iter()
-                            .any(|path| path.models.iter().any(|model| model == name))
-                    })
-            {
+            } else if policy.http().is_some_and(|resource| {
+                resource
+                    .operations
+                    .iter()
+                    .filter_map(|operation| operation.listed_models())
+                    .any(|models| models.iter().any(|model| model == name))
+            }) {
                 matches.push((policy, None));
             }
         }
@@ -620,54 +593,47 @@ pub async fn apply(document: &mut Document, edit: Edit, context: &ModelContext) 
             model,
             max_output_tokens,
             max_request_body_bytes,
-            max_output_events,
-            settings,
-            allow_fee_bearing_tools,
             max_in_flight,
         }) => {
             validate_name(&name)?;
-            ensure!(
-                !(allow_fee_bearing_tools && matches!(settings, Settings::Restricted)),
-                "--allow-fee-bearing-tools applies to unrestricted settings"
-            );
             ensure!(
                 !document.backends.contains_key(&name)
                     && !document.resources.iter().any(|r| r.name == name),
                 "backend or resource already exists"
             );
-            let resource = Resource::new(
-                name.clone(),
-                name.clone(),
-                ResourceKind::Responses {
-                    responses: ResponsesResource {
-                        model,
-                        max_output_tokens: max_output_tokens.get(),
-                        settings: match settings {
-                            Settings::Unrestricted => {
-                                ResponsesSettings::Unrestricted(UnrestrictedSettings {
-                                    fee_bearing_tools: if allow_fee_bearing_tools {
-                                        FeeBearingTools::Allowed
-                                    } else {
-                                        FeeBearingTools::Refused
-                                    },
-                                })
-                            }
-                            Settings::Restricted => {
-                                ResponsesSettings::Restricted(Default::default())
-                            }
-                        },
-                    },
-                    limits: ResponsesLimits {
-                        max_request_body_bytes,
-                        max_output_events,
-                    },
+            const ORIGIN: &str = "https://api.openai.com";
+            let mut operation = hellas_fetch::resource::Operation::profiled(
+                "/v1/responses",
+                hellas_fetch::profile::Profile::OpenaiResponsesV1 {
+                    max_output_tokens: max_output_tokens.get().into(),
                 },
+                max_request_body_bytes.get(),
             );
-            hellas_share::ResponsesUpstream {
+            operation.replace = vec!["authorization".into()];
+            operation.models = Some(vec![model].into());
+            let http = hellas_fetch::HttpResource {
+                origin: ORIGIN.into(),
+                tls: Some(hellas_fetch::HttpTls {
+                    roots: hellas_fetch::HttpTrustRoots::WebPki,
+                    spki_sha256: vec![],
+                }),
+                operations: vec![operation],
+            };
+            let resource = Resource::new(name.clone(), name.clone(), ResourceKind::Http { http });
+            hellas_share::SharedUpstream {
                 service: name,
-                method: "responses".into(),
-                upstream: Upstream::OpenaiResponses {
-                    secret: Some(key(&key_file)?),
+                method: "fetch".into(),
+                upstream: Upstream::Http {
+                    allowed_hosts: vec!["api.openai.com".into()],
+                    plain_http_hosts: vec![],
+                    allow_private_addresses: false,
+                    credentials: vec![Credential {
+                        trust_roots: hellas_fetch::HttpTrustRoots::WebPki,
+                        origin: ORIGIN.into(),
+                        header_name: "authorization".into(),
+                        source: hellas_providers::HttpSecretConfig::bearer(key(&key_file)?),
+                    }],
+                    resource: None,
                 },
                 max_in_flight,
             }
@@ -782,10 +748,7 @@ pub fn print(view: &hellas_sdk::daemon::View) {
                     _ => (None, None),
                 };
                 let scope = match &route.presentation {
-                    Presentation::Responses {
-                        service, method, ..
-                    }
-                    | Presentation::Speech {
+                    Presentation::Speech {
                         target:
                             hellas_gateway::SpeechTarget::Hosted {
                                 service, method, ..
@@ -891,7 +854,6 @@ async fn options(
     )
     .await?;
     Ok(hellas_sdk::daemon::Options {
-        open_upstream: None,
         discovery: true,
         chain: hellas_chain::chain_dir::ChainDir::open(&home, profile)?,
         home,
@@ -1502,12 +1464,27 @@ mod tests {
             None,
         );
         document.routes.push(Route {
-            backends: vec![id],
-            presentation: Presentation::Responses {
-                service: "openai".into(),
-                method: "responses".into(),
-                models: vec!["model".into()],
-                overrides: Default::default(),
+            backends: vec![id.clone()],
+            presentation: Presentation::Http {
+                targets: [(
+                    id.clone(),
+                    hellas_gateway::HttpTarget {
+                        service: "http".into(),
+                        method: "fetch".into(),
+                        route: hellas_gateway::HttpRoute {
+                            path: "/v1/responses".into(),
+                            method: "POST".into(),
+                            url: "https://api.openai.com/v1/responses".into(),
+                            tls: None,
+                            headers: vec![],
+                            max_response_bytes: 4096,
+                            models: Some(vec!["model".into()]),
+                            operation: None,
+                        },
+                        formats: vec![],
+                    },
+                )]
+                .into(),
             },
         });
         apply(
@@ -1524,27 +1501,14 @@ mod tests {
 
     #[tokio::test]
     async fn responses_backend_flags_set_resource_bounds() {
+        use base64::Engine as _;
         let root = tempfile::tempdir().unwrap();
         let key = root.path().join("key");
         hellas_private::write_secret_file(&key, ".key", b"fixture").unwrap();
-        for (flags, expected, settings) in [
-            (
-                vec![],
-                (8 << 20, 32_768),
-                ResponsesSettings::Unrestricted(Default::default()),
-            ),
-            (
-                vec![
-                    "--max-request-body-bytes",
-                    "262144",
-                    "--max-output-events",
-                    "6000",
-                    "--settings",
-                    "restricted",
-                ],
-                (262144, 6000),
-                ResponsesSettings::Restricted(Default::default()),
-            ),
+        let default_body = hellas_fetch::http::MAX_HTTP_REQUEST_BODY_BYTES as u32;
+        for (flags, body_cap) in [
+            (vec![], default_body),
+            (vec!["--max-request-body-bytes", "262144"], 262144),
         ] {
             let args = [
                 "hellas",
@@ -1570,38 +1534,61 @@ mod tests {
             )
             .await
             .unwrap();
-            let ResourceKind::Responses { responses, limits } = &doc.resources[0].kind else {
+            let ResourceKind::Http { http } = &doc.resources[0].kind else {
+                unreachable!()
+            };
+            let [operation] = &http.operations[..] else {
                 unreachable!()
             };
             assert_eq!(
-                (responses.model.as_str(), responses.max_output_tokens),
-                ("fixture", 17)
+                operation.profile,
+                Some(hellas_fetch::profile::Profile::OpenaiResponsesV1 {
+                    max_output_tokens: 17
+                })
             );
-            assert_eq!(responses.settings, settings);
-            assert_eq!(
-                (
-                    limits.max_request_body_bytes.get(),
-                    limits.max_output_events.get()
-                ),
-                expected
-            );
+            assert_eq!(operation.models, Some(vec!["fixture".to_owned()].into()));
+            assert_eq!(operation.replace, ["authorization"]);
+            assert_eq!(operation.max_request_body_bytes, body_cap);
             let policy = doc.resources[0]
                 .fetch_policy(&doc.backends["account"])
-                .unwrap()
-                .paid_invocation_policy();
+                .unwrap();
+            assert_eq!(policy.http(), Some(http));
+            let store = tempfile::tempdir().unwrap();
+            hellas_authority::test_support::common_node::publish_fixed_price_offer(
+                store.path(),
+                policy.clone(),
+                policy.invocation_policy.clone(),
+            )
+            .await
+            .unwrap();
             let [hellas_rpc::protocol::invocation::Admission::Fetch { admission }] =
-                &policy.admissions[..]
+                &policy.invocation_policy.admissions[..]
             else {
                 unreachable!()
             };
-            assert_eq!(admission.limits.max_output_events, expected.1);
             let signer = hellas_auth::ProducerSigningKey::from_secret_bytes([7; 32]).unwrap();
-            let mut body = br#"{"model":"fixture","input":"x","max_output_tokens":17}"#.to_vec();
-            body.resize(expected.0 as usize, b' ');
+            let mut body =
+                br#"{"model":"fixture","input":"x","max_output_tokens":17,"store":false}"#.to_vec();
+            body.resize(body_cap as usize, b' ');
+            let request = hellas_fetch::http::HttpFetchRequest {
+                url: format!("{}{}", http.origin, operation.path),
+                method: "POST".into(),
+                headers: vec![
+                    ("content-type".into(), "application/json".into()),
+                    ("accept-encoding".into(), "identity".into()),
+                ],
+                body_base64: base64::engine::general_purpose::STANDARD.encode(&body),
+                tls: http.tls.clone(),
+                max_response_bytes: operation.max_response_bytes,
+            };
             let events = hellas_rpc::fetch::build_input_events_with_retention(
+                hellas_rpc::fetch::FetchTarget::Resource {
+                    resource: policy.resource,
+                    operation: 0,
+                },
                 "account",
-                "responses",
-                &body,
+                "fetch",
+                &serde_json::to_vec(&request).unwrap(),
                 admission.contract.manifest_id(),
                 hellas_rpc::Assurance::ProducerSigned,
                 &signer,
@@ -1612,11 +1599,14 @@ mod tests {
                 &events,
                 &admission.contract,
                 signer.public_key(),
-                policy.canonical_bytes().unwrap(),
+                policy.invocation_policy.canonical_bytes().unwrap(),
                 [9; 32],
             )
             .unwrap();
-            policy.admit(&prepared, &signer.public_key()).unwrap();
+            policy
+                .invocation_policy
+                .admit(&prepared, &signer.public_key())
+                .unwrap();
         }
     }
 

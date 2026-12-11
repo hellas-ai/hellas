@@ -1,4 +1,4 @@
-pub mod fetch;
+pub mod decoder;
 pub(crate) mod seller;
 
 use serde::Deserialize;
@@ -1493,7 +1493,6 @@ mod tests {
     /// the values are made up.
     #[test]
     fn a_built_in_tool_call_and_its_citations_reach_the_recipient() {
-        use hellas_executor::{FetchProjector, ProjectedFetch};
         let search = |status: &str| {
             json!({"id": "ws_1", "type": "web_search_call", "status": status,
                    "action": {"type": "search", "query": "weather"}})
@@ -1535,32 +1534,15 @@ mod tests {
                 event["type"].as_str().unwrap()
             ));
         }
-        let mut projector = fetch::ResponsesProjector::default();
-        let mut projected = projector.project(sse.as_bytes()).unwrap();
-        projected.extend(projector.finish().unwrap());
+        let mut decoder = decoder::ResponsesDecoder::default();
+        let mut projected = decoder.push(sse.as_bytes()).unwrap();
+        projected.extend(decoder.finish().unwrap());
 
         let parsed = sample_request();
         let mut state =
             adaptor().initial_state(&parsed, RenderContext::new("resp_1", "msg_1", 123));
         let mut events = adaptor().render_stream_start(&parsed, &mut state).unwrap();
-        for item in projected {
-            let event = match item {
-                ProjectedFetch::Event(bytes) => {
-                    hellas_rpc::fetch::decode_fetch_event_payload(&bytes)
-                }
-                ProjectedFetch::Terminal(bytes) => {
-                    hellas_rpc::fetch::decode_fetch_terminal_payload(&bytes).map(
-                        |hellas_rpc::fetch::FetchTerminalPayload::Finished {
-                             stop_reason,
-                             usage,
-                             ..
-                         }| {
-                            OutputEvent::Finished { stop_reason, usage }
-                        },
-                    )
-                }
-            }
-            .unwrap();
+        for event in projected {
             events.extend(
                 adaptor()
                     .render_stream_event(&parsed, &mut state, event)

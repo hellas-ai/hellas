@@ -7,7 +7,7 @@ mod entries;
 mod fetch;
 mod resources;
 pub use hellas_channel::model::acceptance::PaidAcceptance;
-pub use resources::{Resource, ResourceKind, ResponsesLimits};
+pub use resources::{Resource, ResourceKind};
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -148,22 +148,19 @@ pub enum Upstream {
         allow_private_addresses: bool,
         #[serde(default)]
         credentials: Vec<Credential>,
-    },
-    OpenaiResponses {
+        /// The operations this backend's credentials serve its own gateway.
+        /// Without it the backend is generic egress and sends no credential.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        secret: Option<String>,
+        resource: Option<hellas_fetch::HttpResource>,
     },
-    /// The host owns this bounded Responses implementation and its credentials.
-    ExternalResponses { contract: hellas_rpc::FetchContract },
 }
+/// The value of one header that signed operations at `origin` replace.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Credential {
     #[serde(default = "web_pki")]
     pub trust_roots: hellas_fetch::HttpTrustRoots,
-    pub allowed_origins: Vec<String>,
-    pub allowed_paths: Vec<String>,
-    pub allowed_methods: Vec<String>,
+    pub origin: String,
     pub header_name: String,
     /// A literal `secret` is write-only: it is kept in the private journal.
     #[serde(flatten)]
@@ -193,10 +190,49 @@ impl Document {
         (document, secrets)
     }
 
-    /// Omitted credentials survive only when the complete redacted entry is unchanged.
+    /// Omitted credentials survive only when the redacted entry is unchanged,
+    /// apart from the operations it serves: publishing a model on an upstream
+    /// adds it to those operations but leaves the credentials where they were.
     pub fn retain_secrets(&mut self, previous: &Self) {
         let (old, mut secrets) = previous.redacted();
-        let next = self.redacted().0;
+        let mut next = self.redacted().0;
+        for (id, backend) in &mut next.backends {
+            let Some(old_backend) = old.backends.get(id) else {
+                continue;
+            };
+            if let (
+                BackendKind::Fetch {
+                    upstream:
+                        Upstream::Http {
+                            resource: Some(before),
+                            ..
+                        },
+                    ..
+                },
+                BackendKind::Fetch {
+                    upstream:
+                        Upstream::Http {
+                            resource: Some(after),
+                            ..
+                        },
+                    ..
+                },
+            ) = (&old_backend.kind, &mut backend.kind)
+            {
+                for (old_op, new_op) in before.operations.iter().zip(&mut after.operations) {
+                    if let Some(published) = new_op.listed_models()
+                        && !published.is_empty()
+                        && old_op
+                            .listed_models()
+                            .unwrap_or_default()
+                            .iter()
+                            .all(|m| published.contains(m))
+                    {
+                        new_op.models.clone_from(&old_op.models);
+                    }
+                }
+            }
+        }
         secrets
             .0
             .retain(|id, _| next.backends.get(id) == old.backends.get(id));
@@ -231,10 +267,6 @@ impl Document {
                         visit(id, &index.to_string(), &mut credential.source.secret);
                     }
                 }
-                BackendKind::Fetch {
-                    upstream: Upstream::OpenaiResponses { secret },
-                    ..
-                } => visit(id, "bearer", secret),
                 _ => {}
             }
         }
@@ -273,32 +305,31 @@ impl Document {
         }
         for backend in self.backends.values() {
             if let BackendKind::Fetch {
-                upstream: Upstream::Http { credentials, .. },
+                upstream:
+                    Upstream::Http {
+                        credentials,
+                        resource,
+                        ..
+                    },
                 ..
             } = &backend.kind
             {
                 for (index, credential) in credentials.iter().enumerate() {
-                    for path in &credential.allowed_paths {
-                        hellas_fetch::http::path::validate_scope(path)
-                            .map_err(|_| "invalid HTTP credential path scope")?;
-                    }
                     if credentials[..index].iter().any(|other| {
-                        credential
-                            .allowed_origins
-                            .iter()
-                            .any(|value| other.allowed_origins.contains(value))
-                            && credential.allowed_paths.iter().any(|value| {
-                                other
-                                    .allowed_paths
-                                    .iter()
-                                    .any(|other| hellas_fetch::http::path::overlaps(value, other))
-                            })
-                            && credential
-                                .allowed_methods
-                                .iter()
-                                .any(|value| other.allowed_methods.contains(value))
+                        other.origin == credential.origin
+                            && other.header_name == credential.header_name
                     }) {
-                        return Err("overlapping HTTP credential scopes");
+                        return Err("two HTTP credentials for one origin and header");
+                    }
+                }
+                if let Some(resource) = resource {
+                    resource
+                        .validate()
+                        .map_err(|_| "invalid HTTP upstream resource")?;
+                    if !Upstream::credentials_cover(resource, credentials) {
+                        return Err(
+                            "an HTTP upstream operation replaces a header it has no credential for",
+                        );
                     }
                 }
             }

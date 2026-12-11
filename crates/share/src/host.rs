@@ -5,29 +5,27 @@ use hellas_sdk::daemon_config::{
 };
 use std::num::NonZeroUsize;
 
-pub struct ResponsesUpstream {
+/// The upstream a shared HTTP resource reaches, and its account's concurrency.
+pub struct SharedUpstream {
     pub service: String,
     pub method: String,
     pub upstream: Upstream,
     pub max_in_flight: NonZeroUsize,
 }
 
-impl ResponsesUpstream {
+impl SharedUpstream {
     /// Attach the resource to the provider's Work listener. Keep the caller's
     /// existing listeners, budgets and unrelated resources.
     pub fn configure(self, document: &mut Document, resource: Resource) -> Result<()> {
         ensure!(
-            matches!(resource.kind, ResourceKind::Responses { .. }),
-            "expected a Responses resource"
+            matches!(resource.kind, ResourceKind::Http { .. }),
+            "expected an HTTP resource"
         );
         if let Some(existing) = document.backends.get(&resource.backend) {
             ensure!(
                 matches!(&existing.kind, BackendKind::Fetch { service, method, .. } if service == &self.service && method == &self.method),
                 "resource backend belongs to another route"
             );
-        }
-        if let Upstream::OpenaiResponses { secret: Some(key) } = &self.upstream {
-            hellas_providers::openai_bearer(key.as_str())?;
         }
         let mut candidate = document.clone();
         let id = resource.backend.clone();

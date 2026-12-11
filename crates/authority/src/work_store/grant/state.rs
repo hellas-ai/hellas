@@ -6,7 +6,9 @@ use super::{
 use crate::model::grant::records::{check_grant_provider, grant_producer};
 use crate::model::grant::{
     ChannelClient,
-    budget::{BudgetDef, BudgetNode, Charge, Limit, Meter, Usage, Window, overran},
+    budget::{
+        BudgetDef, BudgetNode, Charge, Limit, Meter, Usage, UsageObservation, Window, overran,
+    },
     grant_channel_id, grant_work_id,
     records::{GrantDef, GrantError, GrantPolicy},
 };
@@ -81,7 +83,7 @@ impl Default for ResourceHealth {
 /// It names the frame format, so a journal written under different semantics
 /// is refused at the boundary instead of being reinterpreted. Bump it with
 /// any change to [`Frame`] or [`Change`] that is not readable as written.
-pub(super) const JOURNAL_NAMESPACE: &str = "hellas.node.journal.v8";
+pub(super) const JOURNAL_NAMESPACE: &str = "hellas.node.journal.v9";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Frame {
@@ -125,8 +127,7 @@ pub(super) enum Change {
         client_signature: Signature,
         provider_signature: Signature,
         charge: Charge,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        request_bytes: Option<u64>,
+        selection: Option<hellas_rpc::protocol::invocation::fetch::FetchSelection>,
         execution: super::ExecutionRecord,
     },
     Dispatched {
@@ -139,9 +140,7 @@ pub(super) enum Change {
         work: Digest,
         outcome: GrantOutcome,
         result: Option<SignedResult>,
-        usage: Option<Charge>,
-        /// Whether incomplete usage is attributable to the backend.
-        fault: bool,
+        observation: UsageObservation,
     },
 }
 impl State {
@@ -546,8 +545,7 @@ impl State {
                         work,
                         GrantOutcome::Released,
                         None,
-                        None,
-                        false,
+                        UsageObservation::Unknown,
                         now,
                     )?;
                 }
@@ -610,8 +608,7 @@ impl State {
                             work,
                             GrantOutcome::Released,
                             None,
-                            None,
-                            false,
+                            UsageObservation::Unknown,
                             now,
                         )?;
                     }
@@ -628,7 +625,7 @@ impl State {
                 client_signature,
                 provider_signature,
                 charge,
-                request_bytes,
+                selection,
                 execution,
             } => {
                 let id = grant_work_id(self.network, a);
@@ -643,7 +640,7 @@ impl State {
                         && self.admissions.get(&id).is_some_and(|record| {
                             record.accepted == *execution
                                 && record.reserved == *charge
-                                && record.request_bytes == *request_bytes
+                                && record.selection == *selection
                         })
                     {
                         return Ok(Applied::Redundant);
@@ -676,14 +673,8 @@ impl State {
                 self.mount(a.grant_id, client)?;
                 verify(client.signer(), *client_signature, id)?;
                 verify(grant_producer(self.provider()?)?, *provider_signature, id)?;
-                if charge.get(Meter::Requests) != 1
-                    || (request_bytes.is_some() && charge.get(Meter::InputTokens) == 0)
-                    || self
-                        .policy_for(a)?
-                        .pricing
-                        .reserve(*charge)
-                        .map_err(|_| GrantError::Limits)?
-                        != *charge
+                if super::admission::reserve_for_selection(self.policy_for(a)?, *selection, a)?
+                    != *charge
                 {
                     return Err(NodeStoreError::Malformed);
                 }
@@ -715,6 +706,7 @@ impl State {
                     .book;
                 book.propose(
                     JobState {
+                        selection: None,
                         authorization: *a,
                         work_id: id,
                         prepared_input: bytes::Bytes::new(),
@@ -735,7 +727,8 @@ impl State {
                             accepted: execution.clone(),
                             dispatched: None,
                             reserved: *charge,
-                            request_bytes: *request_bytes,
+                            selection: *selection,
+                            exchange: None,
                         },
                     )
                     .is_some()
@@ -798,18 +791,9 @@ impl State {
                 work,
                 outcome,
                 result,
-                usage,
-                fault,
+                observation,
             } => {
-                self.end(
-                    *channel,
-                    *work,
-                    *outcome,
-                    result.clone(),
-                    *usage,
-                    *fault,
-                    now,
-                )?;
+                self.end(*channel, *work, *outcome, result.clone(), *observation, now)?;
             }
         }
         self.prune();
@@ -886,8 +870,7 @@ impl State {
         work: Digest,
         outcome: GrantOutcome,
         result: Option<SignedResult>,
-        usage: Option<Charge>,
-        fault: bool,
+        observation: UsageObservation,
         now: UnixMillis,
     ) -> Result<(), NodeStoreError> {
         let auth = *self
@@ -904,6 +887,7 @@ impl State {
             .grant(auth.grant_id)
             .ok_or(GrantError::Unauthorized)?
             .budget;
+        let (usage, fault) = observation.journal_fields();
         if outcome == GrantOutcome::Indeterminate && (fault || usage.is_some()) {
             let admission = self
                 .admission(channel, work)
@@ -919,22 +903,24 @@ impl State {
             .map(|charge| policy.pricing.settle(charge))
             .transpose()
             .map_err(|_| NodeStoreError::Malformed)?;
-        let strict_accounting =
-            policy
-                .invocation_policy
-                .admissions
-                .iter()
-                .any(|admission| match admission {
-                    hellas_rpc::protocol::invocation::Admission::Compute(_) => false,
-                    hellas_rpc::protocol::invocation::Admission::Fetch { admission } => {
-                        admission.contract.manifest_id() == auth.environment_commitment
-                            && (admission.contract.schema()
-                                == hellas_rpc::FetchSchema::StatelessResponsesV1
-                                || policy.http.as_ref().is_some_and(|r| {
-                                    r.dialect != hellas_fetch::dialect::Dialect::None
-                                }))
-                    }
-                });
+        let admission = self
+            .admissions
+            .get_mut(&work)
+            .ok_or(NodeStoreError::Malformed)?;
+        let strict_accounting = admission.reserved.get(Meter::InputTokens) > 0;
+        let mut usage = usage;
+        if let UsageObservation::Fetch(exchange) = observation {
+            if result.is_none()
+                && !(outcome == GrantOutcome::Failed && now > auth.terminal_deadline_ms)
+            {
+                return Err(NodeStoreError::Malformed);
+            }
+            admission.exchange = Some(exchange);
+            if let Some(debit) = &mut usage {
+                debit.set(Meter::Requests, u64::from(exchange.quota));
+            }
+        }
+        let selection = admission.selection;
         let provider_key = grant_producer(self.provider()?)?;
         let book = &mut self
             .channels
@@ -952,10 +938,19 @@ impl State {
         } else if !matches!(job.phase(), JobPhase::Running | JobPhase::Streaming) {
             return Err(NodeStoreError::Malformed);
         }
-        if usage.is_some_and(|c| c.get(Meter::Requests) != 1) {
+        // A request the classifier does not count is charged nothing.
+        if usage.is_some_and(|c| c.get(Meter::Requests) > 1) {
             return Err(NodeStoreError::Malformed);
         }
         if let Some(r) = &result {
+            if let Some(selected) = selection
+                && selected
+                    .commitment()
+                    .map_err(|_| NodeStoreError::Malformed)?
+                    != r.result.route_commitment
+            {
+                return Err(NodeStoreError::Malformed);
+            }
             if r.result.work_id != work
                 || (r.result.outcome == hellas_channel::model::work::WorkResultOutcome::Finished)
                     != (outcome == GrantOutcome::Finished)
@@ -1043,7 +1038,7 @@ fn verify(
 
 /// Snapshots retain accounting, health and enabled/disabled paid policy semantics.
 /// Refuse pre-v7 state even when rotation removed every old frame.
-const CHECKPOINT_NAMESPACE: &str = "hellas.node.checkpoint.v9";
+const CHECKPOINT_NAMESPACE: &str = "hellas.node.checkpoint.v10";
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Snapshot {
@@ -1275,6 +1270,7 @@ impl State {
                     .insert(
                         work,
                         JobState {
+                            selection: None,
                             authorization: j.authorization,
                             work_id: work,
                             prepared_input: bytes::Bytes::new(),
@@ -1310,6 +1306,14 @@ impl State {
                     work,
                 )?;
                 if let Some(r) = &terminal.result {
+                    if let Some(selection) = state.admissions.get(&work).and_then(|a| a.selection)
+                        && selection
+                            .commitment()
+                            .map_err(|_| NodeStoreError::Malformed)?
+                            != r.result.route_commitment
+                    {
+                        return Err(NodeStoreError::Malformed);
+                    }
                     if r.result.work_id != work {
                         return Err(NodeStoreError::Malformed);
                     }
