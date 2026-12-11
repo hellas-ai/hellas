@@ -87,7 +87,8 @@ fn a_full_node_recovers_when_its_chain_sync_source_returns_after_an_outage() {
             secret_scalar: [0x43; 32],
             balance: 7,
         };
-        let mut devnet = Devnet::start(
+        // Its one source goes away, so the node must wait for it to return.
+        let mut devnet = Devnet::start_with_one_sync_source(
             runtime,
             DevnetConfig {
                 name: "devnet_sync_recovery",

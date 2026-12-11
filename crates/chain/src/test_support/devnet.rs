@@ -162,7 +162,9 @@ pub struct DevnetConfig<'a> {
     pub name: &'a str,
     pub owners: Vec<GenesisOwner>,
     /// How many full nodes to start; full node `i` submits through
-    /// validator `i` and syncs from it.
+    /// validator `i`. It syncs from every validator, as a production node
+    /// reaches the committee it reads from genesis, unless the devnet was
+    /// started with [`Devnet::start_with_one_sync_source`].
     pub full_nodes: usize,
 }
 
@@ -245,6 +247,15 @@ struct Tip {
     included: BTreeSet<Digest>,
 }
 
+/// Which validators a devnet full node can reach.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyncSources {
+    /// Every validator, as a production node reaches its committee.
+    Committee,
+    /// Only its own validator.
+    Own,
+}
+
 // Cadence for the test chain's empty-block producer.
 const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -252,6 +263,25 @@ impl Devnet {
     pub fn start(
         runtime: Runtime,
         config: DevnetConfig<'_>,
+    ) -> impl std::future::Future<Output = Self> + '_ {
+        Self::start_with(runtime, config, SyncSources::Committee)
+    }
+
+    /// Like [`Devnet::start`], but full node `i` knows only validator `i`'s
+    /// address, so a test can take its one sync source away. Its startup
+    /// then times out on the rest of the committee, as an isolated node's
+    /// does.
+    pub fn start_with_one_sync_source(
+        runtime: Runtime,
+        config: DevnetConfig<'_>,
+    ) -> impl std::future::Future<Output = Self> + '_ {
+        Self::start_with(runtime, config, SyncSources::Own)
+    }
+
+    fn start_with(
+        runtime: Runtime,
+        config: DevnetConfig<'_>,
+        sources: SyncSources,
     ) -> impl std::future::Future<Output = Self> + '_ {
         // Construct the network startup future outside the caller's poll frame.
         Box::pin(async move {
@@ -463,9 +493,11 @@ impl Devnet {
                     devnet.storage().join(format!("full-node-{ordinal}")),
                     ordinal,
                 );
-                config
-                    .peers
-                    .extend(devnet.validators.iter().map(|v| v.chain_sync.clone()));
+                if sources == SyncSources::Committee {
+                    config
+                        .peers
+                        .extend(devnet.validators.iter().map(|v| v.chain_sync.clone()));
+                }
                 config
                     .peers
                     .extend(devnet.full_nodes.iter().map(|node| node.endpoint_addr()));
