@@ -299,10 +299,10 @@ HTTP resource has no model allow-list, so `MODEL@shop` keys its routes by the
 model the buyer names; the client's requests must still match the upstream's
 wire protocol.
 
-For paid HTTP Fetch, a complete response that verifies against the signed job
-terms is eligible for payment regardless of HTTP status, including 4xx and 5xx.
-What a failed or incomplete response pays follows the outcome table in
-`crates/fetch/src/outcome.md`. A response the caller's signed response cap cut
+For paid HTTP Fetch, a verified result pays the fixed job price when its row
+in the outcome table (`crates/fetch/src/outcome.md`) permits payment; a
+zero-payment row (credential refusals, 429, 5xx, an exhausted account) retires
+it unpaid. A response the caller's signed response cap cut
 after its head is paid; the gateway forwards the paid prefix of a stream and
 ends it with the client protocol's error event, or answers a whole response with
 a 422 error in the client's protocol, both saying "response cut by your cap", so
