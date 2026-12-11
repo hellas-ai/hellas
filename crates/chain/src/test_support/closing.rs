@@ -14,7 +14,15 @@ use tokio::sync::watch;
 #[derive(Clone)]
 pub struct Closing {
     close: watch::Sender<bool>,
-    held: Arc<Mutex<Vec<MuxStream>>>,
+    held: Arc<Mutex<Held>>,
+}
+
+/// Streams keeping closing carriers up, until released; after that, a
+/// closing carrier keeps nothing and ends at once.
+#[derive(Default)]
+struct Held {
+    released: bool,
+    streams: Vec<MuxStream>,
 }
 
 impl Default for Closing {
@@ -41,16 +49,19 @@ impl Closing {
         self.close.send_replace(true);
     }
 
-    /// Drop the held streams, letting the closing carriers end.
+    /// Drop the held streams, letting the closing carriers end, and hold
+    /// none from now on.
     pub fn release(&self) {
-        self.held.lock().unwrap().clear();
+        let mut held = self.held.lock().unwrap();
+        held.released = true;
+        held.streams.clear();
     }
 }
 
 pub struct ClosingTransport {
     inner: MuxTransport,
     close: watch::Receiver<bool>,
-    held: Arc<Mutex<Vec<MuxStream>>>,
+    held: Arc<Mutex<Held>>,
 }
 
 impl StreamTransport for ClosingTransport {
@@ -72,8 +83,11 @@ impl StreamTransport for ClosingTransport {
             () = async {
                 let _ = close.wait_for(|closed| *closed).await;
             } => {
-                let held = self.inner.open(0, Metadata::new()).await?;
-                self.held.lock().unwrap().push(held);
+                let stream = self.inner.open(0, Metadata::new()).await?;
+                let mut held = self.held.lock().unwrap();
+                if !held.released {
+                    held.streams.push(stream);
+                }
                 Ok(None)
             }
             inbound = self.inner.accept() => inbound,
