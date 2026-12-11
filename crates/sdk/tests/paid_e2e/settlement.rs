@@ -860,10 +860,14 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
                 SessionFundingOptions::default(),
             )
             .await;
-            assert!(matches!(
-                reopen,
-                Err(hellas_sdk::paid_client::PaidClientError::NoRetainedChannel)
-            ));
+            assert!(
+                matches!(
+                    reopen,
+                    Err(hellas_sdk::paid_client::PaidClientError::NoRetainedChannel)
+                ),
+                "{:?}",
+                reopen.as_ref().err()
+            );
             assert!(
                 !archived.exists(),
                 "an ordinary reopen retires verified funding offline"
