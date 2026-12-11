@@ -1,5 +1,12 @@
 //! Wire status code — gRPC's canonical 17 codes, plus `Refused`.
 //!
+//! Codes 0–16 are gRPC's. Code 17, [`WireCode::Refused`], is the mux
+//! transport's own: only `MuxTransport`'s driver sends it, as a Reset on an
+//! Open it never dispatched, and a client honours it only as such a Reset,
+//! never from a trailer a handler wrote. A peer that predates it cannot
+//! decode byte 17: it logs the frame, drops it, and its stream fails when
+//! the carrier ends. docs/chain.md describes how the light client uses it.
+//!
 //! Translation to/from `tonic::Status` (if ever needed during a future
 //! interop phase) is a single match; `Refused` has no gRPC counterpart and
 //! would translate to `UNAVAILABLE`.

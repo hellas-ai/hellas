@@ -627,7 +627,12 @@ impl<const N: usize, P: MessagePipe> MuxDriver<N, P> {
                     self.mux.reset(slot, WireCode::Cancelled);
                 }
             }
-            Event::EndStream { slot, trailer } => {
+            Event::EndStream { slot, mut trailer } => {
+                // Only a Reset before dispatch refuses a stream. A peer whose
+                // handler ended a stream with `Refused` ran it.
+                if trailer.status == WireCode::Refused {
+                    trailer.status = WireCode::Internal;
+                }
                 if let Some(mut chans) = self.slot_to_chans.remove(&slot)
                     && let Some(t) = chans.trailer_tx.take()
                 {

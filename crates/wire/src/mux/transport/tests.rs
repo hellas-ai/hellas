@@ -473,3 +473,55 @@ async fn a_stream_stranded_in_the_queue_does_not_keep_its_carrier_up() {
     while recv.next().await.is_some() {}
     drop(stranded);
 }
+
+/// `Refused` means the peer's driver never dispatched the stream, and a
+/// client retries on it. A handler, which ran, cannot say it: its own reset
+/// or trailer reads `Cancelled`. A peer whose End says `Refused` anyway is
+/// not believed, and the carrier stays open.
+#[tokio::test]
+async fn only_a_reset_before_dispatch_says_refused() {
+    use crate::framed::LengthDelimitedMessagePipe;
+    use crate::transport::Stream as _;
+
+    // A handler that tries to refuse after it ran.
+    let (client, server) = connected_pair();
+    let call = client.open(1, Metadata::new()).await.unwrap();
+    let mut handled = server.accept().await.unwrap().unwrap().stream;
+    handled.reset(WireCode::Refused);
+    assert_eq!(terminal(call).await.status, WireCode::Cancelled);
+    let call = client.open(1, Metadata::new()).await.unwrap();
+    let handled = server.accept().await.unwrap().unwrap().stream;
+    let (mut send, _recv) = handled.split();
+    crate::transport::SendHalf::close_send(
+        &mut send,
+        Some(Trailer::from_status(WireCode::Refused, "after running")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(terminal(call).await.status, WireCode::Cancelled);
+    assert!(!client.is_closed());
+
+    // A peer that writes the End frame itself.
+    let (near, far) = tokio::io::duplex(1 << 20);
+    let client = MuxTransport::spawn::<8, _>(
+        Role::Client,
+        MuxConfig::default(),
+        LengthDelimitedMessagePipe::new(near, 1 << 20).unwrap(),
+        TransportContext::default(),
+    );
+    let mut peer = LengthDelimitedMessagePipe::new(far, 1 << 20).unwrap();
+    let call = client.open(1, Metadata::new()).await.unwrap();
+    let open = peer.recv_message().await.unwrap().unwrap();
+    let key = decode_keyed_frame(&open).unwrap().key;
+    peer.send_message(encode_keyed_frame(
+        key,
+        &Frame::End(EndFrame {
+            status: WireCode::Refused,
+            trailer: Trailer::from_status(WireCode::Refused, "after running"),
+        }),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(terminal(call).await.status, WireCode::Internal);
+    assert!(!client.is_closed());
+}
