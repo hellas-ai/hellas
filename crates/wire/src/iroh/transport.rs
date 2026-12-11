@@ -525,6 +525,62 @@ mod timeout_tests {
     }
 
     #[tokio::test]
+    async fn frames_split_across_writes_and_reads_reassemble() {
+        use crate::frame::EndFrame;
+        use crate::metadata::Trailer;
+        use crate::transport::RecvHalf as _;
+
+        let (client, server, client_connection, server_connection) = connected_pair().await;
+        let (client_send, client_recv) =
+            raw_stream(&client_connection, &framed(open_frame(10))).await;
+        let (mut server_send, _server_recv) = server_connection
+            .accept_bi()
+            .await
+            .expect("server accepts the stream");
+        // Larger than one receive, so frames straddle reads as well as writes.
+        let patterned = |len: usize| Bytes::from((0..len).map(|i| i as u8).collect::<Vec<_>>());
+        let bodies = [
+            patterned(20_000),
+            Bytes::from_static(b"small"),
+            patterned(9_000),
+        ];
+        let mut wire = Vec::new();
+        for body in &bodies {
+            wire.extend_from_slice(&framed(Frame::Body(body.clone())));
+        }
+        wire.extend_from_slice(&framed(Frame::End(EndFrame {
+            status: crate::status::WireCode::Ok,
+            trailer: Trailer::ok(),
+        })));
+        let writer = tokio::spawn(async move {
+            // One byte splits the first length prefix; odd sizes put every
+            // later cut inside a prefix or a body.
+            let (first, mut rest) = wire.split_at(1);
+            server_send.write_all(first).await.unwrap();
+            tokio::task::yield_now().await;
+            while !rest.is_empty() {
+                let (piece, tail) = rest.split_at(rest.len().min(4_099));
+                server_send.write_all(piece).await.unwrap();
+                tokio::task::yield_now().await;
+                rest = tail;
+            }
+            server_send.finish().unwrap();
+            server_send
+        });
+
+        let (_send, mut recv) =
+            IrohStream::new(client_send, client_recv, OUTER_TIMEOUT, OUTER_TIMEOUT).split();
+        for body in bodies {
+            assert_eq!(recv.next().await.unwrap().unwrap(), body);
+        }
+        assert!(recv.next().await.is_none());
+        assert_eq!(recv.trailer().unwrap().status, crate::status::WireCode::Ok);
+        drop(writer.await.unwrap());
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test]
     async fn final_response_survives_immediate_connection_shutdown() {
         use crate::transport::RecvHalf as _;
         let (client, server, client_connection, server_connection) = connected_pair().await;

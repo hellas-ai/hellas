@@ -124,3 +124,7 @@ iroh = { workspace = true, features = ["tls-ring"] }
 rcgen = "0.14"
 tokio = { workspace = true, features = ["full"] }
 tracing-subscriber = { workspace = true }
+
+[[test]]
+name = "iroh_recv_alloc"
+required-features = ["iroh"]
