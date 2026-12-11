@@ -107,11 +107,11 @@ serde.workspace = true
 serde_ipld_dagcbor.workspace = true
 serde_json.workspace = true
 tempfile = { workspace = true }
-tokio.workspace = true
+tokio = { workspace = true, features = ["macros", "process", "signal", "sync"] }
 toml.workspace = true
 tracing.workspace = true
 tracing-opentelemetry = { workspace = true, optional = true }
-tracing-subscriber.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
 
 [dev-dependencies]
 ciborium.workspace = true

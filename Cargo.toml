@@ -54,11 +54,11 @@ commonware-consensus = { git = "https://github.com/georgewhewell/commonware-mono
 commonware-cryptography = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "2f722aa24cdc8bead9083637b60e225a10082ca1", default-features = false }
 commonware-glue = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "2f722aa24cdc8bead9083637b60e225a10082ca1" }
 commonware-p2p = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "2f722aa24cdc8bead9083637b60e225a10082ca1" }
-commonware-parallel = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "2f722aa24cdc8bead9083637b60e225a10082ca1" }
+commonware-parallel = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "2f722aa24cdc8bead9083637b60e225a10082ca1", default-features = false }
 commonware-resolver = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "2f722aa24cdc8bead9083637b60e225a10082ca1" }
 commonware-runtime = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "2f722aa24cdc8bead9083637b60e225a10082ca1" }
-commonware-storage = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "2f722aa24cdc8bead9083637b60e225a10082ca1" }
-commonware-utils = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "2f722aa24cdc8bead9083637b60e225a10082ca1" }
+commonware-storage = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "2f722aa24cdc8bead9083637b60e225a10082ca1", default-features = false }
+commonware-utils = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "2f722aa24cdc8bead9083637b60e225a10082ca1", default-features = false }
 dirs = "7"
 ed25519-dalek = { version = "3.0.0", default-features = false }
 futures = "0.3"
@@ -90,7 +90,7 @@ hellas-xet = { path = "crates/xet", default-features = false }
 hex = "0.4"
 iroh = { version = "1", default-features = false }
 iroh-mdns-address-lookup = "0.6"
-k256 = { version = "0.14", features = ["ecdsa"] }
+k256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 opentelemetry = "0.33"
 opentelemetry-otlp = { version = "0.33", default-features = false, features = [
     "http-proto",
@@ -100,7 +100,7 @@ opentelemetry-otlp = { version = "0.33", default-features = false, features = [
     "reqwest-rustls",
 ] }
 opentelemetry-prometheus = "0.33"
-opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"] }
+opentelemetry_sdk = "0.33"
 p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 prometheus = { version = "0.14", default-features = false }
 prometheus-client = "0.25"
@@ -121,25 +121,17 @@ smol_str = "0.3"
 sqlx = { version = "0.9", default-features = false, features = [
     "sqlite",
     "runtime-tokio",
-    "macros",
 ] }
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = [
-    "rt-multi-thread",
-    "macros",
-    "signal",
-    "sync",
-    "time",
-    "process",
-] }
+tokio = "1"
 tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-tungstenite = "0.30"
 tokio-util = { version = "0.7", features = ["rt"] }
 toml = "1.1"
 tracing = "0.1"
 tracing-opentelemetry = "0.34"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = "0.3"
 web-time = "1"
 webpki = { package = "rustls-webpki", version = "0.103.9", default-features = false }
 x509-cert = { version = "0.3", default-features = false }

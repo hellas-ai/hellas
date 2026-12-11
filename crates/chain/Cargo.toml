@@ -27,7 +27,14 @@ domain = [
 # Consensus wiring aliases in the domain module (threshold scheme types).
 domain-consensus = ["domain", "dep:commonware-consensus"]
 chain-dir = ["domain", "dep:hellas-private", "dep:hex", "dep:tracing"]
-client = ["client-core", "hellas-wire/ws-rustls", "dep:tokio"]
+client = [
+    "client-core",
+    "commonware-storage/std",
+    "commonware-utils/std",
+    "commonware-parallel/std",
+    "hellas-wire/ws-rustls",
+    "dep:tokio",
+]
 client-core = [
     "dep:async-stream",
     "dep:event-listener",
@@ -208,8 +215,10 @@ serde_json = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = [
+    "macros",
     "net",
     "rt",
+    "signal",
     "sync",
     "time",
 ] }
