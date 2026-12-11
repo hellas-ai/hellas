@@ -525,3 +525,30 @@ async fn only_a_reset_before_dispatch_says_refused() {
     assert_eq!(terminal(call).await.status, WireCode::Internal);
     assert!(!client.is_closed());
 }
+
+/// The ordinary teardown: no handler stream is left when the server drops
+/// its transport, so the transport's own sender is the carrier's last. The
+/// queue must drain, refusing what it holds, while that sender still lives;
+/// otherwise the client sees a close and a plain call fails, not retries.
+#[tokio::test]
+async fn a_queued_open_is_refused_when_the_transport_is_the_last_owner() {
+    use crate::transport::{SendHalf as _, Stream as _};
+    use futures::StreamExt as _;
+    let (client, server) = connected_pair();
+    let (held_send, mut held_recv) = server.open(1, Metadata::new()).await.unwrap().split();
+    let (mut probe, _probe_recv) = client.accept().await.unwrap().unwrap().stream.split();
+    let queued = client.open(2, Metadata::new()).await.unwrap();
+    // The server reads this body only after the Open sent before it, so the
+    // Open is now in its queue, unaccepted.
+    probe
+        .send_body(Bytes::from_static(b"after the open"))
+        .await
+        .unwrap();
+    held_recv.next().await.unwrap().unwrap();
+
+    drop((held_send, held_recv));
+    drop(server);
+    let trailer = terminal(queued).await;
+    assert_eq!(trailer.status, WireCode::Refused);
+    assert!(client.is_closed());
+}

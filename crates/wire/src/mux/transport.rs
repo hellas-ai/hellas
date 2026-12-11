@@ -85,12 +85,18 @@ pub(crate) enum Command {
 
 #[derive(Clone)]
 pub struct MuxTransport {
+    /// Declared, and so dropped, before `cmd_tx`; the order is load-bearing.
+    /// When the last transport goes, its queue drains first and each stream
+    /// still in it is refused through the driver, which this transport's
+    /// own sender keeps alive until then. Dropped the other way round, the
+    /// sender could be the carrier's last, the driver would end first, and a
+    /// queued stream's caller would see a close instead of `Refused`.
+    inbound_rx: Arc<Mutex<mpsc::Receiver<Queued>>>,
     cmd_tx: mpsc::UnboundedSender<Command>,
     /// Set by the driver when the peer refuses a stream this side opened.
     /// A peer refuses only once it can accept nothing more, so the carrier
     /// is ending even while its existing streams finish.
     refused: Arc<std::sync::atomic::AtomicBool>,
-    inbound_rx: Arc<Mutex<mpsc::Receiver<Queued>>>,
     /// What the enclosing session vouches for: the peer it authenticated,
     /// and the keying material it can export. A mux is carried by
     /// something else — a WebSocket, a QUIC connection — and only that
