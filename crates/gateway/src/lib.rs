@@ -74,6 +74,9 @@ pub enum WorkGatewayError {
     Timeout(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("Work execution failed: {0}")]
     Execution(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// A paid response the caller's response cap cut short.
+    #[error("response cut by your cap: the delivered prefix is the paid output")]
+    Cut,
 }
 
 /// The one mapping from Work failures to what every presentation reports.
@@ -93,6 +96,7 @@ impl From<WorkGatewayError> for BackendError {
             WorkGatewayError::Unreachable(_) | WorkGatewayError::Execution(_) => {
                 BackendError::Unavailable(message)
             }
+            WorkGatewayError::Cut => BackendError::Cut(message),
         }
     }
 }
@@ -109,7 +113,8 @@ pub(crate) fn backend_status(error: &BackendError) -> StatusCode {
         BackendError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
         BackendError::Unavailable(_) => StatusCode::BAD_GATEWAY,
         BackendError::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        BackendError::Output(_) => StatusCode::UNPROCESSABLE_ENTITY,
+        // A client does not retry a 4xx, and a retry would pay again.
+        BackendError::Output(_) | BackendError::Cut(_) => StatusCode::UNPROCESSABLE_ENTITY,
     }
 }
 

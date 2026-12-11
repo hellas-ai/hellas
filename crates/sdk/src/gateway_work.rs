@@ -67,6 +67,11 @@ pub(crate) fn fetch_terminal(
     output: &hellas_rpc::protocol::invocation::output::InvocationOutput,
     provider: &hellas_auth::PublicKey,
 ) -> Result<hellas_rpc::output::OutputEvent, hellas_gateway::WorkGatewayError> {
+    use hellas_rpc::protocol::invocation::output::{FailureReason, Outcome};
+    // The signed prefix already delivered is the output.
+    if output.outcome == Outcome::Failed(FailureReason::CallerLimit) {
+        return Err(hellas_gateway::WorkGatewayError::Cut);
+    }
     let response = hellas_rpc::protocol::invocation::fetch::decode_output(output, provider)
         .map_err(output_error)?;
     let (_, terminal) = response.output_event_payloads();
@@ -2094,6 +2099,30 @@ mod output_tests {
                 if actual == output && signer == provider)
             );
         }
+    }
+
+    /// A delivered result the caller's cap cut ends its stream with the cut,
+    /// which every presentation reports as a client error.
+    #[test]
+    fn a_cut_fetch_result_ends_with_the_cut() {
+        use hellas_rpc::protocol::invocation::output::{FailureReason, Outcome};
+        let provider = hellas_auth::ProducerSigningKey::from_secret_bytes([17; 32])
+            .unwrap()
+            .public_key();
+        let mut output = InvocationOutput {
+            outcome: Outcome::Failed(FailureReason::CallerLimit),
+            artifacts: vec![],
+            metadata: hellas_rpc::JsonBytes(Vec::new()),
+        };
+        assert!(matches!(
+            OutputEvent::completed(&output, &provider),
+            Err(WorkGatewayError::Cut)
+        ));
+        output.outcome = Outcome::Failed(FailureReason::Execution);
+        assert!(matches!(
+            OutputEvent::completed(&output, &provider),
+            Err(WorkGatewayError::Execution(_))
+        ));
     }
 
     fn text(delta: &str) -> OutputEvent {

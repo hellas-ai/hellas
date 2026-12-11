@@ -134,6 +134,15 @@ async fn formats_with(
         reply,
         requests: Mutex::default(),
     });
+    (serve(vendor.clone(), sellers, configure).await, vendor)
+}
+
+/// The translated route over `sellers`, answered by `backend`.
+async fn serve(
+    backend: Arc<dyn crate::WorkExecutionBackend>,
+    sellers: Vec<Seller>,
+    configure: impl Fn(&mut HttpRoute),
+) -> axum::Router {
     let route = |dialect| {
         let upstream = path(dialect);
         let mut route = HttpRoute {
@@ -167,15 +176,14 @@ async fn formats_with(
         )]
         .into(),
     });
-    let app = crate::router::router(
+    crate::router::router(
         vec![route],
-        vendor.clone(),
+        backend,
         crate::test_support::jobs(),
         Default::default(),
     )
     .await
-    .unwrap();
-    (app, vendor)
+    .unwrap()
 }
 
 async fn post_response(app: axum::Router, path: &str, body: Value) -> axum::response::Response {
@@ -685,5 +693,125 @@ async fn messages_clients_reach_openai_operations_with_their_version_header() {
             "{:?}",
             requests[0].headers
         );
+    }
+}
+
+/// A paid response the caller's response cap cut: the head, `prefix` as
+/// body, the signed transcript, then the cut.
+struct Cut {
+    content_type: &'static str,
+    prefix: String,
+}
+
+impl crate::WorkExecutionBackend for Cut {
+    crate::test_support::no_run!();
+    fn backends(&self) -> Vec<crate::BackendInfo> {
+        crate::test_support::backend(None)
+    }
+    fn drain(&self) -> futures::future::BoxFuture<'_, Result<(), crate::WorkShutdownError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn fetch(
+        &self,
+        _: &str,
+        _: Arc<crate::jobs::Job>,
+        _: WorkFetchRequest,
+    ) -> Result<crate::WorkFetchStream, crate::WorkGatewayError> {
+        let http = |event| {
+            Ok(WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
+                event,
+            ))))
+        };
+        let mut events = vec![http(HttpResponseEvent::Head {
+            dropped_non_ascii: false,
+            status: 200,
+            headers: vec![("content-type".into(), self.content_type.into())],
+        })];
+        if !self.prefix.is_empty() {
+            events.push(http(HttpResponseEvent::Body {
+                base64: base64::engine::general_purpose::STANDARD.encode(&self.prefix),
+            }));
+        }
+        events.push(Ok(WorkEvent::Transcript(vec![1, 2, 3])));
+        events.push(Err(crate::WorkGatewayError::Cut));
+        Ok(Box::pin(futures::stream::iter(events)))
+    }
+}
+
+/// A paid response cut by the caller's cap reaches every client protocol
+/// as what was paid for and an error it does not retry: a stream forwards
+/// the prefix and ends with the protocol's error event, and a whole
+/// response is a 4xx error in the protocol's shape. Never a 5xx.
+#[tokio::test]
+async fn a_paid_response_cut_by_the_callers_cap_is_a_client_error() {
+    const CUT: &str = "response cut by your cap";
+    for dialect in DIALECTS {
+        let request = |stream: bool| match dialect {
+            Dialect::OpenaiChat => json!({"model": "m", "stream": stream,
+                "messages": [{"role": "user", "content": "hi"}]}),
+            Dialect::OpenaiResponses => json!({"model": "m", "stream": stream, "input": "hi"}),
+            Dialect::AnthropicMessages => json!({"model": "m", "max_tokens": 16,
+                "stream": stream, "messages": [{"role": "user", "content": "hi"}]}),
+        };
+        let hello = hello(dialect);
+        let end = hello.find("Hello").unwrap();
+        let sse_prefix = hello[..end + hello[end..].find("\n\n").unwrap() + 2].to_owned();
+        let app = |content_type, prefix: &str| {
+            serve(
+                Arc::new(Cut {
+                    content_type,
+                    prefix: prefix.into(),
+                }),
+                vec![seller(dialect)],
+                |_| {},
+            )
+        };
+
+        let streamed = app("text/event-stream", &sse_prefix).await;
+        let (status, body) = post(streamed, path(dialect), request(true)).await;
+        assert_eq!(status, 200, "{dialect:?}: {body}");
+        let (paid, error) = body.split_at(
+            body.find(CUT)
+                .unwrap_or_else(|| panic!("{dialect:?}: {body}")),
+        );
+        assert!(paid.contains("Hello"), "{dialect:?}: {body}");
+        assert!(
+            !error.contains("server_error") && !error.contains("api_error"),
+            "{dialect:?}: {body}"
+        );
+
+        for (content_type, prefix) in [
+            ("application/json", r#"{"id":"partial","choices":[{"mess"#),
+            ("text/event-stream", sse_prefix.as_str()),
+            ("application/json", ""),
+        ] {
+            for stream in [false, true] {
+                // A stream with a prefix is checked above.
+                if !prefix.is_empty() && stream {
+                    continue;
+                }
+                let response = post_response(
+                    app(content_type, prefix).await,
+                    path(dialect),
+                    request(stream),
+                )
+                .await;
+                let status = response.status().as_u16();
+                let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(
+                    status, 422,
+                    "{dialect:?} {content_type} stream={stream}: {body}"
+                );
+                let message = body["error"]["message"].as_str().unwrap();
+                assert!(message.contains(CUT), "{dialect:?}: {body}");
+                if dialect == Dialect::AnthropicMessages {
+                    assert_eq!(body["type"], "error");
+                    assert_eq!(body["error"]["type"], "invalid_request_error");
+                }
+            }
+        }
     }
 }

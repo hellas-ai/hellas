@@ -301,7 +301,12 @@ wire protocol.
 
 For paid HTTP Fetch, a complete response that verifies against the signed job
 terms is eligible for payment regardless of HTTP status, including 4xx and 5xx.
-Signed execution failures and incomplete responses are unpaid. Producer-signed
+What a failed or incomplete response pays follows the outcome table in
+`crates/fetch/src/outcome.md`. A response the caller's signed response cap cut
+after its head is paid; the gateway forwards the paid prefix of a stream and
+ends it with the client protocol's error event, or answers a whole response with
+a 422 error in the client's protocol, both saying "response cut by your cap", so
+a client does not retry and pay again. Producer-signed
 mode authenticates the producer and the transcript it signed. A provider can
 fabricate the status or body, so the signature alone cannot establish what the
 origin sent.

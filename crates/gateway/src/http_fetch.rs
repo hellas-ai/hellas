@@ -154,7 +154,8 @@ async fn handle(
                 | BackendError::Quota(_)
                 | BackendError::PaymentRequired(_)
                 | BackendError::Busy(_)
-                | BackendError::Conflict(_) => error.to_string(),
+                | BackendError::Conflict(_)
+                | BackendError::Cut(_) => error.to_string(),
                 BackendError::Timeout(_) => "authenticated Fetch timed out".into(),
                 BackendError::Unavailable(_)
                 | BackendError::Failed(_)
@@ -343,6 +344,24 @@ pub(super) fn mark_dropped_fields(headers: &mut HeaderMap, dropped_non_ascii: bo
             HeaderValue::from_static("true"),
         );
     }
+}
+
+/// Reads a whole response before its status is sent, so a response the
+/// caller's cap cuts is answered with the cut's error, not a broken body.
+pub(crate) async fn buffered(mut opened: Opened) -> Result<Opened, super::WorkGatewayError> {
+    let mut events = Vec::new();
+    if let First::Chunk(_) = opened.first {
+        while let Some(event) = opened.events.next().await {
+            let event = event?;
+            let end = matches!(event, WorkEvent::Output(OutputEvent::Finished { .. }));
+            events.push(Ok(event));
+            if end {
+                break;
+            }
+        }
+    }
+    opened.events = Box::pin(futures::stream::iter(events));
+    Ok(opened)
 }
 
 /// Opens the job and reads it until its status can be committed: a refusal

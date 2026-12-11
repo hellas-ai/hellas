@@ -151,6 +151,7 @@ impl Inference {
             BackendError::Unavailable(_) => "provider_unavailable",
             BackendError::Failed(_) => "backend_error",
             BackendError::Output(_) => "model_output",
+            BackendError::Cut(_) => "response_cap",
         }));
         self.finish_reason("error");
     }

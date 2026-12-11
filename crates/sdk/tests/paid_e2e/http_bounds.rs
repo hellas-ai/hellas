@@ -161,12 +161,17 @@ fn check_paid_http_response(size: usize, expected: ExpectedResponse) {
                     assert_eq!(received, audio(size));
                 }
                 ExpectedResponse::OversizedContentLength => {
+                    // Paid, so a client error a client does not retry.
                     assert_eq!(
                         response.status(),
-                        502,
-                        "known oversize fails before a successful head"
+                        422,
+                        "known oversize is cut before a successful head"
                     );
-                    assert!(!response.bytes().await.unwrap().is_empty());
+                    let body = response.bytes().await.unwrap();
+                    assert!(
+                        String::from_utf8_lossy(&body).contains("response cut by your cap"),
+                        "{body:?}"
+                    );
                 }
                 ExpectedResponse::OversizedChunked => {
                     assert_eq!(

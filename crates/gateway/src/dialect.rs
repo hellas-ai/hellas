@@ -273,6 +273,17 @@ where
             if candidate.encoded.is_none()
                 && (!is_vendor_stream || !(200..300).contains(&opened.status))
             {
+                // A JSON body is only usable whole.
+                let opened = if is_vendor_stream {
+                    opened
+                } else {
+                    match crate::http_fetch::buffered(opened).await {
+                        Ok(opened) => opened,
+                        Err(e) => {
+                            return crate::dispatch::backend_error(&adaptor, surface, e.into());
+                        }
+                    }
+                };
                 return crate::http_fetch::relay(
                     opened,
                     &selection,
