@@ -109,7 +109,10 @@ async fn a_finished_stream_s_reset_cannot_cancel_the_slot_s_next_tenant() {
 
     // The peer opens slot 0 generation 1 and completes its request.
     driver.handle_inbound(open_frame(0, 1, 7)).await;
-    let first = inbound_rx.try_recv().expect("first inbound stream");
+    let first = inbound_rx
+        .try_recv()
+        .expect("first inbound stream")
+        .accept();
     let (_send, recv) = crate::transport::Stream::split(first.stream);
     driver.handle_inbound(body_frame(0, 1, b"one")).await;
     driver.handle_inbound(end_frame(0, 1)).await;
@@ -135,7 +138,10 @@ async fn a_finished_stream_s_reset_cannot_cancel_the_slot_s_next_tenant() {
     // Before that command is served, the peer seats a new stream in
     // the freed index.
     driver.handle_inbound(open_frame(0, 2, 9)).await;
-    let second = inbound_rx.try_recv().expect("second inbound stream");
+    let second = inbound_rx
+        .try_recv()
+        .expect("second inbound stream")
+        .accept();
     let (_send, recv) = crate::transport::Stream::split(second.stream);
 
     let stale = driver
@@ -293,11 +299,11 @@ async fn recycled_peer_slots_cannot_overflow_the_inbound_queue() {
         "every overflowing Open gets a resource-exhausted reset"
     );
     for _ in 0..4 {
-        drop(inbound_rx.try_recv().unwrap());
+        drop(inbound_rx.try_recv().unwrap().accept());
     }
     driver.handle_inbound(open_frame(0, 13, 99)).await;
     assert_eq!(
-        inbound_rx.try_recv().unwrap().method_id,
+        inbound_rx.try_recv().unwrap().accept().method_id,
         99,
         "draining restores admission"
     );
@@ -359,4 +365,30 @@ async fn a_live_handler_s_cancellation_leaves_the_carrier_open() {
     let trailer = terminal(read).await;
     assert_eq!(trailer.status, WireCode::Cancelled);
     assert!(!client.is_closed());
+}
+
+/// An Open the server had queued but not yet accepted when its acceptor went
+/// away never ran either. It is refused rather than left waiting for the
+/// carrier to end.
+#[tokio::test]
+async fn a_queued_open_whose_acceptor_goes_away_is_refused() {
+    use crate::transport::{SendHalf as _, Stream as _};
+    use futures::StreamExt as _;
+    let (client, server) = connected_pair();
+    let (_held_send, mut held_recv) = server.open(1, Metadata::new()).await.unwrap().split();
+    let (mut probe, _probe_recv) = client.accept().await.unwrap().unwrap().stream.split();
+    let queued = client.open(2, Metadata::new()).await.unwrap();
+    // The server reads this body only after the Open sent before it, so the
+    // Open is now in its queue, unaccepted.
+    probe
+        .send_body(Bytes::from_static(b"after the open"))
+        .await
+        .unwrap();
+    held_recv.next().await.unwrap().unwrap();
+
+    drop(server);
+    drop((_held_send, held_recv));
+    let trailer = terminal(queued).await;
+    assert_eq!(trailer.status, WireCode::Refused);
+    assert!(client.is_closed());
 }

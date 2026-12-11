@@ -90,7 +90,7 @@ pub struct MuxTransport {
     /// A peer refuses only once it can accept nothing more, so the carrier
     /// is ending even while its existing streams finish.
     refused: Arc<std::sync::atomic::AtomicBool>,
-    inbound_rx: Arc<Mutex<mpsc::Receiver<Inbound<MuxStream>>>>,
+    inbound_rx: Arc<Mutex<mpsc::Receiver<Queued>>>,
     /// What the enclosing session vouches for: the peer it authenticated,
     /// and the keying material it can export. A mux is carried by
     /// something else — a WebSocket, a QUIC connection — and only that
@@ -209,7 +209,7 @@ impl StreamTransport for MuxTransport {
 
     async fn accept(&self) -> Result<Option<Inbound<Self::Stream>>, Self::Error> {
         let mut rx = self.inbound_rx.lock().await;
-        Ok(rx.recv().await)
+        Ok(rx.recv().await.map(Queued::accept))
     }
 }
 
@@ -220,7 +220,7 @@ struct MuxDriver<const N: usize, P: MessagePipe> {
     /// Weak by design: the driver must not keep its own command channel
     /// alive. Real transport/stream owners hold the strong senders.
     cmd_tx: mpsc::WeakUnboundedSender<Command>,
-    inbound_tx: mpsc::Sender<Inbound<MuxStream>>,
+    inbound_tx: mpsc::Sender<Queued>,
     /// Per-slot channels owned by application halves. `Body`/`End`/
     /// `Reset` events are forwarded into the slot's recv channel; the
     /// I/O loop sends Body acks to the slot's send-side oneshots.
@@ -231,6 +231,26 @@ struct MuxDriver<const N: usize, P: MessagePipe> {
     authorities: std::collections::HashMap<StreamKey, crate::WriteAuthority>,
     context: TransportContext,
     refused: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// An inbound stream waiting for its acceptor. If the acceptor goes away
+/// first, the queue is dropped with the transport and the stream is refused:
+/// nothing ran, and nothing on this carrier ever will. Without this its
+/// caller would wait for the carrier to end.
+pub(crate) struct Queued(Option<Inbound<MuxStream>>);
+
+impl Queued {
+    pub(crate) fn accept(mut self) -> Inbound<MuxStream> {
+        self.0.take().expect("a queued stream is accepted once")
+    }
+}
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        if let Some(inbound) = &mut self.0 {
+            crate::transport::Stream::reset(&mut inbound.stream, WireCode::Refused);
+        }
+    }
 }
 
 struct PendingSend {
@@ -503,18 +523,22 @@ impl<const N: usize, P: MessagePipe> MuxDriver<N, P> {
                     self.mux.reset(slot, WireCode::Refused);
                     return;
                 };
-                let inbound = Inbound {
+                let inbound = Queued(Some(Inbound {
                     method_id,
                     headers,
                     stream,
                     context: self.context.clone(),
-                };
+                }));
                 if let Err(error) = self.inbound_tx.try_send(inbound) {
-                    let code = match error {
-                        mpsc::error::TrySendError::Full(_) => WireCode::ResourceExhausted,
+                    let (code, unqueued) = match error {
+                        mpsc::error::TrySendError::Full(queued) => {
+                            (WireCode::ResourceExhausted, queued)
+                        }
                         // The acceptor is gone: the carrier is ending.
-                        mpsc::error::TrySendError::Closed(_) => WireCode::Refused,
+                        mpsc::error::TrySendError::Closed(queued) => (WireCode::Refused, queued),
                     };
+                    // The slot is reset here, so its stream is let go quietly.
+                    drop(unqueued.accept());
                     self.mux.reset(slot, code);
                     self.dispatch_event(Event::ResetStream { slot, code });
                 }
