@@ -265,15 +265,7 @@ impl ProviderChannels {
             task.abort();
             let _ = task.await;
             let state = entry.state.borrow().clone();
-            match state {
-                ChannelState::Funded(mut client, _, _) => {
-                    if let Err(error) = client.close().await {
-                        tracing::warn!(%error, "paid client journal did not close cleanly");
-                    }
-                }
-                ChannelState::Armed(setup) => setup.close().await,
-                ChannelState::Ended | ChannelState::Failed(_) => {}
-            }
+            release(state).await;
         }
     }
     fn new(reads: Arc<Semaphore>) -> Self {
@@ -417,7 +409,12 @@ impl DaemonObserver {
         }
     }
 
-    pub(super) fn finish(&self, floor: u64) {
+    /// Releases the channel's journal before it leaves the active set: an
+    /// open that no longer finds the channel there reads its journal, and
+    /// should find its settlement there, not a live writer.
+    pub(super) async fn finish(&self, floor: u64) {
+        let state = self.state.borrow().clone();
+        release(state).await;
         if let Some(pair) = self.pair.upgrade() {
             let mut active = pair.active.lock().unwrap();
             pair.floor.fetch_max(floor, Ordering::Release);
@@ -438,6 +435,19 @@ impl DaemonObserver {
         if let Some(pair) = self.pair.upgrade() {
             pair.notify_routes();
         }
+    }
+}
+
+/// Closes the journal a channel's state holds, for every handle sharing it.
+async fn release(state: ChannelState) {
+    match state {
+        ChannelState::Funded(mut client, _, _) => {
+            if let Err(error) = client.close().await {
+                tracing::warn!(%error, "paid client journal did not close cleanly");
+            }
+        }
+        ChannelState::Armed(setup) => setup.close().await,
+        ChannelState::Ended | ChannelState::Failed(_) => {}
     }
 }
 

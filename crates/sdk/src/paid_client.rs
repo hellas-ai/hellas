@@ -468,7 +468,7 @@ async fn run_observer(
                 .await
         {
             if let Some(owner) = &daemon {
-                owner.finish(floor);
+                owner.finish(floor).await;
             }
             break;
         }
@@ -502,7 +502,7 @@ async fn run_observer(
                     Ok(None) => Ok(()),
                     Err(PaidClientError::SetupEnded(_)) => {
                         match journal.cursor().await {
-                            Ok(floor) => owner.finish(floor),
+                            Ok(floor) => owner.finish(floor).await,
                             Err(error) => owner.fail(&error),
                         }
                         break;
@@ -528,7 +528,7 @@ async fn run_observer(
                 {
                     if admission == PaidChannelAdmission::Settled {
                         if let Some(owner) = &daemon {
-                            owner.finish(floor);
+                            owner.finish(floor).await;
                         }
                         break;
                     }
