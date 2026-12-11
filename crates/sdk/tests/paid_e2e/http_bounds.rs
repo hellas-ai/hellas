@@ -80,7 +80,9 @@ enum ExpectedResponse {
 /// and one byte more is cut by the caller's cap and still paid for, in both
 /// framings. The bound's arithmetic, one under, at and over in both
 /// framings, is unit tested where it is enforced: in hellas-providers
-/// (`the_signed_byte_limit_admits_its_own_size_and_cuts_one_more`).
+/// (`the_signed_byte_limit_admits_its_own_size_and_cuts_one_more`) and at
+/// the gateway listener
+/// (`the_listener_byte_limit_admits_its_own_size_and_cuts_one_more`).
 #[test]
 fn http_raw_response_bound_is_deliverable_over_paid_fetch() {
     for (size, expected) in [
