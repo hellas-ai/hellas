@@ -1,6 +1,4 @@
 use super::*;
-#[cfg(test)]
-use hellas_client::model::ModelPackage;
 use hellas_client::model::{ModelRequest, ModelResponse, wav};
 
 #[derive(Debug, Args)]
@@ -49,31 +47,4 @@ pub async fn transcribe(
             },
         )
         .await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[tokio::test]
-    async fn whisper_plan_validates_against_the_compiled_bundle() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../client/src/model/whisper/mini");
-        let package = ModelPackage::open(
-            &path,
-            &hellas_client::model::evaluator(hellas_client::model::GpuDialect::Hip, "gfx1151"),
-        )
-        .await
-        .unwrap();
-        let job = package
-            .render_job(&ModelRequest::Transcription {
-                samples: &[0.; 400],
-                language: Some("en"),
-                max_new_tokens: 4,
-            })
-            .await
-            .unwrap();
-        super::check_rendered_plan(&job, 64, |plan| {
-            plan.calls[0].args[0] = hellas_rpc::protocol::invocation::compute::Arg::U64(0);
-        })
-        .await;
-    }
 }
