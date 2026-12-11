@@ -166,6 +166,19 @@ async fn both_listeners_keep_admitted_backends_when_fetch_configuration_changes(
         let mut opts = options(&f);
         opts.signer = Arc::new(PROVIDER.node_key());
         opts.transport = SecretKey::from_bytes(&[5; 32]);
+        // The listener advertises its endpoint's direct addresses. On the default
+        // endpoint those follow the host's interfaces and net reports, which can
+        // change between two samples; on loopback they are the bound socket alone.
+        opts.endpoint = Some(
+            Endpoint::builder(::iroh::endpoint::presets::Minimal)
+                .secret_key(opts.transport.clone())
+                .clear_ip_transports()
+                .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+                .unwrap()
+                .bind()
+                .await
+                .unwrap(),
+        );
         let provider = Core::open(opts, document).await.unwrap();
         let (_client, _server, connection, rpc, served) = connect(&f, provider.clone()).await;
         let consumer_fixture = fixture().await;
@@ -280,6 +293,10 @@ async fn both_listeners_keep_admitted_backends_when_fetch_configuration_changes(
                 .is_err()
         );
         let address = provider.iroh_addresses()["work"].clone();
+        assert!(
+            address.ip_addrs().all(|socket| socket.ip().is_loopback()),
+            "the listener advertises no host address: {address:?}"
+        );
         let mut document = provider.watch().0.document;
         // Replacing the executor cannot move the two held requests to it.
         document.backends.get_mut("upstream").unwrap().max_in_flight =

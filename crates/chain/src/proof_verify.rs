@@ -499,7 +499,7 @@ pub trait VerifiedStore {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::domain::{Scheme, ThresholdVariant};
     use crate::owner_proof::OWNER_PAGE_LIMIT;
@@ -615,6 +615,22 @@ mod tests {
 
     fn fixture() -> (ProofVerifier, ProofBundle) {
         fixture_at_height(1)
+    }
+
+    /// A certified block at height 1 and the verifier that accepts it, as a
+    /// light-client server would serve it.
+    pub(crate) fn certified_block() -> (ProofVerifier, FinalizedBlock) {
+        let (verifier, bundle) = fixture();
+        let block = FinalizedBlock {
+            snapshot: LatestBlock {
+                height: bundle.height,
+                payload: parse_digest(&bundle.payload).unwrap(),
+                state_root: parse_digest(&bundle.state_root).unwrap(),
+                finalization: bundle.finalization,
+            },
+            block: bundle.canonical_block,
+        };
+        (verifier, block)
     }
 
     fn fixture_at_height(height: u64) -> (ProofVerifier, ProofBundle) {

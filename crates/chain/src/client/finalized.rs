@@ -5,11 +5,13 @@ use std::collections::BTreeSet;
 type Subscription = BoxStream<'static, Result<GetFinalizedBlockResponse, QueryError>>;
 
 async fn subscribe(source: &Connection) -> Result<Subscription, QueryError> {
-    let mut stream = source
-        .client()
-        .await?
-        .subscribe_finalized(GetLatestBlockRequest {})
-        .await?;
+    source.read(acknowledged).await
+}
+
+/// A refusal arrives in place of the acknowledgement, so the call that
+/// `Connection::read` may repeat ends with it.
+async fn acknowledged(client: ReadClient) -> Result<Subscription, QueryError> {
+    let mut stream = client.subscribe_finalized(GetLatestBlockRequest {}).await?;
     match stream.next().await {
         Some(Ok(GetFinalizedBlockResponse { block: None })) => {}
         Some(Ok(_)) => {
@@ -42,8 +44,12 @@ pub struct FinalizedBlocks {
 }
 
 impl FinalizedBlocks {
-    /// Read on the subscribed source. If its carrier dies during the read, let
-    /// the subscription move before asking again. Only reads may be replayed.
+    /// Read on the subscribed source. If its carrier dies during the read, or
+    /// its server refuses the read because the carrier is ending, let the
+    /// subscription move before asking again. Only reads may be replayed.
+    ///
+    /// A refusal marks the carrier closed before the read can see it, so the
+    /// check below never mistakes a dying source for a failed request.
     pub async fn read<T, E, F>(&mut self, mut read: impl FnMut() -> F) -> Result<T, E>
     where
         F: Future<Output = Result<T, E>>,

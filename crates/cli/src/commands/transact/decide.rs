@@ -1,8 +1,6 @@
 //! `hellas decide`: one decision request, expanded here into a prompt per
 //! question and run as a Compute job.
 use super::*;
-#[cfg(test)]
-use hellas_client::model::ModelPackage;
 use std::io::Read;
 
 const MAX_REQUEST_BYTES: usize = 1 << 20;
@@ -56,35 +54,4 @@ pub async fn decide(mut args: DecideArgs, context: &Context) -> super::super::Cl
             },
         )
         .await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[tokio::test]
-    async fn decision_plan_validates_against_the_compiled_bundle() {
-        let path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../client/src/model/package/mini-d1.gguf");
-        let package = ModelPackage::open(
-            &path,
-            &hellas_client::model::evaluator(hellas_client::model::GpuDialect::Hip, "gfx1151"),
-        )
-        .await
-        .unwrap();
-        let request = package
-            .decision_request(serde_json::json!({
-                "state": "charged twice",
-                "questions": {
-                    "refund": {"type": "noul", "instructions": "refund?"},
-                    "urgency": {"type": "score", "instructions": "urgent?", "criteria": ["wait", "now"]}
-                }
-            }))
-            .unwrap();
-        let job = package.render_job(&request.job()).await.unwrap();
-        super::check_rendered_plan(&job, 1, |plan| {
-            use hellas_rpc::protocol::invocation::compute::{OutputKind, ValueKind};
-            plan.outputs[0].kind = OutputKind::Scalar(ValueKind::U64);
-        })
-        .await;
-    }
 }

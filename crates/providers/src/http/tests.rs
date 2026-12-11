@@ -1498,6 +1498,60 @@ async fn an_unknown_oversized_response_ends_with_typed_caller_limit() {
     task.abort();
 }
 
+/// The signed byte limit at its boundary, for both framings. A body one
+/// byte under or exactly at the limit is delivered whole. One byte over
+/// signs its head, then its stream stops with `CallerLimit` having
+/// delivered no more than the limit, whether its length was declared or not.
+#[tokio::test]
+async fn the_signed_byte_limit_admits_its_own_size_and_cuts_one_more() {
+    use hellas_executor::FetchProviderErrorKind;
+    const LIMIT: u32 = 64;
+    let body = |size: u32| (0..size).map(|n| n as u8).collect::<Vec<_>>();
+    let fixture = |size: u32, chunked: bool| {
+        let wire = chunked.then(|| {
+            let mut reply =
+                format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{size:x}\r\n")
+                    .into_bytes();
+            reply.extend(body(size));
+            reply.extend_from_slice(b"\r\n0\r\n\r\n");
+            (reply, true)
+        });
+        server_fixture(200, body(size), None, None, None, wire)
+    };
+    for chunked in [false, true] {
+        for size in [LIMIT - 1, LIMIT] {
+            let (mut request, _, _, task) = fixture(size, chunked).await;
+            request.max_response_bytes = LIMIT;
+            let response = provider().run(prepared(&request)).await.unwrap();
+            assert_eq!(
+                collect(response).await,
+                body(size),
+                "size={size} chunked={chunked}"
+            );
+            task.abort();
+        }
+        let (mut request, _, _, task) = fixture(LIMIT + 1, chunked).await;
+        request.max_response_bytes = LIMIT;
+        let mut response = provider().run(prepared(&request)).await.unwrap();
+        assert_eq!(response.head.http.as_ref().unwrap().status, 200);
+        let mut delivered = 0;
+        let error = loop {
+            match response.stream.next().await {
+                Some(Ok(chunk)) => delivered += chunk.len(),
+                Some(Err(error)) => break error,
+                None => panic!("an over-limit stream must not complete (chunked={chunked})"),
+            }
+        };
+        assert_eq!(
+            error.kind(),
+            FetchProviderErrorKind::CallerLimit,
+            "chunked={chunked}"
+        );
+        assert!(delivered <= LIMIT as usize, "chunked={chunked}");
+        task.abort();
+    }
+}
+
 /// A TLS token endpoint answering each refresh with the next status and body
 /// and reporting the form it received.
 async fn token_endpoint(

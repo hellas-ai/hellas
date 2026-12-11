@@ -85,8 +85,18 @@ pub(crate) enum Command {
 
 #[derive(Clone)]
 pub struct MuxTransport {
+    /// Declared, and so dropped, before `cmd_tx`; the order is load-bearing.
+    /// When the last transport goes, its queue drains first and each stream
+    /// still in it is refused through the driver, which this transport's
+    /// own sender keeps alive until then. Dropped the other way round, the
+    /// sender could be the carrier's last, the driver would end first, and a
+    /// queued stream's caller would see a close instead of `Refused`.
+    inbound_rx: Arc<Mutex<mpsc::Receiver<Queued>>>,
     cmd_tx: mpsc::UnboundedSender<Command>,
-    inbound_rx: Arc<Mutex<mpsc::Receiver<Inbound<MuxStream>>>>,
+    /// Set by the driver when the peer refuses a stream this side opened.
+    /// A peer refuses only once it can accept nothing more, so the carrier
+    /// is ending even while its existing streams finish.
+    refused: Arc<std::sync::atomic::AtomicBool>,
     /// What the enclosing session vouches for: the peer it authenticated,
     /// and the keying material it can export. A mux is carried by
     /// something else — a WebSocket, a QUIC connection — and only that
@@ -137,6 +147,7 @@ impl MuxTransport {
     {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (inbound_tx, inbound_rx) = mpsc::channel((N / 2).max(1));
+        let refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         let mux = Multiplexer::<N>::new(role, config);
         let driver = MuxDriver::<N, P> {
@@ -149,11 +160,13 @@ impl MuxTransport {
             pending_sends: Default::default(),
             authorities: Default::default(),
             context: context.clone(),
+            refused: refused.clone(),
         };
         spawn(Box::pin(driver.run()));
 
         Self {
             cmd_tx,
+            refused,
             inbound_rx: Arc::new(Mutex::new(inbound_rx)),
             context,
         }
@@ -161,12 +174,18 @@ impl MuxTransport {
 }
 
 impl MuxTransport {
-    /// Whether the carrier has ended. A closed transport opens no streams.
+    /// Whether this carrier can open no more streams: it has ended, or its
+    /// peer has refused a stream because it is ending. A caller sends new
+    /// requests on a fresh carrier.
+    ///
+    /// A refusal is recorded before the refused stream learns of it, so a
+    /// caller whose stream was refused always sees a closed carrier.
     pub fn is_closed(&self) -> bool {
-        self.cmd_tx.is_closed()
+        self.cmd_tx.is_closed() || self.refused.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Completes once the carrier has ended.
+    /// Completes once the carrier has ended. Streams already open on a
+    /// refusing carrier run until then.
     pub async fn closed(&self) {
         self.cmd_tx.closed().await;
     }
@@ -189,14 +208,34 @@ impl StreamTransport for MuxTransport {
                 reply: tx,
             })
             .map_err(|_| MuxTransportError::Closed)?;
-        rx.await
-            .map_err(|_| MuxTransportError::Closed)?
+        reply(&self.cmd_tx, rx)
+            .await
+            .ok_or(MuxTransportError::Closed)?
             .map_err(Into::into)
     }
 
     async fn accept(&self) -> Result<Option<Inbound<Self::Stream>>, Self::Error> {
         let mut rx = self.inbound_rx.lock().await;
-        Ok(rx.recv().await)
+        Ok(rx.recv().await.map(|queued| queued.accept(&self.cmd_tx)))
+    }
+}
+
+/// The driver's reply to a command, or `None` once the driver is gone.
+///
+/// A command sent as the driver exits can be left in its channel, neither
+/// served nor dropped, for as long as any sender lives: the channel's close
+/// and drain can run between a send's check that it is open and its push.
+/// That command's reply never comes, and its sender is never dropped, so
+/// waiting on the reply alone would wait for ever on a carrier that has
+/// already ended.
+pub(crate) async fn reply<T>(
+    cmd_tx: &mpsc::UnboundedSender<Command>,
+    reply: oneshot::Receiver<T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        reply = reply => reply.ok(),
+        () = cmd_tx.closed() => None,
     }
 }
 
@@ -207,7 +246,7 @@ struct MuxDriver<const N: usize, P: MessagePipe> {
     /// Weak by design: the driver must not keep its own command channel
     /// alive. Real transport/stream owners hold the strong senders.
     cmd_tx: mpsc::WeakUnboundedSender<Command>,
-    inbound_tx: mpsc::Sender<Inbound<MuxStream>>,
+    inbound_tx: mpsc::Sender<Queued>,
     /// Per-slot channels owned by application halves. `Body`/`End`/
     /// `Reset` events are forwarded into the slot's recv channel; the
     /// I/O loop sends Body acks to the slot's send-side oneshots.
@@ -217,6 +256,70 @@ struct MuxDriver<const N: usize, P: MessagePipe> {
     pending_sends: std::collections::HashMap<SlotIndex, PendingSend>,
     authorities: std::collections::HashMap<StreamKey, crate::WriteAuthority>,
     context: TransportContext,
+    refused: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// An inbound stream waiting for its acceptor.
+///
+/// It holds only a weak handle on the driver until it is accepted, so it
+/// never keeps a carrier alive by itself. A queued stream can outlive its
+/// queue: tokio closes and drains a dropped receiver, and a send that took
+/// its permit before the close can push after the drain, leaving the stream
+/// in the channel until the driver drops its sender. A strong handle there
+/// would keep the driver, and so the carrier, up for ever, and the stream's
+/// caller would wait for ever. Weak, the driver ends once the transport and
+/// its accepted streams are gone, and the caller sees the carrier end.
+///
+/// A queued stream dropped unaccepted while the driver lives is refused:
+/// nothing ran, and nothing on this carrier ever will.
+/// What a stream's reader receives: its body chunks and its trailer.
+type SlotReceivers = (
+    mpsc::UnboundedReceiver<Result<Bytes, std::io::Error>>,
+    oneshot::Receiver<crate::metadata::Trailer>,
+);
+
+pub(crate) struct Queued {
+    key: StreamKey,
+    method_id: u32,
+    headers: Metadata,
+    context: TransportContext,
+    channels: Option<SlotReceivers>,
+    driver: mpsc::WeakUnboundedSender<Command>,
+}
+
+impl Queued {
+    /// Hand the stream to its acceptor, which owns the carrier through
+    /// `cmd_tx`.
+    pub(crate) fn accept(mut self, cmd_tx: &mpsc::UnboundedSender<Command>) -> Inbound<MuxStream> {
+        let (recv_rx, trailer_rx) = self
+            .channels
+            .take()
+            .expect("a queued stream is accepted once");
+        Inbound {
+            method_id: self.method_id,
+            headers: std::mem::take(&mut self.headers),
+            stream: MuxStream::new(self.key, cmd_tx.clone(), recv_rx, trailer_rx),
+            context: self.context.clone(),
+        }
+    }
+
+    /// Let the stream go without a Reset: the driver has reset its slot.
+    fn defuse(mut self) {
+        self.channels = None;
+    }
+}
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        if self.channels.is_some()
+            && let Some(driver) = self.driver.upgrade()
+        {
+            let _ = driver.send(Command::Reset {
+                key: self.key,
+                code: WireCode::Refused,
+            });
+        }
+    }
 }
 
 struct PendingSend {
@@ -355,6 +458,14 @@ impl<const N: usize, P: MessagePipe> MuxDriver<N, P> {
         slot: SlotIndex,
         cmd_tx: mpsc::UnboundedSender<Command>,
     ) -> Result<MuxStream, MuxError> {
+        let (key, (recv_rx, trailer_rx)) = self.register_channels(slot)?;
+        Ok(MuxStream::new(key, cmd_tx, recv_rx, trailer_rx))
+    }
+
+    fn register_channels(
+        &mut self,
+        slot: SlotIndex,
+    ) -> Result<(StreamKey, SlotReceivers), MuxError> {
         self.authorities.retain(|key, _| key.stream_id != slot);
         let generation = self
             .mux
@@ -369,12 +480,7 @@ impl<const N: usize, P: MessagePipe> MuxDriver<N, P> {
                 trailer_tx: Some(trailer_tx),
             },
         );
-        Ok(MuxStream::new(
-            StreamKey::new(slot, generation),
-            cmd_tx,
-            recv_rx,
-            trailer_rx,
-        ))
+        Ok((StreamKey::new(slot, generation), (recv_rx, trailer_rx)))
     }
 
     fn cmd_tx_clone(&self) -> Option<mpsc::UnboundedSender<Command>> {
@@ -454,6 +560,16 @@ impl<const N: usize, P: MessagePipe> MuxDriver<N, P> {
         match self.mux.recv(&bytes) {
             Ok(events) => {
                 for ev in events {
+                    // The peer refuses only when it can accept nothing more.
+                    // Record it before the stream's owner can observe it.
+                    if let Event::ResetStream {
+                        code: WireCode::Refused,
+                        ..
+                    } = ev
+                    {
+                        self.refused
+                            .store(true, std::sync::atomic::Ordering::Release);
+                    }
                     self.dispatch_event(ev);
                 }
             }
@@ -470,24 +586,38 @@ impl<const N: usize, P: MessagePipe> MuxDriver<N, P> {
                 method_id,
                 headers,
             } => {
-                let Some(stream) = self
-                    .cmd_tx_clone()
-                    .and_then(|cmd_tx| self.register_stream(slot, cmd_tx).ok())
-                else {
-                    self.mux.reset(slot, WireCode::Cancelled);
+                // Without a transport owner nothing can accept this stream:
+                // the carrier is ending, and the stream never ran.
+                if self.cmd_tx_clone().is_none() {
+                    self.mux.reset(slot, WireCode::Refused);
                     return;
+                }
+                let (key, receivers) = match self.register_channels(slot) {
+                    Ok(channels) => channels,
+                    Err(_) => {
+                        // A local invariant failed; the carrier is not ending.
+                        self.mux.reset(slot, WireCode::Internal);
+                        return;
+                    }
                 };
-                let inbound = Inbound {
+                let inbound = Queued {
+                    key,
                     method_id,
                     headers,
-                    stream,
                     context: self.context.clone(),
+                    channels: Some(receivers),
+                    driver: self.cmd_tx.clone(),
                 };
                 if let Err(error) = self.inbound_tx.try_send(inbound) {
-                    let code = match error {
-                        mpsc::error::TrySendError::Full(_) => WireCode::ResourceExhausted,
-                        mpsc::error::TrySendError::Closed(_) => WireCode::Cancelled,
+                    let (code, unqueued) = match error {
+                        mpsc::error::TrySendError::Full(queued) => {
+                            (WireCode::ResourceExhausted, queued)
+                        }
+                        // The acceptor is gone: the carrier is ending.
+                        mpsc::error::TrySendError::Closed(queued) => (WireCode::Refused, queued),
                     };
+                    // The slot is reset here, so its stream is let go quietly.
+                    unqueued.defuse();
                     self.mux.reset(slot, code);
                     self.dispatch_event(Event::ResetStream { slot, code });
                 }
@@ -503,7 +633,12 @@ impl<const N: usize, P: MessagePipe> MuxDriver<N, P> {
                     self.mux.reset(slot, WireCode::Cancelled);
                 }
             }
-            Event::EndStream { slot, trailer } => {
+            Event::EndStream { slot, mut trailer } => {
+                // Only a Reset before dispatch refuses a stream. A peer whose
+                // handler ended a stream with `Refused` ran it.
+                if trailer.status == WireCode::Refused {
+                    trailer.status = WireCode::Internal;
+                }
                 if let Some(mut chans) = self.slot_to_chans.remove(&slot)
                     && let Some(t) = chans.trailer_tx.take()
                 {

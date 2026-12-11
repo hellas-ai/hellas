@@ -79,7 +79,7 @@ impl crate::transport::Stream for MuxStream {
     fn reset(&mut self, code: WireCode) {
         let _ = self.cmd_tx.send(Command::Reset {
             key: self.key,
-            code,
+            code: streamable(code),
         });
     }
 }
@@ -114,8 +114,9 @@ impl crate::transport::SendHalf for MuxSendHalf {
                 authority: self.authority.clone(),
             })
             .map_err(|_| MuxStreamError::Closed)?;
-        rx.await
-            .map_err(|_| MuxStreamError::Closed)?
+        super::transport::reply(&self.cmd_tx, rx)
+            .await
+            .ok_or(MuxStreamError::Closed)?
             .map_err(Into::into)
     }
 
@@ -132,21 +133,36 @@ impl crate::transport::SendHalf for MuxSendHalf {
         self.cmd_tx
             .send(Command::CloseSend {
                 key: self.key,
-                trailer,
+                trailer: trailer.map(|mut trailer| {
+                    trailer.status = streamable(trailer.status);
+                    trailer
+                }),
                 reply: tx,
                 authority: self.authority.clone(),
             })
             .map_err(|_| MuxStreamError::Closed)?;
-        rx.await
-            .map_err(|_| MuxStreamError::Closed)?
+        super::transport::reply(&self.cmd_tx, rx)
+            .await
+            .ok_or(MuxStreamError::Closed)?
             .map_err(Into::into)
     }
 
     fn reset(&mut self, code: WireCode) {
         let _ = self.cmd_tx.send(Command::Reset {
             key: self.key,
-            code,
+            code: streamable(code),
         });
+    }
+}
+
+/// A stream's own end never says `Refused`: that is the driver's word for an
+/// Open it never dispatched, and a peer trusts it to mean nothing ran. A
+/// stream that ran and asks to say it is cancelled instead.
+fn streamable(code: WireCode) -> WireCode {
+    if code == WireCode::Refused {
+        WireCode::Cancelled
+    } else {
+        code
     }
 }
 
@@ -213,7 +229,7 @@ impl crate::transport::RecvHalf for MuxRecvHalf {
     fn reset(&mut self, code: WireCode) {
         let _ = self.cmd_tx.send(Command::Reset {
             key: self.key,
-            code,
+            code: streamable(code),
         });
         self.done = true;
     }

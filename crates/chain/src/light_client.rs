@@ -375,6 +375,10 @@ pub enum QueryError {
     Remote(String),
     #[error("connection failed: {0}")]
     Connect(String),
+    /// The source refused the request before running it because its
+    /// connection is ending. The request may be sent again elsewhere.
+    #[error("the source refused the request before running it: {0}")]
+    Refused(String),
 }
 
 impl From<QueryError> for WireStatus {
@@ -405,6 +409,9 @@ impl From<QueryError> for WireStatus {
             }
             QueryError::Remote(message) => WireStatus::new(WireCode::Unavailable, message),
             QueryError::Connect(message) => WireStatus::new(WireCode::Unavailable, message),
+            // The upstream connection this server read through refused; this
+            // server itself ran the request, so it does not refuse it.
+            QueryError::Refused(message) => WireStatus::new(WireCode::Unavailable, message),
         }
     }
 }
@@ -424,6 +431,7 @@ impl From<WireStatus> for QueryError {
             WireCode::InvalidArgument => {
                 QueryError::InvalidTransaction(status.message().to_string())
             }
+            WireCode::Refused => QueryError::Refused(status.message().to_string()),
             _ => QueryError::Remote(status.to_string()),
         }
     }

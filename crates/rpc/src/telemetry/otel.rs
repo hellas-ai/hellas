@@ -126,6 +126,7 @@ fn status_name(code: hellas_wire::WireCode) -> &'static str {
         WireCode::Unavailable => "UNAVAILABLE",
         WireCode::DataLoss => "DATA_LOSS",
         WireCode::Unauthenticated => "UNAUTHENTICATED",
+        WireCode::Refused => "REFUSED",
     }
 }
 

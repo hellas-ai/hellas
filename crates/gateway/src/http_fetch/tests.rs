@@ -1007,3 +1007,100 @@ async fn a_refusal_before_the_first_body_byte_is_the_response() {
         handle.shutdown().await.unwrap();
     }
 }
+
+/// A paid backend whose response body arrives as the given chunks.
+struct Chunked(Vec<Vec<u8>>);
+
+impl WorkExecutionBackend for Chunked {
+    crate::test_support::no_run!();
+    fn backends(&self) -> Vec<crate::BackendInfo> {
+        crate::test_support::backend(None)
+    }
+
+    fn fetch(
+        &self,
+        _backend: &str,
+        _request_job: Arc<crate::jobs::Job>,
+        _: WorkFetchRequest,
+    ) -> Result<crate::WorkFetchStream, crate::WorkGatewayError> {
+        let http = |event| WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(event)));
+        let events = std::iter::once(http(HttpResponseEvent::Head {
+            dropped_non_ascii: false,
+            status: 200,
+            headers: vec![],
+        }))
+        .chain(self.0.iter().map(|chunk| {
+            http(HttpResponseEvent::Body {
+                base64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, chunk),
+            })
+        }))
+        .chain([
+            WorkEvent::Transcript(b"transcript".to_vec()),
+            WorkEvent::Output(OutputEvent::Finished {
+                stop_reason: StopReason::EndOfText,
+                usage: None,
+            }),
+        ])
+        .collect::<Vec<_>>();
+        Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok))))
+    }
+    fn drain(&self) -> futures::future::BoxFuture<'_, Result<(), crate::WorkShutdownError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// The listener's own byte limit at its boundary. A first chunk over the
+/// limit is refused with 502 before any head; a later chunk that takes the
+/// total over it cuts the stream, which then never completes. Up to and at the limit,
+/// the body is delivered whole.
+#[tokio::test]
+async fn the_listener_byte_limit_admits_its_own_size_and_cuts_one_more() {
+    const LIMIT: usize = 16;
+    let mut route = http("/v1/responses", None);
+    let crate::Presentation::Http { targets } = &mut route.presentation else {
+        unreachable!("an HTTP route")
+    };
+    targets.get_mut("test").unwrap().route.max_response_bytes = LIMIT as u32;
+    let serve = |chunks: Vec<Vec<u8>>| {
+        let route = route.clone();
+        async move {
+            let archive = tempfile::tempdir().unwrap();
+            let fixture = crate::access::tests::Fixture::new().await;
+            let handle = crate::test_support::server::serve(
+                fixture.access.node(),
+                fixture.access.bearer(),
+                crate::ArchiveOptions {
+                    directory: archive.path().into(),
+                    zdr: false,
+                },
+                Arc::new(Chunked(chunks)),
+                crate::test_support::jobs(),
+                vec![route],
+            )
+            .await
+            .unwrap();
+            let wire = exchange(handle.address(), handle.bearer()).await;
+            handle.shutdown().await.unwrap();
+            wire
+        }
+    };
+    let completed = |wire: &str| wire.contains("\r\n0\r\nx-hellas-transcript");
+    for size in [LIMIT - 1, LIMIT, LIMIT + 1] {
+        // One chunk: the first-chunk check.
+        let wire = serve(vec![vec![b'a'; size]]).await;
+        if size > LIMIT {
+            assert!(wire.starts_with("HTTP/1.1 502"), "size={size}: {wire}");
+        } else {
+            assert!(wire.starts_with("HTTP/1.1 200"), "size={size}: {wire}");
+            assert!(completed(&wire), "size={size}: {wire:?}");
+            assert!(wire.contains(&"a".repeat(size)), "size={size}: {wire:?}");
+        }
+        // Two chunks: the running total. Over it, the stream is cut; the
+        // head may not even have been written yet.
+        let wire = serve(vec![vec![b'b'; LIMIT / 2], vec![b'c'; size - LIMIT / 2]]).await;
+        if size <= LIMIT {
+            assert!(wire.starts_with("HTTP/1.1 200"), "size={size}: {wire}");
+        }
+        assert_eq!(completed(&wire), size <= LIMIT, "size={size}: {wire:?}");
+    }
+}

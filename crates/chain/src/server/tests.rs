@@ -38,6 +38,8 @@ struct MempoolClient {
     response_blocker: Option<Arc<ResponseBlocker>>,
     validators_blocker: Option<Arc<ResponseBlocker>>,
     forced_submit_outcome: Arc<std::sync::Mutex<Option<SubmitTxOutcome>>>,
+    /// When set, the tip and the one block this server can authenticate.
+    certified: Option<FinalizedBlock>,
 }
 
 impl LightClientApi for MempoolClient {
@@ -75,6 +77,9 @@ impl LightClientApi for MempoolClient {
     }
 
     async fn get_latest_block(&self) -> Result<Option<LatestBlock>, QueryError> {
+        if let Some(certified) = &self.certified {
+            return Ok(Some(certified.snapshot.clone()));
+        }
         let height = self.height.load(Ordering::SeqCst);
         Ok((height != 0).then(|| LatestBlock {
             height,
@@ -86,9 +91,14 @@ impl LightClientApi for MempoolClient {
 
     async fn get_finalized_block(
         &self,
-        _query: FinalizedBlockQuery,
+        query: FinalizedBlockQuery,
     ) -> Result<Option<FinalizedBlock>, QueryError> {
-        panic!("unused test method")
+        let certified = self.certified.clone().expect("a certified block to serve");
+        assert_eq!(
+            query,
+            FinalizedBlockQuery::Payload(certified.snapshot.payload)
+        );
+        Ok(Some(certified))
     }
 
     async fn submit_tx(&self, tx: Transaction) -> Result<SubmitTxOutcome, QueryError> {
@@ -559,6 +569,197 @@ async fn a_call_after_the_server_closes_the_connection_succeeds_on_a_fresh_conne
     // The ended subscription resubscribes on the fresh connection.
     blocks.next().await.expect("the follower resubscribes");
     server.abort();
+}
+
+/// A server tearing a connection down refuses calls that reach it after its
+/// acceptor has ended, while a handler still holds the carrier up. The call
+/// never ran, so the client makes it once more on a fresh connection instead
+/// of failing it.
+#[cfg(feature = "client")]
+#[tokio::test]
+async fn a_call_refused_by_a_closing_connection_runs_on_a_fresh_one() {
+    use crate::test_support::closing::Closing;
+    use crate::{LightClient as _, client::RemoteLightClient};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (activity_tx, _activity_rx) = broadcast::channel(8);
+    let service = LightClientRpc::new(MempoolClient::default(), activity_tx, context());
+    let closing = Closing::default();
+    let (stopped, served) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn({
+        let closing = closing.clone();
+        async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = accept_async_with_config(stream, Some(hellas_wire::ws::websocket_config()))
+                .await
+                .unwrap();
+            let transport = hellas_wire::ws::accept_upgraded(ws, None).unwrap();
+            serve_light_client_transport(closing.wrap(transport), service.clone())
+                .await
+                .unwrap();
+            stopped.send(()).unwrap();
+            let mut connections = JoinSet::new();
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                connections.spawn(serve_connection(stream, service.clone()));
+            }
+        }
+    });
+    let client = RemoteLightClient::connect(format!("ws://{addr}"), test_proof_verifier())
+        .await
+        .unwrap();
+    assert_eq!(client.get_validators().await.unwrap(), ["validator-a"]);
+
+    closing.close();
+    served.await.unwrap();
+    let validators = client
+        .get_validators()
+        .await
+        .expect("a call the closing connection refused runs on a fresh one");
+    assert_eq!(validators, ["validator-a"]);
+    closing.release();
+    server.abort();
+}
+
+/// `get_latest_block` reads the tip and then the block that authenticates
+/// it, as one read. A peer in front of the server answers the tip, then
+/// refuses the block's stream as a closing mux would. The whole read runs
+/// again on a fresh connection, the tip included, and succeeds.
+#[cfg(feature = "client")]
+#[tokio::test]
+async fn a_refused_second_rpc_runs_the_whole_read_again() {
+    use crate::{LightClient as _, client::RemoteLightClient};
+
+    let (verifier, certified) = crate::proof_verify::tests::certified_block();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    let (activity_tx, _activity_rx) = broadcast::channel(8);
+    let service = LightClientRpc::new(
+        MempoolClient {
+            certified: Some(certified.clone()),
+            ..MempoolClient::default()
+        },
+        activity_tx,
+        context(),
+    );
+    let server = tokio::spawn(async move {
+        let mut connections = JoinSet::new();
+        loop {
+            let (stream, _) = upstream.accept().await.unwrap();
+            connections.spawn(serve_connection(stream, service.clone()));
+        }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    // The (connection, method) of every Open the peer passed on.
+    let opens = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let peer = tokio::spawn({
+        let opens = opens.clone();
+        async move {
+            let mut relays = JoinSet::new();
+            let mut connection = 0;
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                relays.spawn(relay_refusing_second_open(
+                    stream,
+                    upstream_addr,
+                    connection,
+                    opens.clone(),
+                ));
+                connection += 1;
+            }
+        }
+    });
+
+    let client = RemoteLightClient::connect(format!("ws://{addr}"), Arc::new(verifier))
+        .await
+        .unwrap();
+    let latest = client
+        .get_latest_block()
+        .await
+        .expect("the refused read runs again on a fresh connection")
+        .expect("the server has a tip");
+    assert_eq!(latest, certified.snapshot);
+    let opens = opens.lock().unwrap().clone();
+    let [(0, tip), (1, tip_again), (1, block)] = opens[..] else {
+        panic!("one Open passed on the first connection and two on the second: {opens:?}");
+    };
+    assert_eq!(tip, tip_again, "the tip is read again, not only the block");
+    assert_ne!(tip, block);
+    peer.abort();
+    server.abort();
+}
+
+/// Relay one WebSocket connection to the server at `upstream`. On the
+/// first connection, the second Open is not passed on: the peer resets it
+/// with `Refused` and drops the rest of that stream, as a server mux that
+/// can accept nothing more does.
+#[cfg(feature = "client")]
+async fn relay_refusing_second_open(
+    client: TcpStream,
+    upstream: std::net::SocketAddr,
+    connection: usize,
+    opens: Arc<std::sync::Mutex<Vec<(usize, u32)>>>,
+) {
+    use futures::{SinkExt as _, StreamExt as _};
+    use hellas_wire::mux::{decode_keyed_frame, encode_keyed_frame};
+    use hellas_wire::{Frame, ResetFrame};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let config = hellas_wire::ws::websocket_config();
+    let mut near = accept_async_with_config(client, Some(config))
+        .await
+        .unwrap();
+    let (mut far, _) = tokio_tungstenite::connect_async_with_config(
+        format!("ws://{upstream}"),
+        Some(config),
+        false,
+    )
+    .await
+    .unwrap();
+    let mut refused = None;
+    let mut passed = 0;
+    loop {
+        tokio::select! {
+            message = near.next() => {
+                let Some(Ok(message)) = message else { break };
+                if let Message::Binary(bytes) = &message {
+                    let keyed = decode_keyed_frame(bytes).unwrap();
+                    if refused == Some(keyed.key) {
+                        continue;
+                    }
+                    if let Frame::Open(open) = &keyed.frame {
+                        if connection == 0 && passed == 1 {
+                            refused = Some(keyed.key);
+                            let reset = Frame::Reset(ResetFrame {
+                                code: WireCode::Refused,
+                            });
+                            if near
+                                .send(Message::Binary(encode_keyed_frame(keyed.key, &reset)))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        passed += 1;
+                        opens.lock().unwrap().push((connection, open.method_id));
+                    }
+                }
+                if far.send(message).await.is_err() {
+                    break;
+                }
+            }
+            message = far.next() => {
+                let Some(Ok(message)) = message else { break };
+                if near.send(message).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 #[test]
