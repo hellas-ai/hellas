@@ -568,45 +568,41 @@ impl UsageDecoder {
             Self::Zstd(d) => d.flush(),
         };
     }
+    fn usage_mut(&mut self) -> &mut Usage {
+        match self {
+            Self::Identity(u) => u,
+            Self::Gzip(d) => d.get_mut(),
+            Self::Deflate(d) => d.get_mut(),
+            Self::Brotli(d) => d.get_mut(),
+            Self::Zstd(d) => d.get_mut(),
+        }
+    }
+    /// A decode failure invalidates usage, never the evidence already read:
+    /// a vendor error and the complete usage reports before it stay.
     fn invalidate(&mut self, fault: UsageFault) {
-        // Do not attempt to finish a malformed compression stream. Preserve a
-        // prior bounds failure rather than downgrading it to malformed usage.
-        let fault = self.fault.unwrap_or(fault);
-        let mut usage = Usage::default();
+        // Do not attempt to finish a malformed compression stream. `fail`
+        // keeps a prior fault, so a bounds failure is not downgraded.
+        let mut usage = std::mem::take(self.usage_mut());
         usage.fail(fault);
         *self = Self::Identity(usage);
     }
     pub fn finish(&mut self) {
+        let complete = match self {
+            Self::Identity(_) | Self::Brotli(_) => true,
+            Self::Gzip(d) => d.try_finish().is_ok(),
+            Self::Deflate(d) => d.try_finish().is_ok(),
+            Self::Zstd(d) => d.do_finish().is_ok(),
+        };
         let mut usage = match std::mem::take(self) {
-            Self::Identity(u) => u,
-            Self::Gzip(mut d) => {
-                if d.try_finish().is_err() {
-                    failed(d.get_ref().fault.unwrap_or(UsageFault::Compression))
-                } else {
-                    d.finish()
-                        .unwrap_or_else(|_| failed(UsageFault::Compression))
-                }
-            }
-            Self::Deflate(mut d) => {
-                if d.try_finish().is_err() {
-                    failed(d.get_ref().fault.unwrap_or(UsageFault::Compression))
-                } else {
-                    d.finish()
-                        .unwrap_or_else(|_| failed(UsageFault::Compression))
-                }
-            }
             Self::Brotli(d) => d.into_inner().unwrap_or_else(|mut u| {
                 u.fail(UsageFault::Compression);
                 u
             }),
-            Self::Zstd(mut d) => {
-                if d.do_finish().is_err() {
-                    failed(d.get_ref().fault.unwrap_or(UsageFault::Compression))
-                } else {
-                    d.into_inner()
-                }
-            }
+            mut decoder => std::mem::take(decoder.usage_mut()),
         };
+        if !complete {
+            usage.fail(UsageFault::Compression);
+        }
         usage.finish();
         *self = Self::Identity(usage);
     }
@@ -657,12 +653,6 @@ pub fn request_model(value: &Value) -> Result<Option<&str>, &'static str> {
         Some(Value::String(model)) if !model.is_empty() && model.len() <= 1024 => Ok(Some(model)),
         _ => Err("invalid model identifier"),
     }
-}
-
-fn failed(fault: UsageFault) -> Usage {
-    let mut usage = Usage::default();
-    usage.fail(fault);
-    usage
 }
 
 /// The most of an error body read for its vendor code.
@@ -918,6 +908,42 @@ mod error_evidence_tests {
             let usage = outcome.observed.unwrap();
             assert_eq!((usage.input, usage.output), (5, 1));
             assert_eq!(outcome.payment, Payment::Usage(usage));
+        }
+    }
+
+    /// A complete credential refusal stays row 2 when later bytes fail to
+    /// parse or decompress: the failure invalidates usage, not the refusal.
+    #[test]
+    fn a_later_decode_failure_keeps_a_parsed_credential_refusal() {
+        let profile = Profile::AnthropicMessagesV1 {
+            max_output_tokens: 99,
+        };
+        let refusal = b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}\n\n";
+        let mut malformed_tail = refusal.to_vec();
+        malformed_tail.extend_from_slice(b"data: {\"type\":\"message_delta\",\n\n");
+        let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+        gzip.write_all(refusal).unwrap();
+        let mut corrupt_trailer = gzip.finish().unwrap();
+        let crc = corrupt_trailer.len() - 8;
+        corrupt_trailer[crc] ^= 0xff;
+        for (encoding, bytes) in [("identity", malformed_tail), ("gzip", corrupt_trailer)] {
+            let mut reader = ExchangeReader::new(Some(&profile));
+            reader.head(
+                200,
+                &[
+                    ("content-type".into(), "text/event-stream".into()),
+                    ("content-encoding".into(), encoding.into()),
+                ],
+            );
+            reader.body(&bytes);
+            let exchange = reader.finish(Ending::Complete);
+            assert_eq!(exchange.usage, Reported::Invalid, "{encoding}");
+            let outcome = classify(&exchange);
+            assert_eq!(
+                (outcome.row, outcome.payment, outcome.quota, outcome.health),
+                (2, Payment::Zero, false, Some(Health::SignIn)),
+                "{encoding}"
+            );
         }
     }
 
