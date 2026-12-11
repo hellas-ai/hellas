@@ -356,7 +356,24 @@ impl Devnet {
                 activity.push(events.clone());
 
                 use hellas_wire::ServiceMarker as _;
+                // A validator serves chain sync under its consensus key, as
+                // `validator.rs` does, so the genesis committee a full node
+                // reads names endpoints it can reach. Under any other key, a
+                // full node spends its startup timing out on each member.
+                use commonware_cryptography::{Signer as _, ed25519};
+                let key = ed25519::PrivateKey::from_seed(seed + ordinal as u64);
+                assert_eq!(
+                    key.public_key(),
+                    fixture.leaders[ordinal],
+                    "the fixture derives each member's key from the committee seed",
+                );
+                let key: [u8; 32] = key
+                    .encode()
+                    .as_ref()
+                    .try_into()
+                    .expect("an Ed25519 private key is 32 bytes");
                 let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                    .secret_key(iroh::SecretKey::from_bytes(&key))
                     .alpns(vec![
                         hellas_rpc::services::chain_sync::ChainSync::ALPN
                             .as_bytes()
@@ -446,6 +463,9 @@ impl Devnet {
                     devnet.storage().join(format!("full-node-{ordinal}")),
                     ordinal,
                 );
+                config
+                    .peers
+                    .extend(devnet.validators.iter().map(|v| v.chain_sync.clone()));
                 config
                     .peers
                     .extend(devnet.full_nodes.iter().map(|node| node.endpoint_addr()));
