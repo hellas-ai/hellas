@@ -3183,6 +3183,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "commonware-runtime",
+ "flate2",
  "futures",
  "getrandom 0.4.3",
  "hellas-admission",

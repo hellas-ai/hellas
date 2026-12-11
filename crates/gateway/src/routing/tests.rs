@@ -478,6 +478,63 @@ fn verified_account_refusals_stay_private_and_throttling_is_model_scoped() {
     assert!(choose(&routing, Some("two"), None).is_ok());
 }
 
+/// A gzip 400 is never decoded: a credit refusal in it pays nothing, as in
+/// paid and grant settlement, and briefly blocks the model like any
+/// unexplained error rather than charging the buyer for its own error.
+#[test]
+fn a_compressed_credit_refusal_pays_nothing_and_blocks_the_model() {
+    use std::io::Write as _;
+    let routing = Routing::new(
+        vec![row(&["a"], Some("one"))],
+        Fake::new(),
+        Default::default(),
+    )
+    .unwrap();
+    let mut one = choose(&routing, Some("one"), None).unwrap();
+    one.next();
+    let refusal = br#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}"#;
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gzip.write_all(refusal).unwrap();
+    let body = gzip.finish().unwrap();
+    use base64::Engine as _;
+    let exchange = hellas_fetch::usage::ExchangeReader::verified(
+        Some(&hellas_fetch::profile::Profile::AnthropicMessagesV1 {
+            max_output_tokens: 8,
+        }),
+        true,
+        [
+            hellas_fetch::http::HttpResponseEvent::Head {
+                dropped_non_ascii: false,
+                status: 400,
+                headers: vec![
+                    ("content-type".into(), "application/json".into()),
+                    ("content-encoding".into(), "gzip".into()),
+                ],
+            },
+            hellas_fetch::http::HttpResponseEvent::Body {
+                base64: base64::engine::general_purpose::STANDARD.encode(&body),
+            },
+        ]
+        .into_iter()
+        .map(Ok::<_, ()>),
+        hellas_fetch::outcome::Ending::Complete,
+    )
+    .unwrap();
+    assert_eq!(
+        exchange.outcome.payment,
+        hellas_fetch::outcome::Payment::Zero
+    );
+    let backend = one.backend.clone().unwrap();
+    HttpObservation {
+        instance: one.routing.instances[&backend],
+        backend,
+        model: one.model.clone(),
+        routing: Arc::downgrade(&one.routing),
+    }
+    .apply(&exchange, one.job.now());
+    assert!(choose(&routing, Some("one"), None).is_err());
+}
+
 #[test]
 fn throttling_without_retry_after_uses_a_bounded_default() {
     let routing = Routing::new(vec![row(&["a"], None)], Fake::new(), Default::default()).unwrap();

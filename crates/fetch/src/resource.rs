@@ -358,7 +358,7 @@ impl HttpResource {
     /// value is set, a body in an encoding the operation does not sign is
     /// decoded, and a profile's fixed fields are written. An explicit
     /// excessive cap is refused, never reduced.
-    #[cfg(feature = "usage")]
+    #[cfg(feature = "compression")]
     pub fn prepare(&self, request: &mut HttpFetchRequest) -> Result<Selected, TemplateError> {
         let (_, operation) = self.route(request)?;
         let mut candidate = request.clone();
@@ -925,7 +925,7 @@ mod tests {
         assert_eq!(terms.select(&capped), Err(TemplateError::ResponseCap));
     }
 
-    #[cfg(feature = "usage")]
+    #[cfg(feature = "compression")]
     #[test]
     fn prepare_completes_the_request_under_its_operation() {
         let terms = resource(vec![chat()]);
@@ -1060,7 +1060,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "usage")]
+    #[cfg(feature = "compression")]
     #[test]
     fn chat_checks_account_side_effects_before_and_after_preparation() {
         let terms = resource(vec![chat()]);
@@ -1105,7 +1105,7 @@ mod tests {
                 &body.to_string(),
             );
             assert_eq!(terms.select(&signed).is_ok(), allowed);
-            #[cfg(feature = "usage")]
+            #[cfg(feature = "compression")]
             assert_eq!(terms.prepare(&mut signed.clone()).is_ok(), allowed);
         }
     }
@@ -1405,7 +1405,7 @@ mod tests {
 
     /// A buyer may compress a body before signing; preparation decodes it so
     /// the seller reads the model and cap from plain JSON.
-    #[cfg(feature = "usage")]
+    #[cfg(feature = "compression")]
     #[test]
     fn prepare_decodes_a_compressed_body_and_refuses_an_unknown_encoding() {
         let terms = resource(vec![chat()]);
@@ -1447,7 +1447,7 @@ mod tests {
     /// An unprofiled model operation that does not sign a request encoding
     /// gets the decoded body too; a body that decodes past the request
     /// bound is refused.
-    #[cfg(feature = "usage")]
+    #[cfg(feature = "compression")]
     #[test]
     fn prepare_decodes_for_a_plain_model_operation_and_bounds_decompression() {
         use std::io::Write as _;

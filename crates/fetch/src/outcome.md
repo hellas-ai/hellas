@@ -17,9 +17,9 @@ and egress without an account applies only payment and quota.
 | 3 | unreachable before a head | zero | no | upstream |
 | 4 | 429 | zero | no | account-model-retry |
 | 5 | 408, 5xx, 529 | zero | no | account-model |
-| 6 | caller limit | usage or request fee | yes | none |
+| 6 | caller limit, with a readable body | usage or request fee | yes | none |
 | 7 | failure without a head | zero | no | account-model |
-| 8 | 400, 409, 413, 415, 422 | request fee | yes | none |
+| 8 | 400, 409, 413, 415, 422, with a readable body | request fee | yes | none |
 | 9 | 403 | zero | no | account-model |
 | 10 | 404 or other unlisted status | zero | no | account-model |
 | 11 | metered 2xx with a vendor terminal and valid usage | usage if billable | yes | by vendor code |
@@ -28,6 +28,11 @@ and egress without an account applies only payment and quota.
 | 14 | request-priced 2xx or 3xx | request fee | yes | none |
 
 A terminal with valid usage records a model block only for a recognised model, server or rate-limit error. A non-billable terminal alone has no health effect.
+
+The classifier never decodes a response. A profiled response in an encoding
+other than identity, which its operation does not request, is unreadable: its
+vendor error and usage are not read, rows 6 and 8 do not match it, so an error
+status pays zero and a metered 2xx has invalid usage.
 
 A caller limit pays billable terminal usage or valid prefix usage. Otherwise
 it pays the request fee. A metered 2xx is cut when its stream ends before the profile's

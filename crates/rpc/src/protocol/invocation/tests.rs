@@ -1870,7 +1870,9 @@ mod signed_resource_cutover {
             (authority.0, authority.1, authority.2),
             (1, vec!["x-api-key".to_owned()], 8)
         );
-        let listing = request("GET", "/v1/models", &[], "");
+        // A listing, like a generation, requests an identity body.
+        assert!(admit(&sold, &request("GET", "/v1/models", &[], "")).is_err());
+        let listing = request("GET", "/v1/models", &[IDENTITY], "");
         let authority = admit(&sold, &listing).unwrap().unwrap();
         assert_eq!((authority.0, authority.2), (2, 0));
         assert_eq!(authority.3, Some(Profile::OpenaiModelsListV1));
@@ -1880,7 +1882,7 @@ mod signed_resource_cutover {
         for refused in [
             request("POST", "/v1/files", &[JSON, IDENTITY], "{}"),
             request("POST", "/compat/v1/a/b", &[JSON, IDENTITY], "{}"),
-            request("GET", "/v1/models", &[], "{}"),
+            request("GET", "/v1/models", &[IDENTITY], "{}"),
             request(
                 "POST",
                 "/v1/chat/completions",

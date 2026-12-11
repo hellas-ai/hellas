@@ -72,7 +72,7 @@ impl Profile {
         } else {
             rules.push(one("accept", &["application/json"], false));
         }
-        rules.push(one("accept-encoding", &["identity"], !self.listing()));
+        rules.push(one("accept-encoding", &["identity"], true));
         if self.anthropic() {
             rules.push(one("anthropic-version", &[ANTHROPIC_VERSION], true));
         }
@@ -122,11 +122,16 @@ impl Profile {
             matches!(&r.values, HeaderValues::OneOf(v) if v.as_slice() == [ANTHROPIC_VERSION])) {
             return Err(TemplateError::Headers);
         }
+        // The classifier reads only an identity body.
+        if !rule("accept-encoding").is_some_and(|r| {
+            r.required
+                && matches!(&r.values, HeaderValues::OneOf(v) if v.as_slice() == ["identity"])
+        }) {
+            return Err(TemplateError::Headers);
+        }
         match self.dialect() {
             Some(dialect) => {
-                if !rule("accept-encoding").is_some_and(|r| r.required &&
-                    matches!(&r.values, HeaderValues::OneOf(v) if v.as_slice() == ["identity"]))
-                    || rule("accept").is_some_and(|r| !matches!(&r.values, HeaderValues::OneOf(v)
+                if rule("accept").is_some_and(|r| !matches!(&r.values, HeaderValues::OneOf(v)
                         if v.iter().all(|v| matches!(v.as_str(), "application/json" | "text/event-stream"))))
                 {
                     return Err(TemplateError::Headers);
@@ -240,7 +245,7 @@ impl Profile {
     /// The buyer's completion of a generation body: the operation's cap when
     /// the request names none, an unstored Responses request, and usage on a
     /// streamed Chat request.
-    #[cfg(feature = "usage")]
+    #[cfg(feature = "compression")]
     pub(crate) fn prepare(&self, body: &[u8]) -> Result<Vec<u8>, TemplateError> {
         let (Some(dialect), Some(max)) = (self.dialect(), self.max_output_tokens()) else {
             return Ok(body.to_vec());
@@ -275,7 +280,7 @@ impl Profile {
 }
 
 /// The request's one `content-encoding`, if it has one.
-#[cfg(feature = "usage")]
+#[cfg(feature = "compression")]
 pub(crate) fn request_encoding(
     request: &crate::http::HttpFetchRequest,
 ) -> Result<Option<&str>, TemplateError> {

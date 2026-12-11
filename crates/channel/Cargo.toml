@@ -48,6 +48,7 @@ url = "2"
 
 [dev-dependencies]
 bytes.workspace = true
+flate2 = "1"
 hellas-channel = { workspace = true, features = ["test-support"] }
 hellas-wire = { workspace = true, features = ["mux"] }
 proptest = "1.11"

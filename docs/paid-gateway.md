@@ -325,7 +325,8 @@ usage or a request fee; it then pays the job's fixed price. A row that pays
 zero (a credential refusal, a 429, a 5xx, an exhausted account) retires the
 job unpaid. The caller still receives the provider-signed response. Both ends
 and journal replay derive this from the signed exchange, never from the HTTP
-status alone. An established, healthy
+status alone. The classifier never decodes a body, so a profiled response in
+another encoding than identity pays nothing. An established, healthy
 channel performs no validator RPCs on its request or streaming paths. Requests
 use local credit checks, signatures and journal commits. Channels settle through
 the existing close protocol; nothing refills them automatically.

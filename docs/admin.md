@@ -246,7 +246,8 @@ A `profile` is a versioned name, tagged by `kind`:
 | `openai-models-list-v1`, `anthropic-models-list-v1` | `GET` without a body or `models` | Nothing; the listing request is priced per request |
 
 A generation profile's operation starts from one JSON `content-type`, an optional
-JSON or SSE `accept`, identity `accept-encoding` and, for Anthropic, the pinned
+JSON or SSE `accept`, a required identity `accept-encoding` (also on a listing
+operation) and, for Anthropic, the pinned
 `anthropic-version: 2023-06-01`; `anthropic-beta` stays absent unless the
 operation lists each approved combination in `one_of`. For example, `["a,b","c"]` permits `b,a` and `c`.
 A gateway translating a Messages client to another protocol accepts only the
@@ -278,6 +279,11 @@ reuse (by id or with skills), or `diagnostics.previous_message_id`. Server tools
 that bill more than tokens (web search, code execution) and unrecognized tool
 types are refused. A caller's tool schemas and inputs and inline documents and
 images are not checked for these names.
+
+Every profiled operation requests `accept-encoding: identity`. The outcome
+classifier never decodes a response: a profiled response in another encoding
+has unreadable evidence, so an error status pays nothing and a metered 2xx has
+invalid usage.
 
 The operator holds credentials on the backend, one per origin and header name
 (see [HTTPS Fetch](../crates/providers/HTTPS.md)). Admission matches a signed

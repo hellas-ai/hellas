@@ -8,8 +8,16 @@ repository.workspace = true
 documentation.workspace = true
 
 [features]
-# Usage decoding reads compressed vendor bodies; money-only consumers leave it out.
-usage = ["dep:brotli", "dep:flate2", "dep:hellas-private", "dep:zstd"]
+# Reads usage and vendor errors from identity bodies.
+usage = []
+# Decodes compressed bodies; money-only consumers leave it out.
+compression = [
+    "dep:brotli",
+    "dep:flate2",
+    "dep:hellas-private",
+    "dep:zstd",
+    "usage",
+]
 
 [dependencies]
 base64.workspace = true
@@ -29,4 +37,4 @@ zstd = "0.14"
 
 [[test]]
 name = "usage"
-required-features = ["usage"]
+required-features = ["compression"]

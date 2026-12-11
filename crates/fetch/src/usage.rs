@@ -6,8 +6,7 @@ use crate::outcome::{Ending, Exchange, Reported, Tokens};
 use crate::profile::Profile;
 use serde_json::Value;
 use std::{
-    borrow::Cow,
-    io::{self, Read, Write},
+    io::{self, Write},
     sync::Arc,
 };
 
@@ -449,9 +448,13 @@ impl Write for Usage {
 /// output cannot bypass the decoded-byte or SSE-frame allowance.
 pub enum UsageDecoder {
     Identity(Usage),
+    #[cfg(feature = "compression")]
     Gzip(flate2::write::GzDecoder<Usage>),
+    #[cfg(feature = "compression")]
     Deflate(flate2::write::ZlibDecoder<Usage>),
+    #[cfg(feature = "compression")]
     Brotli(Box<brotli::DecompressorWriter<Usage>>),
+    #[cfg(feature = "compression")]
     Zstd(zstd::stream::write::Decoder<'static, Usage>),
 }
 impl Default for UsageDecoder {
@@ -464,9 +467,13 @@ impl std::ops::Deref for UsageDecoder {
     fn deref(&self) -> &Usage {
         match self {
             Self::Identity(u) => u,
+            #[cfg(feature = "compression")]
             Self::Gzip(d) => d.get_ref(),
+            #[cfg(feature = "compression")]
             Self::Deflate(d) => d.get_ref(),
+            #[cfg(feature = "compression")]
             Self::Brotli(d) => d.get_ref(),
+            #[cfg(feature = "compression")]
             Self::Zstd(d) => d.get_ref(),
         }
     }
@@ -489,9 +496,13 @@ impl UsageDecoder {
             .as_str()
         {
             "" | "identity" => Self::Identity(usage),
+            #[cfg(feature = "compression")]
             "gzip" => Self::Gzip(flate2::write::GzDecoder::new(usage)),
+            #[cfg(feature = "compression")]
             "deflate" => Self::Deflate(flate2::write::ZlibDecoder::new(usage)),
+            #[cfg(feature = "compression")]
             "br" => Self::Brotli(Box::new(brotli::DecompressorWriter::new(usage, 4096))),
+            #[cfg(feature = "compression")]
             "zstd" => {
                 // A frame window may not exceed the decoded-byte allowance, so
                 // a hostile frame cannot allocate beyond what it may emit.
@@ -521,18 +532,26 @@ impl UsageDecoder {
     pub fn observe(&mut self, observer: Option<Observer>) {
         match self {
             Self::Identity(u) => u.observe(observer),
+            #[cfg(feature = "compression")]
             Self::Gzip(d) => d.get_mut().observe(observer),
+            #[cfg(feature = "compression")]
             Self::Deflate(d) => d.get_mut().observe(observer),
+            #[cfg(feature = "compression")]
             Self::Brotli(d) => d.get_mut().observe(observer),
+            #[cfg(feature = "compression")]
             Self::Zstd(d) => d.get_mut().observe(observer),
         }
     }
     pub fn content(&mut self, status: u16, value: Option<&str>, encoding: Option<&str>) {
-        let Self::Identity(mut usage) = std::mem::take(self) else {
-            let mut usage = Usage::default();
-            usage.fail(UsageFault::Malformed);
-            *self = Self::Identity(usage);
-            return;
+        let mut usage = match std::mem::take(self) {
+            Self::Identity(usage) => usage,
+            #[cfg(feature = "compression")]
+            _ => {
+                let mut usage = Usage::default();
+                usage.fail(UsageFault::Malformed);
+                *self = Self::Identity(usage);
+                return;
+            }
         };
         usage.status = status;
         usage.sse = value.is_some_and(|v| {
@@ -548,32 +567,29 @@ impl UsageDecoder {
         }
         let result = match self {
             Self::Identity(u) => u.write_all(bytes),
+            #[cfg(feature = "compression")]
             Self::Gzip(d) => d.write_all(bytes),
+            #[cfg(feature = "compression")]
             Self::Deflate(d) => d.write_all(bytes),
+            #[cfg(feature = "compression")]
             Self::Brotli(d) => d.write_all(bytes),
+            #[cfg(feature = "compression")]
             Self::Zstd(d) => d.write_all(bytes),
         };
         if result.is_err() {
             self.invalidate(UsageFault::Compression);
         }
     }
-    fn cutoff(&mut self) {
-        // Drain the codec's decoded bytes without treating an unfinished
-        // compressed stream, JSON value or SSE event as EOF.
-        let _ = match self {
-            Self::Identity(_) => return,
-            Self::Gzip(d) => d.flush(),
-            Self::Deflate(d) => d.flush(),
-            Self::Brotli(d) => d.flush(),
-            Self::Zstd(d) => d.flush(),
-        };
-    }
     fn usage_mut(&mut self) -> &mut Usage {
         match self {
             Self::Identity(u) => u,
+            #[cfg(feature = "compression")]
             Self::Gzip(d) => d.get_mut(),
+            #[cfg(feature = "compression")]
             Self::Deflate(d) => d.get_mut(),
+            #[cfg(feature = "compression")]
             Self::Brotli(d) => d.get_mut(),
+            #[cfg(feature = "compression")]
             Self::Zstd(d) => d.get_mut(),
         }
     }
@@ -588,12 +604,18 @@ impl UsageDecoder {
     }
     pub fn finish(&mut self) {
         let complete = match self {
-            Self::Identity(_) | Self::Brotli(_) => true,
+            Self::Identity(_) => true,
+            #[cfg(feature = "compression")]
+            Self::Brotli(_) => true,
+            #[cfg(feature = "compression")]
             Self::Gzip(d) => d.try_finish().is_ok(),
+            #[cfg(feature = "compression")]
             Self::Deflate(d) => d.try_finish().is_ok(),
+            #[cfg(feature = "compression")]
             Self::Zstd(d) => d.do_finish().is_ok(),
         };
         let mut usage = match std::mem::take(self) {
+            #[cfg(feature = "compression")]
             Self::Brotli(d) => d.into_inner().unwrap_or_else(|mut u| {
                 u.fail(UsageFault::Compression);
                 u
@@ -610,10 +632,12 @@ impl UsageDecoder {
 
 /// Decode a request body under the same bound for routing and grant checks:
 /// a decoded body may be as large as the Fetch request ceiling.
+#[cfg(feature = "compression")]
 pub fn decode_request_body<'a>(
     encoding: Option<&str>,
     body: &'a [u8],
-) -> Result<Cow<'a, [u8]>, &'static str> {
+) -> Result<std::borrow::Cow<'a, [u8]>, &'static str> {
+    use std::{borrow::Cow, io::Read};
     const LIMIT: usize = crate::http::MAX_FETCH_REQUEST_BODY_BYTES;
     let decode = |reader: &mut dyn Read| {
         hellas_private::read_bounded(reader, LIMIT).map_err(|error| {
@@ -670,11 +694,15 @@ pub struct ExchangeReader {
     dialect: Option<Dialect>,
     status: Option<u16>,
     retry_after: Option<u64>,
-    decoder: UsageDecoder,
-
+    usage: Usage,
+    /// A body in an encoding other than identity, left unread.
+    encoded: bool,
     malformed: bool,
 }
 impl ExchangeReader {
+    /// A reader that never decodes a body: a profile operation requests the
+    /// identity encoding, and every endpoint must read the same evidence
+    /// whatever codecs it was built with.
     pub fn new(profile: Option<&Profile>) -> Self {
         let dialect = profile.and_then(Profile::dialect);
         let mut usage = Usage::new(dialect.map_or(Mode::Telemetry, Mode::Strict));
@@ -689,7 +717,8 @@ impl ExchangeReader {
             dialect,
             status: None,
             retry_after: None,
-            decoder: UsageDecoder::Identity(usage),
+            usage,
+            encoded: false,
             malformed: false,
         }
     }
@@ -748,29 +777,42 @@ impl ExchangeReader {
         self.retry_after = one("retry-after")
             .flatten()
             .and_then(|value| value.trim().parse().ok());
-        match (one("content-type"), one("content-encoding")) {
-            (Some(kind), Some(encoding)) => self.decoder.content(status, kind, encoding),
-            _ => self.malformed = true,
+        let (Some(kind), Some(encoding)) = (one("content-type"), one("content-encoding")) else {
+            self.malformed = true;
+            return;
+        };
+        let identity = encoding
+            .is_none_or(|e| matches!(e.trim().to_ascii_lowercase().as_str(), "" | "identity"));
+        if !identity {
+            self.encoded = true;
+            self.usage.fail(UsageFault::Encoding);
+            return;
         }
+        self.usage.status = status;
+        self.usage.sse = kind.is_some_and(|v| {
+            v.split(';')
+                .next()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"))
+        });
     }
     pub fn body(&mut self, bytes: &[u8]) {
         let Some(_) = self.status else {
             self.malformed = true;
             return;
         };
-        self.decoder.push(bytes);
+        if !self.encoded {
+            self.usage.push(bytes);
+        }
     }
     pub fn finish(self, ending: Ending) -> Exchange {
         self.finish_observed(ending).0
     }
     fn finish_observed(mut self, ending: Ending) -> (Exchange, Option<Tokens>) {
-        let prior = self.decoder.observed;
-        // A cut can leave an unfinished JSON line or compressed trailer after
-        // complete, ordered usage reports. Only EOF closes those structures.
+        let prior = self.usage.observed;
+        // A cut can leave an unfinished JSON line after complete, ordered
+        // usage reports. Only EOF closes it.
         if ending == Ending::Complete {
-            self.decoder.finish();
-        } else {
-            self.decoder.cutoff();
+            self.usage.finish();
         }
         (
             Exchange {
@@ -778,15 +820,73 @@ impl ExchangeReader {
                 status: self.status,
                 retry_after: self.retry_after,
                 ending,
-                vendor_error: self.decoder.vendor_error,
+                // Only a profile reads the body for evidence.
+                encoded: self.encoded && self.usage.error_profile.is_some(),
+                vendor_error: self.usage.vendor_error,
                 usage: if self.malformed {
                     Reported::Invalid
                 } else {
-                    self.decoder.reported()
+                    self.usage.reported()
                 },
             },
-            self.decoder.observed.or(prior),
+            self.usage.observed.or(prior),
         )
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    use crate::outcome::{Payment, classify};
+    use flate2::{Compression, write::GzEncoder};
+
+    fn read(
+        profile: &Profile,
+        status: u16,
+        encoding: &str,
+        body: &[u8],
+    ) -> crate::outcome::Outcome {
+        let mut reader = ExchangeReader::new(Some(profile));
+        reader.head(
+            status,
+            &[
+                ("content-type".into(), "application/json".into()),
+                ("content-encoding".into(), encoding.into()),
+            ],
+        );
+        reader.body(body);
+        classify(&reader.finish(Ending::Complete))
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+        gzip.write_all(bytes).unwrap();
+        gzip.finish().unwrap()
+    }
+
+    /// A compressed metered body is never read, so its usage is invalid.
+    #[test]
+    fn a_compressed_metered_body_pays_nothing() {
+        let profile = Profile::OpenaiChatV1 {
+            max_output_tokens: 8,
+        };
+        let json = br#"{"usage":{"prompt_tokens":7,"completion_tokens":3}}"#;
+        assert_eq!(read(&profile, 200, "identity", json).row, 11);
+        let outcome = read(&profile, 200, "gzip", &gzip(json));
+        assert_eq!((outcome.row, outcome.payment), (13, Payment::Zero));
+    }
+
+    /// A compressed 400 cannot show whether it is the buyer's error or the
+    /// seller's exhausted credit, so it pays nothing either way.
+    #[test]
+    fn a_compressed_credit_refusal_pays_nothing() {
+        let profile = Profile::AnthropicMessagesV1 {
+            max_output_tokens: 8,
+        };
+        let refusal = br#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}"#;
+        assert_eq!(read(&profile, 400, "identity", refusal).row, 1);
+        let outcome = read(&profile, 400, "gzip", &gzip(refusal));
+        assert_eq!((outcome.row, outcome.payment), (10, Payment::Zero));
     }
 }
 
@@ -795,6 +895,8 @@ mod error_evidence_tests {
     use super::*;
     use crate::outcome::{Health, Payment, classify};
     use flate2::{Compression, write::GzEncoder};
+
+    const REFUSAL: &[u8] = b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}\n\n";
 
     #[test]
     fn anthropic_credit_refusal_requires_the_complete_status_type_and_message() {
@@ -841,8 +943,10 @@ mod error_evidence_tests {
         }
     }
 
+    /// An unread gzip error body cannot show which error it is, so it pays
+    /// zero like the identity one, without that error's health.
     #[test]
-    fn listing_errors_have_the_same_outcome_for_identity_and_gzip() {
+    fn listing_errors_pay_zero_for_identity_and_gzip() {
         for (profile, error) in [
             (
                 Profile::OpenaiModelsListV1,
@@ -868,14 +972,12 @@ mod error_evidence_tests {
                 reader.body(bytes);
                 let outcome = classify(&reader.finish(Ending::Complete));
                 assert_eq!((outcome.payment, outcome.quota), (Payment::Zero, false));
-                assert_eq!(
-                    outcome.health,
-                    Some(if profile.anthropic() {
-                        Health::SignIn
-                    } else {
-                        Health::Account
-                    })
-                );
+                let health = match (encoding, profile.anthropic()) {
+                    ("gzip", _) => Health::AccountModel { retry_after: None },
+                    (_, true) => Health::SignIn,
+                    (_, false) => Health::Account,
+                };
+                assert_eq!(outcome.health, Some(health));
             }
         }
     }
@@ -904,6 +1006,11 @@ mod error_evidence_tests {
             );
             reader.body(bytes);
             let outcome = classify(&reader.finish(Ending::Failed));
+            // A gzip body is never read, so it reports no usage.
+            if encoding == "gzip" {
+                assert_eq!((outcome.row, outcome.payment), (13, Payment::Zero));
+                continue;
+            }
             assert_eq!(outcome.row, 12);
             let usage = outcome.observed.unwrap();
             assert_eq!((usage.input, usage.output), (5, 1));
@@ -912,39 +1019,30 @@ mod error_evidence_tests {
     }
 
     /// A complete credential refusal stays row 2 when later bytes fail to
-    /// parse or decompress: the failure invalidates usage, not the refusal.
+    /// parse: the failure invalidates usage, not the refusal.
     #[test]
-    fn a_later_decode_failure_keeps_a_parsed_credential_refusal() {
+    fn a_later_parse_failure_keeps_a_parsed_credential_refusal() {
         let profile = Profile::AnthropicMessagesV1 {
             max_output_tokens: 99,
         };
-        let refusal = b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}\n\n";
-        let mut malformed_tail = refusal.to_vec();
+        let mut malformed_tail = REFUSAL.to_vec();
         malformed_tail.extend_from_slice(b"data: {\"type\":\"message_delta\",\n\n");
-        let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
-        gzip.write_all(refusal).unwrap();
-        let mut corrupt_trailer = gzip.finish().unwrap();
-        let crc = corrupt_trailer.len() - 8;
-        corrupt_trailer[crc] ^= 0xff;
-        for (encoding, bytes) in [("identity", malformed_tail), ("gzip", corrupt_trailer)] {
-            let mut reader = ExchangeReader::new(Some(&profile));
-            reader.head(
-                200,
-                &[
-                    ("content-type".into(), "text/event-stream".into()),
-                    ("content-encoding".into(), encoding.into()),
-                ],
-            );
-            reader.body(&bytes);
-            let exchange = reader.finish(Ending::Complete);
-            assert_eq!(exchange.usage, Reported::Invalid, "{encoding}");
-            let outcome = classify(&exchange);
-            assert_eq!(
-                (outcome.row, outcome.payment, outcome.quota, outcome.health),
-                (2, Payment::Zero, false, Some(Health::SignIn)),
-                "{encoding}"
-            );
-        }
+        let mut reader = ExchangeReader::new(Some(&profile));
+        reader.head(
+            200,
+            &[
+                ("content-type".into(), "text/event-stream".into()),
+                ("content-encoding".into(), "identity".into()),
+            ],
+        );
+        reader.body(&malformed_tail);
+        let exchange = reader.finish(Ending::Complete);
+        assert_eq!(exchange.usage, Reported::Invalid);
+        let outcome = classify(&exchange);
+        assert_eq!(
+            (outcome.row, outcome.payment, outcome.quota, outcome.health),
+            (2, Payment::Zero, false, Some(Health::SignIn))
+        );
     }
 
     #[test]
@@ -970,9 +1068,15 @@ mod error_evidence_tests {
                 );
                 reader.body(&bytes);
                 let outcome = classify(&reader.finish(ending));
+                // A gzip body is never read: no refusal, no usage, no pay.
+                let expected = if encoding == "gzip" {
+                    (13, Payment::Zero, true, Some(Health::Fault))
+                } else {
+                    (2, Payment::Zero, false, Some(Health::SignIn))
+                };
                 assert_eq!(
                     (outcome.row, outcome.payment, outcome.quota, outcome.health),
-                    (2, Payment::Zero, false, Some(Health::SignIn))
+                    expected
                 );
             }
         }

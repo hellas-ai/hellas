@@ -11,6 +11,10 @@ pub struct Exchange {
     /// Seconds from the head's `retry-after`, when it gives a number.
     pub retry_after: Option<u64>,
     pub ending: Ending,
+    /// A profiled response in an encoding other than identity. Its vendor
+    /// error and usage were never read, so it cannot show the buyer caused
+    /// the error.
+    pub encoded: bool,
     pub vendor_error: Option<VendorError>,
     pub usage: Reported,
 }
@@ -118,7 +122,7 @@ pub fn classify(exchange: &Exchange) -> Outcome {
     if is(&[408, 529]) || status.is_some_and(|s| (500..600).contains(&s)) {
         return outcome(5, Payment::Zero, false, model);
     }
-    if exchange.ending == Ending::CallerLimit && status.is_some() {
+    if exchange.ending == Ending::CallerLimit && status.is_some() && !exchange.encoded {
         let payment = match exchange.usage {
             Reported::Terminal {
                 billable: true,
@@ -136,7 +140,7 @@ pub fn classify(exchange: &Exchange) -> Outcome {
     let Some(status) = status else {
         return outcome(7, Payment::Zero, false, model);
     };
-    if is(&[400, 409, 413, 415, 422]) {
+    if is(&[400, 409, 413, 415, 422]) && !exchange.encoded {
         return outcome(8, Payment::RequestFee, true, None);
     }
     if status == 403 {
@@ -192,6 +196,7 @@ mod tests {
             status,
             retry_after: None,
             ending,
+            encoded: false,
             vendor_error: None,
             usage: Reported::Terminal {
                 billable: true,
@@ -336,5 +341,14 @@ mod tests {
         assert_eq!(classify(&refused).row, 2);
         // After a head, the status and usage decide, not how the result ended.
         assert_eq!(classify(&exchange(Some(200), Unreachable)).row, 11);
+        // An unread error body cannot show the buyer caused it: zero.
+        let mut encoded = exchange(Some(400), Complete);
+        encoded.encoded = true;
+        assert_eq!(classify(&encoded).row, 10);
+        assert_eq!(classify(&encoded).payment, Payment::Zero);
+        encoded.status = Some(200);
+        encoded.ending = CallerLimit;
+        encoded.usage = Reported::Invalid;
+        assert_eq!(classify(&encoded).row, 13);
     }
 }

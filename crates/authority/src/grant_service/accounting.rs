@@ -319,6 +319,56 @@ mod tests {
         );
     }
 
+    /// A gzip 400 is never decoded, so a credit refusal in it cannot be told
+    /// from the buyer's own error: it is free, as the identity one is.
+    #[test]
+    fn a_compressed_credit_refusal_is_free() {
+        use std::io::Write as _;
+        let mut policy = crate::test_support::policy();
+        let mut resource = crate::test_support::chat_resource("https://anthropic.test", 8);
+        let mut operation = hellas_fetch::resource::Operation::profiled(
+            "/v1/messages",
+            Profile::AnthropicMessagesV1 {
+                max_output_tokens: 8,
+            },
+            4096,
+        );
+        operation.max_response_bytes = 4096;
+        resource.operations = vec![operation];
+        crate::test_support::use_http(&mut policy, resource);
+        let (input, key) = input(&policy, CHAT);
+        let refusal = br#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}"#;
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gzip.write_all(refusal).unwrap();
+        for (encoding, bytes) in [
+            ("identity", refusal.to_vec()),
+            ("gzip", gzip.finish().unwrap()),
+        ] {
+            let head = hellas_rpc::fetch::encode_fetch_event_payload(&OutputEvent::Adaptor(
+                AdaptorEvent::Http(HttpResponseEvent::Head {
+                    dropped_non_ascii: false,
+                    status: 400,
+                    headers: vec![
+                        ("content-type".into(), "application/json".into()),
+                        ("content-encoding".into(), encoding.into()),
+                    ],
+                }),
+            ))
+            .unwrap();
+            let body = hellas_rpc::fetch::encode_fetch_event_payload(&OutputEvent::Adaptor(
+                AdaptorEvent::Http(HttpResponseEvent::Body {
+                    base64: STANDARD.encode(&bytes),
+                }),
+            ))
+            .unwrap();
+            assert_eq!(
+                settle(&policy, &input, &key, &finished(&[head, body])),
+                UsageObservation::Observed(Charge::default()),
+                "{encoding}"
+            );
+        }
+    }
+
     /// Generic egress has no profile: a delivered response pays the request
     /// fee whatever its body says.
     #[test]
