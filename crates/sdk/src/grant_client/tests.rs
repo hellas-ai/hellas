@@ -1,5 +1,5 @@
 use super::*;
-use hellas_auth::authority::Revision;
+use hellas_admission::Revision;
 use hellas_authority::model::grant::budget::*;
 use hellas_authority::model::grant::records::{GrantDef, Offer};
 use hellas_authority::work_store::grant::NodeStore;

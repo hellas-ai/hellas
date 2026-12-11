@@ -2,25 +2,14 @@
 //! Repair belongs to the signing client; a provider only compares the already
 //! signed request with these terms.
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use hellas_rpc::http_fetch::HttpFetchRequest;
-use hellas_rpc::{HttpTemplate, HttpTls};
+use hellas_fetch::dialect::{Dialect, Quirk};
+use hellas_fetch::http::HttpFetchRequest;
+use hellas_fetch::template::{FeeBearingTool, TemplateError};
+use hellas_fetch::{HttpTemplate, HttpTls};
+use hellas_rpc::protocol::invocation::responses::{Transport, UnrestrictedSettings, check_fixed};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-
-pub use crate::model::http_usage::Dialect;
-use hellas_rpc::protocol::invocation::fetch::TemplateError;
-use hellas_rpc::protocol::invocation::responses::{
-    FeeBearingTool, Transport, UnrestrictedSettings, check_fixed,
-};
-
-/// A way a vendor departs from its dialect.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Quirk {
-    /// The vendor refuses tool namespaces.
-    NoNamespaces,
-}
 
 /// Exact model identifiers allowed on one existing path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,12 +104,12 @@ impl HttpResource {
         }
         let body = request.body()?;
         let encoding = request_encoding(request)?;
-        let decoded = crate::model::http_usage::decode_request_body(encoding, &body)
+        let decoded = hellas_fetch::usage::decode_request_body(encoding, &body)
             .map_err(|_| TemplateError::Malformed)?;
         let body: Value =
-            hellas_rpc::json::unique_json(&decoded).map_err(|_| TemplateError::Malformed)?;
+            hellas_fetch::json::unique_json(&decoded).map_err(|_| TemplateError::Malformed)?;
         if let Some(policy) = policy {
-            let model = crate::model::http_usage::request_model(&body)
+            let model = hellas_fetch::usage::request_model(&body)
                 .map_err(|_| TemplateError::Model)?
                 .ok_or(TemplateError::Model)?;
             if !policy.models.iter().any(|allowed| allowed == model) {
@@ -195,11 +184,10 @@ impl HttpResource {
             return self.matches(request);
         }
         let raw = request.body()?;
-        let decoded =
-            crate::model::http_usage::decode_request_body(request_encoding(request)?, &raw)
-                .map_err(|_| TemplateError::Malformed)?;
+        let decoded = hellas_fetch::usage::decode_request_body(request_encoding(request)?, &raw)
+            .map_err(|_| TemplateError::Malformed)?;
         let mut body: Value =
-            hellas_rpc::json::unique_json(&decoded).map_err(|_| TemplateError::Malformed)?;
+            hellas_fetch::json::unique_json(&decoded).map_err(|_| TemplateError::Malformed)?;
         let object = body.as_object_mut().ok_or(TemplateError::Malformed)?;
         if !(object.contains_key(field)
             || self.dialect == Dialect::OpenaiChat && object.contains_key("max_completion_tokens"))

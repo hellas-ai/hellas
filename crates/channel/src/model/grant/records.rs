@@ -1,5 +1,5 @@
+use hellas_admission::Revision;
 use hellas_auth::PublicKey;
-use hellas_auth::authority::Revision;
 use hellas_kernel::{Key, NetworkId};
 use hellas_rpc::ProviderEnrollmentBundle;
 use serde::{Deserialize, Deserializer, Serializer, de::Error as _};

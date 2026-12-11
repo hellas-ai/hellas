@@ -1,6 +1,7 @@
 //! Fixed V2 encodings assembled field-by-field.
+use hellas_admission::Revision;
 use hellas_auth::Digest;
-use hellas_auth::authority::{GrantId, NodeKey, PrincipalId, ResourceId, Revision, UnixMillis};
+use hellas_auth::authority::{GrantId, NodeKey, PrincipalId, ResourceId, UnixMillis};
 use hellas_channel::job;
 use hellas_channel::model::grant::*;
 use hellas_channel::model::work::{PrivateRecord, WorkAuthorization};

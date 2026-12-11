@@ -1099,13 +1099,13 @@ pub fn fetch_policy() -> InvocationPolicy {
 }
 pub fn fetch_bundle(nonce: u8) -> PreparedInvocation {
     let contract = hellas_rpc::FetchContract::http().unwrap();
-    let body = serde_json::to_vec(&hellas_rpc::http_fetch::HttpFetchRequest {
+    let body = serde_json::to_vec(&hellas_fetch::http::HttpFetchRequest {
         url: "https://example.com/private-input".into(),
         method: "GET".into(),
         headers: vec![],
         body_base64: String::new(),
-        tls: Some(hellas_rpc::HttpTls {
-            roots: hellas_rpc::HttpTrustRoots::WebPki,
+        tls: Some(hellas_fetch::HttpTls {
+            roots: hellas_fetch::HttpTrustRoots::WebPki,
             spki_sha256: vec![],
         }),
         max_response_bytes: 128,
@@ -1132,7 +1132,8 @@ pub fn fetch_bundle(nonce: u8) -> PreparedInvocation {
     .unwrap()
 }
 pub fn fetch_transcript(input: &PreparedInvocation) -> Vec<OutputEventEnvelope> {
-    use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent, OutputEvent, StopReason};
+    use hellas_fetch::http::HttpResponseEvent;
+    use hellas_rpc::output::{AdaptorEvent, OutputEvent, StopReason};
     let events = [
         OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Head {
             status: 200,

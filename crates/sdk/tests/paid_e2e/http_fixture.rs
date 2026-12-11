@@ -2,7 +2,7 @@
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hellas_authority::{node::NodeCoordinator, work_store::grant::NodeStore};
-use hellas_rpc::{HttpTls, HttpTrustRoots};
+use hellas_fetch::{HttpTls, HttpTrustRoots};
 use hellas_sdk::daemon_config::{Backend, BackendKind, Credential, Upstream};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 pub(super) const SECRET: &str = "local-mock-seller-secret";

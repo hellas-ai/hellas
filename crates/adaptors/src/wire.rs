@@ -85,7 +85,7 @@ pub enum WireEventData {
 /// Bounded SSE decoding for upstream responses.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SseDecoder {
-    frames: hellas_rpc::sse::SseDecoder,
+    frames: hellas_fetch::sse::SseDecoder,
     received_bytes: usize,
     events: u64,
 }
@@ -146,7 +146,7 @@ impl SseDecoder {
 
     fn wire(
         &mut self,
-        events: Vec<hellas_rpc::sse::SseEvent>,
+        events: Vec<hellas_fetch::sse::SseEvent>,
     ) -> AdaptorResult<Vec<WireStreamEvent>> {
         let text = |bytes: Vec<u8>| {
             String::from_utf8(bytes).map_err(|source| {

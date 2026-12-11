@@ -697,9 +697,9 @@ async fn explicit_model_rules_preserve_their_shape_and_advertise_the_backend_ren
 
 #[test]
 fn an_http_resource_serves_https_or_plain_http_on_a_host_the_owner_names() {
-    use hellas_rpc::http_fetch::HttpFetchRequest;
-    use hellas_rpc::protocol::invocation::fetch::TemplateError;
-    use hellas_rpc::{HttpTls, HttpTrustRoots};
+    use hellas_fetch::http::HttpFetchRequest;
+    use hellas_fetch::template::TemplateError;
+    use hellas_fetch::{HttpTls, HttpTrustRoots};
     let public = || {
         Some(HttpTls {
             roots: HttpTrustRoots::WebPki,
@@ -781,7 +781,8 @@ fn an_http_resource_serves_https_or_plain_http_on_a_host_the_owner_names() {
 /// the signed-request codec refuses one byte more.
 #[test]
 fn a_request_at_the_body_ceiling_fits_every_bound_derived_from_it() {
-    use hellas_rpc::fetch::{FetchProtocolError, MAX_FETCH_REQUEST_BODY_BYTES as CEILING};
+    use hellas_fetch::http::MAX_FETCH_REQUEST_BODY_BYTES as CEILING;
+    use hellas_rpc::fetch::FetchProtocolError;
     let resource = Resource::new(
         "codex".into(),
         "codex".into(),

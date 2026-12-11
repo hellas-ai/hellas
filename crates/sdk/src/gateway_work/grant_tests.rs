@@ -7,9 +7,10 @@ use futures::StreamExt;
 use hellas_auth::{ProducerSigningKey, PublicKey};
 use hellas_authority::model::grant::admin::{WorkControlCommand, WorkControlReply};
 use hellas_authority::model::grant::{budget::*, resource::*};
+use hellas_fetch::dialect::Dialect;
+use hellas_fetch::http::HttpResponseEvent;
 use hellas_gateway::{WorkEvent, WorkExecutionBackend, WorkFetchRequest};
-use hellas_rpc::output::OutputEvent;
-use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent};
+use hellas_rpc::output::{AdaptorEvent, OutputEvent};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -22,7 +23,7 @@ use {
 
 use hellas_channel::test_support::backend::{Backend, Completion, Reply};
 fn inspect_chat(request: &hellas_rpc::fetch::FetchInput) {
-    let http = hellas_rpc::http_fetch::HttpFetchRequest::decode(request.body.as_bytes()).unwrap();
+    let http = hellas_fetch::http::HttpFetchRequest::decode(request.body.as_bytes()).unwrap();
     let body: serde_json::Value = serde_json::from_slice(&http.body().unwrap()).unwrap();
     assert_eq!(body["max_tokens"], 6);
     assert_eq!(body["stream_options"]["include_usage"], true);
@@ -266,7 +267,7 @@ impl Fixture {
             body["max_tokens"] = cap.into();
         }
         let template = &self.template;
-        let http = hellas_rpc::http_fetch::HttpFetchRequest {
+        let http = hellas_fetch::http::HttpFetchRequest {
             url: format!("{}{}", template.origin, template.paths[0]),
             method: "POST".into(),
             headers: vec![],
@@ -1026,7 +1027,7 @@ async fn the_command_executor_runs_a_grant_once_and_replays_it() {
         .await;
     let options = host.options(vec![]);
     let policy = options.target.offer().grant.policies[0].clone();
-    let http = hellas_rpc::http_fetch::HttpFetchRequest {
+    let http = hellas_fetch::http::HttpFetchRequest {
         url: format!("{}{}", template.origin, template.paths[0]),
         method: "POST".into(),
         headers: vec![],
@@ -1543,7 +1544,7 @@ async fn watch_reports_health_for_every_resource_on_a_shared_grant() {
 /// and the provider's check refuses one above the resource's.
 #[test]
 fn a_missing_responses_output_cap_is_the_resources_cap() {
-    use hellas_rpc::protocol::invocation::fetch::TemplateError;
+    use hellas_fetch::template::TemplateError;
     use hellas_rpc::protocol::invocation::responses::ResponsesSettings;
     let resource = ResponsesResource {
         model: "model-a".into(),

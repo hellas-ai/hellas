@@ -11,6 +11,7 @@ members = [
     "crates/client",
     "crates/cloud",
     "crates/executor",
+    "crates/fetch",
     "crates/gateway",
     "crates/genesis",
     "crates/kernel",
@@ -72,6 +73,7 @@ hellas-channel = { path = "crates/channel", default-features = false }
 hellas-client = { path = "crates/client", default-features = false }
 hellas-cloud = { path = "crates/cloud", default-features = false }
 hellas-executor = { path = "crates/executor", default-features = false }
+hellas-fetch = { path = "crates/fetch" }
 hellas-gateway = { path = "crates/gateway", default-features = false }
 hellas-genesis = { path = "crates/genesis", default-features = false }
 hellas-kernel = { path = "crates/kernel", default-features = false }

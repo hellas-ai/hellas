@@ -22,7 +22,7 @@ pub fn budgets(
     let definition = |node, parent, limits, concurrent| BudgetDef {
         node,
         parent: Some(parent),
-        revision: auth::Revision(1),
+        revision: hellas_admission::Revision(1),
         limits,
         max_in_flight: std::num::NonZeroU16::new(concurrent).unwrap(),
     };
@@ -250,7 +250,7 @@ impl WorkAdmin {
 
     pub async fn create(&self, definition: crate::model::grant::records::GrantDef) {
         use crate::model::grant::admin::*;
-        assert_eq!(definition.revision, auth::Revision(1));
+        assert_eq!(definition.revision, hellas_admission::Revision(1));
         self.command(WorkControlCommand::Create {
             id: definition.id,
             terms: AllowanceTerms {
@@ -340,7 +340,7 @@ pub fn allowance(
     use crate::model::grant::records::*;
     GrantDef {
         id,
-        revision: auth::Revision(1),
+        revision: hellas_admission::Revision(1),
         policies,
         budget: BudgetNode::Subject {
             pool: POOL,
@@ -451,7 +451,7 @@ async fn configure(
     let revision = store
         .state()
         .configuration()
-        .map_or(auth::Revision(0), |stored| stored.revision);
+        .map_or(hellas_admission::Revision(0), |stored| stored.revision);
     store
         .configure(
             revision,

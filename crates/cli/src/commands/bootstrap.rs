@@ -1,8 +1,9 @@
 //! Pairing and local owner startup share exclusive authority ownership.
 use anyhow::{Context, Result, ensure};
 use commonware_runtime::Clock as _;
+use hellas_admission::Revision;
 use hellas_auth::authority::{
-    AuthorityId, CredentialSecret, NodeKey, Ownership, PrincipalId, Revision, UnixMillis,
+    AuthorityId, CredentialSecret, NodeKey, Ownership, PrincipalId, UnixMillis,
 };
 use hellas_authority::{
     authenticator::Authenticator,

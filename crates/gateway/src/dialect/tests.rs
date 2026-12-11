@@ -2,8 +2,8 @@ use crate::{HttpRoute, HttpTarget, Presentation, WorkEvent, WorkFetchRequest};
 use axum::{body::Body, http::Request};
 use base64::Engine as _;
 use hellas_adaptors::seller::{Dialect, Quirks, Seller};
-use hellas_rpc::http_fetch::HttpFetchRequest;
-use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent, OutputEvent, StopReason};
+use hellas_fetch::http::{HttpFetchRequest, HttpResponseEvent};
+use hellas_rpc::output::{AdaptorEvent, OutputEvent, StopReason};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
@@ -134,7 +134,7 @@ async fn app(seller: Seller, reply: String) -> (axum::Router, Arc<Vendor>) {
                     url: format!("https://seller.example{upstream}"),
                     tls: None,
                     headers: vec![],
-                    max_response_bytes: hellas_rpc::http_fetch::MAX_HTTP_RESPONSE_BYTES,
+                    max_response_bytes: hellas_fetch::http::MAX_HTTP_RESPONSE_BYTES,
                     models: Some(vec!["m".into()]),
                 },
                 seller: Some(seller),

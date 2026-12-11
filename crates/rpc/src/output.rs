@@ -7,6 +7,7 @@
 //! every field here is protocol surface; changing any shape is a payload
 //! codec version change (see the codec strings in [`crate::fetch`]).
 
+use hellas_fetch::http::HttpResponseEvent;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
@@ -64,16 +65,6 @@ impl OutputEvent {
 pub enum AdaptorEvent {
     /// Exact HTTP metadata and bytes, without LLM-specific projection.
     Http(HttpResponseEvent),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum HttpResponseEvent {
-    Head {
-        status: u16,
-        headers: Vec<(String, String)>,
-    },
-    /// Standard padded base64, preserving arbitrary binary bodies.
-    Body { base64: String },
 }
 
 /// The provider's JSON for an item it added, for one of the item's own stream

@@ -2,7 +2,8 @@ use super::*;
 use hellas_attestation::apple_app_id_hash;
 #[path = "../../../attestation/tests/fixtures/apple.rs"]
 mod device;
-use hellas_auth::authority::{GrantId, Revision, UnixMillis};
+use hellas_admission::Revision;
+use hellas_auth::authority::{GrantId, UnixMillis};
 use hellas_auth::{Digest, ProducerSigningKey};
 use hellas_rpc::{
     ProviderEnrollmentBundle, ProviderGenesisStatement, RootProof, SignedProviderGenesis,
@@ -536,11 +537,11 @@ fn apple_offer_pin_verifies_static_root_policy_then_open_and_result() {
         config_change: Default::default(),
         resource: hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"test resource")),
         account: hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"test account")),
-        revision: hellas_auth::authority::Revision(1),
+        revision: hellas_admission::Revision(1),
         name: "responses".into(),
         http: None,
-        pricing: hellas_authority::model::grant::pricing::Pricing {
-            revision: hellas_auth::authority::Revision(1),
+        pricing: hellas_admission::Pricing {
+            revision: hellas_admission::Revision(1),
             rates: None,
         },
         responses: Some(

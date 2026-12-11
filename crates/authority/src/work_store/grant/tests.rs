@@ -1,8 +1,9 @@
 //! Grant accounting has no chain fixture. The same signed Fetch input used by
 //! Work is admitted here without constructing financial channel terms.
 
+use hellas_admission::Revision;
 use hellas_auth::Digest;
-use hellas_auth::authority::{GrantId, ResourceId, Revision, UnixMillis};
+use hellas_auth::authority::{GrantId, ResourceId, UnixMillis};
 use hellas_private::StoreLocation;
 use hellas_rpc::*;
 use proptest::prelude::*;
@@ -700,7 +701,7 @@ async fn new_machine_meters_check_accepted_and_paused_terms() {
         let policy = &mut initial.policies[0];
         policy.revision.0 += 1;
         use_http(policy, chat_resource("https://meter.test", 8));
-        policy.http.as_mut().unwrap().dialect = crate::model::grant::resource::Dialect::None;
+        policy.http.as_mut().unwrap().dialect = hellas_fetch::dialect::Dialect::None;
         store
             .configure_resource(policy.clone(), UnixMillis(1000))
             .await
@@ -720,7 +721,7 @@ async fn new_machine_meters_check_accepted_and_paused_terms() {
             def.enabled = false;
         } else {
             def.policies[0].http.as_mut().unwrap().dialect =
-                crate::model::grant::resource::Dialect::OpenaiChat;
+                hellas_fetch::dialect::Dialect::OpenaiChat;
         }
         if !revoke {
             def.policies[0].revision.0 += 1;

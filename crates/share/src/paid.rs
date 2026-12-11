@@ -1,6 +1,7 @@
 //! A standing paid offer takes its execution policy from the resource catalogue.
 use anyhow::{Context, Result};
-use hellas_auth::authority::{GrantId, Revision};
+use hellas_admission::Revision;
+use hellas_auth::authority::GrantId;
 use hellas_authority::model::grant::{
     admin::{WorkControlCommand, WorkControlReply},
     records::GrantPolicy,

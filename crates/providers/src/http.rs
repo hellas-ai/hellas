@@ -10,8 +10,8 @@ use hellas_executor::{
     FetchProviderResponseHead, FetchRequestView, HttpResponseHead, PreparedFetchRequest,
     ProjectedFetch,
 };
-use hellas_rpc::http_fetch::{HttpFetchRequest, check_headers};
-use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent, OutputEvent, StopReason};
+use hellas_fetch::http::{HttpFetchRequest, HttpResponseEvent, check_headers};
+use hellas_rpc::output::{AdaptorEvent, OutputEvent, StopReason};
 use hellas_rpc::{ContentId, FetchContract};
 use reqwest::{
     Url,
@@ -55,7 +55,7 @@ pub struct HttpCredential {
     pub allowed_paths: Vec<String>,
     pub allowed_methods: Vec<String>,
     /// Operator-owned trust boundary. Caller pins may only narrow these roots.
-    pub trust_roots: hellas_rpc::HttpTrustRoots,
+    pub trust_roots: hellas_fetch::HttpTrustRoots,
     pub header_name: String,
     pub header_value: HttpSecret,
 }
@@ -112,7 +112,7 @@ impl HttpFetchProvider {
                         other
                             .allowed_paths
                             .iter()
-                            .any(|other| hellas_rpc::http_fetch::path::overlaps(value, other))
+                            .any(|other| hellas_fetch::http::path::overlaps(value, other))
                     })
                     && credential
                         .allowed_methods
@@ -121,7 +121,7 @@ impl HttpFetchProvider {
             }) {
                 return Err(fault("overlapping HTTP credential scopes"));
             }
-            hellas_rpc::HttpTls {
+            hellas_fetch::HttpTls {
                 roots: credential.trust_roots.clone(),
                 spki_sha256: vec![],
             }
@@ -142,7 +142,7 @@ impl HttpFetchProvider {
                     .map_err(|_| fault("invalid credential header"))?;
             }
             for path in &credential.allowed_paths {
-                hellas_rpc::http_fetch::path::validate_scope(path)
+                hellas_fetch::http::path::validate_scope(path)
                     .map_err(|_| fault("credential paths must be canonical paths with at most one {segment} segment"))?;
             }
             if credential.allowed_methods.iter().any(|method| {
@@ -185,7 +185,7 @@ impl HttpFetchProvider {
                 && credential
                     .allowed_paths
                     .iter()
-                    .any(|path| hellas_rpc::http_fetch::path::matches(path, url.path()))
+                    .any(|path| hellas_fetch::http::path::matches(path, url.path()))
                 && credential.allowed_methods.contains(&request.method)
         }) else {
             return Ok(None);

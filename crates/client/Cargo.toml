@@ -101,6 +101,7 @@ base64.workspace = true
 bytes.workspace = true
 ciborium.workspace = true
 futures.workspace = true
+hellas-admission.workspace = true
 hellas-authority = { workspace = true, features = ["test-support"] }
 hellas-channel = { workspace = true, features = ["test-support"] }
 hellas-kernel = { workspace = true, features = ["secp256k1"] }

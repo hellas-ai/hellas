@@ -15,7 +15,8 @@ use crate::model::grant::{
     grant_work_id,
     records::{GrantError, Offer, SignedOffer},
 };
-use hellas_auth::authority::{Revision, UnixMillis};
+use hellas_admission::Revision;
+use hellas_auth::authority::UnixMillis;
 use hellas_auth::{Digest, ProducerSigningKey, PublicKey, Signature};
 use hellas_channel::job::WorkContext;
 use hellas_channel::work_store::journal::{Journal, JournalId, JournalKind, MAX_RECORD_BYTES};
@@ -705,7 +706,7 @@ fn metered_request_bytes(
         // A compressed body is counted at its decoded size.
         Some(SignedRequest::Http(request)) => {
             let body = request.body().map_err(|_| GrantError::Malformed)?;
-            crate::model::http_usage::decode_request_body(
+            hellas_fetch::usage::decode_request_body(
                 crate::model::grant::resource::request_encoding(&request)?,
                 &body,
             )
@@ -728,7 +729,7 @@ pub(super) fn charge_for_request_size(reserved: Charge, request_bytes: u64) -> C
 
 enum SignedRequest {
     Responses(hellas_rpc::JsonBytes),
-    Http(hellas_rpc::http_fetch::HttpFetchRequest),
+    Http(hellas_fetch::http::HttpFetchRequest),
 }
 
 /// The signed request of a Fetch job under a Responses or HTTP resource.
@@ -758,7 +759,7 @@ fn signed_request(
             Some(SignedRequest::Responses(signed.body))
         }
         hellas_rpc::FetchSchema::HttpV1 if policy.http.is_some() => Some(SignedRequest::Http(
-            hellas_rpc::http_fetch::HttpFetchRequest::decode(signed.body.as_bytes())
+            hellas_fetch::http::HttpFetchRequest::decode(signed.body.as_bytes())
                 .map_err(|_| GrantError::Malformed)?,
         )),
         _ => None,

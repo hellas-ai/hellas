@@ -1,8 +1,8 @@
 //! Bounded connection reuse after per-request credential and DNS validation.
 use super::{fault, tls};
 use hellas_executor::FetchProviderError;
-use hellas_rpc::HttpTls;
-use hellas_rpc::http_fetch::HttpFetchRequest;
+use hellas_fetch::HttpTls;
+use hellas_fetch::http::HttpFetchRequest;
 use reqwest::{Client, Url};
 use std::{
     collections::VecDeque,

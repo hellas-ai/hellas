@@ -25,7 +25,7 @@ async fn both_listeners_keep_admitted_backends_when_fetch_configuration_changes(
         let origin = format!("https://localhost:{}", socket.local_addr().unwrap().port());
         let mut template = chat_resource(&origin, 6);
         use base64::Engine;
-        template.tls.as_mut().unwrap().roots = hellas_rpc::HttpTrustRoots::Certificates {
+        template.tls.as_mut().unwrap().roots = hellas_fetch::HttpTrustRoots::Certificates {
             der_base64: vec![base64::engine::general_purpose::STANDARD.encode(cert.cert.der())],
         };
         let (started, mut reached) = tokio::sync::mpsc::unbounded_channel();

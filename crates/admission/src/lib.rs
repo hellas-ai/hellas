@@ -6,12 +6,30 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod pricing;
 #[cfg(test)]
 mod tests;
+
+pub use pricing::{Pricing, PricingError, UnitPrice};
 
 pub type Millis = u64;
 const HOUR: Millis = 3_600_000;
 const DAY: Millis = 86_400_000;
+
+/// A record's revision, as an owner advances it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Revision(pub u64);
+
+impl Revision {
+    pub fn next(self) -> Option<Self> {
+        self.0.checked_add(1).map(Self)
+    }
+
+    /// A new record starts at one; updates advance exactly once without wrapping.
+    pub fn follows(self, previous: Option<Self>) -> bool {
+        previous.unwrap_or(Self(0)).next() == Some(self)
+    }
+}
 
 /// One reservation. Ids are per role, so one task holding two reservations
 /// uses two ids.

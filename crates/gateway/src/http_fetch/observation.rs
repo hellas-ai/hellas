@@ -1,6 +1,6 @@
 #[cfg(test)]
-use hellas_authority::model::http_usage::Usage;
-use hellas_authority::model::http_usage::UsageDecoder;
+use hellas_fetch::usage::Usage;
+use hellas_fetch::usage::UsageDecoder;
 #[cfg(test)]
 use std::io::Write;
 use std::{sync::Arc, time::SystemTime};

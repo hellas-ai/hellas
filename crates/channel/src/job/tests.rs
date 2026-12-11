@@ -2,7 +2,8 @@ use super::*;
 use crate::model::grant::ChannelId;
 use crate::model::work::next_payment;
 use crate::test_support::channel as fixture;
-use hellas_auth::authority::{GrantId, ResourceId, Revision, UnixMillis};
+use hellas_admission::Revision;
+use hellas_auth::authority::{GrantId, ResourceId, UnixMillis};
 use hellas_rpc::JsonBytes;
 use hellas_rpc::protocol::invocation::output::{FailureReason, InvocationOutput, Outcome};
 

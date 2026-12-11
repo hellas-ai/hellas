@@ -4,7 +4,7 @@ use hellas_private::StoreLocation;
 #[tokio::test]
 async fn signed_model_and_settings_limits_reject_before_client_signing_and_provider_reservation() {
     use hellas_authority::work_store::grant::{GrantChannelState, GrantClientStore};
-    use hellas_rpc::protocol::invocation::fetch::TemplateError;
+    use hellas_fetch::template::TemplateError;
     let directory = tempfile::tempdir().unwrap();
     let (mut store, application) = setup(&directory.path().join("provider")).await;
     let now = UnixMillis(1000);
@@ -296,7 +296,7 @@ async fn identical_interpreters_keep_separate_accounts_and_exact_signed_resource
 
 #[tokio::test]
 async fn same_work_policy_uses_the_selected_resources_https_bounds() {
-    use hellas_rpc::protocol::invocation::fetch::TemplateError;
+    use hellas_fetch::template::TemplateError;
     let directory = tempfile::tempdir().unwrap();
     let (mut store, application) = setup(directory.path()).await;
     let now = UnixMillis(1000);

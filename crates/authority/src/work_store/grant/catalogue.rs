@@ -1,12 +1,13 @@
 //! Stable resource ownership and current policy; accepted policies stay in grant history.
 use super::{NodeStoreError, State};
-use crate::model::grant::resource::Dialect;
 use crate::model::grant::{
     GrantJobAuthorizationV1,
     budget::BudgetNode,
     records::{GrantDef, GrantError, GrantPolicy},
 };
-use hellas_auth::authority::{ResourceId, Revision};
+use hellas_admission::Revision;
+use hellas_auth::authority::ResourceId;
+use hellas_fetch::dialect::Dialect;
 
 /// Why the owner may not publish or keep a paid Responses offer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

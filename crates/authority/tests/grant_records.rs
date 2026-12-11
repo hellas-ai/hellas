@@ -2,10 +2,14 @@
 mod device;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use hellas_admission::Revision;
 use hellas_auth::PublicKey;
-use hellas_auth::authority::{GrantId, Revision, UnixMillis};
+use hellas_auth::authority::{GrantId, UnixMillis};
 use hellas_authority::model::grant::records::verify_software_enrollment;
 use hellas_channel::test_support::{channel_client, principal, software_enrollment};
+use hellas_fetch::dialect::Dialect;
+use hellas_fetch::http::HttpFetchRequest;
+use hellas_fetch::template::TemplateError;
 use hellas_kernel::NetworkId;
 use hellas_rpc::*;
 use std::num::NonZeroU64;
@@ -21,8 +25,8 @@ fn resource() -> HttpResource {
         paths: vec!["/v1/chat/completions".into()],
         methods: vec!["POST".into()],
         account_backed: true,
-        tls: Some(hellas_rpc::HttpTls {
-            roots: hellas_rpc::HttpTrustRoots::Certificates {
+        tls: Some(hellas_fetch::HttpTls {
+            roots: hellas_fetch::HttpTrustRoots::Certificates {
                 der_base64: vec![STANDARD.encode(b"fixture DER")],
             },
             spki_sha256: vec![],
@@ -34,9 +38,9 @@ fn resource() -> HttpResource {
         model_policy: None,
     }
 }
-fn request(body: serde_json::Value) -> http_fetch::HttpFetchRequest {
+fn request(body: serde_json::Value) -> HttpFetchRequest {
     let r = resource();
-    http_fetch::HttpFetchRequest {
+    HttpFetchRequest {
         url: format!("{}{}", r.origin, r.paths[0]),
         method: "POST".into(),
         headers: vec![],
@@ -92,7 +96,7 @@ fn signed_template_is_exact_and_only_client_repairs_generation() {
         match field {
             0 => altered.url = "https://elsewhere.lan/v1/chat/completions".into(),
             1 => altered.method = "GET".into(),
-            2 => altered.tls.as_mut().unwrap().roots = hellas_rpc::HttpTrustRoots::WebPki,
+            2 => altered.tls.as_mut().unwrap().roots = hellas_fetch::HttpTrustRoots::WebPki,
             _ => altered
                 .headers
                 .push(("authorization".into(), "caller-key".into())),
@@ -135,7 +139,7 @@ fn messages_requests_cap_max_tokens() {
 /// than tokens, and tool types it does not know.
 #[test]
 fn messages_refuse_fee_bearing_server_tools() {
-    use hellas_rpc::protocol::invocation::responses::FeeBearingTool;
+    use hellas_fetch::template::FeeBearingTool;
     use serde_json::json;
     let mut r = resource();
     r.paths = vec!["/v1/messages".into()];
@@ -184,7 +188,7 @@ fn https_offer() -> Offer {
         config_change: Default::default(),
         resource: hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"test resource")),
         account: hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"test account")),
-        revision: hellas_auth::authority::Revision(1),
+        revision: hellas_admission::Revision(1),
         name: "glm".into(),
         invocation_policy: InvocationPolicy {
             admissions: vec![hellas_rpc::protocol::invocation::Admission::Fetch {
@@ -209,8 +213,8 @@ fn https_offer() -> Offer {
             },
         },
         http: Some(resource()),
-        pricing: hellas_authority::model::grant::pricing::Pricing {
-            revision: hellas_auth::authority::Revision(1),
+        pricing: hellas_admission::Pricing {
+            revision: hellas_admission::Revision(1),
             rates: None,
         },
         responses: None,
@@ -578,7 +582,7 @@ fn account_backed_resources_require_consent() {
 
 #[test]
 fn http_responses_accounting_refuses_fee_bearing_tools_and_account_containers() {
-    use hellas_rpc::protocol::invocation::responses::{FeeBearingTool, Fixed};
+    use hellas_fetch::template::{FeeBearingTool, Fixed};
     use serde_json::json;
 
     let mut policy = resource();

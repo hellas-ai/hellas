@@ -340,7 +340,7 @@ async fn shared_audio_path_uses_multipart_model_and_its_own_body_limit() {
         let ordinary = Request::post("/v1/completions")
             .body(Body::from(vec![
                 0;
-                hellas_rpc::fetch::MAX_FETCH_REQUEST_BODY_BYTES
+                hellas_fetch::http::MAX_FETCH_REQUEST_BODY_BYTES
                     + 1
             ]))
             .unwrap();

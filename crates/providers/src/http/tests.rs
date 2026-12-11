@@ -1,7 +1,7 @@
 use super::*;
 use hellas_auth::Digest;
 use hellas_channel::test_support::context;
-use hellas_rpc::{HttpTls, HttpTrustRoots};
+use hellas_fetch::{HttpTls, HttpTrustRoots};
 use hellas_rpc::{InputCommitment, JsonBytes};
 use rcgen::generate_simple_self_signed;
 use sha2::{Digest as _, Sha256};
@@ -184,7 +184,7 @@ async fn rate_limit_is_returned_with_its_body_and_delay_without_retrying() {
 async fn coding_response_can_exceed_the_old_half_megabyte_ceiling() {
     let body = vec![b'x'; 1024 * 1024];
     let (mut request, calls, _, task) = server(200, body.clone(), None).await;
-    request.max_response_bytes = hellas_rpc::http_fetch::MAX_HTTP_RESPONSE_BYTES;
+    request.max_response_bytes = hellas_fetch::http::MAX_HTTP_RESPONSE_BYTES;
     let mut response = provider().run(prepared(&request)).await.unwrap();
     let mut received = Vec::new();
     while let Some(chunk) = response.stream.next().await {

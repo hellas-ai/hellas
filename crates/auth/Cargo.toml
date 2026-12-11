@@ -17,6 +17,7 @@ getrandom = { version = "0.4", features = ["wasm_js"] }
 [dependencies]
 ed25519-dalek.workspace = true
 getrandom = "0.4"
+hellas-admission.workspace = true
 hellas-kernel = { workspace = true, optional = true, features = ["webauthn"] }
 hellas-webauthn.workspace = true
 hellas-xet = { workspace = true, features = ["chunking", "serde"] }

@@ -2,9 +2,10 @@ use super::{AdminArgs, AdminCommand, OfflineArgs};
 use crate::commands::contributions::offer_fingerprints;
 use anyhow::{Context, Result, ensure};
 use commonware_runtime::{Clock as _, Supervisor as _};
+use hellas_admission::Revision;
 use hellas_auth::authority::{
     AdministrationRecord, Credential, CredentialHolder, CredentialId, GrantCommand, GrantId,
-    GrantSpec, NodeKey, Ownership, Revision, UnixMillis,
+    GrantSpec, NodeKey, Ownership, UnixMillis,
 };
 use hellas_authority::model::grant::admin::{
     MAX_ADMIN_BYTES, WorkControlCommand, WorkControlReply,

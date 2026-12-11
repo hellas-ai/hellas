@@ -2,7 +2,9 @@
 //! the output cap, the fields every request has fixed, and the settings a
 //! restricted resource admits. These checks constrain signed requests; the
 //! adaptor forces the fixed transport fields and passes everything else on.
-use super::fetch::TemplateError;
+use hellas_fetch::template::TemplateError;
+#[cfg(feature = "fetch")]
+use hellas_fetch::template::{FeeBearingTool, Fixed};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "fetch")]
 use serde_json::Value;
@@ -58,32 +60,6 @@ pub const TOKEN_PRICED_TOOLS: &[&str] = &[
     "computer_use_preview",
     "mcp",
 ];
-
-/// A fee-bearing built-in tool a request named.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FeeBearingTool {
-    ImageGeneration,
-    CodeInterpreter,
-    FileSearch,
-    WebSearch,
-    HostedShell,
-    CodeExecution,
-    Unrecognised,
-}
-impl std::fmt::Display for FeeBearingTool {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::ImageGeneration => "the image_generation tool",
-            Self::CodeInterpreter => "the code_interpreter tool",
-            Self::FileSearch => "the file_search tool",
-            Self::WebSearch => "the web search tool",
-            Self::HostedShell => "the shell tool without an explicit local environment",
-            Self::CodeExecution => "the code execution tool",
-            Self::Unrecognised => "an unrecognised built-in tool",
-        })
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -243,10 +219,10 @@ impl ResponsesResource {
     #[cfg(feature = "fetch")]
     pub fn matches(&self, bytes: &[u8]) -> Result<u64, TemplateError> {
         self.validate()?;
-        if bytes.len() > crate::fetch::MAX_FETCH_REQUEST_BODY_BYTES {
+        if bytes.len() > hellas_fetch::http::MAX_FETCH_REQUEST_BODY_BYTES {
             return Err(TemplateError::Malformed);
         }
-        let body = crate::json::unique_json(bytes).map_err(|_| TemplateError::Malformed)?;
+        let body = hellas_fetch::json::unique_json(bytes).map_err(|_| TemplateError::Malformed)?;
         let object = body.as_object().ok_or(TemplateError::Malformed)?;
         if object.get("model").and_then(Value::as_str) != Some(self.model.as_str()) {
             return Err(TemplateError::Model);
@@ -265,31 +241,6 @@ impl ResponsesResource {
         }
         Ok(cap)
     }
-}
-
-/// A field every stateless Responses request has fixed, whatever its resource
-/// allows. The result is streamed and depends only on the signed request, and
-/// a recipient spends tokens from the owner's vendor account and nothing else:
-/// it cannot reach state the account holds, raise the price per token, or tag
-/// the account.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
-pub enum Fixed {
-    #[error("request must stream its response unobfuscated")]
-    Unstreamed,
-    #[error("request must not let the vendor store the response")]
-    Stored,
-    #[error(
-        "request uses a stored response, conversation, prompt, item or background run of the owner's vendor account"
-    )]
-    StoredState,
-    #[error(
-        "request refers to a file, vector store, container or connector held by the owner's vendor account"
-    )]
-    AccountState,
-    #[error("request asks for a service tier other than the account's default")]
-    ServiceTier,
-    #[error("request tags the owner's vendor account with metadata, a user or a safety identifier")]
-    AccountTag,
 }
 
 /// Keys that name state held by the owner's vendor account, refused wherever

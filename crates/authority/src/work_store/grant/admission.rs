@@ -4,9 +4,10 @@ use crate::model::grant::{
     GrantJobAuthorizationV1,
     budget::{Charge, Meter},
 };
+use hellas_admission::Revision;
 use hellas_auth::authority::UnixMillis;
 use hellas_auth::authority::{
-    AuthenticatedCaller, CallerRecord, GrantId, MAX_DELEGATION_DEPTH, Permission, Revision,
+    AuthenticatedCaller, CallerRecord, GrantId, MAX_DELEGATION_DEPTH, Permission,
 };
 use serde::{Deserialize, Serialize};
 

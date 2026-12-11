@@ -53,7 +53,7 @@ impl HttpTarget {
     /// The Work Fetch job that sends `upstream` to this target.
     pub(crate) fn work(
         &self,
-        upstream: &hellas_rpc::http_fetch::HttpFetchRequest,
+        upstream: &hellas_fetch::http::HttpFetchRequest,
     ) -> Result<WorkFetchRequest, WorkGatewayError> {
         upstream
             .validate()

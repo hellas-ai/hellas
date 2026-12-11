@@ -1,5 +1,6 @@
 use super::principal;
 use crate::work::{admission::*, *};
+use hellas_fetch::http::HttpResponseEvent;
 use hellas_rpc::{fetch::*, output::*};
 use std::sync::{
     Arc,

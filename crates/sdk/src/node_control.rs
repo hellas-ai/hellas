@@ -3,6 +3,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use commonware_runtime::Clock as _;
+use hellas_admission::Revision;
 use hellas_auth::{Digest, authority::*};
 use hellas_authority::{
     node::{NodeCoordinator, SessionKey},

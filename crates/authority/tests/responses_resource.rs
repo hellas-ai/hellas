@@ -1,4 +1,5 @@
-use hellas_rpc::protocol::invocation::{fetch::TemplateError, responses::*};
+use hellas_fetch::template::{FeeBearingTool, Fixed, TemplateError};
+use hellas_rpc::protocol::invocation::responses::*;
 use serde_json::{Value, json};
 
 fn resource() -> ResponsesResource {
@@ -465,6 +466,6 @@ fn invalid_configuration_and_duplicate_or_oversized_json_fail_closed() {
         Err(TemplateError::Fixed(Fixed::Stored))
     );
     let mut oversized = body();
-    oversized["input"] = json!("x".repeat(hellas_rpc::fetch::MAX_FETCH_REQUEST_BODY_BYTES));
+    oversized["input"] = json!("x".repeat(hellas_fetch::http::MAX_FETCH_REQUEST_BODY_BYTES));
     assert_eq!(check(&policy, oversized), Err(TemplateError::Malformed));
 }

@@ -1,6 +1,6 @@
 //! Owner-approved bounds for automatic paid-channel offers.
 use super::{setup::ProviderChannelPolicy, work::*};
-use hellas_auth::authority::Revision;
+use hellas_admission::Revision;
 use hellas_kernel::{
     BlockHeight, ChannelTiming, NetworkId, PayoutDestination, Penalty, PenaltyRoute, Side,
     SideTerms,

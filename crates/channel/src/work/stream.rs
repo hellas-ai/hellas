@@ -902,7 +902,8 @@ mod tests {
     async fn retained_hydration_preserves_ephemeral_bodies_until_their_terminal() {
         use crate::test_support::channel as fixture;
         use base64::Engine as _;
-        use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent, OutputEvent, StopReason};
+        use hellas_fetch::http::HttpResponseEvent;
+        use hellas_rpc::output::{AdaptorEvent, OutputEvent, StopReason};
         let provider_root = tempfile::tempdir().unwrap();
         let client_root = tempfile::tempdir().unwrap();
         let mut policy = fixture::work_policy();
@@ -1346,7 +1347,8 @@ mod tests {
     async fn paused_stream(pause_at: PauseAt, after: AfterPause) {
         use crate::test_support::channel as fixture;
         use base64::Engine as _;
-        use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent, OutputEvent, StopReason};
+        use hellas_fetch::http::HttpResponseEvent;
+        use hellas_rpc::output::{AdaptorEvent, OutputEvent, StopReason};
         use hellas_rpc::protocol::invocation::{Admission, fetch};
         use std::time::Duration;
 

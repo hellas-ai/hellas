@@ -27,7 +27,7 @@ pub struct HttpCredentialConfig {
     pub allowed_methods: Vec<String>,
     /// Defaults to public WebPKI. Private roots must be explicitly operator-owned.
     #[serde(default)]
-    pub trust_roots: Option<hellas_rpc::HttpTrustRoots>,
+    pub trust_roots: Option<hellas_fetch::HttpTrustRoots>,
     pub header_name: String,
     #[serde(flatten)]
     pub source: HttpSecretConfig,
@@ -266,7 +266,7 @@ impl HttpProviderConfig {
                 allowed_methods: config.allowed_methods,
                 trust_roots: config
                     .trust_roots
-                    .unwrap_or(hellas_rpc::HttpTrustRoots::WebPki),
+                    .unwrap_or(hellas_fetch::HttpTrustRoots::WebPki),
                 header_name: config.header_name,
                 header_value,
             });

@@ -2,8 +2,9 @@
 use super::{ComputeEvent, WorkEvent, WorkGatewayError};
 use axum::http::{HeaderMap, StatusCode, header};
 use futures::StreamExt;
+use hellas_fetch::http::HttpResponseEvent;
 use hellas_rpc::{
-    output::{AdaptorEvent, HttpResponseEvent, OutputEvent, StopReason},
+    output::{AdaptorEvent, OutputEvent, StopReason},
     protocol::invocation::output::InvocationOutput,
     provenance::ExecutionProvenance,
 };
@@ -89,7 +90,7 @@ pub(super) async fn http(stream: crate::WorkFetchStream, limit: u32) -> Completi
                 status,
                 headers,
             })) if reply.is_none() && (200..=599).contains(&status) => {
-                hellas_rpc::http_fetch::check_headers(&headers, false)
+                hellas_fetch::http::check_headers(&headers, false)
                     .map_err(|error| WorkGatewayError::Execution(error.into()))?;
                 let mut retained = HeaderMap::new();
                 for (name, value) in headers {
@@ -115,7 +116,7 @@ pub(super) async fn http(stream: crate::WorkFetchStream, limit: u32) -> Completi
             OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Body { base64 }))
                 if reply.is_some() =>
             {
-                let bytes = hellas_rpc::http_fetch::decode_base64(&base64)
+                let bytes = hellas_fetch::http::decode_base64(&base64)
                     .map_err(|error| WorkGatewayError::Execution(error.into()))?;
                 let body = &mut reply.as_mut().unwrap().bytes;
                 if bytes.len() > (limit as usize).saturating_sub(body.len()) {

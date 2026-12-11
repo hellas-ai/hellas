@@ -181,44 +181,6 @@ pub enum RouteError {
     RouteComponentLimit { field: &'static str, actual: usize },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
-pub enum TemplateError {
-    #[error("request model is outside the resource policy")]
-    Model,
-    #[error("request settings are outside the resource policy")]
-    Settings,
-    #[error(transparent)]
-    Fixed(super::responses::Fixed),
-    #[error(
-        "request uses {0}, whose cost to the owner is not only tokens; this resource does not allow fee-bearing tools"
-    )]
-    FeeBearingTool(super::responses::FeeBearingTool),
-    #[error("request origin (scheme, host and port) differs from the resource's")]
-    Origin,
-    #[error("request path, query or method is outside the resource")]
-    PathMethod,
-    #[error(
-        "request TLS terms differ from the resource's: HTTPS needs its exact trust roots and pins, plain HTTP has none"
-    )]
-    Tls,
-    #[error("invalid request headers")]
-    Headers,
-    #[error("invalid generation bound")]
-    GenerationCap,
-    #[error("invalid streaming usage request")]
-    StreamUsage,
-    #[error("response byte limit differs from what the resource allows")]
-    ResponseCap,
-    #[error("malformed resource request")]
-    Malformed,
-}
-#[cfg(feature = "fetch")]
-impl From<crate::http_fetch::HttpRequestError> for TemplateError {
-    fn from(_: crate::http_fetch::HttpRequestError) -> Self {
-        Self::Malformed
-    }
-}
-
 /// Fetch-specific bounds; upload, output bytes and execution time belong to the
 /// common invocation limits signed by the provider's owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,7 +231,7 @@ pub struct SharedResource {
 #[serde(rename_all = "snake_case")]
 pub enum SharedTerms {
     Responses(super::responses::ResponsesResource),
-    Http(super::http_template::HttpTemplate),
+    Http(hellas_fetch::HttpTemplate),
 }
 
 // One canonical spelling survives the internally tagged admission's serde buffer.
@@ -448,14 +410,14 @@ pub(super) fn check_request(
                 .map_err(|e| error(e.to_string()))?;
         }
         Some(SharedTerms::Http(terms)) => {
-            let request = crate::http_fetch::HttpFetchRequest::decode(input.body.as_bytes())
+            let request = hellas_fetch::http::HttpFetchRequest::decode(input.body.as_bytes())
                 .map_err(|e| error(e.to_string()))?;
             terms.matches(&request).map_err(|e| error(e.to_string()))?;
         }
         None => {}
     }
     if parameters.contract.schema() == FetchSchema::HttpV1 {
-        let request = crate::http_fetch::HttpFetchRequest::decode(input.body.as_bytes())
+        let request = hellas_fetch::http::HttpFetchRequest::decode(input.body.as_bytes())
             .map_err(|e| error(e.to_string()))?;
         if let FetchEgress::FixedHttps(endpoint) = parameters.contract.egress()
             && request.url != *endpoint
@@ -471,7 +433,7 @@ pub(super) fn check_request(
         if parameters.contract.schema() != FetchSchema::HttpV1 {
             return Err(error("open Fetch requires the HTTPS schema"));
         }
-        let request = crate::http_fetch::HttpFetchRequest::decode(input.body.as_bytes())
+        let request = hellas_fetch::http::HttpFetchRequest::decode(input.body.as_bytes())
             .map_err(|e| error(e.to_string()))?;
         let url = request.parsed_url().map_err(|e| error(e.to_string()))?;
         if (*require_spki_pin
@@ -652,7 +614,7 @@ pub fn validate_output(
             crate::protocol::value::decode_canonical_dag_cbor(input_artifact.bytes.as_bytes())?;
         let input =
             crate::fetch::verify_input_events(&input_events).map_err(|e| error(e.to_string()))?;
-        let request = crate::http_fetch::HttpFetchRequest::decode(input.body.as_bytes())
+        let request = hellas_fetch::http::HttpFetchRequest::decode(input.body.as_bytes())
             .map_err(|e| error(e.to_string()))?;
         crate::http_fetch::HttpFetchResponse::from_output(&request, &response)
             .map_err(|e| error(e.to_string()))?;

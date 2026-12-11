@@ -1,12 +1,14 @@
 use super::*;
-use hellas_auth::{Digest, authority::Revision};
+use hellas_admission::Revision;
+use hellas_admission::{Pricing, UnitPrice};
+use hellas_auth::Digest;
 use hellas_authority::model::grant::{
     configuration::{ConfiguredBudget, NodeConfiguration},
-    pricing::{Pricing, UnitPrice},
     records::{ConfigChange, GrantPolicy},
-    resource::{Dialect, HttpResource, PathModelPolicy},
+    resource::{HttpResource, PathModelPolicy},
 };
 use hellas_client::model::ModelSpec;
+use hellas_fetch::dialect::Dialect;
 use hellas_gateway::Presentation;
 use hellas_rpc::protocol::invocation::responses::{ResponsesOutput, ResponsesResource};
 use hellas_rpc::protocol::invocation::{Admission, InvocationPolicy, Limits, Match};
@@ -60,7 +62,7 @@ impl Default for ResponsesLimits {
     fn default() -> Self {
         Self {
             max_request_body_bytes: std::num::NonZeroU32::new(
-                hellas_rpc::fetch::MAX_FETCH_REQUEST_BODY_BYTES as u32,
+                hellas_fetch::http::MAX_FETCH_REQUEST_BODY_BYTES as u32,
             )
             .unwrap(),
             max_output_events: std::num::NonZeroU32::new(
@@ -77,7 +79,7 @@ fn account_backed(http: &HttpResource, credentials: &[Credential]) -> bool {
             && credential.allowed_paths.iter().any(|scope| {
                 http.paths
                     .iter()
-                    .any(|path| hellas_rpc::http_fetch::path::overlaps(scope, path))
+                    .any(|path| hellas_fetch::http::path::overlaps(scope, path))
             })
             && credential
                 .allowed_methods
@@ -370,7 +372,7 @@ impl Resource {
                 if !model_route {
                     let limits = responses.map(|(_, limits)| *limits).unwrap_or_default();
                     let body_bytes = limits.max_request_body_bytes.get();
-                    if body_bytes as usize > hellas_rpc::fetch::MAX_FETCH_REQUEST_BODY_BYTES {
+                    if body_bytes as usize > hellas_fetch::http::MAX_FETCH_REQUEST_BODY_BYTES {
                         return Err("request body limit exceeds the Fetch protocol maximum".into());
                     }
                     if limits.max_output_events.get() as usize

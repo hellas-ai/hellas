@@ -3,9 +3,10 @@
 use crate::model::grant::budget::{
     BudgetDef, BudgetNode, Limit, MAX_BUDGET_PATH_LEN, Meter, Window,
 };
+use hellas_admission::Revision;
 use hellas_admission::{Book, HoldId, Key, Spec};
 use hellas_auth::Digest;
-use hellas_auth::authority::{Revision, UnixMillis};
+use hellas_auth::authority::UnixMillis;
 use std::collections::BTreeMap;
 
 const MAX_BUDGET_NODES: usize = 1024;

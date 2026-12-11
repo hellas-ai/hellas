@@ -9,9 +9,8 @@ use hellas_executor::{
     FetchAdaptorError, FetchAdaptorFactory, FetchAdaptorSession, FetchCall, FetchProjector,
     FetchRequestView, PreparedFetchRequest, ProjectedFetch,
 };
-use hellas_rpc::fetch::{
-    MAX_FETCH_REQUEST_BODY_BYTES, encode_fetch_event_payload, encode_fetch_terminal_payload,
-};
+use hellas_fetch::http::MAX_FETCH_REQUEST_BODY_BYTES;
+use hellas_rpc::fetch::{encode_fetch_event_payload, encode_fetch_terminal_payload};
 use hellas_rpc::protocol::invocation::responses::{Transport, check_fixed, force};
 use hellas_rpc::protocol::value::CanonicalDecodeError;
 use hellas_rpc::{ContentId, FetchContract, FetchEgress, FetchSchema, JsonBytes};
@@ -78,7 +77,7 @@ fn prepare_streaming_request(
     if body.len() > MAX_FETCH_REQUEST_BODY_BYTES {
         return Err(fetch_failed("signed Fetch request body exceeds its limit"));
     }
-    let JsonValue::Object(mut object) = hellas_rpc::json::unique_json(body)
+    let JsonValue::Object(mut object) = hellas_fetch::json::unique_json(body)
         .map_err(|_| fetch_failed("invalid Responses request"))?
     else {
         return Err(fetch_failed("Responses request must be a JSON object"));

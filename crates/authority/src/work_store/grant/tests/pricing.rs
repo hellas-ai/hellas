@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::grant::pricing::{Pricing, UnitPrice};
+use hellas_admission::{Pricing, UnitPrice};
 use std::num::NonZeroU64;
 use {crate::test_support::ids, hellas_channel::test_support::actors::FRIEND};
 

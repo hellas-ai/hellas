@@ -15,7 +15,8 @@ use hellas_adaptors::{
     BackendError, BackendEvent, BackendFuture, BackendRequest, BackendStream, ExecutionBackend,
     seller::{Decoder, Dialect},
 };
-use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent, OutputEvent, StopReason};
+use hellas_fetch::http::HttpResponseEvent;
+use hellas_rpc::output::{AdaptorEvent, OutputEvent, StopReason};
 use std::{collections::BTreeMap, sync::Arc};
 
 struct DialectState {
@@ -139,7 +140,7 @@ async fn refusal(
             HttpResponseEvent::Body { base64 },
         ))))) = events.next().await
     {
-        body.extend(hellas_rpc::http_fetch::decode_base64(&base64).unwrap_or_default());
+        body.extend(hellas_fetch::http::decode_base64(&base64).unwrap_or_default());
     }
     let message = serde_json::from_slice::<serde_json::Value>(&body)
         .ok()
@@ -173,7 +174,7 @@ fn decode(
                 None => match events.next().await.transpose().map_err(BackendError::from)? {
                     Some(WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
                         HttpResponseEvent::Body { base64 },
-                    )))) => hellas_rpc::http_fetch::decode_base64(&base64)
+                    )))) => hellas_fetch::http::decode_base64(&base64)
                         .map_err(|_| BackendError::failed("invalid HTTP response encoding"))?,
                     Some(WorkEvent::Output(OutputEvent::Finished {
                         stop_reason: StopReason::EndOfText,

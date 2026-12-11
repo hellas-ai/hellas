@@ -43,13 +43,13 @@ getrandom = { version = "0.4", features = ["wasm_js"] }
 
 [dependencies]
 axum = { workspace = true, optional = true }
-base64.workspace = true
 base64ct = { version = "1", optional = true, features = ["alloc"] }
 bytes = { workspace = true }
 clap = { version = "4", features = ["derive"], optional = true }
 futures-core = { workspace = true }
 futures-util = { version = "0.3", default-features = false }
 hellas-auth.workspace = true
+hellas-fetch.workspace = true
 hellas-kernel = { workspace = true, optional = true }
 hellas-webauthn.workspace = true
 hellas-wire = { workspace = true }
@@ -83,6 +83,7 @@ quote = "1"
 syn = { version = "3", features = ["full"] }
 
 [dev-dependencies]
+base64.workspace = true
 hellas-auth = { workspace = true, features = ["test-support"] }
 hellas-wire = { workspace = true, features = ["mux"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
