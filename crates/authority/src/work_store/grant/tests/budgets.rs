@@ -139,10 +139,14 @@ fn every_ancestor_cap_is_atomic() {
         ledger::configure(&mut ledger, definition).unwrap();
         let first = Digest::hash(b"first");
         ledger
-            .admit(&ask(first, child, Charge([1, 0, 0, 0, 0, 0, 0])), 1000)
+            .admit(
+                &hellas_admission::Queue::default(),
+                &ask(first, child, Charge([1, 0, 0, 0, 0, 0, 0])),
+                1000,
+            )
             .unwrap();
         let before = ledger.clone();
-        assert_err!(ledger.admit(&ask(Digest::hash(b"second"), child, Charge([1,0,0,0, 0, 0, 0])), 1000), Refusal { at, .. } if at == target.key());
+        assert_err!(ledger.admit(&hellas_admission::Queue::default(), &ask(Digest::hash(b"second"), child, Charge([1,0,0,0, 0, 0, 0])), 1000), Refusal { at, .. } if at == target.key());
         assert_eq!(
             ledger, before,
             "a refusal cannot debit a partial ancestor path"
@@ -266,7 +270,11 @@ fn a_restored_reservation_must_cover_its_complete_ancestry() {
     let mut tree = DeepBudget::new();
     let work = Digest::hash(b"maximum ancestry");
     tree.ledger
-        .admit(&ask(work, tree.leaf, Charge([1, 0, 0, 0, 0, 0, 0])), 1000)
+        .admit(
+            &hellas_admission::Queue::default(),
+            &ask(work, tree.leaf, Charge([1, 0, 0, 0, 0, 0, 0])),
+            1000,
+        )
         .unwrap();
     ledger::validate_reservations(&tree.ledger, [(work, tree.leaf)].into_iter()).unwrap();
     let mut encoded = serde_json::to_value(&tree.ledger).unwrap();
@@ -288,6 +296,7 @@ fn active_reserves_cross_windows_and_clock_rollback_cannot_reset_them() {
     let one = Digest::hash(b"one");
     ledger
         .admit(
+            &hellas_admission::Queue::default(),
             &ask(one, budget(), Charge([1, 0, 8, 0, 0, 0, 0])),
             86_399_999,
         )
@@ -295,6 +304,7 @@ fn active_reserves_cross_windows_and_clock_rollback_cannot_reset_them() {
     ledger.advance(86_400_000);
     assert_err!(
         ledger.admit(
+            &hellas_admission::Queue::default(),
             &ask(
                 Digest::hash(b"two"),
                 budget(),
@@ -348,7 +358,7 @@ proptest! {
                     let leaf = nodes[usize::from(action) + 1];
                     let bound = Charge([1, 0, tokens, 0, 0, 0, 0]);
                     let ask = ask(Digest::hash(&nonce.to_be_bytes()), leaf, bound);
-                    if ledger.admit(&ask, time).is_ok() {
+                    if ledger.admit(&hellas_admission::Queue::default(), &ask, time).is_ok() {
                         held.push(ask.id);
                     }
                 }

@@ -126,7 +126,13 @@ async fn an_input_token_limit_refuses_windows_that_cannot_count_it() {
     .flat_map(|meter| {
         [
             (meter, Window::Held),
-            (meter, Window::Bucket { every: 1000 }),
+            (
+                meter,
+                Window::Bucket {
+                    every: 1000,
+                    basis: hellas_admission::BucketBasis::Exposure,
+                },
+            ),
         ]
     }) {
         let mut definition = ledger::definition(node.store.state().ledger(), budget).unwrap();

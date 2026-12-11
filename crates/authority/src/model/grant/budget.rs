@@ -79,6 +79,7 @@ impl BudgetNode {
                 subject: PrincipalId::from_public_key(hellas_auth::PublicKey::P256(subject.0))
                     .ok()?,
             },
+            _ => return None,
         })
     }
 }

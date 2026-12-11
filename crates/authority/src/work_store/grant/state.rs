@@ -13,7 +13,7 @@ use crate::model::grant::{
     records::{GrantDef, GrantError, GrantPolicy},
 };
 use hellas_admission::Revision;
-use hellas_admission::{Ask, Book, Discharged};
+use hellas_admission::{Ask, Book, Candidate, Discharged, Queue, Reservation};
 use hellas_auth::authority::{AdministrationRecord, AuthoritySnapshot, AuthorityState};
 use hellas_auth::authority::{ResourceId, UnixMillis};
 use hellas_auth::{Digest, PublicKey};
@@ -685,18 +685,13 @@ impl State {
                 // Structural checks hold on replay too; limits are checked
                 // only when the reservation is first made.
                 ledger::path(&self.ledger, budget)?;
+                let ask = Ask::immediate(ledger::hold(id), budget.key(), *charge);
                 if replay {
-                    self.ledger
-                        .restore(ledger::hold(id), budget.key(), *charge, now.0)
+                    self.ledger.restore(ask.id, &ask.preferred, now.0)
                 } else {
-                    let ask = Ask {
-                        id: ledger::hold(id),
-                        leaf: budget.key(),
-                        charge: *charge,
-                        wait: false,
-                        deadline: None,
-                    };
-                    self.ledger.admit(&ask, now.0)
+                    self.ledger
+                        .admit(&Queue::default(), &ask, now.0)
+                        .map(|_| ())
                 }
                 .map_err(NodeStoreError::Refused)?;
                 let book = &mut self
@@ -978,6 +973,7 @@ impl State {
             let reserved = self
                 .ledger
                 .hold(hold)
+                .and_then(Reservation::uniform_charge)
                 .ok_or(LedgerError::UnknownReservation)?;
             let observed = usage.map_or(Usage::Unknown, Usage::Observed);
             let Discharged::Charged { .. } = self.ledger.charge(hold, observed, now.0) else {
@@ -987,7 +983,11 @@ impl State {
             // Charged once; the work may still run until its enforceable lifetime ends.
             if outcome == GrantOutcome::Indeterminate {
                 self.ledger
-                    .occupy(hold, budget.key(), reserved, auth.terminal_deadline_ms.0)
+                    .occupy(
+                        hold,
+                        &Candidate::path(budget.key(), reserved),
+                        auth.terminal_deadline_ms.0,
+                    )
                     .map_err(NodeStoreError::Refused)?;
             }
             let health = self
@@ -1408,7 +1408,13 @@ impl State {
                 if ChannelClient::recorded(admission.accepted().caller())? != c.funding.client {
                     return Err(NodeStoreError::Malformed);
                 }
-                if active && state.ledger.hold(ledger::hold(work)) != Some(admission.reserved) {
+                if active
+                    && state
+                        .ledger
+                        .hold(ledger::hold(work))
+                        .and_then(Reservation::uniform_charge)
+                        != Some(admission.reserved)
+                {
                     return Err(NodeStoreError::Malformed);
                 }
                 if active {
@@ -1510,7 +1516,11 @@ impl State {
                 .reserved;
             state
                 .ledger
-                .occupy(ledger::hold(work), budget.key(), reserved, until.0)
+                .occupy(
+                    ledger::hold(work),
+                    &Candidate::path(budget.key(), reserved),
+                    until.0,
+                )
                 .map_err(NodeStoreError::Refused)?;
         }
         Ok(state)

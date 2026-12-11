@@ -42,7 +42,7 @@ pub fn refused(code: GrantRefusalCode) -> WorkRefused {
 fn limit_to_wire(limit: &Limit) -> GrantLimit {
     let (window, refill_every_ms) = match limit.window {
         Window::Held => (GrantWindow::Held, 0),
-        Window::Bucket { every } => (GrantWindow::Bucket, every),
+        Window::Bucket { every, .. } => (GrantWindow::Bucket, every),
         Window::Hour => (GrantWindow::Hour, 0),
         Window::Day => (GrantWindow::Day, 0),
         Window::Week => (GrantWindow::Week, 0),
@@ -80,6 +80,7 @@ pub fn limit_from_wire(limit: &GrantLimit) -> Option<Limit> {
         GrantWindow::Held => Window::Held,
         GrantWindow::Bucket => Window::Bucket {
             every: limit.refill_every_ms,
+            basis: hellas_admission::BucketBasis::Exposure,
         },
         GrantWindow::Hour => Window::Hour,
         GrantWindow::Day => Window::Day,

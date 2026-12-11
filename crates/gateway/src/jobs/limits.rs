@@ -1,6 +1,8 @@
 //! Request quota using the same admission accounting as Work resources.
 use super::{Outcome, Refusal};
-use hellas_admission::{Ask, Book, Charge, HoldId, Key, Limit, Meter, Spec, Usage, Window};
+use hellas_admission::{
+    Ask, Book, BucketBasis, Charge, HoldId, Key, Limit, Meter, Queue, Spec, Usage, Window,
+};
 use hellas_auth::authority::UnixMillis;
 use std::{
     num::NonZeroU64,
@@ -40,7 +42,7 @@ impl RequestLimit {
         let mut book = self.book.lock().map_err(|_| unavailable())?;
         let rate = self.rate.load(Ordering::Acquire);
         if book
-            .node(Key::Machine)
+            .node(Key::Downstream)
             .is_none_or(|node| node.spec().limits.first().map_or(0, |limit| limit.amount) != rate)
         {
             let limits = if rate == 0 {
@@ -50,6 +52,7 @@ impl RequestLimit {
                     meter: Meter::Requests,
                     window: Window::Bucket {
                         every: 60_000u64.div_ceil(rate),
+                        basis: BucketBasis::Exposure,
                     },
                     amount: rate,
                     reserve: 0,
@@ -57,7 +60,7 @@ impl RequestLimit {
                 }]
             };
             book.configure(
-                Key::Machine,
+                Key::Downstream,
                 Some(Spec {
                     limits,
                     ..Default::default()
@@ -74,13 +77,8 @@ impl RequestLimit {
         bytes[..8].copy_from_slice(&sequence.to_be_bytes());
         let id = HoldId(bytes);
         book.admit(
-            &Ask {
-                id,
-                leaf: Key::Machine,
-                charge: Charge([1, 0, 0, 0, 0, 0, 0]),
-                wait: false,
-                deadline: None,
-            },
+            &Queue::default(),
+            &Ask::immediate(id, Key::Downstream, Charge([1, 0, 0, 0, 0, 0, 0])),
             UnixMillis::from(now).0,
         )
         .map_err(|_| Refusal {
