@@ -45,5 +45,4 @@ reads! {
     get_consensus_info(GetConsensusInfoRequest) -> GetConsensusInfoResponse;
     get_relay_info(GetRelayInfoRequest) -> GetRelayInfoResponse;
     subscribe_finalized(GetLatestBlockRequest) -> StreamingCall<GetFinalizedBlockResponse>;
-    subscribe_activity(SubscribeActivityRequest) -> StreamingCall<ActivityEvent>;
 }

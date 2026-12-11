@@ -103,9 +103,10 @@ How the light client handles a refused call:
 - A submission is one RPC. A refused submission never reached the validator,
   so it is sent once more on a fresh connection. Nothing else is repeated.
 - A subscription is open once its request is written, so its refusal arrives
-  as the stream's first item or as its end. Before any item, the light client
-  subscribes once more on a fresh connection. After an item, the error ends
-  the stream.
+  as the open's error, the stream's first item or its end. Before any item,
+  the light client subscribes once more on a fresh connection, so it opens at
+  most two streams. A second refusal, or any error after an item, ends the
+  stream.
 - A finalized-block read that is still refused does not fail. It waits until
   its subscription moves to another configured validator, then reads there.
 - `Cancelled` from a live handler is still returned as an error, and is not

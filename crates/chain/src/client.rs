@@ -130,9 +130,9 @@ impl RemoteLightClient {
     /// Subscribe to the consensus activity stream.
     ///
     /// A server-streaming call is open once its request is written, so a
-    /// refusal arrives as the stream's first item, or as its end. Before any
-    /// event, that is a refused open, and the subscription is made once more
-    /// on a fresh carrier.
+    /// refusal arrives as the open's error, the stream's first item, or its
+    /// end. Before any event, that is a refused open, and the subscription
+    /// is made once more on a fresh carrier; a second refusal is returned.
     pub async fn subscribe_activity(
         &self,
         urgent_events: Vec<ActivityEventKind>,
@@ -145,22 +145,26 @@ impl RemoteLightClient {
             urgent_events: urgent_events.into_iter().map(|k| k as i32).collect(),
         };
         let source = self.sources.connection();
+        // Opened on the live carrier directly, not through `Connection::read`:
+        // the one retry below covers a refused open and a refused first item
+        // alike, so the subscription is made at most twice.
         let subscribe = move |source: Arc<Connection>, request: SubscribeActivityRequest| async move {
             source
-                .read(|client| {
-                    let request = request.clone();
-                    async move {
-                        client
-                            .subscribe_activity(request)
-                            .await
-                            .map_err(QueryError::from)
-                    }
-                })
+                .client()
+                .await?
+                .subscribe_activity(request)
                 .await
+                .map_err(QueryError::from)
         };
-        let mut call = Some(subscribe(source.clone(), request.clone()).await?);
+        let mut may_retry = true;
+        let mut call = Some(match subscribe(source.clone(), request.clone()).await {
+            Err(QueryError::Refused(_)) => {
+                may_retry = false;
+                subscribe(source.clone(), request.clone()).await?
+            }
+            result => result?,
+        });
         Ok(async_stream::try_stream! {
-            let mut may_retry = true;
             loop {
                 let refused = |status: &hellas_wire::WireStatus, may_retry: bool| {
                     may_retry && status.code == hellas_wire::WireCode::Refused
