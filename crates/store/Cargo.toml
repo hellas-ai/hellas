@@ -35,7 +35,12 @@ sha2.workspace = true
 sqlx.workspace = true
 tempfile.workspace = true
 thiserror = { workspace = true }
-tokio.workspace = true
+tokio = { workspace = true, features = [
+    "macros",
+    "process",
+    "rt-multi-thread",
+    "sync",
+] }
 tracing.workspace = true
 # Bundled Mozilla roots, matching the workspace `reqwest`. Deliberately
 # NOT `platform-verifier`: two HTTP clients in one binary trusting two

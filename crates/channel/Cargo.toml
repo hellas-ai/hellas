@@ -39,10 +39,10 @@ prost = { version = "0.14", default-features = false, features = ["derive"] }
 serde.workspace = true
 serde_bytes.workspace = true
 serde_json.workspace = true
-sqlx.workspace = true
+sqlx = { workspace = true, features = ["macros"] }
 tempfile.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
 tracing.workspace = true
 url = "2"
 

@@ -20,4 +20,4 @@ thiserror.workspace = true
 hellas-channel = { workspace = true, features = ["test-support"] }
 hellas-private.workspace = true
 tempfile.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["macros"] }

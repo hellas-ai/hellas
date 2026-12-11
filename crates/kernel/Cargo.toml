@@ -22,9 +22,7 @@ webauthn = ["dep:hellas-webauthn", "dep:p256"]
 [dependencies]
 hellas-webauthn = { workspace = true, optional = true }
 hellas-xet = { workspace = true }
-k256 = { version = "0.14", default-features = false, features = [
-    "ecdsa",
-], optional = true }
+k256 = { workspace = true, optional = true }
 p256 = { workspace = true, optional = true }
 
 [dev-dependencies]
