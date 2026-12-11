@@ -421,10 +421,36 @@ pub fn cached_snapshot(repo: &str, revision: &str) -> Option<std::path::PathBuf>
             .join(revision),
     )
 }
+/// How long a Hub or content download waits without progress. Only
+/// connecting, the wait for response headers and each body read are bounded:
+/// a download that keeps making progress has no total deadline, however
+/// large it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Patience {
+    connect: std::time::Duration,
+    idle: std::time::Duration,
+}
+const PATIENCE: Patience = Patience {
+    connect: std::time::Duration::from_secs(10),
+    idle: std::time::Duration::from_secs(30),
+};
+impl Patience {
+    fn apply(
+        self,
+        config: ureq::config::ConfigBuilder<ureq::typestate::AgentScope>,
+    ) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+        config
+            .timeout_connect(Some(self.connect))
+            .timeout_recv_response(Some(self.idle))
+            .timeout_per_read(Some(self.idle))
+    }
+}
+
 pub(crate) fn http() -> &'static ureq::Agent {
     static HTTP: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     HTTP.get_or_init(|| {
-        ureq::Agent::config_builder()
+        PATIENCE
+            .apply(ureq::Agent::config_builder())
             .https_only(!cfg!(test))
             .build()
             .into()
@@ -438,7 +464,8 @@ fn authenticated_get(
     if url::Url::parse(url)
         .is_ok_and(|url| url.scheme() == "http" && url.host_str() == Some("127.0.0.1"))
     {
-        let loopback: ureq::Agent = ureq::Agent::config_builder()
+        let loopback: ureq::Agent = PATIENCE
+            .apply(ureq::Agent::config_builder())
             .max_redirects(0)
             .build()
             .into();
@@ -1027,6 +1054,90 @@ mod credentials_tests {
             .unwrap();
         let body = read_body(response.body_mut(), &url, 2).unwrap();
         assert_eq!(body, b"ok");
+        serving.join().unwrap();
+    }
+
+    /// One loopback connection that reads the request, writes `respond`'s
+    /// bytes, then holds the socket open and silent until the client is done
+    /// or 10 s pass. A client without a bound waits out the 10 s and then
+    /// sees the connection close.
+    fn stalling(
+        respond: &'static [u8],
+    ) -> (
+        String,
+        std::sync::mpsc::Sender<()>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{BufRead, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let (done, finished) = std::sync::mpsc::channel();
+        let serving = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut input = std::io::BufReader::new(socket.try_clone().unwrap());
+            let mut line = String::new();
+            while input.read_line(&mut line).unwrap() > 2 {
+                line.clear();
+            }
+            socket.write_all(respond).unwrap();
+            let _ = finished.recv_timeout(std::time::Duration::from_secs(10));
+        });
+        (url, done, serving)
+    }
+
+    /// The production bounds with a one-second idle limit. Sockets time out
+    /// on the wall clock, and this crate holds no clock to read one with, so
+    /// the tests do not time the stall: they check which bound ended it. A
+    /// timeout can only come from a configured bound, and the idle limit is
+    /// the only one that applies to a read.
+    fn fetch(url: &str) -> std::result::Result<Vec<u8>, ureq::Error> {
+        let agent: ureq::Agent = Patience {
+            connect: PATIENCE.connect,
+            idle: std::time::Duration::from_secs(1),
+        }
+        .apply(ureq::Agent::config_builder())
+        .build()
+        .into();
+        agent.get(url).call()?.body_mut().read_to_vec()
+    }
+
+    #[test]
+    fn downloads_bound_connecting_and_each_wait_but_not_the_whole_transfer() {
+        let timeouts = http().config().timeouts();
+        assert_eq!(timeouts.connect, Some(PATIENCE.connect));
+        assert_eq!(timeouts.recv_response, Some(PATIENCE.idle));
+        assert_eq!(http().config().timeout_per_read(), Some(PATIENCE.idle));
+        assert_eq!(
+            (timeouts.global, timeouts.per_call, timeouts.recv_body),
+            (None, None, None),
+            "a download that keeps making progress has no total deadline"
+        );
+    }
+
+    #[test]
+    fn a_server_that_never_answers_fails_at_the_idle_limit() {
+        let (url, done, serving) = stalling(b"");
+        let error = fetch(&url).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ureq::Error::Timeout(ureq::Timeout::RecvResponse | ureq::Timeout::PerRead)
+            ),
+            "{error:?}"
+        );
+        drop(done);
+        serving.join().unwrap();
+    }
+
+    #[test]
+    fn a_body_that_stops_fails_at_the_idle_limit() {
+        let (url, done, serving) = stalling(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nok");
+        let error = fetch(&url).unwrap_err();
+        assert!(
+            matches!(error, ureq::Error::Timeout(ureq::Timeout::PerRead)),
+            "{error:?}"
+        );
+        drop(done);
         serving.join().unwrap();
     }
 }
