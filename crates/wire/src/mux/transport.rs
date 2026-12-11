@@ -86,6 +86,10 @@ pub(crate) enum Command {
 #[derive(Clone)]
 pub struct MuxTransport {
     cmd_tx: mpsc::UnboundedSender<Command>,
+    /// Set by the driver when the peer refuses a stream this side opened.
+    /// A peer refuses only once it can accept nothing more, so the carrier
+    /// is ending even while its existing streams finish.
+    refused: Arc<std::sync::atomic::AtomicBool>,
     inbound_rx: Arc<Mutex<mpsc::Receiver<Inbound<MuxStream>>>>,
     /// What the enclosing session vouches for: the peer it authenticated,
     /// and the keying material it can export. A mux is carried by
@@ -137,6 +141,7 @@ impl MuxTransport {
     {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (inbound_tx, inbound_rx) = mpsc::channel((N / 2).max(1));
+        let refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         let mux = Multiplexer::<N>::new(role, config);
         let driver = MuxDriver::<N, P> {
@@ -149,11 +154,13 @@ impl MuxTransport {
             pending_sends: Default::default(),
             authorities: Default::default(),
             context: context.clone(),
+            refused: refused.clone(),
         };
         spawn(Box::pin(driver.run()));
 
         Self {
             cmd_tx,
+            refused,
             inbound_rx: Arc::new(Mutex::new(inbound_rx)),
             context,
         }
@@ -161,12 +168,18 @@ impl MuxTransport {
 }
 
 impl MuxTransport {
-    /// Whether the carrier has ended. A closed transport opens no streams.
+    /// Whether this carrier can open no more streams: it has ended, or its
+    /// peer has refused a stream because it is ending. A caller sends new
+    /// requests on a fresh carrier.
+    ///
+    /// A refusal is recorded before the refused stream learns of it, so a
+    /// caller whose stream was refused always sees a closed carrier.
     pub fn is_closed(&self) -> bool {
-        self.cmd_tx.is_closed()
+        self.cmd_tx.is_closed() || self.refused.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Completes once the carrier has ended.
+    /// Completes once the carrier has ended. Streams already open on a
+    /// refusing carrier run until then.
     pub async fn closed(&self) {
         self.cmd_tx.closed().await;
     }
@@ -217,6 +230,7 @@ struct MuxDriver<const N: usize, P: MessagePipe> {
     pending_sends: std::collections::HashMap<SlotIndex, PendingSend>,
     authorities: std::collections::HashMap<StreamKey, crate::WriteAuthority>,
     context: TransportContext,
+    refused: Arc<std::sync::atomic::AtomicBool>,
 }
 
 struct PendingSend {
@@ -454,6 +468,16 @@ impl<const N: usize, P: MessagePipe> MuxDriver<N, P> {
         match self.mux.recv(&bytes) {
             Ok(events) => {
                 for ev in events {
+                    // The peer refuses only when it can accept nothing more.
+                    // Record it before the stream's owner can observe it.
+                    if let Event::ResetStream {
+                        code: WireCode::Refused,
+                        ..
+                    } = ev
+                    {
+                        self.refused
+                            .store(true, std::sync::atomic::Ordering::Release);
+                    }
                     self.dispatch_event(ev);
                 }
             }
@@ -470,11 +494,13 @@ impl<const N: usize, P: MessagePipe> MuxDriver<N, P> {
                 method_id,
                 headers,
             } => {
+                // Without a transport owner nothing can accept this stream:
+                // the carrier is ending, and the stream never ran.
                 let Some(stream) = self
                     .cmd_tx_clone()
                     .and_then(|cmd_tx| self.register_stream(slot, cmd_tx).ok())
                 else {
-                    self.mux.reset(slot, WireCode::Cancelled);
+                    self.mux.reset(slot, WireCode::Refused);
                     return;
                 };
                 let inbound = Inbound {
@@ -486,7 +512,8 @@ impl<const N: usize, P: MessagePipe> MuxDriver<N, P> {
                 if let Err(error) = self.inbound_tx.try_send(inbound) {
                     let code = match error {
                         mpsc::error::TrySendError::Full(_) => WireCode::ResourceExhausted,
-                        mpsc::error::TrySendError::Closed(_) => WireCode::Cancelled,
+                        // The acceptor is gone: the carrier is ending.
+                        mpsc::error::TrySendError::Closed(_) => WireCode::Refused,
                     };
                     self.mux.reset(slot, code);
                     self.dispatch_event(Event::ResetStream { slot, code });

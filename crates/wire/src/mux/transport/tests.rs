@@ -104,6 +104,7 @@ async fn a_finished_stream_s_reset_cannot_cancel_the_slot_s_next_tenant() {
         pending_sends: Default::default(),
         authorities: Default::default(),
         context: TransportContext::default(),
+        refused: Default::default(),
     };
 
     // The peer opens slot 0 generation 1 and completes its request.
@@ -191,6 +192,7 @@ async fn blocked_send_resumes_when_peer_credit_arrives() {
         pending_sends: Default::default(),
         authorities: Default::default(),
         context: TransportContext::default(),
+        refused: Default::default(),
     };
 
     let slot = driver.mux.open(7, Metadata::new()).unwrap();
@@ -259,6 +261,7 @@ async fn recycled_peer_slots_cannot_overflow_the_inbound_queue() {
         pending_sends: Default::default(),
         authorities: Default::default(),
         context: TransportContext::default(),
+        refused: Default::default(),
     };
     for generation in 1..=12 {
         driver.handle_inbound(open_frame(0, generation, 7)).await;
@@ -298,4 +301,62 @@ async fn recycled_peer_slots_cannot_overflow_the_inbound_queue() {
         99,
         "draining restores admission"
     );
+}
+
+fn connected_pair() -> (MuxTransport, MuxTransport) {
+    let (client, server) = tokio::io::duplex(1 << 20);
+    let spawn = |role, io| {
+        MuxTransport::spawn::<8, _>(
+            role,
+            MuxConfig::default(),
+            crate::framed::LengthDelimitedMessagePipe::new(io, 1 << 20).unwrap(),
+            TransportContext::default(),
+        )
+    };
+    (spawn(Role::Client, client), spawn(Role::Server, server))
+}
+
+async fn terminal(stream: MuxStream) -> Trailer {
+    use crate::transport::{RecvHalf as _, Stream as _};
+    use futures::StreamExt as _;
+    let (_send, mut recv) = stream.split();
+    while recv.next().await.is_some() {}
+    recv.trailer()
+        .cloned()
+        .expect("a finished stream has a trailer")
+}
+
+/// A server that has stopped accepting keeps its carrier until its last
+/// in-flight stream ends. An Open that lands in that window never ran, and
+/// the client must learn that before the carrier closes: the refusal is the
+/// only word it gets, so it marks the carrier closed for new streams.
+#[tokio::test]
+async fn an_open_after_the_acceptor_is_gone_is_refused_and_closes_the_carrier() {
+    let (client, server) = connected_pair();
+    let _in_flight = client.open(1, Metadata::new()).await.unwrap();
+    let held = server.accept().await.unwrap().unwrap().stream;
+    drop(server);
+
+    let read = client.open(2, Metadata::new()).await.unwrap();
+    let trailer = terminal(read).await;
+    assert_eq!(trailer.status, WireCode::Refused);
+    assert!(
+        client.is_closed(),
+        "a refused stream leaves no carrier to send the next request on"
+    );
+    drop(held);
+    client.closed().await;
+}
+
+/// A handler that drops a request it was given cancels that stream alone;
+/// the carrier stays open for the next request.
+#[tokio::test]
+async fn a_live_handler_s_cancellation_leaves_the_carrier_open() {
+    let (client, server) = connected_pair();
+    let read = client.open(2, Metadata::new()).await.unwrap();
+    let accepted = server.accept().await.unwrap().unwrap().stream;
+    drop(crate::transport::Stream::split(accepted));
+    let trailer = terminal(read).await;
+    assert_eq!(trailer.status, WireCode::Cancelled);
+    assert!(!client.is_closed());
 }

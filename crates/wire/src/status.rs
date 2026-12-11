@@ -1,7 +1,8 @@
-//! Wire status code — mirrors gRPC's canonical 17 codes.
+//! Wire status code — gRPC's canonical 17 codes, plus `Refused`.
 //!
 //! Translation to/from `tonic::Status` (if ever needed during a future
-//! interop phase) is a single match.
+//! interop phase) is a single match; `Refused` has no gRPC counterpart and
+//! would translate to `UNAVAILABLE`.
 
 use smol_str::SmolStr;
 
@@ -27,6 +28,15 @@ pub enum WireCode {
     Unavailable = 14,
     DataLoss = 15,
     Unauthenticated = 16,
+    /// The peer refused the stream before dispatching it, because the carrier
+    /// is ending: nothing ran. Only a transport sends it, as a Reset on an
+    /// Open it can no longer accept, like HTTP/2's `REFUSED_STREAM`.
+    ///
+    /// The carrier opens no further streams, so a caller treats it as a closed
+    /// carrier: the request may be sent again on a fresh one. It differs from
+    /// `Cancelled`, which a live handler sends after the request reached it,
+    /// and from `Unavailable`, which handlers return for their own state.
+    Refused = 17,
 }
 
 impl WireCode {
@@ -53,6 +63,7 @@ impl WireCode {
             14 => Some(Self::Unavailable),
             15 => Some(Self::DataLoss),
             16 => Some(Self::Unauthenticated),
+            17 => Some(Self::Refused),
             _ => None,
         }
     }
