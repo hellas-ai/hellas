@@ -392,3 +392,49 @@ async fn a_queued_open_whose_acceptor_goes_away_is_refused() {
     assert_eq!(trailer.status, WireCode::Refused);
     assert!(client.is_closed());
 }
+
+/// A command sent while the driver exits can be left in its channel,
+/// neither served nor dropped, for as long as any sender lives: the
+/// channel's close and drain can run between a send's check that it is open
+/// and its push. Once the driver is gone no reply is coming, so a caller
+/// must not wait for one. Holding the command after closing the channel
+/// stands in for that race.
+#[tokio::test]
+async fn a_command_stranded_by_the_exiting_driver_fails_instead_of_waiting() {
+    use crate::transport::{SendHalf as _, Stream as _};
+    use std::task::Poll;
+
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (_inbound_tx, inbound_rx) = mpsc::channel(1);
+    let transport = MuxTransport {
+        cmd_tx: cmd_tx.clone(),
+        refused: Default::default(),
+        inbound_rx: Arc::new(Mutex::new(inbound_rx)),
+        context: TransportContext::default(),
+    };
+    let (_recv_tx, recv_rx) = mpsc::unbounded_channel();
+    let (_trailer_tx, trailer_rx) = oneshot::channel();
+    let key = StreamKey {
+        stream_id: 1,
+        generation: 0,
+    };
+    let (mut send, _recv) = MuxStream::new(key, cmd_tx, recv_rx, trailer_rx).split();
+
+    let open = transport.open(1, Metadata::new());
+    let body = send.send_body(Bytes::from_static(b"body"));
+    tokio::pin!(open, body);
+    assert!(futures::poll!(&mut open).is_pending());
+    assert!(futures::poll!(&mut body).is_pending());
+    let stranded = [cmd_rx.try_recv().unwrap(), cmd_rx.try_recv().unwrap()];
+    drop(cmd_rx);
+
+    assert!(matches!(
+        futures::poll!(&mut open),
+        Poll::Ready(Err(MuxTransportError::Closed))
+    ));
+    assert!(matches!(
+        futures::poll!(&mut body),
+        Poll::Ready(Err(crate::mux::MuxStreamError::Closed))
+    ));
+    drop(stranded);
+}

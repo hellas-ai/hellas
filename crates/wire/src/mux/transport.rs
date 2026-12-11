@@ -202,14 +202,34 @@ impl StreamTransport for MuxTransport {
                 reply: tx,
             })
             .map_err(|_| MuxTransportError::Closed)?;
-        rx.await
-            .map_err(|_| MuxTransportError::Closed)?
+        reply(&self.cmd_tx, rx)
+            .await
+            .ok_or(MuxTransportError::Closed)?
             .map_err(Into::into)
     }
 
     async fn accept(&self) -> Result<Option<Inbound<Self::Stream>>, Self::Error> {
         let mut rx = self.inbound_rx.lock().await;
         Ok(rx.recv().await.map(Queued::accept))
+    }
+}
+
+/// The driver's reply to a command, or `None` once the driver is gone.
+///
+/// A command sent as the driver exits can be left in its channel, neither
+/// served nor dropped, for as long as any sender lives: the channel's close
+/// and drain can run between a send's check that it is open and its push.
+/// That command's reply never comes, and its sender is never dropped, so
+/// waiting on the reply alone would wait for ever on a carrier that has
+/// already ended.
+pub(crate) async fn reply<T>(
+    cmd_tx: &mpsc::UnboundedSender<Command>,
+    reply: oneshot::Receiver<T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        reply = reply => reply.ok(),
+        () = cmd_tx.closed() => None,
     }
 }
 

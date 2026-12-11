@@ -114,8 +114,9 @@ impl crate::transport::SendHalf for MuxSendHalf {
                 authority: self.authority.clone(),
             })
             .map_err(|_| MuxStreamError::Closed)?;
-        rx.await
-            .map_err(|_| MuxStreamError::Closed)?
+        super::transport::reply(&self.cmd_tx, rx)
+            .await
+            .ok_or(MuxStreamError::Closed)?
             .map_err(Into::into)
     }
 
@@ -137,8 +138,9 @@ impl crate::transport::SendHalf for MuxSendHalf {
                 authority: self.authority.clone(),
             })
             .map_err(|_| MuxStreamError::Closed)?;
-        rx.await
-            .map_err(|_| MuxStreamError::Closed)?
+        super::transport::reply(&self.cmd_tx, rx)
+            .await
+            .ok_or(MuxStreamError::Closed)?
             .map_err(Into::into)
     }
 
