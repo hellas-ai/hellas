@@ -1274,6 +1274,48 @@ fn token_buckets_distinguish_attempts_exposure_and_actual_use() {
     }
 }
 
+fn bucket(basis: BucketBasis) -> Limit {
+    Limit::new(Meter::OutputTokens, Window::Bucket { every: 100, basis }, 2)
+}
+fn reloaded(book: &Book) -> Book {
+    serde_json::from_str(&serde_json::to_string(book).unwrap()).unwrap()
+}
+
+/// A hold does not record which basis debited it, so a bucket's basis cannot
+/// change under one, in either direction and across a reload; the book is
+/// left as it was.
+#[test]
+fn a_bucket_basis_cannot_change_under_a_reservation() {
+    for (from, to) in [
+        (BucketBasis::Exposure, BucketBasis::Actual),
+        (BucketBasis::Actual, BucketBasis::Exposure),
+    ] {
+        let mut book = tree(vec![bucket(from)]);
+        book.admit(&empty(), &now(1, SHARED, tokens(2)), 0).unwrap();
+        let mut book = reloaded(&book);
+        let before = book.clone();
+        assert_eq!(
+            book.configure(ACCOUNT, Some(spec(Some(Key::Machine), vec![bucket(to)]))),
+            Err(ConfigError::InUse),
+            "{from:?} -> {to:?}"
+        );
+        assert_eq!(book, before);
+        let mut book = reloaded(&book);
+        assert_eq!(book, before);
+        // The same basis may be reconfigured, here with a new revision.
+        let mut same = spec(Some(Key::Machine), vec![bucket(from)]);
+        same.revision = 2;
+        assert_eq!(book.configure(ACCOUNT, Some(same)), Ok(()));
+        // Once the reservation is discharged the basis may change.
+        book.charge(id(1), Usage::Observed(tokens(2)), 0);
+        let mut book = reloaded(&book);
+        assert_eq!(
+            book.configure(ACCOUNT, Some(spec(Some(Key::Machine), vec![bucket(to)]))),
+            Ok(())
+        );
+    }
+}
+
 #[test]
 fn opposite_owner_priorities_do_not_deadlock_the_queue() {
     let other = Key::Upstreams;

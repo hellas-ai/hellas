@@ -528,7 +528,10 @@ impl Book {
             })
     }
     /// Changes limits only. Counters, holds and occupancy are untouched, so a
-    /// lowered limit still counts work already admitted.
+    /// lowered limit still counts work already admitted. A hold does not record
+    /// how its bucket debit was made, so changing a bucket's basis while a hold
+    /// passes through `key` is refused with [`ConfigError::InUse`] and changes
+    /// nothing; discharge the holds first.
     pub fn configure(&mut self, key: Key, spec: Option<Spec>) -> Result<(), ConfigError> {
         let Some(spec) = spec else {
             if !self.nodes.contains_key(&key) {
@@ -576,6 +579,22 @@ impl Book {
         };
         if !parent_ok {
             return Err(ConfigError::Parent);
+        }
+        let basis = |limits: &[Limit], meter| {
+            limits.iter().find_map(|l| match l.window {
+                Window::Bucket { basis, .. } if l.meter == meter => Some(basis),
+                _ => None,
+            })
+        };
+        if let Some(old) = self.nodes.get(&key)
+            && spec.limits.iter().any(|l| {
+                basis(&old.spec.limits, l.meter)
+                    .zip(basis(&spec.limits, l.meter))
+                    .is_some_and(|(was, now)| was != now)
+            })
+            && self.holds.values().any(|h| h.path.contains(&key))
+        {
+            return Err(ConfigError::InUse);
         }
         let at = self.high_water;
         let node = self.nodes.entry(key).or_insert_with(|| {
