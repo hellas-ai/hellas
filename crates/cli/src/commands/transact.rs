@@ -60,6 +60,16 @@ pub enum JobCommand {
     Image(ImageArgs),
 }
 impl JobCommand {
+    /// Claims standard input for a command that reads its own input there,
+    /// before any secret flag can claim it.
+    pub fn claim_stdin(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Decide(args) => args.claim_stdin(),
+            Self::Speak(args) => args.claim_stdin(),
+            _ => Ok(()),
+        }
+    }
+
     pub async fn run(self, context: Context) -> super::CliResult<()> {
         context
             .command(async {

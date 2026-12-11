@@ -392,7 +392,7 @@ pub fn read_bounded(reader: impl io::Read, maximum: usize) -> io::Result<Vec<u8>
     Ok(bytes)
 }
 
-fn read_bounded_into(
+pub(crate) fn read_bounded_into(
     mut reader: impl io::Read,
     maximum: usize,
     bytes: &mut Vec<u8>,
@@ -434,7 +434,7 @@ pub fn read_private_bounded(
     }
     read_zeroizing_bounded(file, maximum)
 }
-pub(super) fn read_zeroizing_bounded(
+pub(crate) fn read_zeroizing_bounded(
     file: std::fs::File,
     maximum: usize,
 ) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {

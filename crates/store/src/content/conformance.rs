@@ -827,7 +827,11 @@ async fn suite(mut case: Case) {
             assert!(matches!(error, Error::HfNotFound(_)));
         } else {
             assert!(matches!(error, Error::HfUnauthorized(_)));
-            assert!(error.to_string().contains("HF_TOKEN"));
+            let message = error.to_string();
+            assert!(
+                message.contains("--hf-token-file") && !message.contains("HF_TOKEN"),
+                "{message}"
+            );
         }
     }
     serving.join().unwrap();

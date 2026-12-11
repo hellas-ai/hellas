@@ -99,3 +99,168 @@ fn an_identity_file_outside_the_home_is_loaded_and_never_created() {
     assert!(!missing.exists());
     assert!(!runner.join("identity").exists());
 }
+
+#[test]
+fn secret_flags_read_stdin_once_and_refuse_a_fifo_path() {
+    use std::io::Write as _;
+    let home = tempfile::tempdir().unwrap();
+    let run = |arguments: &[&str], stdin: &[u8]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_hellas"))
+            .arg("--home")
+            .arg(home.path())
+            .args(arguments)
+            .env("OTEL_SDK_DISABLED", "true")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    assert!(run(&["identity", "init"], b"").status.success());
+    let identity = std::fs::read(home.path().join("identity")).unwrap();
+    let from_file = run(&["identity", "show-node-id"], b"");
+    assert!(from_file.status.success());
+    let from_stdin = run(&["--identity", "-", "identity", "show-node-id"], &identity);
+    assert!(
+        from_stdin.status.success(),
+        "{}",
+        String::from_utf8_lossy(&from_stdin.stderr)
+    );
+    assert_eq!(from_stdin.stdout, from_file.stdout);
+    // Standard input supplies one secret; a second `-` is refused.
+    let principal = std::fs::read(home.path().join("principal.key")).unwrap();
+    let twice = run(
+        &[
+            "--passkey",
+            "-",
+            "--identity",
+            "-",
+            "identity",
+            "show-node-id",
+        ],
+        &principal,
+    );
+    assert!(!twice.status.success());
+    assert!(
+        String::from_utf8_lossy(&twice.stderr).contains("at most once"),
+        "{}",
+        String::from_utf8_lossy(&twice.stderr)
+    );
+    #[cfg(unix)]
+    {
+        let fifo = home.path().join("identity.fifo");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let refused = run(
+            &[
+                "--identity",
+                fifo.to_str().unwrap(),
+                "identity",
+                "show-node-id",
+            ],
+            b"",
+        );
+        assert!(!refused.status.success());
+    }
+}
+
+/// Every spelling of standard input and every reader of it claims the one
+/// guard: a second claim is refused before anything is read, so stdin held
+/// open and never written cannot stall the command.
+#[cfg(unix)]
+#[test]
+fn every_reader_and_spelling_of_stdin_claims_it_once_before_reading() {
+    let home = tempfile::tempdir().unwrap();
+    let refused_unread = |arguments: &[&str]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_hellas"))
+            .arg("--home")
+            .arg(home.path())
+            .args(arguments)
+            .env("OTEL_SDK_DISABLED", "true")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Held open and never written: a read would block until it closes.
+        let held = child.stdin.take().unwrap();
+        let (exited, exit) = std::sync::mpsc::channel();
+        std::thread::spawn(move || exited.send(child.wait_with_output().unwrap()));
+        let output = exit
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .unwrap_or_else(|_| {
+                panic!("{arguments:?} read standard input before refusing its second claim")
+            });
+        drop(held);
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(!output.status.success(), "{arguments:?}");
+        assert!(
+            stderr.contains("standard input already supplies another input"),
+            "{arguments:?}: {stderr}"
+        );
+    };
+    refused_unread(&[
+        "--hf-token-file",
+        "-",
+        "decide",
+        "--model",
+        "model",
+        "--access",
+        "shared.access",
+    ]);
+    refused_unread(&[
+        "--hf-token-file",
+        "/dev/stdin",
+        "speak",
+        "--model",
+        "model",
+        "--access",
+        "shared.access",
+        "-o",
+        "out.wav",
+    ]);
+    // Two secret flags: the first reads standard input, and another
+    // spelling of it is refused rather than reopening a redirected file.
+    let run = |arguments: &[&str], input: std::process::Stdio| {
+        Command::new(env!("CARGO_BIN_EXE_hellas"))
+            .arg("--home")
+            .arg(home.path())
+            .args(arguments)
+            .env("OTEL_SDK_DISABLED", "true")
+            .stdin(input)
+            .output()
+            .unwrap()
+    };
+    assert!(
+        run(&["identity", "init"], std::process::Stdio::null())
+            .status
+            .success()
+    );
+    for spelling in ["/dev/fd/0", "/proc/self/fd/0", "/dev/stdin"] {
+        let principal = std::fs::File::open(home.path().join("principal.key")).unwrap();
+        let twice = run(
+            &[
+                "--passkey",
+                "-",
+                "--identity",
+                spelling,
+                "identity",
+                "show-node-id",
+            ],
+            principal.into(),
+        );
+        let stderr = String::from_utf8_lossy(&twice.stderr);
+        assert!(!twice.status.success(), "{spelling}");
+        assert!(
+            stderr.contains("standard input already supplies another input"),
+            "{spelling}: {stderr}"
+        );
+    }
+}

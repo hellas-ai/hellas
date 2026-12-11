@@ -28,6 +28,24 @@ pub type Error = Box<dyn std::error::Error + Send + Sync>;
 type Result<T> = std::result::Result<T, Error>;
 type ListenerExit = (String, std::sync::Weak<BoundListener>, Result<()>);
 
+/// The configuration this node saved cannot be read, because an older
+/// release wrote fields this one refuses. Hellas does not migrate it or
+/// discard it on its own: the operator clears it.
+#[derive(Debug)]
+pub struct StoredConfigurationUnreadable(serde_json::Error);
+
+impl std::fmt::Display for StoredConfigurationUnreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the node's stored configuration cannot be read ({}); an older release saved it and Hellas does not migrate it",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for StoredConfigurationUnreadable {}
+
 pub struct Core {
     runtime: runtime::Runtime,
     pub(crate) snapshot: ArcSwap<Snapshot>,
@@ -232,7 +250,8 @@ impl Core {
     ) -> Result<Arc<Self>> {
         let (saved, revision) = match options.node.configuration().await? {
             Some(stored) => {
-                let mut document: Document = serde_json::from_str(&stored.document)?;
+                let mut document: Document = serde_json::from_str(&stored.document)
+                    .map_err(StoredConfigurationUnreadable)?;
                 document.restore_secrets(&stored.secrets);
                 (document, stored.revision)
             }
@@ -437,6 +456,7 @@ impl Core {
             return Err("execution bounds require a daemon restart".into());
         }
         document.retain_secrets(&current.document);
+        document.refuse_new_references(&current.document)?;
         let revision = expected.next().ok_or("configuration revision overflow")?;
         let secrets = document.redacted().1;
         let candidate = self

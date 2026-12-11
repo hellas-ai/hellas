@@ -239,6 +239,39 @@ impl Document {
         self.restore_secrets(&secrets);
     }
 
+    /// A configuration from a remote caller carries credential values, never
+    /// references to what the node holds: an environment variable, secret
+    /// store entry, key file or sign-in is accepted only when it is the
+    /// credential already at the same backend and position, as the node's
+    /// own configuration set it.
+    pub fn refuse_new_references(&self, current: &Self) -> Result<(), &'static str> {
+        fn credentials<'d>(document: &'d Document, id: &str) -> &'d [Credential] {
+            match document.backends.get(id).map(|backend| &backend.kind) {
+                Some(BackendKind::Fetch {
+                    upstream: Upstream::Http { credentials, .. },
+                    ..
+                }) => credentials,
+                _ => &[],
+            }
+        }
+        for id in self.backends.keys() {
+            let held = credentials(current, id);
+            for (index, credential) in credentials(self, id).iter().enumerate() {
+                let source = &credential.source;
+                let reference = source.secret_env.is_some()
+                    || source.secret_store.is_some()
+                    || source.key_file.is_some()
+                    || source.oauth.is_some();
+                if reference && held.get(index) != Some(credential) {
+                    return Err(
+                        "remote configuration may carry credential values, not references to the node's credentials",
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Reconstitute the persisted document from its accompanying secret record.
     pub fn restore_secrets(
         &mut self,

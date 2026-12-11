@@ -15,10 +15,27 @@ pub struct SpeakArgs {
     voice: String,
     #[arg(short = 'o', long, value_name = "WAV")]
     output: PathBuf,
+    /// Standard input, once claimed for the text.
+    #[arg(skip)]
+    stdin: Option<std::io::Stdin>,
+}
+
+impl SpeakArgs {
+    /// Claims standard input when the text comes from it.
+    pub fn claim_stdin(&mut self) -> std::io::Result<()> {
+        if self.text.is_none() && self.stdin.is_none() {
+            self.stdin = Some(hellas_private::claim_stdin()?);
+        }
+        Ok(())
+    }
 }
 
 pub async fn speak(mut args: SpeakArgs, context: &Context) -> super::super::CliResult<()> {
-    let text = speech_text(args.text, std::io::stdin())?;
+    args.claim_stdin()?;
+    let text = match args.stdin.take() {
+        Some(stdin) => speech_text(args.text.take(), stdin)?,
+        None => speech_text(args.text.take(), std::io::empty())?,
+    };
     let package = args.placement.open(context, Some(&args.companions)).await?;
     let rendered = package
         .render_job(&ModelRequest::Speech {

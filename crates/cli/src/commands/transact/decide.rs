@@ -14,12 +14,28 @@ pub struct DecideArgs {
     request: PathBuf,
     #[arg(short = 'o', long, value_name = "DIR")]
     output: Option<PathBuf>,
+    /// Standard input, once claimed for the request.
+    #[arg(skip)]
+    stdin: Option<std::io::Stdin>,
+}
+
+impl DecideArgs {
+    /// Claims standard input when the request comes from it.
+    pub fn claim_stdin(&mut self) -> std::io::Result<()> {
+        if hellas_private::is_stdin(&self.request) && self.stdin.is_none() {
+            self.stdin = Some(hellas_private::claim_stdin()?);
+        }
+        Ok(())
+    }
 }
 
 pub async fn decide(mut args: DecideArgs, context: &Context) -> super::super::CliResult<()> {
-    let body = if args.request == Path::new("-") {
+    let body = if hellas_private::is_stdin(&args.request) {
+        args.claim_stdin()?;
         let mut body = Vec::new();
-        std::io::stdin()
+        args.stdin
+            .take()
+            .context("standard input is unavailable")?
             .take(MAX_REQUEST_BYTES as u64 + 1)
             .read_to_end(&mut body)?;
         ensure!(

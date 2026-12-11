@@ -68,8 +68,9 @@ pub fn settlement_signer(
         .map_err(|_| anyhow::anyhow!("the node key is not a valid secp256k1 scalar"))
 }
 
+/// An identity the operator names: a private file, `-` (stdin) or `/dev/fd/N`.
 pub fn load_existing(path: &Path) -> anyhow::Result<LocalIdentity> {
-    let bytes = hellas_private::read_secret_file(path, 64 * 1024)
+    let bytes = hellas_private::read_secret_input(path, 64 * 1024)
         .with_context(|| format!("failed to read identity file {}", path.display()))?;
     decode(path, &bytes)
 }
@@ -331,8 +332,9 @@ pub fn load_principal(path: &Path) -> anyhow::Result<SoftPasskey> {
     SoftPasskey::from_secret_scalar(read_scalar(path)?)
         .map_err(|_| anyhow::anyhow!("P-256 key file contains an invalid secret scalar"))
 }
+/// A key the operator names: a private file, `-` (stdin) or `/dev/fd/N`.
 pub fn read_scalar(path: &Path) -> anyhow::Result<[u8; 32]> {
-    let bytes = hellas_private::read_secret_file(path, 64 * 1024)
+    let bytes = hellas_private::read_secret_input(path, 64 * 1024)
         .with_context(|| format!("failed to read key file {}", path.display()))?;
     let trimmed = bytes.trim_ascii();
     if trimmed.len() == 64 && trimmed.iter().all(u8::is_ascii_hexdigit) {

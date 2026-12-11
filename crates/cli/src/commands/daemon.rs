@@ -522,7 +522,36 @@ pub fn validate_name(name: &str) -> Result<()> {
     );
     Ok(())
 }
-fn key(path: &Path) -> Result<String> {
+/// Says where an unreadable stored configuration lives and how to clear it,
+/// so a fixed `--config` can serve. Hellas never discards it on its own.
+fn stored_configuration_error(
+    error: hellas_sdk::daemon::Error,
+    home: &StoreLocation,
+) -> anyhow::Error {
+    if !error.is::<hellas_sdk::daemon::StoredConfigurationUnreadable>() {
+        return anyhow::Error::from_boxed(error);
+    }
+    let provider = home.join("provider");
+    anyhow::anyhow!(
+        "{error}. It is kept in the node's authority journal, {}. To serve a fixed configuration, stop every process using this home, remove {} (this also forgets the node's owner pairing and grants; `hellas serve --config` sets up its local owner again), then start serve again.",
+        provider.join("authority").display(),
+        provider.display(),
+    )
+}
+
+/// A one-line secret the operator names on the command line or in
+/// configuration: a file (or systemd `credential:NAME`) that is re-read when
+/// it is replaced, or a value read once from `-` or `/dev/fd/N`.
+pub(crate) enum KeyInput {
+    Value(hellas_private::Zeroizing<String>),
+    File(PathBuf),
+}
+
+pub(crate) fn key_input(path: &Path) -> Result<KeyInput> {
+    if hellas_private::is_stream_input(path) {
+        let bytes = hellas_private::read_secret_input(path, hellas_private::MAX_KEY_BYTES)?;
+        return Ok(KeyInput::Value(hellas_private::one_line_secret(&bytes)?));
+    }
     let path = if let Some(name) = path
         .to_str()
         .and_then(|path| path.strip_prefix("credential:"))
@@ -536,15 +565,36 @@ fn key(path: &Path) -> Result<String> {
     } else if let Some(suffix) = path.to_str().and_then(|p| p.strip_prefix("~/")) {
         PathBuf::from(std::env::var_os("HOME").context("HOME is unset")?).join(suffix)
     } else {
-        path.to_owned()
+        std::path::absolute(path)?
     };
-    let value = hellas_private::read_secret_file(&path, 16 * 1024)?;
-    let value = std::str::from_utf8(&value)?.trim();
-    ensure!(
-        !value.is_empty() && !value.contains(['\r', '\n']),
-        "key file must contain one nonempty line"
-    );
-    Ok(value.into())
+    // Refuse a missing, public or malformed file now rather than on first use.
+    hellas_private::KeyFile::new(path.clone())
+        .read()
+        .with_context(|| format!("key file {}", path.display()))?;
+    Ok(KeyInput::File(path))
+}
+
+/// The sign-in an `[upstreams.NAME]` entry of a serve or gateway
+/// configuration uses; its account defaults to NAME.
+pub(crate) fn upstream_login(path: &Path, name: &str) -> Result<hellas_providers::OAuthLogin> {
+    config::Config::load(path)?.upstream_login(name)
+}
+
+/// The key now, for a document sent to a node that cannot read this file.
+fn key(path: &Path) -> Result<String> {
+    match key_input(path)? {
+        KeyInput::Value(value) => Ok(value.as_str().into()),
+        KeyInput::File(path) => Ok(hellas_private::KeyFile::new(path).read()?.as_str().into()),
+    }
+}
+
+/// Where a configured upstream's credentials are read. A node serving this
+/// configuration reads key files and sign-ins itself; a document sent to
+/// another node carries the key's value and cannot use a local sign-in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Keys {
+    Served,
+    Sent,
 }
 
 fn expand_upstream(
@@ -552,7 +602,8 @@ fn expand_upstream(
     name: &str,
     url: &str,
     key_file: Option<&Path>,
-    source: hellas_providers::HttpSecretConfig,
+    mut source: hellas_providers::HttpSecretConfig,
+    keys: Keys,
 ) -> Result<()> {
     validate_name(name)?;
     let source = match key_file {
@@ -561,9 +612,28 @@ fn expand_upstream(
                 source == Default::default(),
                 "upstream {name} takes key_file or a secret source, not both"
             );
-            hellas_providers::HttpSecretConfig::bearer(key(path)?)
+            match (keys, key_input(path)?) {
+                (_, KeyInput::Value(value)) => {
+                    hellas_providers::HttpSecretConfig::bearer(value.as_str().into())
+                }
+                (Keys::Sent, KeyInput::File(path)) => hellas_providers::HttpSecretConfig::bearer(
+                    hellas_private::KeyFile::new(path).read()?.as_str().into(),
+                ),
+                (Keys::Served, KeyInput::File(path)) => {
+                    hellas_providers::HttpSecretConfig::bearer_file(path)
+                }
+            }
         }
-        None => source,
+        None => {
+            if let Some(oauth) = &mut source.oauth {
+                ensure!(
+                    keys == Keys::Served,
+                    "upstream {name} uses a sign-in kept on this machine; serve its configuration here"
+                );
+                oauth.account.get_or_insert_with(|| name.into());
+            }
+            source
+        }
     };
     document
         .add_upstream(name, url, source)
@@ -578,14 +648,21 @@ pub async fn apply(document: &mut Document, edit: Edit, context: &ModelContext) 
                 config.paid_policy.is_none(),
                 "set paid policy with admin work"
             );
-            *document = config.resolve(context, None).await?.0;
+            *document = config.resolve(context, None, Keys::Sent).await?.0;
         }
         Edit::Backend(BackendCommand::Add {
             name,
             url,
             key_file,
         }) => {
-            expand_upstream(document, &name, &url, Some(&key_file), Default::default())?;
+            expand_upstream(
+                document,
+                &name,
+                &url,
+                Some(&key_file),
+                Default::default(),
+                Keys::Sent,
+            )?;
         }
         Edit::Backend(BackendCommand::AddResponses {
             name,
@@ -950,7 +1027,9 @@ pub async fn gateway(
     run_daemon(
         options,
         async |options| {
-            let (document, _) = configured.resolve(&context, Some(&options)).await?;
+            let (document, _) = configured
+                .resolve(&context, Some(&options), Keys::Served)
+                .await?;
             Core::open(options, document)
                 .await
                 .map_err(anyhow::Error::from_boxed)
@@ -1030,7 +1109,7 @@ pub async fn serve(
             identity,
             owner.map(|owner| owner as &dyn Authenticator),
         )?;
-        Some(state.resolve(&context, None).await?)
+        Some(state.resolve(&context, None, Keys::Served).await?)
     } else {
         None
     };
@@ -1101,7 +1180,7 @@ pub async fn serve(
                 );
                 Core::open(options, document).await
             };
-            core.map_err(anyhow::Error::from_boxed)
+            core.map_err(|error| stored_configuration_error(error, home))
         },
         #[cfg(feature = "otel")]
         metrics,

@@ -79,6 +79,19 @@ impl Config {
         })
     }
 
+    pub fn upstream_login(mut self, name: &str) -> Result<hellas_providers::OAuthLogin> {
+        let upstream = self
+            .upstreams
+            .remove(name)
+            .with_context(|| format!("the configuration has no [upstreams.{name}]"))?;
+        let mut oauth = upstream
+            .source
+            .oauth
+            .with_context(|| format!("[upstreams.{name}] sets no oauth sign-in"))?;
+        oauth.account.get_or_insert_with(|| name.into());
+        Ok(oauth)
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = hellas_private::read_bounded_regular_file(path, 512 * 1024)?;
         Self::parse(std::str::from_utf8(&bytes)?)
@@ -87,7 +100,9 @@ impl Config {
     fn parse(text: &str) -> Result<Self> {
         let config: Self = toml::from_str(text).map_err(|error: toml::de::Error| {
             let message = error.message();
-            let cause = if let Some((_, expected)) = message.split_once(", expected ") {
+            let cause = if message.starts_with(hellas_providers::RETIRED) {
+                message.trim_end().to_owned()
+            } else if let Some((_, expected)) = message.split_once(", expected ") {
                 format!("configuration schema: expected {expected}")
             } else if message.starts_with("missing field `") {
                 format!("configuration schema: {message}")
@@ -120,6 +135,7 @@ impl Config {
         self,
         context: &ModelContext,
         offers: Option<&Options>,
+        keys: Keys,
     ) -> Result<(Document, Option<PaidPolicy>)> {
         let mut document = self.document;
         for route in &mut document.routes {
@@ -146,6 +162,7 @@ impl Config {
                 &upstream.url,
                 upstream.key_file.as_deref(),
                 upstream.source,
+                keys,
             )?;
         }
         for model in self.models {
@@ -187,7 +204,7 @@ mod tests {
             voices.display()
         );
         let (flags, _) = Config::gateway(vec![shorthand], vec![], None, true)?
-            .resolve(&context, None)
+            .resolve(&context, None, Keys::Served)
             .await?;
         let config = format!(
             r#"
@@ -210,7 +227,9 @@ mod tests {
             codec.canonicalize().unwrap().display(),
             voices.canonicalize().unwrap().display()
         );
-        let (toml, _) = Config::parse(&config)?.resolve(&context, None).await?;
+        let (toml, _) = Config::parse(&config)?
+            .resolve(&context, None, Keys::Served)
+            .await?;
         assert!(toml == flags);
         assert_eq!(
             toml.routes[0].model_package().unwrap().1,
@@ -244,12 +263,12 @@ mod tests {
         );
         let (shorthand, _) = Config::parse(&shorthand)
             .unwrap()
-            .resolve(&context, None)
+            .resolve(&context, None, Keys::Served)
             .await
             .unwrap();
         let (explicit, _) = Config::parse(&explicit)
             .unwrap()
-            .resolve(&context, None)
+            .resolve(&context, None, Keys::Served)
             .await
             .unwrap();
         assert!(shorthand == explicit);
@@ -257,7 +276,7 @@ mod tests {
         assert!(!shorthand.backends.contains_key("local"));
         let error = Config::parse(&format!("models = ['remote-model@shop']\n{backends}"))
             .unwrap()
-            .resolve(&context, None)
+            .resolve(&context, None, Keys::Served)
             .await
             .err()
             .unwrap();
@@ -278,7 +297,7 @@ mod tests {
             true,
         )
         .unwrap()
-        .resolve(&context, None)
+        .resolve(&context, None, Keys::Served)
         .await
         .unwrap();
         let text = format!(
@@ -287,7 +306,7 @@ mod tests {
         );
         let file = Config::parse(&text)
             .unwrap()
-            .resolve(&context, None)
+            .resolve(&context, None, Keys::Served)
             .await
             .unwrap();
         assert!(flags.0 == file.0);
@@ -296,7 +315,7 @@ mod tests {
         );
         let file = Config::parse(&selected)
             .unwrap()
-            .resolve(&context, None)
+            .resolve(&context, None, Keys::Served)
             .await
             .unwrap();
         assert!(
@@ -336,37 +355,82 @@ mod tests {
         hellas_private::write_secret_file(&key, ".key", b"literal-key").unwrap();
         let context = super::super::tests::model_context(root.path());
         let text = format!(
-            "[upstreams.grok]\nurl = 'https://api.x.ai/v1'\nsecret_file = '/var/lib/hellas/grok.json'\nsecret_field = 'key'\nprefix = 'Bearer '\noauth = {{ token_url = 'https://auth.x.ai/oauth2/token', client_id = 'client', refresh_token_field = 'refresh_token' }}\n[upstreams.plain]\nurl = 'https://example.com/v1'\nkey_file = '{}'\n",
+            "[upstreams.grok]\nurl = 'https://api.x.ai/v1'\nprefix = 'Bearer '\noauth = {{ login = 'xai', client_id = 'client' }}\n[upstreams.plain]\nurl = 'https://example.com/v1'\nkey_file = '{}'\n",
             key.display()
         );
-        let (document, _) = Config::parse(&text)
+        let source = |document: &Document, name: &str| {
+            let BackendKind::Fetch {
+                upstream: hellas_sdk::daemon_config::Upstream::Http { credentials, .. },
+                ..
+            } = &document.backends[name].kind
+            else {
+                panic!("HTTP upstream");
+            };
+            credentials[0].source.clone()
+        };
+        // A node serving the file reads the key file itself, on every request.
+        let (served, _) = Config::parse(&text)
             .unwrap()
-            .resolve(&context, None)
+            .resolve(&context, None, Keys::Served)
             .await
             .unwrap();
-        let (redacted, secrets) = document.redacted();
+        let (redacted, secrets) = served.redacted();
         let echo = serde_json::to_string(&redacted).unwrap();
-        assert!(!echo.contains("literal-key"));
-        assert_eq!(secrets.0["plain"]["0"], "literal-key");
-        assert!(serde_json::from_str::<Document>(&echo).unwrap() == redacted);
-        let BackendKind::Fetch {
-            upstream: hellas_sdk::daemon_config::Upstream::Http { credentials, .. },
-            ..
-        } = &redacted.backends["grok"].kind
-        else {
-            panic!("HTTP upstream");
-        };
+        assert!(!echo.contains("literal-key") && secrets.0.is_empty());
         assert_eq!(
-            credentials[0].source.oauth.as_ref().unwrap().token_url,
-            "https://auth.x.ai/oauth2/token"
+            source(&served, "plain").key_file.as_deref(),
+            Some(key.as_path())
         );
+        let oauth = source(&served, "grok").oauth.unwrap();
+        assert_eq!(
+            (oauth.login, oauth.account.as_deref()),
+            (hellas_providers::LoginProvider::Xai, Some("grok"))
+        );
+        assert!(serde_json::from_str::<Document>(&echo).unwrap() == redacted);
+        // A document sent to another node carries the key, redacted in its echo,
+        // and cannot use a sign-in kept here.
+        let error = Config::parse(&text)
+            .unwrap()
+            .resolve(&context, None, Keys::Sent)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("sign-in kept on this machine"),
+            "{error:#}"
+        );
+        let plain = &text[text.find("[upstreams.plain]").unwrap()..];
+        let (sent, _) = Config::parse(plain)
+            .unwrap()
+            .resolve(&context, None, Keys::Sent)
+            .await
+            .unwrap();
+        let (redacted, secrets) = sent.redacted();
+        assert!(
+            !serde_json::to_string(&redacted)
+                .unwrap()
+                .contains("literal-key")
+        );
+        assert_eq!(secrets.0["plain"]["0"], "literal-key");
         let both = format!("{text}secret_env = 'GROK_TOKEN'\n");
         let error = Config::parse(&both)
             .unwrap()
-            .resolve(&context, None)
+            .resolve(&context, None, Keys::Served)
             .await
             .err()
             .unwrap();
         assert!(error.to_string().contains("not both"), "{error:#}");
+    }
+
+    #[test]
+    fn login_file_configurations_are_refused_by_name() {
+        let old = "[upstreams.grok]\nurl = 'https://api.x.ai/v1'\nsecret_file = '/var/lib/hellas/grok.json'\nsecret_field = 'key'\nprefix = 'Bearer '\noauth = { token_url = 'https://auth.x.ai/oauth2/token', client_id = 'client', refresh_token_field = 'refresh_token' }\n";
+        let error = Config::parse(old).err().unwrap().to_string();
+        assert!(
+            error.contains("`secret_file`")
+                && error.contains("hellas upstreams login")
+                && error.contains("key_file"),
+            "{error}"
+        );
     }
 }
