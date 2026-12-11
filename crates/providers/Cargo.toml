@@ -62,6 +62,7 @@ x509-cert.workspace = true
 [dev-dependencies]
 hellas-channel = { workspace = true, features = ["test-support"] }
 hellas-providers = { path = ".", features = ["test-support"] }
+hellas-store.workspace = true
 opentelemetry.workspace = true
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 rcgen = "0.14"

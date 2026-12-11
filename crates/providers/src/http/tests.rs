@@ -723,9 +723,14 @@ async fn signed_exchange(
     replace: &[&str],
 ) -> Result<SignedExchange, Box<dyn std::error::Error>> {
     use hellas_auth::ProducerSigningKey;
-    use hellas_rpc::fetch::{FetchTarget, build_input_events_with_retention, verify_input_events};
-    use hellas_rpc::protocol::invocation::{Admission, fetch, output};
+    use hellas_channel::work::{Admitted, WorkBackend, admission::WorkAdmission};
+    use hellas_executor::{
+        Executor, ExecutorSpawnConfig, FetchRoute, FetchRouteEntry, FetchRouteRegistry,
+    };
+    use hellas_rpc::fetch::{FetchTarget, build_input_events_with_retention};
+    use hellas_rpc::protocol::invocation::{Admission, fetch};
     use hellas_rpc::{Assurance, Retention};
+    use hellas_store::content::{LocalStore, MemoryStore, Reservations, Scope};
 
     let buyer = ProducerSigningKey::from_secret_bytes([71; 32]).unwrap();
     let seller = ProducerSigningKey::from_secret_bytes([72; 32]).unwrap();
@@ -768,7 +773,6 @@ async fn signed_exchange(
         &buyer,
         Retention::Ephemeral,
     )?;
-    let input = verify_input_events(&input_events)?;
     let prepared = fetch::prepare(
         &input_events,
         &contract,
@@ -777,60 +781,29 @@ async fn signed_exchange(
         [7; 32],
     )?;
     let facts = policy.admit(&prepared, &buyer.public_key())?;
-    let (_, credentials) = facts.fetch().unwrap().dispatch(&policy)?;
-    let call = FetchCall::new(
-        &input.service,
-        &input.method,
-        input.body,
-        input.input_commitment,
-    )
-    .with_credentials(credentials);
-    let session = HttpFetchAdaptorFactory::new()?.create(&call)?;
-    let mut projector = session.projector;
-    let response = provider.run(session.provider_request).await?;
-    let mut projected = projector.begin(response.head)?;
-    let mut upstream = response.stream;
-    let reason = loop {
-        match upstream.next().await {
-            Some(Ok(bytes)) => projected.extend(projector.project(&bytes)?),
-            Some(Err(error)) => {
-                break Some(match error.kind() {
-                    hellas_executor::FetchProviderErrorKind::CallerLimit => {
-                        output::FailureReason::CallerLimit
-                    }
-                    _ => output::FailureReason::Execution,
-                });
-            }
-            None => break None,
-        }
-    };
-    let mut signer = output::OutputStream::new(&prepared.request, &seller, 1 << 20)?;
-    let mut offset = 0;
-    let mut events = Vec::new();
-    for event in projected {
-        let ProjectedFetch::Event(payload) = event else {
-            panic!("early terminal")
-        };
-        let frame = fetch::frame_event(&payload)?;
-        signer.push(
-            fetch::RESPONSE_EVENTS,
-            fetch::RESPONSE_EVENTS_FORMAT,
-            offset,
-            &frame,
-        )?;
-        offset += frame.len() as u64;
-        events.push(payload);
-    }
-    let (_, output) = match reason {
-        Some(reason) => signer.fail(reason)?,
-        None => {
-            let terminal = projector.finish()?;
-            let [ProjectedFetch::Terminal(terminal)] = terminal.as_slice() else {
-                panic!("missing HTTP terminal")
-            };
-            signer.finish_or_fail(fetch::output(&events, terminal)?, 1024)?
-        }
-    };
+    let mut routes = FetchRouteRegistry::new();
+    routes.register(
+        FetchRoute::new("http", "request"),
+        FetchRouteEntry::new(
+            Arc::new(provider.clone()),
+            Arc::new(HttpFetchAdaptorFactory::new()?),
+        )?,
+    )?;
+    let seller = Arc::new(seller);
+    let executor =
+        Executor::spawn_configured(ExecutorSpawnConfig::new(seller.clone(), routes), context())
+            .await?;
+    let admitted = Admitted::checked(
+        prepared.clone(),
+        &policy,
+        facts,
+        (
+            LocalStore::Memory(MemoryStore::new(Reservations::ram(1 << 20))),
+            Scope::Owner,
+        ),
+        WorkAdmission::payment(buyer.public_key()),
+    )?;
+    let output = executor.execute(admitted).await?;
     let verified = prepared
         .verify_output(&policy, &buyer.public_key(), &seller.public_key(), &output)?
         .output;
@@ -907,6 +880,54 @@ async fn only_head_and_not_modified_sign_a_representation_length() {
 }
 
 #[tokio::test]
+async fn representation_lengths_are_normalized_or_fail_before_the_head_is_signed() {
+    use hellas_rpc::protocol::invocation::{
+        fetch,
+        output::{FailureReason, Outcome},
+    };
+    for (method, status) in [("HEAD", 200), ("GET", 304)] {
+        for (fields, expected) in [
+            ("Content-Length: 0007, 7\r\nContent-Length: 07", Some("7")),
+            (
+                "Content-Length: 18446744073709551616",
+                Some("18446744073709551616"),
+            ),
+            ("Content-Length: abc", None),
+            ("Content-Length: 1, 2", None),
+            ("Content-Length: 1\r\nContent-Length: 2", None),
+            ("Content-Length: ", None),
+        ] {
+            let reply = format!("HTTP/1.1 {status} Test\r\n{fields}\r\n\r\n");
+            let (mut request, _, _, task) = server_fixture(
+                200,
+                vec![],
+                None,
+                None,
+                None,
+                Some((reply.into_bytes(), true)),
+            )
+            .await;
+            request.method = method.into();
+            let exchange = signed_exchange(&provider(), &request, &[]).await.unwrap();
+            if let Some(expected) = expected {
+                assert_eq!(
+                    exchange.delivered(&request).headers,
+                    [("content-length".into(), expected.into())]
+                );
+            } else {
+                assert_eq!(
+                    exchange.verified.outcome,
+                    Outcome::Failed(FailureReason::Execution),
+                    "{fields}"
+                );
+                assert_eq!(fetch::http_events(&exchange.verified).unwrap().count(), 0);
+            }
+            task.abort();
+        }
+    }
+}
+
+#[tokio::test]
 async fn signed_chunked_response_uses_the_decoded_bytes_and_omits_the_overridden_length() {
     let reply = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 100\r\n\r\n1\r\no\r\n1\r\nk\r\n0\r\n\r\n";
     let (mut request, _, _, server) =
@@ -967,22 +988,9 @@ async fn only_an_orderly_close_completes_an_unframed_tls_body() {
     assert!(events.iter().any(|event| matches!(event, HttpResponseEvent::Body { base64 } if *base64 == STANDARD.encode(b"prefix"))));
 }
 
-#[tokio::test]
-async fn a_plaintext_fin_cannot_confirm_an_unframed_body() {
+async fn plaintext_origin() -> (tokio::net::TcpListener, HttpFetchProvider, HttpFetchRequest) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let task = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut head = Vec::new();
-        while !head.ends_with(b"\r\n\r\n") {
-            head.push(socket.read_u8().await.unwrap());
-        }
-        socket
-            .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nprefix")
-            .await
-            .unwrap();
-        socket.shutdown().await.unwrap();
-    });
     let request = HttpFetchRequest {
         method: "GET".into(),
         url: format!("http://localhost:{port}/"),
@@ -1001,12 +1009,50 @@ async fn a_plaintext_fin_cannot_confirm_an_unframed_body() {
         context(),
     )
     .unwrap();
-    let cut = signed_exchange(&provider, &request, &[]).await.unwrap();
-    assert_eq!(
-        hellas_rpc::protocol::invocation::fetch::http_body_end(&cut.verified).unwrap(),
-        hellas_fetch::http::HttpBodyEnd::Cut
-    );
-    task.await.unwrap();
+    (listener, provider, request)
+}
+
+async fn accept_get(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(socket.read_u8().await.unwrap());
+    }
+    assert!(head.starts_with(b"GET / HTTP/1.1\r\n"));
+    socket
+}
+
+#[tokio::test]
+async fn plaintext_fin_completes_a_close_delimited_body_and_reset_cuts_it() {
+    use hellas_fetch::http::HttpBodyEnd;
+    use hellas_rpc::protocol::invocation::fetch;
+    for reset in [false, true] {
+        let (listener, provider, request) = plaintext_origin().await;
+        let task = tokio::spawn(async move {
+            let mut socket = accept_get(&listener).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nprefix")
+                .await
+                .unwrap();
+            if reset {
+                socket.set_zero_linger().unwrap();
+            } else {
+                socket.shutdown().await.unwrap();
+            }
+        });
+        let exchange = signed_exchange(&provider, &request, &[]).await.unwrap();
+        let end = fetch::http_body_end(&exchange.verified).unwrap();
+        if reset {
+            assert_eq!(end, HttpBodyEnd::Cut);
+            assert!(fetch::http_events(&exchange.verified).unwrap().any(|event| matches!(event,
+                Ok(HttpResponseEvent::Body { base64 }) if base64 == STANDARD.encode(b"prefix")
+            )));
+        } else {
+            assert_eq!(end, HttpBodyEnd::Complete(HttpFraming::Close));
+            assert_eq!(exchange.delivered(&request).body, b"prefix");
+        }
+        task.await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -1033,6 +1079,36 @@ async fn incomplete_framed_bodies_sign_a_cut() {
 }
 
 #[tokio::test]
+async fn a_closed_pooled_connection_allows_the_next_call_once() {
+    let (listener, provider, request) = plaintext_origin().await;
+    let (close, idle) = tokio::sync::oneshot::channel();
+    let (closed, ready) = tokio::sync::oneshot::channel();
+    let origin = tokio::spawn(async move {
+        let mut first = accept_get(&listener).await;
+        first
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none")
+            .await
+            .unwrap();
+        idle.await.unwrap();
+        first.shutdown().await.unwrap();
+        drop(first);
+        closed.send(()).unwrap();
+        let mut second = accept_get(&listener).await;
+        second
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo")
+            .await
+            .unwrap();
+    });
+    let first = signed_exchange(&provider, &request, &[]).await.unwrap();
+    assert_eq!(first.delivered(&request).body, b"one");
+    close.send(()).unwrap();
+    ready.await.unwrap();
+    let second = signed_exchange(&provider, &request, &[]).await.unwrap();
+    assert_eq!(second.delivered(&request).body, b"two");
+    origin.await.unwrap();
+}
+
+#[tokio::test]
 async fn a_cut_after_an_upstream_post_never_replays_the_request() {
     let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab";
     let (mut request, calls, _, task) =
@@ -1049,15 +1125,27 @@ async fn a_cut_after_an_upstream_post_never_replays_the_request() {
 }
 
 #[tokio::test]
-async fn reset_content_is_bodyless_on_both_sides() {
-    let (request, empty) = signed_reply(
-        b"HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n",
-        true,
-    )
-    .await;
-    let response = empty.delivered(&request);
-    assert_eq!(response.status, 205);
-    assert!(response.body.is_empty() && response.headers.is_empty());
+async fn reset_content_signs_its_actual_framing_and_requires_an_empty_body() {
+    for (suffix, expected) in [
+        ("Content-Length: 0\r\n\r\n", HttpFraming::Length),
+        (
+            "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            HttpFraming::ChunkedTerminator,
+        ),
+        ("Connection: close\r\n\r\n", HttpFraming::Close),
+    ] {
+        let reply = format!("HTTP/1.1 205 Reset Content\r\n{suffix}");
+        let (request, empty) = signed_reply(reply.as_bytes(), true).await;
+        let response = empty.delivered(&request);
+        assert_eq!(response.status, 205);
+        assert!(response.body.is_empty() && response.headers.is_empty());
+        assert_eq!(response.framing, expected);
+    }
+    let (_, incomplete) = signed_reply(b"HTTP/1.1 205 Reset Content\r\n\r\n", false).await;
+    assert_eq!(
+        hellas_rpc::protocol::invocation::fetch::http_body_end(&incomplete.verified).unwrap(),
+        hellas_fetch::http::HttpBodyEnd::Cut
+    );
     let (_, cut) = signed_reply(
         b"HTTP/1.1 205 Reset Content\r\nContent-Length: 1\r\n\r\nx",
         true,
@@ -1079,6 +1167,14 @@ async fn signed_head_marks_non_ascii_values_and_preserves_end_to_end_fields() {
 }
 
 #[tokio::test]
+async fn tabs_are_preserved_without_marking_a_dropped_field() {
+    let (request, exchange) = signed_reply(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-Label: one\ttwo\r\nProxy-Authenticate: ignored\r\nProxy-Authorization: ignored\r\nTrailer: X-Sum\r\n\r\n", true).await;
+    let response = exchange.delivered(&request);
+    assert!(!response.dropped_non_ascii);
+    assert_eq!(response.headers, [("x-label".into(), "one\ttwo".into())]);
+}
+
+#[tokio::test]
 async fn signed_response_head_accepts_128_fields() {
     let mut wire = String::from("HTTP/1.1 200 OK\r\n");
     for n in 0..128 {
@@ -1089,6 +1185,26 @@ async fn signed_response_head_accepts_128_fields() {
     let response = exchange.delivered(&request);
     assert_eq!(response.headers.len(), 128);
     assert!(!response.dropped_non_ascii);
+}
+
+#[tokio::test]
+async fn oversized_origin_heads_sign_an_execution_failure_without_a_head() {
+    use hellas_rpc::protocol::invocation::{
+        fetch,
+        output::{FailureReason, Outcome},
+    };
+    for fields in [
+        "X-Public: ok\r\n".repeat(129),
+        format!("X-Public: {}\r\n", "x".repeat(16 * 1024)),
+    ] {
+        let reply = format!("HTTP/1.1 200 OK\r\n{fields}\r\n");
+        let (_, exchange) = signed_reply(reply.as_bytes(), true).await;
+        assert_eq!(
+            exchange.verified.outcome,
+            Outcome::Failed(FailureReason::Execution)
+        );
+        assert_eq!(fetch::http_events(&exchange.verified).unwrap().count(), 0);
+    }
 }
 
 #[tokio::test]

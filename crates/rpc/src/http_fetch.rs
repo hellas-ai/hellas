@@ -102,7 +102,7 @@ impl HttpFetchResponse {
                         return Err(HttpRequestError("response status"));
                     }
                     check_attested_headers(&request.method, status, &headers, allowed, private)?;
-                    if !framing.can_complete(&request.method, status, request.tls.is_some()) {
+                    if !framing.can_complete(&request.method, status) {
                         return Err(HttpRequestError("invalid HTTP body end mode"));
                     }
                     response = Some(Self {
@@ -199,6 +199,31 @@ mod tests {
             assert!(
                 HttpFetchResponse::from_output(&request, &output(vec![head, body(b"x")])).is_err()
             );
+        }
+    }
+
+    #[test]
+    fn buyers_require_a_single_decimal_representation_length() {
+        for (method, status) in [("HEAD", 200), ("GET", 304)] {
+            let mut request = request();
+            request.method = method.into();
+            for values in [
+                vec!["-1"],
+                vec!["1, 2"],
+                vec!["1", "1"],
+                vec![""],
+                vec!["+1"],
+            ] {
+                let head = HttpResponseEvent::Head {
+                    dropped_non_ascii: false,
+                    status,
+                    headers: values
+                        .into_iter()
+                        .map(|v| ("content-length".into(), v.into()))
+                        .collect(),
+                };
+                assert!(HttpFetchResponse::from_output(&request, &output(vec![head])).is_err());
+            }
         }
     }
 

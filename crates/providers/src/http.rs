@@ -290,14 +290,27 @@ impl HttpFetchProvider {
             )))
             .map_err(|_| fault("invalid HTTP request"))?;
         let deadline = self.context.current() + Duration::from_secs(20 * 60);
-        let response = tokio::select! {
-            response = client.request(outbound).instrument(trace.span.clone()) => response.ok(),
+        let result = tokio::select! {
+            response = client.request(outbound).instrument(trace.span.clone()) => Some(response),
             () = self.context.sleep_until(deadline) => None,
-        }
-        .ok_or_else(|| {
-            trace.fail("transport_error");
-            FetchProviderError::unavailable("HTTPS transport or certificate verification failed")
-        })?;
+        };
+        let response = match result {
+            Some(Ok(response)) => response,
+            Some(Err(error))
+                if std::error::Error::source(&error)
+                    .and_then(|source| source.downcast_ref::<hyper::Error>())
+                    .is_some_and(hyper::Error::is_parse) =>
+            {
+                trace.fail("malformed_response");
+                return Err(fault("malformed HTTP response head"));
+            }
+            _ => {
+                trace.fail("transport_error");
+                return Err(FetchProviderError::unavailable(
+                    "HTTPS transport or certificate verification failed",
+                ));
+            }
+        };
         let status = response.status().as_u16();
         trace.status(status);
         let null_body = wire::null_body(&request.method, status);
@@ -328,26 +341,38 @@ impl HttpFetchProvider {
             .collect();
         let mut dropped_non_ascii = false;
         let mut headers = Vec::new();
+        let mut length =
+            if !transfer_encoded && wire::signed_field(&request.method, status, "content-length") {
+                wire::representation_length(
+                    fields
+                        .get_all("content-length")
+                        .iter()
+                        .map(HeaderValue::as_bytes),
+                )
+                .map_err(|_| fault("invalid representation Content-Length"))?
+            } else {
+                None
+            };
         for (name, value) in fields {
             let name = name.as_str();
-            if (transfer_encoded && name == "content-length")
-                || !hellas_fetch::http::attested_header(
-                    &request.method,
-                    status,
-                    name,
-                    prepared
-                        .credentials
-                        .as_ref()
-                        .map(|c| c.response_headers.as_slice()),
-                    &private,
-                    &options,
-                )
-            {
+            if !hellas_fetch::http::attested_header(
+                &request.method,
+                status,
+                name,
+                prepared
+                    .credentials
+                    .as_ref()
+                    .map(|c| c.response_headers.as_slice()),
+                &private,
+                &options,
+            ) {
                 continue;
             }
-            if let Ok(value) = value.to_str()
-                && !value.contains('\t')
-            {
+            if name == "content-length" {
+                if let Some(value) = length.take() {
+                    headers.push((name.to_owned(), value.to_owned()));
+                }
+            } else if let Ok(value) = value.to_str() {
                 headers.push((name.to_owned(), value.to_owned()));
             } else {
                 dropped_non_ascii = true;
@@ -362,7 +387,6 @@ impl HttpFetchProvider {
         };
         let limit = request.max_response_bytes as usize;
         let context = self.context.clone();
-        let can_complete = framing.can_complete(&request.method, status, request.tls.is_some());
         let stream = async_stream::try_stream! {
             if oversized {
                 Err(FetchProviderError::caller_limit(
@@ -379,8 +403,7 @@ impl HttpFetchProvider {
                     () = context.sleep_until(deadline) => None,
                 };
                 let Some(chunk) = next.ok_or_else(|| fault("HTTP response timed out"))? else {
-                    // Only TLS close_notify authenticates the end of an unframed response.
-                    if !can_complete { Err(fault("unconfirmed close of HTTP response"))?; }
+                    // Hyper reports a read error for a reset or an incomplete TLS close.
                     break;
                 };
                 let chunk = chunk.map_err(|_| fault("HTTPS response stream failed"))?;
@@ -466,7 +489,6 @@ impl FetchAdaptorFactory for HttpFetchAdaptorFactory {
         Ok(FetchAdaptorSession {
             provider_request: PreparedFetchRequest::new(call, call.body.clone()),
             projector: Box::new(HttpProjector {
-                tls: request.tls.is_some(),
                 method: request.method,
                 response: None,
                 response_headers: call
@@ -486,7 +508,6 @@ struct HttpProjector {
     response_headers: Option<Vec<String>>,
     private: Vec<String>,
     method: String,
-    tls: bool,
     response: Option<(u16, HttpFraming)>,
 }
 fn event(event: HttpResponseEvent) -> Result<ProjectedFetch, FetchAdaptorError> {
@@ -539,7 +560,7 @@ impl FetchProjector for HttpProjector {
             .response
             .take()
             .ok_or_else(|| FetchAdaptorError::failed("HTTP response missing"))?;
-        if !framing.can_complete(&self.method, status, self.tls) {
+        if !framing.can_complete(&self.method, status) {
             return Err(FetchAdaptorError::failed("invalid HTTP body end mode"));
         }
         hellas_rpc::fetch::encode_http_terminal(framing)

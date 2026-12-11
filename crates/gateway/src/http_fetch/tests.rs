@@ -71,7 +71,7 @@ async fn http_uses_the_paid_backend_and_waits_for_its_payment_completion() {
             Ok(Box::pin(async_stream::try_stream! {
                 yield WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Head {
                     dropped_non_ascii: false,
-                    status: 200, headers: vec![("content-type".into(), "application/octet-stream".into())],
+                    status: 200, headers: vec![("content-type".into(), "application/octet-stream".into()), ("x-hellas-dropped-non-ascii".into(), "forged".into())],
                 })));
                 yield WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Body { base64: "AP8K".into() })));
                 ack.notified().await;
@@ -133,6 +133,11 @@ async fn http_uses_the_paid_backend_and_waits_for_its_payment_completion() {
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         } else {
             assert_eq!(response.status(), StatusCode::OK);
+            assert!(
+                !response
+                    .headers()
+                    .contains_key("x-hellas-dropped-non-ascii")
+            );
             let mut body = response.bytes_stream();
             assert_eq!(body.next().await.unwrap().unwrap(), &b"\x00\xff\n"[..]);
             paid.ack.notify_one();
@@ -330,7 +335,7 @@ impl WorkExecutionBackend for Proxied {
             }),
             WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
                 HttpResponseEvent::Head {
-                    dropped_non_ascii: false,
+                    dropped_non_ascii: true,
                     status: self.status,
                     // A provider cannot speak for the gateway.
                     headers: vec![("x-hellas-provider".into(), "forged".into())],
@@ -506,6 +511,11 @@ async fn https_responses_carry_provenance_in_headers_and_the_transcript_in_trail
             "{head}"
         );
         assert!(!head.contains("forged"), "{head}");
+        assert!(
+            head.lines()
+                .any(|line| line == "x-hellas-dropped-non-ascii: true"),
+            "{head}"
+        );
         match body {
             Some(body) => {
                 assert!(

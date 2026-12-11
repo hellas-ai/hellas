@@ -35,7 +35,7 @@ impl crate::WorkExecutionBackend for Vendor {
         let http = |event| WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(event)));
         let events = vec![
             http(HttpResponseEvent::Head {
-                dropped_non_ascii: false,
+                dropped_non_ascii: true,
                 status: 200,
                 headers: vec![("content-type".into(), "text/event-stream".into())],
             }),
@@ -178,16 +178,28 @@ async fn formats_with(
     (app, vendor)
 }
 
+async fn post_response(app: axum::Router, path: &str, body: Value) -> axum::response::Response {
+    app.oneshot(
+        Request::post(path)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn translated_responses_carry_the_signed_header_drop_marker() {
+    let dialect = Dialect::AnthropicMessages;
+    let (app, _) = app(seller(dialect), hello(dialect)).await;
+    let response = post_response(app, "/v1/responses", json!({"model": "m", "input": "hi"})).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["x-hellas-dropped-non-ascii"], "true");
+}
+
 async fn post(app: axum::Router, path: &str, body: Value) -> (u16, String) {
-    let response = app
-        .oneshot(
-            Request::post(path)
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = post_response(app, path, body).await;
     let status = response.status().as_u16();
     let body = axum::body::to_bytes(response.into_body(), 1 << 20)
         .await

@@ -29,16 +29,13 @@ pub const FORBIDDEN_REQUEST: ForbiddenRequest = ForbiddenRequest(&[
     "via",
 ]);
 
-/// [RFC 9110 §7.6.1](https://www.rfc-editor.org/rfc/rfc9110#section-7.6.1) and the
-/// proxy authentication and trailer fields (§§11.7, 6.5.1). Connection options extend this set per hop.
+/// Connection and the fields listed in [RFC 9110 §7.6.1](https://www.rfc-editor.org/rfc/rfc9110#section-7.6.1).
+/// Connection options extend this set per hop.
 pub const HOP_BY_HOP: HopByHop = HopByHop(&[
     "connection",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
     "proxy-connection",
+    "keep-alive",
     "te",
-    "trailer",
     "transfer-encoding",
     "upgrade",
 ]);
@@ -111,6 +108,40 @@ pub fn signed_field(method: &str, status: u16, name: &str) -> bool {
     !FRAMING.contains(&name) || (name == "content-length" && (method == "HEAD" || status == 304))
 }
 
+const INVALID_LENGTH: super::HttpRequestError =
+    super::HttpRequestError("invalid representation Content-Length");
+
+pub(super) fn decimal_length(digits: &str) -> Result<&str, super::HttpRequestError> {
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(INVALID_LENGTH);
+    }
+    // Compare decimal values without imposing a machine integer limit.
+    let significant = digits.trim_start_matches('0');
+    Ok(if significant.is_empty() {
+        "0"
+    } else {
+        significant
+    })
+}
+
+/// RFC 9110 §8.6 allows equal decimal lengths to be combined into one field.
+pub fn representation_length<'a>(
+    values: impl Iterator<Item = &'a [u8]>,
+) -> Result<Option<&'a str>, super::HttpRequestError> {
+    let mut length = None;
+    for field in values {
+        let field = std::str::from_utf8(field).map_err(|_| INVALID_LENGTH)?;
+        for member in field.split(',') {
+            let value = decimal_length(member.trim_matches([' ', '\t']))?;
+            if length.is_some_and(|previous| previous != value) {
+                return Err(INVALID_LENGTH);
+            }
+            length = Some(value);
+        }
+    }
+    Ok(length)
+}
+
 /// How the HTTP/1 client can recognize the end of a body (RFC 9112 §§6.3, 8, 9.8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -128,7 +159,7 @@ impl HttpFraming {
         last_transfer_encoding: Option<&str>,
         has_length: bool,
     ) -> Self {
-        if null_body(method, status) {
+        if head_ends_message(method, status) {
             return Self::Length;
         }
         if let Some(codings) = last_transfer_encoding {
@@ -149,9 +180,14 @@ impl HttpFraming {
         }
     }
 
-    pub fn can_complete(self, method: &str, status: u16, tls: bool) -> bool {
-        (!null_body(method, status) || self == Self::Length) && (self != Self::Close || tls)
+    pub fn can_complete(self, method: &str, status: u16) -> bool {
+        !head_ends_message(method, status) || self == Self::Length
     }
+}
+
+// RFC 9112 §6.3 ends these messages at the head. A 205 has an empty, framed body.
+fn head_ends_message(method: &str, status: u16) -> bool {
+    method == "HEAD" || (100..200).contains(&status) || matches!(status, 204 | 304)
 }
 
 /// A successful signature attests the framing boundary the sender reached. A signed
@@ -213,11 +249,16 @@ mod tests {
             assert!(!FORBIDDEN_REQUEST.contains(name, "GET"));
         }
 
-        let hop = "connection keep-alive proxy-authenticate proxy-authorization proxy-connection te trailer transfer-encoding upgrade";
-        assert_eq!(
-            HOP_BY_HOP.0,
-            hop.split_ascii_whitespace().collect::<Vec<_>>()
-        );
+        // RFC 9110 §7.6.1 names Connection itself, then lists these five fields.
+        let rfc = [
+            "Connection",
+            "Proxy-Connection",
+            "Keep-Alive",
+            "TE",
+            "Transfer-Encoding",
+            "Upgrade",
+        ];
+        assert_eq!(HOP_BY_HOP.0, rfc.map(str::to_ascii_lowercase));
         assert!(HOP_BY_HOP.contains("etag", &["ETag"]));
         assert!(!HOP_BY_HOP.contains("etag", &[]));
         assert_eq!(FRAMING, ["content-length", "transfer-encoding"]);

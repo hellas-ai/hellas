@@ -4,7 +4,7 @@
 use super::backend::provenance::completed_provenance;
 use super::{WorkEvent, route::RouteExecution};
 use crate::http_fetch::observation::{Metrics, Observation};
-use crate::http_fetch::{First, open};
+use crate::http_fetch::{First, Opened, mark_dropped_fields, open};
 use crate::{HttpTarget, RoutingError, routing::Selection};
 use axum::{
     Router,
@@ -267,14 +267,15 @@ where
                     BackendError::failed("selected operation unavailable"),
                 );
             };
-            let is_vendor_stream = opened.2.iter().any(|(name, value)| {
+            let is_vendor_stream = opened.headers.iter().any(|(name, value)| {
                 name == "content-type"
                     && value
                         .split(';')
                         .next()
                         .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"))
             });
-            if candidate.encoded.is_none() && (!is_vendor_stream || !(200..300).contains(&opened.1))
+            if candidate.encoded.is_none()
+                && (!is_vendor_stream || !(200..300).contains(&opened.status))
             {
                 return crate::http_fetch::relay(
                     opened,
@@ -284,7 +285,14 @@ where
                     observed,
                 );
             };
-            let (accepted, status, headers, first, events) = opened;
+            let Opened {
+                accepted,
+                status,
+                headers,
+                dropped_non_ascii,
+                first,
+                events,
+            } = opened;
             let limit = candidate.route.max_response_bytes as usize;
             observed.backend(id, selection.affinity);
             let headers = crate::http_fetch::response_headers(headers);
@@ -292,7 +300,11 @@ where
             observed.status(status);
             observed.content(header("content-type"), header("content-encoding"));
 
-            let rejected = |e| crate::dispatch::backend_error(&adaptor, surface, e);
+            let marked = |mut response: axum::response::Response| {
+                mark_dropped_fields(response.headers_mut(), dropped_non_ascii);
+                response
+            };
+            let rejected = |e| marked(crate::dispatch::backend_error(&adaptor, surface, e));
             if header("content-encoding").is_some_and(|v| v != "identity") {
                 return rejected(BackendError::failed("encoded seller response"));
             }
@@ -319,7 +331,10 @@ where
                 initial,
             );
             let context = crate::dispatch::render_context(surface, selection.job.now());
-            crate::dispatch::render(adaptor, parsed, stream_out, stream, context, surface).await
+            marked(
+                crate::dispatch::render(adaptor, parsed, stream_out, stream, context, surface)
+                    .await,
+            )
         },
     )
 }

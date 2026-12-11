@@ -70,7 +70,10 @@ pub fn attested_header(
 pub fn public_header(name: &str, private: &[String], connection: &[&str]) -> bool {
     !wire::HOP_BY_HOP.contains(name, connection)
         && !wire::forwarding(name)
-        && name != "host"
+        // Proxy authentication is scoped to the next proxy (RFC 9110 §11.7).
+        && !matches!(name, "proxy-authenticate" | "proxy-authorization")
+        // Trailer announces fields in the trailer section (§6.6.2), which Fetch does not carry.
+        && !matches!(name, "host" | "trailer")
         && !matches!(name, "set-cookie" | "set-cookie2")
         && !credential_header(name)
         && !private.iter().any(|header| header == name)
@@ -89,6 +92,15 @@ pub fn check_attested_headers(
         .any(|(name, _)| !attested_header(method, status, name, allowed, private, &[]))
     {
         return Err(HttpRequestError("unapproved Fetch response header"));
+    }
+    let mut lengths = headers.iter().filter(|(name, _)| name == "content-length");
+    if let Some((_, value)) = lengths.next() {
+        wire::decimal_length(value)?;
+        if lengths.next().is_some() {
+            return Err(HttpRequestError(
+                "duplicate signed representation Content-Length",
+            ));
+        }
     }
     Ok(())
 }
@@ -224,7 +236,7 @@ pub fn check_headers(headers: &[(String, String)], request: bool) -> Result<(), 
             })
             || !value
                 .bytes()
-                .all(|b| (request && b == b'\t') || (0x20..=0x7e).contains(&b))
+                .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b))
         {
             return Err(HttpRequestError("header encoding"));
         }

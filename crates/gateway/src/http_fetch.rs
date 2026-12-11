@@ -192,7 +192,14 @@ pub(super) fn relay(
     method: &axum::http::Method,
     mut observed: observation::Observation,
 ) -> Response {
-    let (accepted, status, headers, first, mut events) = opened;
+    let Opened {
+        accepted,
+        status,
+        headers,
+        dropped_non_ascii,
+        first,
+        mut events,
+    } = opened;
     let backend = selected.backend.as_deref().unwrap_or("");
     let max_response_bytes = route.max_response_bytes;
     observed.backend(backend, selected.affinity);
@@ -207,6 +214,7 @@ pub(super) fn relay(
         None
     };
     let mut headers = response_headers(headers);
+    mark_dropped_fields(&mut headers, dropped_non_ascii);
     if let Some(length) = representation_length {
         headers.insert("content-length", length);
     }
@@ -325,13 +333,23 @@ fn provenanced(mut response: Response, accepted: Option<ExecutionProvenance>) ->
 
 /// The provider's acceptance, if reported, the upstream response head and
 /// what follows it up to the first body bytes.
-pub(crate) type Opened = (
-    Option<ExecutionProvenance>,
-    u16,
-    Vec<(String, String)>,
-    First,
-    super::WorkFetchStream,
-);
+pub(super) struct Opened {
+    pub accepted: Option<ExecutionProvenance>,
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub dropped_non_ascii: bool,
+    pub first: First,
+    pub events: super::WorkFetchStream,
+}
+
+pub(super) fn mark_dropped_fields(headers: &mut HeaderMap, dropped_non_ascii: bool) {
+    if dropped_non_ascii {
+        headers.insert(
+            "x-hellas-dropped-non-ascii",
+            HeaderValue::from_static("true"),
+        );
+    }
+}
 
 /// Opens the job and reads it until its status can be committed: a refusal
 /// or failure that arrives before the first body byte is the response.
@@ -342,14 +360,16 @@ pub(crate) async fn open(
 ) -> Result<Opened, HttpOpenError> {
     let mut stream = paid.fetch(selection, request).await?;
     let accepted = super::accepted(&mut stream).await;
-    let (status, headers) = match stream.next().await.transpose()? {
+    let (status, headers, dropped_non_ascii) = match stream.next().await.transpose()? {
         Some(WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
             HttpResponseEvent::Head {
-                status, headers, ..
+                status,
+                headers,
+                dropped_non_ascii,
             },
         )))) if (200..=599).contains(&status) => {
             hellas_fetch::http::check_headers(&headers, false)?;
-            (status, headers)
+            (status, headers, dropped_non_ascii)
         }
         _ => return Err(HttpOpenError::MissingHead),
     };
@@ -373,7 +393,14 @@ pub(crate) async fn open(
             None => return Err(HttpOpenError::Ended),
         }
     };
-    Ok((accepted, status, headers, first, stream))
+    Ok(Opened {
+        accepted,
+        status,
+        headers,
+        dropped_non_ascii,
+        first,
+        events: stream,
+    })
 }
 
 pub(crate) fn response_headers(headers: Vec<(String, String)>) -> HeaderMap {

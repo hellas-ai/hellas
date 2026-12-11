@@ -3523,6 +3523,7 @@ dependencies = [
  "hellas-private",
  "hellas-providers",
  "hellas-rpc",
+ "hellas-store",
  "hellas-wire",
  "http-body-util",
  "hyper",

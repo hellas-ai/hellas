@@ -173,8 +173,9 @@ and a signed terminal. Each bound operation lists its public response headers an
 include Content-Type, Content-Encoding and Retry-After in that list. Generic
 egress signs end-to-end fields such as Location and ETag. Both omit hop-by-hop
 fields, Connection options, forwarding and trace headers, cookies, credential
-fields and `x-hellas-*`. The head records whether any eligible field had a
-value outside visible ASCII. The provider drops those values. A response head
+fields and `x-hellas-*`. Eligible fields can contain visible ASCII, spaces and
+horizontal tabs. When the provider drops a value containing other bytes, it
+marks the signed head and the gateway sends `x-hellas-dropped-non-ascii: true`. A response head
 can carry 128 fields, with a 16 KiB limit on their combined names and values.
 
 The seller sends the signed request headers, Host, the transport’s length and
@@ -184,10 +185,10 @@ request or decompresses content. Content-Encoding describes the signed bytes.
 
 A successful HTTP terminal records how the body ended. The client must read
 the declared length, the terminating chunk, or an orderly close for a
-close-delimited body. TLS authenticates an orderly close with close_notify.
-An incomplete TLS close or a close-delimited plaintext response signs a
-failure with the delivered prefix. HEAD, 204, 205 and 304 carry an empty body. Interim responses
-cannot complete the exchange. Origin framing stays out of the signed head,
+close-delimited body. A plaintext FIN or TLS close_notify completes a close-delimited
+body. A transport error or missing TLS close_notify signs a failure with the delivered
+prefix. HEAD, 204, 205 and 304 carry an empty body. A 205 signs its observed
+framing. Only a final response can complete the exchange. Origin framing stays out of the signed head,
 except that HEAD and 304 may carry the representation’s Content-Length.
 Transfer-Encoding takes precedence when both fields arrive. The buyer
 verifies the signed end mode, body structure and request cap.

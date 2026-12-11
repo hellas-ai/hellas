@@ -95,12 +95,13 @@ impl Clients {
             .https_or_http()
             .enable_http1()
             .wrap_connector(http);
+        // Hyper's default retries only an unsent request returned by a stale pooled connection.
+        // Once any bytes have been written, the request cannot be replayed.
         let client = HyperClient::builder(TokioExecutor::new())
             .http1_max_headers(hellas_fetch::http::MAX_HTTP_RESPONSE_HEADERS)
             .pool_timer(TokioTimer::new())
             .pool_idle_timeout(Duration::from_secs(90))
             .pool_max_idle_per_host(4)
-            .retry_canceled_requests(false)
             .build(Connector::new(tower::timeout::Timeout::new(
                 connector,
                 Duration::from_secs(10),
