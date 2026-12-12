@@ -133,3 +133,141 @@ fn gateway_waits_for_slow_funding_finality() {
         })
     });
 }
+
+/// One gateway request on the daemon's paid backend, flattened to its outcome.
+async fn buy(gateway: &hellas_sdk::ExecutorGateway) -> Result<(), String> {
+    let job = gateway
+        .jobs
+        .admit(&hellas_gateway::jobs::Request {
+            origin: hellas_gateway::jobs::Origin::Local,
+            method: "POST".into(),
+            path: "/v1/responses".into(),
+        })
+        .unwrap();
+    let events = gateway
+        .fetch(
+            "buyer",
+            job,
+            hellas_gateway::WorkFetchRequest {
+                service: "openai".into(),
+                method: "responses".into(),
+                body: BODY.to_vec(),
+            },
+        )
+        .map_err(|error| error.to_string())?
+        .try_collect::<Vec<_>>()
+        .await
+        .map_err(|error| error.to_string())?;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, WorkEvent::Output(OutputEvent::Finished { .. })))
+    );
+    Ok(())
+}
+
+/// A long-lived payer gateway outlives its channel's job window. Requests
+/// are refused while the observer closes and waits out settlement; once the
+/// old channel settles, the same gateway funds a replacement and serves again.
+#[test]
+fn gateway_replaces_a_channel_after_its_job_window_ends() {
+    run(|runtime| {
+        Box::pin(async move {
+            let mut case = paid_fixture(runtime).await;
+            let options = payer_daemon_options(&case).await;
+            // The daemon owns the client wallet the fixture opened.
+            drop(case.owner);
+            let document = serde_json::from_value(serde_json::json!({
+                "backends": {"buyer": {"kind": "paid", "max_in_flight": 1,
+                    "max_price": PRICE, "provider": case.options.provider.to_string(),
+                    "addresses": case.options.provider_addrs,
+                    "acceptance": {"max_deposit": CLIENT_DEPOSIT, "min_response_wait_ms": 1}}}
+            }))
+            .unwrap();
+            let core = hellas_sdk::daemon::Core::open(options, document)
+                .await
+                .unwrap();
+            let gateway = core.execution();
+            include_submissions(&mut case.devnet, buy(&gateway))
+                .await
+                .expect("the first request funds a channel");
+            let setups = || async {
+                hellas_channel::work_store::discover_setups(
+                    &case.options.journal_root(),
+                    case.options.config.network(),
+                )
+                .await
+                .unwrap()
+                .setups
+                .into_iter()
+                .map(|setup| setup.setup_id)
+                .collect::<Vec<_>>()
+            };
+            let first = setups().await;
+            assert_eq!(first.len(), 1);
+            let opened = case.devnet.height();
+            eprintln!("channel-expiry: first request served at height {opened}");
+            // Requests are spaced while the channel admits work, so its ten
+            // jobs of funding outlast the job window; once refused, every block.
+            let mut down = gateway.backends()[0].down;
+            let mut since_request = 0;
+            let mut refused = None;
+            let mut recovered = None;
+            while case.devnet.height() < opened + 1_000 {
+                case.devnet.seal().await;
+                since_request += 1;
+                let backend = gateway.backends().remove(0);
+                if backend.down != down {
+                    down = backend.down;
+                    eprintln!(
+                        "channel-expiry: height {} backend down={down} error={:?}",
+                        case.devnet.height(),
+                        backend.error
+                    );
+                }
+                if refused.is_none() && !down && since_request < 12 {
+                    continue;
+                }
+                since_request = 0;
+                let height = case.devnet.height();
+                let result =
+                    sealing_while(&mut case.devnet, Duration::from_millis(250), buy(&gateway))
+                        .await;
+                eprintln!(
+                    "channel-expiry: request at height {height} -> {} {result:?}",
+                    case.devnet.height()
+                );
+                match result {
+                    Ok(()) if refused.is_some() => {
+                        recovered = Some(height);
+                        break;
+                    }
+                    Ok(()) => {}
+                    Err(_) => {
+                        refused.get_or_insert(height);
+                    }
+                }
+            }
+            let replaced = setups().await;
+            core.shutdown().await.unwrap();
+            case.provider.shutdown().await.unwrap();
+            case.endpoint.close().await;
+            case.relays.shutdown().await;
+            case.devnet.shutdown().await;
+            let refused = refused.expect("the job window ends within the run");
+            let recovered = recovered.unwrap_or_else(|| {
+                panic!("the gateway still refused work 1000 blocks after its first refusal")
+            });
+            eprintln!(
+                "channel-expiry: outage {} blocks (first refusal at {refused}, first success at {recovered})",
+                recovered - refused
+            );
+            assert_eq!(
+                replaced.len(),
+                2,
+                "the gateway funded a replacement channel"
+            );
+            assert!(replaced.contains(&first[0]));
+        })
+    });
+}
