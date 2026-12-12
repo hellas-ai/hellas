@@ -619,6 +619,7 @@ pub(crate) mod tests {
 
     /// A certified block at height 1 and the verifier that accepts it, as a
     /// light-client server would serve it.
+    #[cfg(all(feature = "validator", feature = "client"))]
     pub(crate) fn certified_block() -> (ProofVerifier, FinalizedBlock) {
         let (verifier, bundle) = fixture();
         let block = FinalizedBlock {

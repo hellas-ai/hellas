@@ -102,6 +102,12 @@ pub struct RemoteLightClient {
     proof_verifier: std::sync::Arc<crate::proof_verify::ProofVerifier>,
 }
 
+/// Whether this build can open a chain connection: always on wasm, and on a
+/// native target only with the `client` feature. Without it,
+/// [`RemoteLightClient::connect`] fails at run time, so a native consumer
+/// asserts this at compile time instead of shipping a client that cannot dial.
+pub const CAN_CONNECT: bool = cfg!(any(target_family = "wasm", feature = "client"));
+
 impl RemoteLightClient {
     pub(crate) fn pinned_network(&self) -> hellas_kernel::NetworkId {
         self.proof_verifier.network()
@@ -330,7 +336,7 @@ async fn connect_transport(addr: &str) -> Result<MuxTransport, QueryError> {
     {
         let _ = addr;
         Err(QueryError::Connect(
-            "the wasm-client feature can only connect on a wasm target".to_string(),
+            "hellas-chain was built without its `client` feature, which native chain connections need".to_string(),
         ))
     }
 }
