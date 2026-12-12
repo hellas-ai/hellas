@@ -29,7 +29,13 @@ that format cannot express (such as encrypted reasoning for Chat
 Completions). A request in the client's own format still gets the operation's
 preparation, such as asking for usage on a streamed Chat request. An operation's
 `quirks` name where its vendor departs from the format: `no-namespaces` sends
-namespaced tools under flat `NS__NAME` names. A paid backend serves
+namespaced tools under flat `NS__NAME` names, and `hoist-system` moves each
+`system` entry inside a Messages `messages[]`, in order, to the end of the
+top-level `system` blocks. Without it a later system entry keeps its place.
+When no operation accepts a request, the refusal lists up to four
+operations' reasons, the closest first: one at the request's own path, then
+the one that got furthest. A vendor's refusal is quoted from the same error
+evidence that settlement reads. A paid backend serves
 other model names on the Fetch routes its provider's quote offers.
 Import contacts and access with `hellas pair … --name CONTACT`. The gateway
 verifies Apple providers against the built-in Gate app ID by default.
@@ -73,7 +79,10 @@ bearer, provided the request names a loopback `Host` and no foreign `Origin`
 (refusing DNS rebinding and cross-site pages). Any local process can then use
 the gateway and what it can spend. `--require-auth`, or any non-loopback
 `--bind`, makes every request present a
-scoped `gateway.invoke` bearer. The foreground command prints its bearer to the
+scoped `gateway.invoke` bearer, as `Authorization: Bearer` on any route or,
+on the Messages route (`/v1/messages`) only, as `x-api-key`, so a client's
+`ANTHROPIC_API_KEY` works. It is the same credential and the same check;
+presenting both is refused. The foreground command prints its bearer to the
 terminal, or passes it directly to a child:
 
 ```sh

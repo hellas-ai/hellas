@@ -349,14 +349,14 @@ fn golden_fetch_invocation_digests_are_pinned() {
         ("result", result_digest(&channel(), &r).to_string()),
     ];
     let expected = [
-        "9b7a3e91bd0d0e47ecfa65b249dc70de5664b3c892003931d65fdb2f323fdbd7",
-        "d385cdd4e7ad7049c2e878e3fdaa63cfa1da53c5360c6a3d329c63601e6f28e8",
-        "15ec2d92be598764cc2340df6c69c227d8d140e46b8c3f4e771e4f9eab19717a",
-        "bfb13d607011604b23924ed09ad114ac34aadb755ac50553f84a75bb8856544c",
-        "43baad2aa7d1403997f61e99f3738cf359db25fbaad7cb82059189f14061655c",
+        "07822cc51f70d82207ee173a9545cec3a39bb5ec889cf9c9c629167cac54e32d",
+        "e3670103076d57f553388dd17abbd66bd3c1bb6e55025bdc46b03f4339148200",
+        "522a2d6741d574a53ba3ce1f2b6c88247c2cdd656e58f144d9d952c9edeec3b9",
+        "3f04bba1f9d43abd84d224ff53ebf114dad9883658c8d1952d267c32d494b783",
+        "fdc2abbe9065cc345495a71b51ef45a2050c3e07632e40c1d16cb66a9fc80e03",
         "4baef3099d6e3cb63880a62398a338286d4fd0672f902caa59579b5262a69bb1",
-        "0fa2c5f31e2fa6f642fefe16ddcd5be7bef468dc9f98297577374f7bf288d0ce",
-        "46d4dcfc1d8354397d623757a42978e3fdc62af8d11a0626f03ef5a506130828",
+        "2a8cca92872f323c6955540aa670e9c8125755236a2b4d9772baceaef07d69ed",
+        "6860726cf00ab0317b79cabcfbfe6d66f023b11587b3b2ff4aecbc03d0c0f855",
     ];
     assert_eq!(
         values.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>(),

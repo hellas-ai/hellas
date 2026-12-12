@@ -41,6 +41,16 @@ impl Profile {
         }
     }
 
+    /// The dialect whose error shapes a response under this profile uses:
+    /// a listing's is its vendor's.
+    pub const fn error_dialect(&self) -> Dialect {
+        match self.dialect() {
+            Some(dialect) => dialect,
+            None if self.anthropic() => Dialect::AnthropicMessages,
+            None => Dialect::OpenaiChat,
+        }
+    }
+
     pub const fn listing(&self) -> bool {
         self.dialect().is_none()
     }

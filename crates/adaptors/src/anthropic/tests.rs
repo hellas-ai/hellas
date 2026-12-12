@@ -735,3 +735,45 @@ fn tool_search_loads_only_referenced_definitions() {
         assert!(adaptor().parse(raw(request.clone())).is_err());
     }
 }
+
+/// Claude Code's `system` entry at `messages[1]`: a seller whose vendor
+/// declares `hoist-system` must re-encode the request and gets the entry at
+/// the end of the `system` blocks; any other keeps it in its place.
+#[test]
+fn claude_codes_inner_system_entry_is_hoisted_only_under_the_quirk() {
+    use crate::seller::{Dialect, Quirk, Seller};
+    let request: JsonValue = serde_json::from_str(CLAUDE_CODE).unwrap();
+    let parsed = adaptor().parse(raw(request.clone())).unwrap();
+    let canonical = adaptor().to_execution_request(&parsed).unwrap().canonical;
+    let seller = |quirks: &[Quirk]| Seller {
+        dialect: Dialect::AnthropicMessages,
+        quirks: quirks.iter().copied().collect(),
+    };
+    assert!(!seller(&[]).requires_rewrite(&canonical));
+    assert!(seller(&[Quirk::HoistSystem]).requires_rewrite(&canonical));
+    let encode = |quirks: &[Quirk]| {
+        seller(quirks)
+            .encode(&canonical, Some(Dialect::AnthropicMessages))
+            .unwrap()
+            .body
+    };
+    let blocks = |value: &JsonValue| value.as_array().unwrap().clone();
+    let hoisted = encode(&[Quirk::HoistSystem]);
+    let roles: Vec<_> = blocks(&hoisted["messages"])
+        .iter()
+        .map(|m| m["role"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(roles, ["user"]);
+    let system = blocks(&hoisted["system"]);
+    assert_eq!(system.len(), blocks(&request["system"]).len() + 1);
+    assert_eq!(
+        system.last().unwrap()["text"],
+        request["messages"][1]["content"][0]["text"]
+    );
+    let kept = encode(&[]);
+    assert_eq!(kept["messages"][1]["role"], "system");
+    assert_eq!(
+        blocks(&kept["system"]).len(),
+        blocks(&request["system"]).len()
+    );
+}

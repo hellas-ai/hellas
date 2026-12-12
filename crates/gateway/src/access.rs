@@ -12,7 +12,8 @@ use std::{
 use tower::{Layer, Service};
 
 /// A provisioned bearer credential scoped to gateway.invoke, authorized by
-/// `authorization`. HTTP requests present a bearer authorized by that grant,
+/// `authorization`. HTTP requests present a bearer authorized by that grant
+/// (as `Authorization: Bearer`, or as `x-api-key` on Messages routes),
 /// or one whose subject holds its own current grant of gateway.invoke alone. The host owns the authority
 /// writer; starting a listener never creates grants or credentials.
 #[derive(Clone)]
@@ -60,20 +61,51 @@ impl GatewayAccess {
     }
 }
 
+/// The header a Messages client sends its key in.
+const X_API_KEY: &str = "x-api-key";
+
+/// Whether `path` is a Messages route, whose clients send their key in
+/// [`X_API_KEY`].
+fn messages_route(path: &str) -> bool {
+    path == crate::state::ANTHROPIC_PATH
+}
+
+/// The gateway credential a request presents: `Authorization: Bearer` on
+/// every route, or the client dialect's own `x-api-key` on Messages routes.
+/// `Ok(None)` when it presents none; an error when a header repeats, the
+/// scheme is not Bearer, or it presents both.
+fn presented<'a>(headers: &'a HeaderMap, path: &str) -> Result<Option<&'a [u8]>, ()> {
+    let one = |name| {
+        let mut values = headers.get_all(name).iter();
+        match (values.next(), values.next()) {
+            (None, _) => Ok(None),
+            (Some(value), None) => Ok(Some(value.as_bytes())),
+            _ => Err(()),
+        }
+    };
+    let bearer = one(header::AUTHORIZATION.as_str())?
+        .map(|value| match value.split_at_checked(7) {
+            Some((scheme, text)) if scheme.eq_ignore_ascii_case(b"bearer ") => Ok(text),
+            _ => Err(()),
+        })
+        .transpose()?;
+    let key = if messages_route(path) {
+        one(X_API_KEY)?
+    } else {
+        None
+    };
+    match (bearer, key) {
+        (Some(_), Some(_)) => Err(()),
+        (bearer, key) => Ok(bearer.or(key)),
+    }
+}
+
+/// Checks a presented gateway credential: the same check whichever header
+/// carried it.
 async fn authorizes(
     node: &NodeCoordinator,
-    headers: &HeaderMap,
+    text: &[u8],
 ) -> Option<(PrincipalId, crate::jobs::Origin)> {
-    let mut values = headers.get_all(header::AUTHORIZATION).iter();
-    let value = values.next()?;
-    if values.next().is_some() {
-        return None;
-    }
-    let value = value.as_bytes();
-    let (scheme, text) = value.split_at_checked(7)?;
-    if !scheme.eq_ignore_ascii_case(b"bearer ") {
-        return None;
-    }
     let Ok(text) = std::str::from_utf8(text) else {
         return None;
     };
@@ -192,9 +224,12 @@ where
         let clone = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, clone);
         Box::pin(async move {
-            // Without a bearer, an open loopback listener admits the request as
-            // a local caller. A presented bearer is always checked.
-            if !require_auth && !request.headers().contains_key(header::AUTHORIZATION) {
+            // Without a credential, an open loopback listener admits the
+            // request as a local caller. A presented one is always checked.
+            let path = request.uri().path().to_owned();
+            let credential =
+                presented(request.headers(), &path).map(|text| text.map(<[u8]>::to_vec));
+            if !require_auth && credential == Ok(None) {
                 if !loopback_request(&request) {
                     return Ok(crate::path_error(
                         request.uri().path(),
@@ -205,13 +240,20 @@ where
                 request.extensions_mut().insert(crate::jobs::Origin::Local);
                 return inner.call(request).await;
             }
-            let Some((subject, origin)) = authorizes(&node, request.headers()).await else {
-                return Ok(unauthorized(request.uri().path()));
+            let admitted = match credential {
+                Ok(Some(text)) => authorizes(&node, &text).await,
+                Ok(None) | Err(()) => None,
+            };
+            let Some((subject, origin)) = admitted else {
+                return Ok(unauthorized(&path));
             };
             request.extensions_mut().insert(subject);
             request.extensions_mut().insert(origin);
             // This credential belongs to local HTTP admission, never upstream.
             request.headers_mut().remove(header::AUTHORIZATION);
+            if messages_route(&path) {
+                request.headers_mut().remove(X_API_KEY);
+            }
             inner.call(request).await
         })
     }

@@ -29,10 +29,17 @@ pub struct Encoded {
 }
 
 impl Seller {
+    /// Whether a request in this seller's own dialect must be encoded anew
+    /// rather than sent as the client wrote it.
     pub fn requires_rewrite(&self, canonical: &CanonicalExecution) -> bool {
-        (self.dialect != Dialect::OpenaiResponses || self.quirks.contains(&Quirk::NoNamespaces))
+        let namespaces = (self.dialect != Dialect::OpenaiResponses
+            || self.quirks.contains(&Quirk::NoNamespaces))
             && (canonical.tools.iter().any(|tool| tool.namespace.is_some())
-                || matches!(&canonical.input, crate::Input::Items(items) if items.iter().any(|item| matches!(item, InputItem::ToolCall { namespace: Some(_), .. }))))
+                || matches!(&canonical.input, crate::Input::Items(items) if items.iter().any(|item| matches!(item, InputItem::ToolCall { namespace: Some(_), .. }))));
+        let system = self.dialect == Dialect::AnthropicMessages
+            && self.quirks.contains(&Quirk::HoistSystem)
+            && crate::anthropic::seller::inner_system(canonical);
+        namespaces || system
     }
 
     /// Encode `canonical` for this seller. `client` is the dialect the request
@@ -65,7 +72,9 @@ impl Seller {
                 crate::openai::chat_completions::seller::encode(&canonical, own)?
             }
             Dialect::OpenaiResponses => crate::openai::responses::seller::encode(&canonical, own)?,
-            Dialect::AnthropicMessages => crate::anthropic::seller::encode(&canonical)?,
+            Dialect::AnthropicMessages => {
+                crate::anthropic::seller::encode(&canonical, quirks.contains(&Quirk::HoistSystem))?
+            }
         };
         Ok(Encoded {
             body,
@@ -242,6 +251,22 @@ pub(crate) fn image_url(
             media_type.as_deref().unwrap_or("image/png")
         )),
         (None, None) => Err(refused("an image without a source")),
+    }
+}
+
+/// Vendor JSON the canonical form does not type, as a seller sends it. An
+/// explicit `null` on one of its fields means the field is absent, and an
+/// absent field is left out.
+pub(crate) fn forwarded(value: &JsonValue) -> JsonValue {
+    match value {
+        JsonValue::Object(fields) => JsonValue::Object(
+            fields
+                .iter()
+                .filter(|(_, value)| !value.is_null())
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        ),
+        other => other.clone(),
     }
 }
 

@@ -79,7 +79,7 @@ pub(super) fn tool_choice_json(
     match choice {
         crate::ToolChoice::None => Ok(Some(json!("none"))),
         crate::ToolChoice::Required => Ok(Some(json!("required"))),
-        crate::ToolChoice::Raw(value) if own => Ok(Some(value.clone())),
+        crate::ToolChoice::Raw(value) if own => Ok(Some(crate::seller::forwarded(value))),
         crate::ToolChoice::Raw(_) => Err(crate::seller::refused("another protocol's tool choice")),
         crate::ToolChoice::Auto | crate::ToolChoice::Tool { .. } => Ok(None),
     }
@@ -111,7 +111,7 @@ pub(super) fn response_format_json(
                 }
             }
         }
-        crate::ResponseFormat::Raw(value) if own => value.clone(),
+        crate::ResponseFormat::Raw(value) if own => crate::seller::forwarded(value),
         crate::ResponseFormat::Raw(_) => {
             return Err(crate::seller::refused("another protocol's response format"));
         }

@@ -29,9 +29,15 @@ and egress without an account applies only payment and quota.
 
 A terminal with valid usage records a model block only for a recognised model, server or rate-limit error. A non-billable terminal alone has no health effect.
 
-This table, the profiles' vendor error codes and the wire rules are the
-semantics of the Fetch adaptor version that signed policies and offers name
-(`hellas_fetch::HTTP_ADAPTOR`); a change to any of them needs a new version.
+This table, the profiles' vendor error codes, the header value rules below
+and the wire rules are the semantics of the Fetch adaptor version that signed
+policies and offers name (`hellas_fetch::HTTP_ADAPTOR`); a change to any of
+them needs a new version.
+
+A token-set header value (`list_of`) admits any subset of its tokens, in any
+order, each named once; the signed request carries the set normalised, its
+tokens sorted and comma-separated. `anthropic-beta` is always a token set of
+single beta tokens, never a list of exact combinations.
 
 The classifier never decodes a response. A profiled response in an encoding
 other than identity, which its operation does not request, is unreadable: its

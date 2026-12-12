@@ -87,15 +87,33 @@ struct Candidate<'a> {
     dialect: Dialect,
 }
 
+/// The most candidate reasons a refusal reports.
+const MAX_REASONS: usize = 4;
+
+/// How far a candidate operation got before it refused the request.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Stage {
+    Model,
+    Query,
+    Headers,
+    Encoding,
+    Preparation,
+}
+
+/// The first signed operation that accepts the request, trying the client's
+/// own format first. When none does, the refusal lists the candidates'
+/// reasons, closest first: one at the request's own path, then the one that
+/// got furthest.
 fn candidate<'a>(
     target: &'a HttpTarget,
     client: Option<Dialect>,
     raw: &RawRequest,
     canonical: &hellas_adaptors::CanonicalExecution,
     headers: &HeaderMap,
+    path: &str,
     query: Option<&str>,
 ) -> Result<(crate::WorkFetchRequest, Candidate<'a>), String> {
-    let mut last = "no operation accepts this request".to_string();
+    let mut refused = Vec::new();
     let own = |f: &&crate::Format| Some(f.seller.dialect) == client;
     for format in target
         .formats
@@ -104,13 +122,13 @@ fn candidate<'a>(
         .chain(target.formats.iter().filter(|f| !own(f)))
     {
         let route = &format.route;
-        let prepare = || -> Result<(crate::WorkFetchRequest, Candidate<'a>), String> {
+        let prepare = || -> Result<(crate::WorkFetchRequest, Candidate<'a>), (Stage, String)> {
             if let Some(models) = &route.models
                 && !models
                     .iter()
                     .any(|m| raw.value().get("model").and_then(|v| v.as_str()) == Some(m))
             {
-                return Err("model outside the offered operation".into());
+                return Err((Stage::Model, "model outside the offered operation".into()));
             }
             if let Some(op) = &route.operation
                 && !match query {
@@ -118,7 +136,7 @@ fn candidate<'a>(
                     Some(q) => op.queries.iter().any(|allowed| allowed == q),
                 }
             {
-                return Err("query outside the offered operation".into());
+                return Err((Stage::Query, "query outside the offered operation".into()));
             }
             let same = Some(format.seller.dialect) == client;
             let mut headers = headers.clone();
@@ -130,7 +148,10 @@ fn candidate<'a>(
                             .as_ref()
                             .is_some_and(|op| !op.headers.iter().any(|rule| rule.name == name))
                     {
-                        return Err(format!("unsupported semantic header {name}"));
+                        return Err((
+                            Stage::Headers,
+                            format!("unsupported semantic header {name}"),
+                        ));
                     }
                 }
             } else {
@@ -138,12 +159,16 @@ fn candidate<'a>(
                     .iter()
                     .any(|n| headers.contains_key(*n))
                 {
-                    return Err("cannot translate a vendor beta header".into());
+                    return Err((
+                        Stage::Headers,
+                        "cannot translate a vendor beta header".into(),
+                    ));
                 }
                 // Ingress checked the client's version against its own
                 // protocol; the destination's comes from its operation.
                 headers.remove("anthropic-version");
             }
+            let encoding = |e: String| (Stage::Encoding, e);
             let encoded = if same && !format.seller.requires_rewrite(canonical) {
                 None
             } else {
@@ -152,21 +177,24 @@ fn candidate<'a>(
                         .seller
                         .clone()
                         .encode(canonical, client)
-                        .map_err(|e| e.to_string())?,
+                        .map_err(|e| encoding(e.to_string()))?,
                 )
             };
             let body = match &encoded {
                 None => raw.bytes().to_vec(),
-                Some(e) => serde_json::to_vec(&e.body).map_err(|e| e.to_string())?,
+                Some(e) => serde_json::to_vec(&e.body).map_err(|e| encoding(e.to_string()))?,
             };
             headers.remove("content-encoding");
             headers.insert("content-type", HeaderValue::from_static("application/json"));
             headers.insert("accept-encoding", HeaderValue::from_static("identity"));
+            let preparation = |e: String| (Stage::Preparation, e);
             let upstream = route
                 .prepared(body.into(), &headers, query)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| preparation(e.to_string()))?;
             Ok((
-                target.work(&upstream).map_err(|e| e.to_string())?,
+                target
+                    .work(&upstream)
+                    .map_err(|e| preparation(e.to_string()))?,
                 Candidate {
                     route,
                     encoded,
@@ -176,10 +204,35 @@ fn candidate<'a>(
         };
         match prepare() {
             Ok(request) => return Ok(request),
-            Err(reason) => last = reason,
+            Err((stage, reason)) => refused.push((route.path == path, stage, route, reason)),
         }
     }
-    Err(last)
+    // A stable sort keeps the order tried among equally close candidates.
+    refused.sort_by_key(|(same_path, stage, ..)| std::cmp::Reverse((*same_path, *stage)));
+    Err(match refused.as_slice() {
+        [] => "no operation accepts this request".into(),
+        [(.., reason)] => reason.clone(),
+        refused => {
+            let mut reasons = refused
+                .iter()
+                .take(MAX_REASONS)
+                .map(|(.., route, reason)| {
+                    let queries = route
+                        .operation
+                        .as_ref()
+                        .filter(|op| !op.queries.is_empty())
+                        .map(|op| format!("?{}", op.queries.join("|")))
+                        .unwrap_or_default();
+                    format!("{}{queries}: {reason}", route.path)
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            if let Some(more) = refused.len().checked_sub(MAX_REASONS).filter(|n| *n > 0) {
+                reasons += &format!("; {more} more");
+            }
+            reasons
+        }
+    })
 }
 
 fn endpoint<A>(
@@ -244,6 +297,7 @@ where
                     &raw,
                     &execution.canonical,
                     &headers,
+                    uri.path(),
                     uri.query(),
                 )
                 .map_err(|e| crate::WorkGatewayError::Rejected(e.into()))?;
@@ -319,7 +373,16 @@ where
                 return rejected(BackendError::failed("seller response has no body"));
             };
             if !(200..300).contains(&status) {
-                return rejected(refusal(status, first, events, limit).await);
+                // The vendor's words, from the evidence the outcome classifier
+                // reads under the operation's profile.
+                let errors = candidate
+                    .route
+                    .operation
+                    .as_ref()
+                    .and_then(|op| op.profile.as_ref())
+                    .map_or(candidate.dialect, |profile| profile.error_dialect());
+                let refused = refusal(status, first, events, limit, errors, is_vendor_stream);
+                return rejected(refused.await);
             }
             let initial = accepted
                 .as_ref()
@@ -362,12 +425,15 @@ fn source_version(client: Option<Dialect>, headers: &HeaderMap) -> Result<(), &'
     }
 }
 
-/// A vendor's refusal or failure, with the vendor's message.
+/// A vendor's refusal or failure, with the vendor's message as the outcome
+/// classifier finds it in a body of `errors`' shapes.
 async fn refusal(
     status: u16,
     mut body: Vec<u8>,
     mut events: crate::WorkFetchStream,
     limit: usize,
+    errors: Dialect,
+    sse: bool,
 ) -> BackendError {
     while body.len() <= limit
         && let Some(Ok(WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
@@ -376,9 +442,7 @@ async fn refusal(
     {
         body.extend(hellas_fetch::http::decode_base64(&base64).unwrap_or_default());
     }
-    let message = serde_json::from_slice::<serde_json::Value>(&body)
-        .ok()
-        .and_then(|body| Some(body.pointer("/error/message")?.as_str()?.to_owned()));
+    let message = hellas_fetch::usage::refusal_message(errors, sse, &body);
     let message = format!(
         "seller refused: {}",
         message.as_deref().unwrap_or("no reason given")

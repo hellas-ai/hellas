@@ -291,22 +291,10 @@ impl Usage {
         let kind = value.get("type").and_then(Value::as_str);
         if let Some(profile) = self.error_profile
             && bytes.len() <= MAX_ERROR_BYTES
+            && let Some(code) = vendor_error(profile, self.sse, &value)
+                .and_then(|e| crate::profile::error_code(profile, self.status, e))
         {
-            let error = if profile == Dialect::OpenaiResponses && kind == Some("response.failed") {
-                value.pointer("/response/error")
-            } else if !self.sse
-                || kind == Some("error")
-                || (profile == Dialect::OpenaiChat && kind.is_none())
-            {
-                value.get("error")
-            } else {
-                None
-            };
-            if let Some(code) =
-                error.and_then(|e| crate::profile::error_code(profile, self.status, e))
-            {
-                self.vendor_error = self.vendor_error.max(Some(code));
-            }
+            self.vendor_error = self.vendor_error.max(Some(code));
         }
         // A whole JSON body is its own terminal; a failed Responses body is
         // not billed.
@@ -680,7 +668,54 @@ pub fn request_model(value: &Value) -> Result<Option<&str>, &'static str> {
 }
 
 /// The most of an error body read for its vendor code.
-const MAX_ERROR_BYTES: usize = 64 * 1024;
+pub const MAX_ERROR_BYTES: usize = 64 * 1024;
+
+/// Where a vendor's error sits in one JSON body, or one SSE frame when `sse`,
+/// under the error dialect `profile`: a failed Responses event's
+/// `response.error`, else `error` in a whole body, a stream's `error` event or
+/// an untyped Chat frame. The classifier reads its code here, and a buyer's
+/// gateway quotes its [`error_message`], so both read the same evidence.
+pub fn vendor_error(profile: Dialect, sse: bool, value: &Value) -> Option<&Value> {
+    let kind = value.get("type").and_then(Value::as_str);
+    if profile == Dialect::OpenaiResponses && kind == Some("response.failed") {
+        value.pointer("/response/error")
+    } else if !sse || kind == Some("error") || (profile == Dialect::OpenaiChat && kind.is_none()) {
+        value.get("error")
+    } else {
+        None
+    }
+}
+
+/// The vendor's own words in a [`vendor_error`]: the error itself when it is
+/// text (`{"error": "..."}`), else its `message`.
+pub fn error_message(error: &Value) -> Option<&str> {
+    error
+        .as_str()
+        .or_else(|| error.get("message").and_then(Value::as_str))
+}
+
+/// The vendor's message in a refused response body under the error dialect
+/// `profile`, read as the classifier reads its code: each value at most
+/// [`MAX_ERROR_BYTES`], the first error that has a message.
+pub fn refusal_message(profile: Dialect, sse: bool, body: &[u8]) -> Option<String> {
+    let quoted = |bytes: &[u8]| {
+        let bytes = bytes.trim_ascii();
+        if bytes.len() > MAX_ERROR_BYTES {
+            return None;
+        }
+        let value = crate::json::unique_json(bytes).ok()?;
+        vendor_error(profile, sse, &value)
+            .and_then(error_message)
+            .map(str::to_owned)
+    };
+    if !sse {
+        return quoted(body);
+    }
+    let mut frames = crate::sse::SseDecoder::default();
+    let mut events = frames.push(body);
+    events.extend(frames.finish());
+    events.iter().find_map(|event| quoted(&event.data))
+}
 
 /// Reads a signed exchange under its operation's profile into the facts the
 /// outcome classifier takes.
@@ -706,13 +741,7 @@ impl ExchangeReader {
     pub fn new(profile: Option<&Profile>) -> Self {
         let dialect = profile.and_then(Profile::dialect);
         let mut usage = Usage::new(dialect.map_or(Mode::Telemetry, Mode::Strict));
-        usage.error_profile = profile.map(|p| {
-            if p.anthropic() {
-                Dialect::AnthropicMessages
-            } else {
-                dialect.unwrap_or(Dialect::OpenaiChat)
-            }
-        });
+        usage.error_profile = profile.map(Profile::error_dialect);
         Self {
             dialect,
             status: None,
@@ -923,6 +952,64 @@ mod error_evidence_tests {
     use flate2::{Compression, write::GzEncoder};
 
     const REFUSAL: &[u8] = b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}\n\n";
+
+    /// A buyer's gateway quotes a refusal from the evidence the classifier
+    /// reads its code from, in every error shape the classifier knows: so
+    /// the words the client sees and the outcome settled come from one place.
+    #[test]
+    fn a_refusal_is_quoted_from_the_evidence_the_classifier_reads() {
+        let messages = Profile::AnthropicMessagesV1 {
+            max_output_tokens: 8,
+        };
+        let chat = Profile::OpenaiChatV1 {
+            max_output_tokens: 8,
+        };
+        let responses = Profile::OpenaiResponsesV1 {
+            max_output_tokens: 8,
+        };
+        let failed = br#"data: {"type":"response.failed","response":{"status":"failed","error":{"code":"rate_limit_exceeded","message":"slow down"}}}
+
+"#;
+        let chat_frame = br#"data: {"error":{"code":"server_error","message":"try again"}}
+
+"#;
+        for (profile, status, sse, body, words, row) in [
+            // An error that is text, as xAI sends it.
+            (
+                &responses,
+                400,
+                false,
+                br#"{"code":"Client specified an invalid argument","error":"Could not decode the compaction blob."}"#.as_slice(),
+                Some("Could not decode the compaction blob."),
+                8,
+            ),
+            (
+                &chat,
+                429,
+                false,
+                br#"{"error":{"message":"quota","type":"insufficient_quota"}}"#.as_slice(),
+                Some("quota"),
+                1,
+            ),
+            (&messages, 401, true, REFUSAL, Some("invalid x-api-key"), 2),
+            (&responses, 500, true, failed.as_slice(), Some("slow down"), 5),
+            (&chat, 503, true, chat_frame.as_slice(), Some("try again"), 5),
+            // No error where the classifier looks: nothing to quote.
+            (&chat, 400, false, br#"{"message":"nope"}"#.as_slice(), None, 8),
+        ] {
+            let errors = profile.error_dialect();
+            assert_eq!(
+                refusal_message(errors, sse, body).as_deref(),
+                words,
+                "{profile:?} {status}"
+            );
+            let mut reader = ExchangeReader::new(Some(profile));
+            let kind = if sse { "text/event-stream" } else { "application/json" };
+            reader.head(status, &[("content-type".into(), kind.into())]);
+            reader.body(body);
+            assert_eq!(classify(&reader.finish(Ending::Complete)).row, row);
+        }
+    }
 
     #[test]
     fn anthropic_credit_refusal_requires_the_complete_status_type_and_message() {
