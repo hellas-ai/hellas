@@ -15,6 +15,10 @@ updates:
       # Catena exposes safetensors 0.7 Dtype values across the crate boundary.
       - dependency-name: "safetensors"
         versions: [">=0.8"]
+      # The compute evaluator's identity names the locked Catena revision, so
+      # moving it changes job identity and goes with catena-models in a
+      # deliberate protocol change.
+      - dependency-name: "catena-lang"
     groups:
       rust-dependencies:
         patterns:
