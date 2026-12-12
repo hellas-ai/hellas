@@ -1048,7 +1048,7 @@ version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "faf9468729b8cbcea668e36183cb69d317348c2e08e994829fb56ebfdfbaac34"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1064,7 +1064,7 @@ dependencies = [
 [[package]]
 name = "commonware-actor"
 version = "2026.7.0"
-source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=2f722aa24cdc8bead9083637b60e225a10082ca1#2f722aa24cdc8bead9083637b60e225a10082ca1"
+source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=ed2a38713813061a823e42944339117fc505c8e8#ed2a38713813061a823e42944339117fc505c8e8"
 dependencies = [
  "cfg-if",
  "commonware-macros",
@@ -1077,7 +1077,7 @@ dependencies = [
 [[package]]
 name = "commonware-broadcast"
 version = "2026.7.0"
-source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=2f722aa24cdc8bead9083637b60e225a10082ca1#2f722aa24cdc8bead9083637b60e225a10082ca1"
+source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=ed2a38713813061a823e42944339117fc505c8e8#ed2a38713813061a823e42944339117fc505c8e8"
 dependencies = [
  "commonware-actor",
  "commonware-codec",
@@ -1093,7 +1093,7 @@ dependencies = [
 [[package]]
 name = "commonware-codec"
 version = "2026.7.0"
-source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=2f722aa24cdc8bead9083637b60e225a10082ca1#2f722aa24cdc8bead9083637b60e225a10082ca1"
+source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=ed2a38713813061a823e42944339117fc505c8e8#ed2a38713813061a823e42944339117fc505c8e8"
 dependencies = [
  "bytes",
  "cfg-if",
@@ -1107,7 +1107,7 @@ dependencies = [
 [[package]]
 name = "commonware-codec-macros"
 version = "2026.7.0"
-source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=2f722aa24cdc8bead9083637b60e225a10082ca1#2f722aa24cdc8bead9083637b60e225a10082ca1"
+source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=ed2a38713813061a823e42944339117fc505c8e8#ed2a38713813061a823e42944339117fc505c8e8"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1118,7 +1118,7 @@ dependencies = [
 [[package]]
 name = "commonware-coding"
 version = "2026.7.0"
-source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=2f722aa24cdc8bead9083637b60e225a10082ca1#2f722aa24cdc8bead9083637b60e225a10082ca1"
+source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=ed2a38713813061a823e42944339117fc505c8e8#ed2a38713813061a823e42944339117fc505c8e8"
 dependencies = [
  "bytes",
  "commonware-codec",
@@ -1136,7 +1136,7 @@ dependencies = [
 [[package]]
 name = "commonware-consensus"
 version = "2026.7.0"
-source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=2f722aa24cdc8bead9083637b60e225a10082ca1#2f722aa24cdc8bead9083637b60e225a10082ca1"
+source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=ed2a38713813061a823e42944339117fc505c8e8#ed2a38713813061a823e42944339117fc505c8e8"
 dependencies = [
  "bytes",
  "cfg-if",
@@ -1167,7 +1167,7 @@ dependencies = [
 [[package]]
 name = "commonware-cryptography"
 version = "2026.7.0"
-source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=2f722aa24cdc8bead9083637b60e225a10082ca1#2f722aa24cdc8bead9083637b60e225a10082ca1"
+source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=ed2a38713813061a823e42944339117fc505c8e8#ed2a38713813061a823e42944339117fc505c8e8"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1208,7 +1208,7 @@ dependencies = [
 [[package]]
 name = "commonware-formatting"
 version = "2026.7.0"
-source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=2f722aa24cdc8bead9083637b60e225a10082ca1#2f722aa24cdc8bead9083637b60e225a10082ca1"
+source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=ed2a38713813061a823e42944339117fc505c8e8#ed2a38713813061a823e42944339117fc505c8e8"
 dependencies = [
  "commonware-macros",
  "const-hex",
@@ -1217,7 +1217,7 @@ dependencies = [
 [[package]]
 name = "commonware-glue"
 version = "2026.7.0"
-source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=2f722aa24cdc8bead9083637b60e225a10082ca1#2f722aa24cdc8bead9083637b60e225a10082ca1"
+source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=ed2a38713813061a823e42944339117fc505c8e8#ed2a38713813061a823e42944339117fc505c8e8"
 dependencies = [
  "bytes",
  "commonware-actor",
@@ -1241,7 +1241,7 @@ dependencies = [
 [[package]]
 name = "commonware-macros"
 version = "2026.7.0"
-source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=2f722aa24cdc8bead9083637b60e225a10082ca1#2f722aa24cdc8bead9083637b60e225a10082ca1"
+source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=ed2a38713813061a823e42944339117fc505c8e8#ed2a38713813061a823e42944339117fc505c8e8"
 dependencies = [
  "commonware-macros-impl",
  "tokio",
@@ -1250,7 +1250,7 @@ dependencies = [
 [[package]]
 name = "commonware-macros-impl"
 version = "2026.7.0"
-source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=2f722aa24cdc8bead9083637b60e225a10082ca1#2f722aa24cdc8bead9083637b60e225a10082ca1"
+source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=ed2a38713813061a823e42944339117fc505c8e8#ed2a38713813061a823e42944339117fc505c8e8"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1262,7 +1262,7 @@ dependencies = [
 [[package]]
 name = "commonware-math"
 version = "2026.7.0"
-source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=2f722aa24cdc8bead9083637b60e225a10082ca1#2f722aa24cdc8bead9083637b60e225a10082ca1"
+source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=ed2a38713813061a823e42944339117fc505c8e8#ed2a38713813061a823e42944339117fc505c8e8"
 dependencies = [
  "bytes",
  "commonware-codec",
@@ -1275,7 +1275,7 @@ dependencies = [
 [[package]]
 name = "commonware-p2p"
 version = "2026.7.0"
-source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=2f722aa24cdc8bead9083637b60e225a10082ca1#2f722aa24cdc8bead9083637b60e225a10082ca1"
+source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=ed2a38713813061a823e42944339117fc505c8e8#ed2a38713813061a823e42944339117fc505c8e8"
 dependencies = [
  "commonware-actor",
  "commonware-codec",
@@ -1301,7 +1301,7 @@ dependencies = [
 [[package]]
 name = "commonware-parallel"
 version = "2026.7.0"
-source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=2f722aa24cdc8bead9083637b60e225a10082ca1#2f722aa24cdc8bead9083637b60e225a10082ca1"
+source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=ed2a38713813061a823e42944339117fc505c8e8#ed2a38713813061a823e42944339117fc505c8e8"
 dependencies = [
  "cfg-if",
  "commonware-macros",
@@ -1313,7 +1313,7 @@ dependencies = [
 [[package]]
 name = "commonware-resolver"
 version = "2026.7.0"
-source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=2f722aa24cdc8bead9083637b60e225a10082ca1#2f722aa24cdc8bead9083637b60e225a10082ca1"
+source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=ed2a38713813061a823e42944339117fc505c8e8#ed2a38713813061a823e42944339117fc505c8e8"
 dependencies = [
  "bytes",
  "commonware-actor",
@@ -1334,7 +1334,7 @@ dependencies = [
 [[package]]
 name = "commonware-runtime"
 version = "2026.7.0"
-source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=2f722aa24cdc8bead9083637b60e225a10082ca1#2f722aa24cdc8bead9083637b60e225a10082ca1"
+source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=ed2a38713813061a823e42944339117fc505c8e8#ed2a38713813061a823e42944339117fc505c8e8"
 dependencies = [
  "ahash",
  "bytes",
@@ -1368,7 +1368,7 @@ dependencies = [
 [[package]]
 name = "commonware-runtime-macros"
 version = "2026.7.0"
-source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=2f722aa24cdc8bead9083637b60e225a10082ca1#2f722aa24cdc8bead9083637b60e225a10082ca1"
+source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=ed2a38713813061a823e42944339117fc505c8e8#ed2a38713813061a823e42944339117fc505c8e8"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1379,7 +1379,7 @@ dependencies = [
 [[package]]
 name = "commonware-storage"
 version = "2026.7.0"
-source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=2f722aa24cdc8bead9083637b60e225a10082ca1#2f722aa24cdc8bead9083637b60e225a10082ca1"
+source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=ed2a38713813061a823e42944339117fc505c8e8#ed2a38713813061a823e42944339117fc505c8e8"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1403,7 +1403,7 @@ dependencies = [
 [[package]]
 name = "commonware-stream"
 version = "2026.7.0"
-source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=2f722aa24cdc8bead9083637b60e225a10082ca1#2f722aa24cdc8bead9083637b60e225a10082ca1"
+source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=ed2a38713813061a823e42944339117fc505c8e8#ed2a38713813061a823e42944339117fc505c8e8"
 dependencies = [
  "chacha20poly1305",
  "commonware-codec",
@@ -1422,7 +1422,7 @@ dependencies = [
 [[package]]
 name = "commonware-utils"
 version = "2026.7.0"
-source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=2f722aa24cdc8bead9083637b60e225a10082ca1#2f722aa24cdc8bead9083637b60e225a10082ca1"
+source = "git+https://github.com/georgewhewell/commonware-monorepo?rev=ed2a38713813061a823e42944339117fc505c8e8#ed2a38713813061a823e42944339117fc505c8e8"
 dependencies = [
  "ahash",
  "bytes",
@@ -1947,7 +1947,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccc2776f0c61eca1ca32528f85548abd1a4be8fb53d1b21c013e4f18da1e7090"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2393,7 +2393,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6511,9 +6511,9 @@ dependencies = [
 
 [[package]]
 name = "prometheus-client"
-version = "0.25.2"
+version = "0.26.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d150ad7bf80e60f45769d18a0a8c01028ab8f56355f33ed7bfce3a31f82e696"
+checksum = "f021d42d29841d029b61b45a25a7ef94feaf1d744913e59665103333a56045b8"
 dependencies = [
  "dtoa",
  "itoa",
@@ -6735,7 +6735,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7188,7 +7188,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7247,7 +7247,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7426,7 +7426,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b55fb86dfd3a2f5f76ea78310a88f96c4ea21a3031f8d212443d56123fd0521"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8237,7 +8237,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9264,7 +9264,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
