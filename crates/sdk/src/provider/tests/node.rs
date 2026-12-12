@@ -204,7 +204,10 @@ async fn work_setup_routes_only_the_vouched_dialling_peer() {
         .connect(target, alpn)
         .await
         .expect("the client dials the WorkSetup ALPN");
-    WorkSetupClientImpl::new(IrohTransport::new(connection))
+    // The client keeps its connection until the server has closed its side:
+    // dropping it as soon as the reply arrives can fail the server's close.
+    let setup_client = WorkSetupClientImpl::new(IrohTransport::new(connection));
+    setup_client
         .exchange_setup(ExchangeSetupRequest {
             setup_id: proposed().setup_id().as_bytes().to_vec(),
             bundle: Vec::new(),
@@ -213,6 +216,7 @@ async fn work_setup_routes_only_the_vouched_dialling_peer() {
         .expect("the genuine WorkSetup call completes");
     let _ = release_connection.send(());
     serving.await.expect("the server task completes");
+    drop(setup_client);
 
     let context = observed
         .lock()

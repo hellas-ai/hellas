@@ -8,6 +8,14 @@ pub use hellas_attestation::{AttestationError, RootProver};
 pub use hellas_rpc as rpc;
 pub use hellas_wire as wire;
 
+// The paid client and provider dial the chain natively. Test builds enable
+// hellas-chain's `client` through its test support, so only this check
+// stops a release build from shipping the connection stub.
+const _: () = assert!(
+    hellas_chain::client::CAN_CONNECT,
+    "hellas-sdk dials the chain natively: enable hellas-chain's `client` feature"
+);
+
 #[cfg(test)]
 use hellas_authority::test_support::common_node as test_node;
 

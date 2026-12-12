@@ -7,6 +7,7 @@ use super::{
     ChannelId, GrantId, GrantJobAuthorizationV1, GrantOutcome, NodeStoreError, Serialize,
     SignedResult, ledger,
 };
+#[cfg(any(test, feature = "test-support"))]
 use crate::model::grant::records::grant_producer;
 use crate::model::grant::standing::{CounterAllowance, NodeAllowance, Standing, StandingLocator};
 use crate::model::grant::{
@@ -15,8 +16,10 @@ use crate::model::grant::{
     records::{GrantError, Offer, SignedOffer},
 };
 use hellas_admission::Revision;
+#[cfg(any(test, feature = "test-support"))]
+use hellas_auth::PublicKey;
 use hellas_auth::authority::UnixMillis;
-use hellas_auth::{Digest, ProducerSigningKey, PublicKey, Signature};
+use hellas_auth::{Digest, ProducerSigningKey, Signature};
 #[cfg(any(test, feature = "test-support"))]
 use hellas_channel::job::WorkContext;
 use hellas_channel::work_store::journal::{Journal, JournalId, JournalKind, MAX_RECORD_BYTES};
