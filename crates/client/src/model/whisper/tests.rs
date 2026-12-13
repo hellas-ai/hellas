@@ -29,6 +29,7 @@ async fn jobs_bind_original_ranges_and_only_cast_float_weights() {
         })
         .await
         .unwrap();
+    crate::model::program::check_job(&job).await.unwrap();
     let model = &job.environment.model;
     assert_eq!(model.assets.len(), CHECKPOINT.len());
     for asset in &model.assets {

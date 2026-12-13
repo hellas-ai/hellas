@@ -2,7 +2,11 @@
 use super::{Audio, WAVEFORM, floats_f32};
 use crate::model::{GpuDialect, native::Native, package::ComputeJob};
 use anyhow::{Result, anyhow, ensure};
-use catena_models::{omnivoice, spec::ModelConfig, weights::preparation::Binding};
+use catena_models::{
+    omnivoice::{self, setup::Program},
+    spec::ModelConfig,
+    weights::preparation::Binding,
+};
 use hellas_rpc::protocol::invocation::{Artifact, compute::*, output::InvocationOutput};
 use hellas_store::content::{LocalStore, Scope};
 use tokenizers::Tokenizer;
@@ -24,20 +28,7 @@ impl OmniVoice {
             ensure!(tensor.shape == shape, "unexpected shape for {file}/{name}");
             Ok((tensor.arg.clone(), tensor.dtype))
         })?;
-        let slot = |i| format!("weight-{i}");
-        let setup = Call {
-            entry: "omnivoice.setup".into(),
-            args: program.inputs,
-            bind: (0..program.outputs).map(|i| Bind::Name(slot(i))).collect(),
-        };
-        let weights = program
-            .weights
-            .into_iter()
-            .map(|weight| match weight {
-                Binding::Asset(arg) => arg,
-                Binding::Prepared(i) => Arg::Slot { name: slot(i) },
-            })
-            .collect();
+        let (setup, weights, source) = bind(program);
         Ok((
             Self {
                 tokenizer,
@@ -45,7 +36,7 @@ impl OmniVoice {
                 setup,
                 weights,
             },
-            program.source,
+            source,
         ))
     }
 
@@ -60,20 +51,7 @@ impl OmniVoice {
         ensure!(voice == "default", "OmniVoice uses the default voice");
         ensure!(speed == 1., "OmniVoice supports speed 1 only");
         let (ids, frames) = omnivoice::prepare(&self.tokenizer, &self.config, text, None)?;
-        let mut args = vec![
-            Arg::Input {
-                object: "text".into(),
-            },
-            Arg::U64(ids.len() as u64),
-            Arg::U64(frames as u64),
-            Arg::U64(0),
-        ];
-        args.extend(self.weights.iter().cloned());
-        let call = Call {
-            entry: "omnivoice.synthesize".into(),
-            args,
-            bind: vec![Bind::Name(WAVEFORM.into())],
-        };
+        let call = synthesize(&self.weights, ids.len(), frames);
         Ok(ComputeJob {
             environment: environment.clone(),
             content: content.clone(),
@@ -93,6 +71,45 @@ impl OmniVoice {
                 }],
             },
         })
+    }
+}
+
+/// The setup call, the synthesis weight arguments and the source of a program.
+fn bind(program: Program<Arg>) -> (Call, Vec<Arg>, String) {
+    let slot = |i| format!("weight-{i}");
+    let setup = Call {
+        entry: "omnivoice.setup".into(),
+        args: program.inputs,
+        bind: (0..program.outputs).map(|i| Bind::Name(slot(i))).collect(),
+    };
+    let weights = program
+        .weights
+        .into_iter()
+        .map(|weight| match weight {
+            Binding::Asset(arg) => arg,
+            Binding::Prepared(i) => Arg::Slot { name: slot(i) },
+        })
+        .collect();
+    (setup, weights, program.source)
+}
+
+/// `omnivoice.synthesize(text, prefix, frames, seed, num_step, ...weights)`
+/// for `prefix` text tokens and `frames` audio frames.
+fn synthesize(weights: &[Arg], prefix: usize, frames: usize) -> Call {
+    let mut args = vec![
+        Arg::Input {
+            object: "text".into(),
+        },
+        Arg::U64(prefix as u64),
+        Arg::U64(frames as u64),
+        Arg::U64(0),
+        Arg::U32(omnivoice::DEFAULT_NUM_STEP),
+    ];
+    args.extend(weights.iter().cloned());
+    Call {
+        entry: "omnivoice.synthesize".into(),
+        args,
+        bind: vec![Bind::Name(WAVEFORM.into())],
     }
 }
 
@@ -117,4 +134,39 @@ pub(super) fn decode(output: &InvocationOutput) -> Result<Audio> {
         samples,
         sample_rate: omnivoice::SAMPLE_RATE,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::program::{check_plan, render};
+
+    /// The provider rejects a synthesis call whose arguments disagree with the
+    /// entry, and Rust cannot see it when catena-models changes them.
+    #[test]
+    fn calls_match_the_program_signatures() -> Result<()> {
+        for dialect in [GpuDialect::Hip, GpuDialect::Cuda] {
+            let program = omnivoice::setup::program(
+                &ModelConfig::qwen3_0_6b(),
+                false,
+                dialect,
+                |file, name, _| {
+                    let asset = Arg::Asset {
+                        name: format!("{file}/{name}"),
+                        offset: 0,
+                        bytes: 4,
+                    };
+                    Ok((asset, safetensors::Dtype::F32))
+                },
+            )?;
+            let (setup, weights, source) = bind(program);
+            let plan = Plan {
+                calls: vec![setup, synthesize(&weights, 3, 1)],
+                step: None,
+                outputs: vec![],
+            };
+            check_plan(&render(&source, dialect)?, &plan)?;
+        }
+        Ok(())
+    }
 }

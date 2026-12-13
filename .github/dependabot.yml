@@ -16,9 +16,16 @@ updates:
       - dependency-name: "safetensors"
         versions: [">=0.8"]
     groups:
+      # A catena move changes the compute evaluator and the rendered programs,
+      # so catena-lang and catena-models arrive together in their own PR.
+      catena:
+        patterns:
+          - "catena-*"
       rust-dependencies:
         patterns:
           - "*"
+        exclude-patterns:
+          - "catena-*"
 
   # Keep flake input updates in separate PRs. Explicit flake.nix pins stay fixed.
   - package-ecosystem: "nix"

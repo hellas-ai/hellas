@@ -107,6 +107,7 @@ async fn image_job_bundles_three_stages_and_passes_state_in_slots() {
         .render_job(&ModelRequest::Image(request))
         .await
         .unwrap();
+    crate::model::program::check_job(&job).await.unwrap();
     hellas_rpc::protocol::invocation::InvocationInput {
         parameters: JsonBytes(job.plan.canonical_bytes().unwrap()),
         artifacts: job.inputs.clone(),

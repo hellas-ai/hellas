@@ -44,6 +44,7 @@ async fn decisions_prefill_each_question_and_read_its_logits() {
     assert_eq!(request.model(), None);
 
     let job = package.render_job(&request.job()).await.unwrap();
+    crate::model::program::check_job(&job).await.unwrap();
     let entries: Vec<_> = job.plan.calls.iter().map(|c| c.entry.as_str()).collect();
     assert_eq!(entries, ["qwen3.init", "qwen3"].repeat(3));
     assert!(job.plan.step.is_none());

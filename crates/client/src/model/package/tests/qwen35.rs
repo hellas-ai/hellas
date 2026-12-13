@@ -118,6 +118,7 @@ async fn dense_recurrent_model_renders_a_two_state_job() {
     .text_job(&[2, 1], 2, &[])
     .await
     .unwrap();
+    crate::model::program::check_job(&job).await.unwrap();
     assert_eq!(
         job.plan.calls[0].bind,
         vec![Bind::Name("s0".into()), Bind::Name("s1".into())]
@@ -149,6 +150,7 @@ async fn moe_model_binds_all_nine_declared_states() {
     .text_job(&[2, 1], 2, &[])
     .await
     .unwrap();
+    crate::model::program::check_job(&job).await.unwrap();
     let states: Vec<_> = (0..9).map(|i| Bind::Name(format!("s{i}"))).collect();
     assert_eq!(job.plan.calls[0].bind, states);
     let step = job.plan.step.as_ref().unwrap();

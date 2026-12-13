@@ -98,6 +98,7 @@ async fn tiny_gguf_renders_the_complete_qwen3_step_job() {
     .await
     .unwrap();
     let job = package.text_job(&[2, 1], 2, &[0, 0]).await.unwrap();
+    crate::model::program::check_job(&job).await.unwrap();
 
     let [source] = job.environment.sources[..] else {
         panic!("one rendered source")

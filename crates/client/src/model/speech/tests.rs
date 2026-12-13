@@ -19,6 +19,7 @@ async fn original_mms_ranges_prepare_once_for_different_utterances() -> Result<(
         };
         assert!(model.render_job(&request("Hello", "other")).await.is_err());
         let job = model.render_job(&request("Hello", "default")).await?;
+        crate::model::program::check_job(&job).await?;
         let other = model.render_job(&request("Goodbye", "default")).await?;
         assert_eq!(job.environment.model.assets.len(), CHECKPOINT.len());
         let weight = job
