@@ -446,6 +446,8 @@ pub enum BackendError {
     Conflict(String),
     #[error("backend timed out: {0}")]
     Timeout(String),
+    #[error("the peer does not support this method because it runs an incompatible Hellas release")]
+    IncompatiblePeer,
     #[error("backend unavailable: {0}")]
     Unavailable(String),
     #[error("backend failed: {0}")]

@@ -74,6 +74,25 @@ pub enum ExecutionError {
     #[error(transparent)]
     Json(#[from] serde_json::Error),
 }
+
+impl ExecutionError {
+    pub fn unsupported_method(&self) -> bool {
+        use crate::grant_client::GrantClientError;
+        use std::error::Error;
+
+        // Transparent grant errors forward WireStatus::source(), skipping the status itself.
+        let cause: &(dyn Error + 'static) = match self {
+            Self::Grant(GrantClientError::Wire(status)) => status,
+            _ => self,
+        };
+        std::iter::successors(Some(cause), |&error| error.source()).any(|error| {
+            error
+                .downcast_ref::<hellas_wire::WireStatus>()
+                .is_some_and(|status| status.code() == hellas_wire::WireCode::Unimplemented)
+        })
+    }
+}
+
 pub(crate) type Result<T> = std::result::Result<T, ExecutionError>;
 
 /// Prepare an admitted grant input using the current signed provider policy.

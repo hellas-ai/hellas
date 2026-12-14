@@ -154,6 +154,7 @@ async fn handle(
                 | BackendError::Quota(_)
                 | BackendError::PaymentRequired(_)
                 | BackendError::Busy(_)
+                | BackendError::IncompatiblePeer
                 | BackendError::Conflict(_)
                 | BackendError::Cut(_) => error.to_string(),
                 BackendError::Timeout(_) => "authenticated Fetch timed out".into(),

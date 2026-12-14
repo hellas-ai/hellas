@@ -66,6 +66,8 @@ pub enum WorkGatewayError {
     PaymentRequired(#[from] PaymentRequired),
     #[error("Work backend does not support this application")]
     Unsupported,
+    #[error("{}", BackendError::IncompatiblePeer)]
+    IncompatiblePeer,
     #[error(transparent)]
     Busy(#[from] WorkGatewayBusy),
     #[error("provider is unreachable: {0}")]
@@ -88,6 +90,7 @@ impl From<WorkGatewayError> for BackendError {
             WorkGatewayError::Rejected(_) | WorkGatewayError::Unsupported => {
                 BackendError::Rejected(message)
             }
+            WorkGatewayError::IncompatiblePeer => BackendError::IncompatiblePeer,
             WorkGatewayError::Denied(_) => BackendError::Denied(message),
             WorkGatewayError::Quota(_) => BackendError::Quota(message),
             WorkGatewayError::PaymentRequired(reason) => reason.into(),
@@ -111,7 +114,7 @@ pub(crate) fn backend_status(error: &BackendError) -> StatusCode {
         BackendError::Busy(_) => StatusCode::SERVICE_UNAVAILABLE,
         BackendError::Conflict(_) => StatusCode::CONFLICT,
         BackendError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
-        BackendError::Unavailable(_) => StatusCode::BAD_GATEWAY,
+        BackendError::IncompatiblePeer | BackendError::Unavailable(_) => StatusCode::BAD_GATEWAY,
         BackendError::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR,
         // A client does not retry a 4xx, and a retry would pay again.
         BackendError::Output(_) | BackendError::Cut(_) => StatusCode::UNPROCESSABLE_ENTITY,

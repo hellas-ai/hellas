@@ -119,6 +119,34 @@ fn proof() -> OpenProof {
 }
 
 #[tokio::test]
+async fn work_returns_the_unknown_method_id_over_iroh() {
+    use hellas_rpc::services::work_setup::{ExchangeSetup, WorkSetupClientImpl};
+
+    let f = Fixture::new().await;
+    let router = WorkRouter::grants(f.service.clone(), hellas_channel::test_support::context());
+    let pair = Pair::new().await;
+    let server = pair.admit(&router, Some(&f.application)).await;
+    let client = WorkSetupClientImpl::new(pair.outgoing.clone());
+    let (reply, handled) = tokio::join!(client.exchange_setup(Default::default()), async {
+        Dispatcher::<IrohTransport>::dispatch(
+            &server,
+            pair.incoming.accept().await.unwrap().unwrap(),
+        )
+        .await
+    });
+    handled.unwrap();
+    let status = reply.unwrap_err();
+    assert_eq!(status.code(), WireCode::Unimplemented);
+    assert!(
+        status
+            .message()
+            .contains(&format!("0x{:08x}", ExchangeSetup::METHOD_ID))
+    );
+    drop(server);
+    pair.close().await;
+}
+
+#[tokio::test]
 async fn funding_is_fixed_for_the_authenticated_connection() {
     async {
         let f = Fixture::new().await;

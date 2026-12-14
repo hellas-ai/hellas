@@ -1753,7 +1753,9 @@ impl WorkExecutionBackend for ExecutorGateway {
                 .render_policy()
                 .await
                 .map(|policy| policy.map(|policy| policy.limits.step_bound()))
-                .map_err(|error| WorkGatewayError::PreProposal(Box::new(grant_error(error))))
+                .map_err(|error| {
+                    WorkGatewayError::PreProposal(Box::new(gateway_error(error.into())))
+                })
         })
     }
     fn fetch(
@@ -1897,8 +1899,40 @@ fn only_funding_exhaustion_is_payment_required_before_proposal() {
     ));
 }
 
+#[cfg(test)]
+#[test]
+fn unsupported_grant_and_paid_methods_report_an_incompatible_peer() {
+    use crate::paid_client::PaidClientError;
+    use crate::transact::TransactError;
+    use hellas_channel::work::ProposeError;
+    use hellas_channel::work_handshake::SetupExchangeError;
+    use hellas_client::ClientError;
+    use hellas_wire::WireStatus;
+
+    let status = || WireStatus::unimplemented("peer diagnostic");
+    for error in [
+        GrantClientError::Wire(status()).into(),
+        GrantClientError::Client(ClientError::wire("open failed", status())).into(),
+        PaidClientError::Setup(SetupExchangeError::Transport(status())).into(),
+        PaidClientError::Client(ClientError::source(
+            "proposal failed",
+            ProposeError::Transport(status()),
+        ))
+        .into(),
+        TransactError::Client(PaidClientError::Propose(ProposeError::Transport(status()))).into(),
+    ] {
+        assert!(matches!(
+            gateway_error(error),
+            WorkGatewayError::IncompatiblePeer
+        ));
+    }
+}
+
 /// What every presentation reports for a failed run.
 fn gateway_error(error: ExecutionError) -> WorkGatewayError {
+    if error.unsupported_method() {
+        return WorkGatewayError::IncompatiblePeer;
+    }
     match error {
         ExecutionError::Grant(error) => grant_error(error),
         ExecutionError::Paid(ref e)

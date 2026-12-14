@@ -105,6 +105,18 @@ fn grant_execution_requires_explicit_access_and_refuses_paid_options() {
 }
 
 #[tokio::test]
+async fn an_unknown_work_method_explains_the_release_mismatch() {
+    let context = hellas_channel::test_support::context();
+    let status = hellas_wire::WireStatus::unimplemented("unknown method_id 0x12345678");
+    let error = ExecutionError::Grant(hellas_sdk::grant_client::GrantClientError::Wire(status));
+    let result: crate::commands::CliResult<()> =
+        bounded(&context, None, async |_| Err(error.into())).await;
+    let message = format!("{:#}", result.unwrap_err());
+    assert!(message.contains("incompatible Hellas release"), "{message}");
+    assert!(message.contains("0x12345678"), "{message}");
+}
+
+#[tokio::test]
 async fn an_expired_command_closes_the_endpoint_it_bound() {
     let root = tempfile::tempdir().unwrap();
     let identity = hellas_sdk::identity::load_or_create(&root.path().join("identity")).unwrap();

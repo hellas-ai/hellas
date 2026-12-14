@@ -405,6 +405,9 @@ async fn bounded<T>(
     let deadline = timeout.map(|timeout| context.current() + timeout);
     work(deadline).await.map_err(|error| {
         match (timeout, error.downcast_ref::<ExecutionError>()) {
+            (_, Some(e)) if e.unsupported_method() => {
+                error.context(hellas_gateway::WorkGatewayError::IncompatiblePeer)
+            }
             (Some(timeout), Some(ExecutionError::Stopped(RequestStopped::Deadline))) => {
                 anyhow::anyhow!(
                     "exceeded --timeout {timeout:?}; rerun with the same job folder to recover its attempt"
@@ -669,7 +672,12 @@ impl TargetArgs {
 
 impl ResolvedBackend {
     async fn quote_price(&mut self, deadline: Option<SystemTime>) -> super::CliResult<u64> {
-        let Some(quote) = self.backend.quote(deadline).await? else {
+        let Some(quote) = self
+            .backend
+            .quote(deadline)
+            .await
+            .map_err(ExecutionError::from)?
+        else {
             return Ok(0);
         };
         print_quote(&quote);
@@ -1041,7 +1049,11 @@ pub async fn fetch(args: FetchArgs, context: &Context) -> super::CliResult<()> {
         let result = async {
             let price = target.quote_price(deadline).await?;
             let policy = within(&context.context, deadline, async {
-                Ok(target.backend.render_policy().await?)
+                Ok(target
+                    .backend
+                    .render_policy()
+                    .await
+                    .map_err(ExecutionError::from)?)
             })
             .await?;
             let policy = policy

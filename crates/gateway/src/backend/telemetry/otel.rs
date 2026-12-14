@@ -147,6 +147,7 @@ impl Inference {
             BackendError::Quota(_) | BackendError::PaymentRequired(_) => "quota_exhausted",
             BackendError::Busy(_) => "busy",
             BackendError::Conflict(_) => "conflict",
+            BackendError::IncompatiblePeer => "incompatible_peer",
             BackendError::Timeout(_) => "timeout",
             BackendError::Unavailable(_) => "provider_unavailable",
             BackendError::Failed(_) => "backend_error",
