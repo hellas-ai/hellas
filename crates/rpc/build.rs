@@ -745,9 +745,7 @@ fn render_service_block(plan: &ServicePlan) -> TokenStream {
                 ) -> ::core::result::Result<(), Self::Error> {
                     match inbound.method_id {
                         #(#dispatch_arms)*
-                        other => Err(::hellas_wire::TransportError::Protocol(
-                            format!("unknown method_id 0x{:08x}", other),
-                        )),
+                        _ => crate::call::dispatch_unknown(inbound).await,
                     }
                 }
             }

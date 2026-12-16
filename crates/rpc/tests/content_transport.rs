@@ -87,8 +87,7 @@ impl ContentHandler for Handler {
     }
 }
 
-#[tokio::test]
-async fn generated_upload_dispatch_delivers_context_and_streams_both_directions() {
+fn serve_one() -> (MuxTransport, tokio::task::JoinHandle<()>) {
     let (a_tx, a_rx) = mpsc::unbounded_channel();
     let (b_tx, b_rx) = mpsc::unbounded_channel();
     let client = MuxTransport::spawn::<8, _>(
@@ -117,6 +116,26 @@ async fn generated_upload_dispatch_delivers_context_and_streams_both_directions(
         .await
         .unwrap();
     });
+    (client, serving)
+}
+
+#[tokio::test]
+async fn unknown_method_ends_with_unimplemented_before_the_request_body() {
+    use hellas_wire::{RecvHalf, Stream as _};
+
+    let (client, serving) = serve_one();
+    let stream = client.open(0x1234, Default::default()).await.unwrap();
+    let (_send, mut recv) = stream.split();
+    assert!(recv.next().await.is_none());
+    let trailer = recv.trailer().unwrap();
+    assert_eq!(trailer.status, WireCode::Unimplemented);
+    assert!(trailer.message.contains("0x00001234"));
+    serving.await.unwrap();
+}
+
+#[tokio::test]
+async fn generated_upload_dispatch_delivers_context_and_streams_both_directions() {
+    let (client, serving) = serve_one();
     let mut call = ContentClientImpl::new(client).upload().await.unwrap();
     call.send(pb::UploadRequest {
         part: Some(pb::upload_request::Part::Chunk(b"streamed body".to_vec())),

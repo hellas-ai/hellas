@@ -968,7 +968,11 @@ async fn a_refusal_before_the_first_body_byte_is_the_response() {
             Box::pin(async { Ok(()) })
         }
     }
-    let refusals: [(fn() -> crate::WorkGatewayError, StatusCode); 2] = [
+    let refusals: [(fn() -> crate::WorkGatewayError, StatusCode); 3] = [
+        (
+            || crate::WorkGatewayError::IncompatiblePeer,
+            StatusCode::BAD_GATEWAY,
+        ),
         (
             || crate::WorkGatewayError::Denied("the resource is quarantined".into()),
             StatusCode::FORBIDDEN,

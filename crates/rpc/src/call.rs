@@ -848,6 +848,18 @@ impl<'a> std::future::Future for AcquirePermit<'a> {
     }
 }
 
+pub(crate) async fn dispatch_unknown<S: WireStream>(
+    inbound: hellas_wire::Inbound<S>,
+) -> Result<(), TransportError> {
+    // Dropping the receive half before End can reset the mux stream.
+    let (mut send, _recv) = inbound.stream.split();
+    let status =
+        WireStatus::unimplemented(format!("unknown method_id 0x{:08x}", inbound.method_id));
+    send.close_send(Some(status.into()))
+        .await
+        .map_err(|error| TransportError::Io(format!("close: {error}")))
+}
+
 /// Server-side helper: decode a single prost message off the recv stream,
 /// emit a single response, then close with an Ok trailer (optionally
 /// carrying provenance metadata via `WithTrailer`).
