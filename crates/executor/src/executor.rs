@@ -125,7 +125,7 @@ impl Executor {
         let compute = match &config.gpu_config {
             Some(gpu) => Some(Arc::new(Compute {
                 evaluator: gpu.gpu.evaluator(),
-                pool: catena::pool::Pool::new(1, gpu.session_programs)
+                pool: catena::pool::Pool::new(1, gpu.session_programs, gpu.gpu.ordinal)
                     .map_err(|e| ExecutorError::Execution(e.to_string()))?,
                 assets: catena::assets::Assets::new(gpu.session_asset_bytes, gpu.gpu.dialect),
                 dialect: gpu.gpu.dialect,
@@ -683,6 +683,7 @@ mod content_tests {
         config.queue_capacity = 0;
         config.gpu_config = Some(GpuConfig::new(catena::Gpu {
             dialect: crate::GpuDialect::Hip,
+            ordinal: 0,
             arch: "gfx1151".into(),
         }));
         let context = hellas_channel::test_support::context();

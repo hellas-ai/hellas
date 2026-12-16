@@ -31,7 +31,6 @@ pub struct Transcription {
     pub text: String,
     pub tokens: Vec<u32>,
     pub language: String,
-    pub truncated: bool,
 }
 impl Whisper {
     pub async fn open(source: Arc<Native>, dialect: super::GpuDialect) -> Result<Self> {
@@ -194,10 +193,11 @@ impl Whisper {
             count <= values.len() - 3,
             "invalid transcription token count"
         );
-        ensure!(
-            status <= 1,
-            "model produced nonfinite or entirely suppressed logits"
-        );
+        match status {
+            0 => bail!("transcription reached the token limit; retry a shorter recording"),
+            1 => {}
+            _ => bail!("model produced nonfinite or entirely suppressed logits"),
+        }
         let language = self
             .generation
             .lang_to_id
@@ -229,7 +229,6 @@ impl Whisper {
             text,
             tokens,
             language,
-            truncated: status == 0,
         })
     }
 }

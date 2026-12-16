@@ -141,7 +141,11 @@ async fn decode_validates_the_result_header_and_decodes_client_side() {
     assert_eq!(result.text, "hi there");
     assert_eq!(result.tokens, [0, 1]);
     assert_eq!(result.language, "en");
-    assert!(!result.truncated);
+    let error = model.decode(&output(&[2, 5, 0, 0, 1, 0, 0])).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "transcription reached the token limit; retry a shorter recording"
+    );
     for values in [
         [5, 5, 1, 0, 1, 0, 0],
         [2, 5, 2, 0, 1, 0, 0],

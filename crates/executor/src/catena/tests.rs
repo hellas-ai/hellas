@@ -494,7 +494,7 @@ fn hip_unseen_program_and_kill_respawn() {
             kind: OutputKind::Scalar(ValueKind::U64),
         }],
     };
-    let pool = Pool::new(1, 4).unwrap();
+    let pool = Pool::new(1, 4, 0).unwrap();
     let run = |module: &RuntimeModule, plan: &Plan, lease: &mut super::pool::Lease| {
         driver::execute(
             lease,
@@ -923,6 +923,7 @@ fn prepared_gpu_buffers_share_the_asset_lru() -> Result<()> {
 fn hip_evaluator(arch: &str) -> String {
     super::Gpu {
         dialect: GpuDialect::Hip,
+        ordinal: 0,
         arch: arch.into(),
     }
     .evaluator()

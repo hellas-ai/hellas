@@ -88,6 +88,24 @@ pub async fn execution(
     Arc::new(RouteExecution { work, packages })
 }
 
+pub fn chat_tool_history() -> [serde_json::Value; 3] {
+    use serde_json::json;
+
+    [None, Some(json!(null)), Some(json!(""))].map(|content| {
+        let mut request = json!({"model": "m", "max_tokens": 1, "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "tool_calls": [{"id": "a", "type": "function",
+                "function": {"name": "f", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "a", "content": "ok"},
+            {"role": "user", "content": "next"}
+        ]});
+        if let Some(content) = content {
+            request["messages"][1]["content"] = content;
+        }
+        request
+    })
+}
+
 pub fn jobs() -> Arc<crate::jobs::Jobs> {
     jobs_with(Default::default())
 }

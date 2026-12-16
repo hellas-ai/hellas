@@ -48,6 +48,27 @@ fn sample_request() -> ParsedChatCompletionRequest {
 }
 
 #[test]
+fn tool_history_requires_content_except_for_assistant_calls() {
+    for message in [
+        json!({"role": "assistant"}),
+        json!({"role": "assistant", "tool_calls": []}),
+        json!({"role": "assistant", "tool_calls": null}),
+        json!({"role": "user"}),
+        json!({"role": "user", "tool_calls": [{"function": {"name": "f", "arguments": "{}"}}]}),
+        json!({"role": "tool", "tool_call_id": "a"}),
+        json!({"role": "system"}),
+        json!({"role": "developer"}),
+    ] {
+        assert!(
+            adaptor()
+                .parse(raw(json!({"model": "m", "messages": [message]})))
+                .is_err(),
+            "{message}"
+        );
+    }
+}
+
+#[test]
 fn parse_preserves_stream_options_and_raw_request() {
     let request = sample_request();
     assert_eq!(request.model, "gpt-4.1-mini");

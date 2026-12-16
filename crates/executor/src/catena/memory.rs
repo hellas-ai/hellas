@@ -42,9 +42,19 @@ fn runtime(dialect: GpuDialect) -> Result<&'static Library> {
     Err(format!("cannot load {dialect:?} runtime").into())
 }
 
-/// The architecture of the runtime's current device, as its compiler names
-/// it: `sm_120` or `gfx1151`.
-pub fn architecture(dialect: GpuDialect) -> Result<String> {
+/// CUDA IPC can export resident weights before any other runtime call on this thread.
+pub(super) fn bind_cuda_device(device: c_int) -> Result<()> {
+    let lib = runtime(GpuDialect::Cuda)?;
+    // SAFETY: cudaSetDevice takes a device ordinal and returns a CUDA status.
+    let set = unsafe { lib.get::<unsafe extern "C" fn(c_int) -> c_int>(b"cudaSetDevice\0")? };
+    let status = unsafe { set(device) };
+    if status != 0 {
+        return Err(format!("cudaSetDevice({device}) failed with status {status}").into());
+    }
+    Ok(())
+}
+
+pub(super) fn device(dialect: GpuDialect) -> Result<(c_int, String)> {
     type Status = c_int;
     let lib = runtime(dialect)?;
     let check = |status: Status| match status {
@@ -58,7 +68,7 @@ pub fn architecture(dialect: GpuDialect) -> Result<String> {
     let get_device = unsafe { lib.get::<unsafe extern "C" fn(*mut c_int) -> Status>(get_device)? };
     let mut device = 0;
     check(unsafe { get_device(&mut device) })?;
-    match dialect {
+    let arch = match dialect {
         GpuDialect::Cuda => {
             let attribute = unsafe {
                 lib.get::<unsafe extern "C" fn(*mut c_int, c_int, c_int) -> Status>(
@@ -69,7 +79,7 @@ pub fn architecture(dialect: GpuDialect) -> Result<String> {
             let (mut major, mut minor) = (0, 0);
             check(unsafe { attribute(&mut major, 75, device) })?;
             check(unsafe { attribute(&mut minor, 76, device) })?;
-            Ok(format!("sm_{major}{minor}"))
+            format!("sm_{major}{minor}")
         }
         GpuDialect::Hip => {
             // The ABI-frozen hipDeviceProp_tR0600: 1472 bytes, `gcnArchName` at 1160.
@@ -92,9 +102,10 @@ pub fn architecture(dialect: GpuDialect) -> Result<String> {
             check(unsafe { properties(&mut device_properties, device) })?;
             // `gfx90a:sramecc+:xnack-` names the target, then its features.
             let name = CStr::from_bytes_until_nul(&device_properties.arch)?.to_str()?;
-            Ok(name.split(':').next().unwrap_or_default().to_owned())
+            name.split(':').next().unwrap_or_default().to_owned()
         }
-    }
+    };
+    Ok((device, arch))
 }
 
 /// Upstream exposes typed reads only; declared byte buffers can have odd lengths.
