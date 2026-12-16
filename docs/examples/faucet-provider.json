@@ -16,7 +16,7 @@
         "admissions": [
           {
             "kind": "compute",
-            "evaluator": "hellas/catena-dfad87438018-hip-gfx1151"
+            "evaluator": "hellas/catena-b6ce4019110e-hip-gfx1151"
           }
         ],
         "limits": {

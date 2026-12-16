@@ -64,6 +64,7 @@ impl TextPresentation {
                 ModelArchitecture::Qwen3Dense => Box::new(codecs::json::JsonObjectOrArrayCodec),
                 ModelArchitecture::Qwen35Dense
                 | ModelArchitecture::Qwen35Moe
+                | ModelArchitecture::Qwen4Moe
                 | ModelArchitecture::Lfm3 => Box::new(codecs::xml_function::XmlFunctionCodec::new(
                     directory.clone(),
                 )),
