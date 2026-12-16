@@ -6,7 +6,7 @@
 use crate::dialect::{Dialect, Quirk};
 use crate::http::{
     HttpFetchRequest, MAX_HTTP_HEADERS, MAX_HTTP_REQUEST_BODY_BYTES, MAX_HTTP_RESPONSE_BYTES,
-    check_headers, credential_header, path,
+    MAX_HTTP_RESPONSE_HEADERS, check_headers, credential_header, path,
 };
 use crate::profile::Profile;
 use serde::{Deserialize, Serialize};
@@ -256,53 +256,66 @@ impl HttpTls {
     }
 }
 
+/// A resource definition error, before any request is made.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct InvalidResource {
+    #[source]
+    pub reason: TemplateError,
+    message: String,
+}
+
+impl TemplateError {
+    pub(crate) fn detail(self, message: impl Into<String>) -> InvalidResource {
+        InvalidResource {
+            reason: self,
+            message: message.into(),
+        }
+    }
+}
+
 impl HttpResource {
-    pub fn validate(&self) -> Result<(), TemplateError> {
-        let url = url::Url::parse(&self.origin).map_err(|_| TemplateError::Origin)?;
+    pub fn validate(&self) -> Result<(), InvalidResource> {
+        let origin = || {
+            TemplateError::Origin
+                .detail("origin must be a canonical HTTP or HTTPS origin (scheme, host and port)")
+        };
+        let url = url::Url::parse(&self.origin).map_err(|_| origin())?;
         if !matches!(url.scheme(), "https" | "http")
             || url.origin().ascii_serialization() != self.origin
             || !url.username().is_empty()
             || url.password().is_some()
         {
-            return Err(TemplateError::Origin);
+            return Err(origin());
         }
         if (url.scheme() == "https") != self.tls.is_some() {
-            return Err(TemplateError::Tls);
+            return Err(TemplateError::Tls
+                .detail("tls must be present for HTTPS and absent for plain HTTP"));
         }
         if let Some(tls) = &self.tls {
-            tls.validate()?;
+            tls.validate()
+                .map_err(|error| TemplateError::Tls.detail(format!("invalid tls: {}", error.0)))?;
         }
         if self.operations.is_empty() || self.operations.len() > MAX_OPERATIONS {
-            return Err(TemplateError::PathMethod);
+            return Err(TemplateError::PathMethod
+                .detail(format!("expected 1 to {MAX_OPERATIONS} operations")));
         }
         let private = self.private_headers();
         for (index, operation) in self.operations.iter().enumerate() {
-            if operation
-                .headers
+            operation.validate(self, &private).map_err(|error| {
+                error.reason.detail(format!(
+                    "operations[{index}] ({} {}): {error}",
+                    operation.method, operation.path
+                ))
+            })?;
+            if let Some(other) = self.operations[..index]
                 .iter()
-                .any(|rule| private.contains(&rule.name))
+                .position(|other| other.overlaps(operation))
             {
-                return Err(TemplateError::Headers);
-            }
-            let mut seen = BTreeSet::new();
-            if operation.response_headers.len() > crate::http::MAX_HTTP_RESPONSE_HEADERS
-                || !["content-type", "content-encoding", "retry-after"]
-                    .iter()
-                    .all(|field| operation.response_headers.iter().any(|name| name == field))
-                || operation.response_headers.iter().any(|name| {
-                    !seen.insert(name)
-                        || !crate::http::public_header(name, &private, &[])
-                        || check_headers(&[(name.clone(), String::new())], false).is_err()
-                })
-            {
-                return Err(TemplateError::Headers);
-            }
-            operation.validate(self)?;
-            if self.operations[..index]
-                .iter()
-                .any(|other| other.overlaps(operation))
-            {
-                return Err(TemplateError::Overlap);
+                return Err(TemplateError::Overlap.detail(format!(
+                    "operations[{index}] ({} {}) overlaps operations[{other}]",
+                    operation.method, operation.path
+                )));
             }
         }
         Ok(())
@@ -484,7 +497,7 @@ impl Operation {
         self.profile.as_ref().is_some_and(|p| p.dialect().is_some())
     }
 
-    fn validate(&self, resource: &HttpResource) -> Result<(), TemplateError> {
+    fn validate(&self, resource: &HttpResource, private: &[String]) -> Result<(), InvalidResource> {
         if !METHODS.contains(&self.method.as_str())
             || self.path.starts_with("//")
             || self.path.contains(['?', '#', '\\'])
@@ -492,13 +505,14 @@ impl Operation {
             || self.queries.len() > 32
             || self.queries.iter().map(String::len).sum::<usize>() > 16 * 1024
         {
-            return Err(TemplateError::PathMethod);
+            return Err(TemplateError::PathMethod.detail("invalid method, path or query"));
         }
         let literal = self.path.replace("{segment}", "segment");
         let mut queries = BTreeSet::new();
         for query in &self.queries {
             let target = format!("{}{literal}?{query}", resource.origin);
-            let url = url::Url::parse(&target).map_err(|_| TemplateError::PathMethod)?;
+            let url = url::Url::parse(&target)
+                .map_err(|_| TemplateError::PathMethod.detail("invalid query"))?;
             if query.is_empty()
                 || target.len() > 8192
                 || !queries.insert(query)
@@ -506,14 +520,43 @@ impl Operation {
                 || url.query() != Some(query)
                 || url.fragment().is_some()
             {
-                return Err(TemplateError::PathMethod);
+                return Err(TemplateError::PathMethod.detail("invalid or duplicate query"));
             }
         }
         if self.max_request_body_bytes as usize > MAX_HTTP_REQUEST_BODY_BYTES {
-            return Err(TemplateError::BodyCap);
+            return Err(TemplateError::BodyCap.detail(format!(
+                "max_request_body_bytes is {}, maximum is {MAX_HTTP_REQUEST_BODY_BYTES}",
+                self.max_request_body_bytes
+            )));
         }
         if self.max_response_bytes == 0 || self.max_response_bytes > MAX_HTTP_RESPONSE_BYTES {
-            return Err(TemplateError::ResponseCap);
+            return Err(TemplateError::ResponseCap.detail(format!(
+                "max_response_bytes is {}, expected 1 to {MAX_HTTP_RESPONSE_BYTES}",
+                self.max_response_bytes
+            )));
+        }
+        if self.response_headers.len() > MAX_HTTP_RESPONSE_HEADERS {
+            return Err(TemplateError::Headers.detail(format!(
+                "response_headers allows at most {MAX_HTTP_RESPONSE_HEADERS} entries"
+            )));
+        }
+        let mut seen = BTreeSet::new();
+        for name in &self.response_headers {
+            if !seen.insert(name.as_str())
+                || !crate::http::public_header(name, private, &[])
+                || check_headers(&[(name.clone(), String::new())], false).is_err()
+            {
+                return Err(TemplateError::Headers
+                    .detail(format!("invalid or duplicate response header {name:?}")));
+            }
+        }
+        let missing: Vec<_> = ["content-type", "content-encoding", "retry-after"]
+            .into_iter()
+            .filter(|name| !seen.contains(name))
+            .collect();
+        if !missing.is_empty() {
+            return Err(TemplateError::Headers
+                .detail(format!("response_headers missing {}", missing.join(", "))));
         }
         let header =
             |name: &str, value: &str| check_headers(&[(name.into(), value.into())], true).is_ok();
@@ -525,44 +568,50 @@ impl Operation {
                 .iter()
                 .any(|name| !header(name, "") || !names.insert(name))
         {
-            return Err(TemplateError::Headers);
+            return Err(TemplateError::Headers.detail("too many headers or invalid replace list"));
         }
         for rule in &self.headers {
             if TOKEN_SET_HEADERS.contains(&rule.name.as_str())
                 && !matches!(&rule.values, HeaderValues::ListOf(tokens)
                 if tokens.iter().all(|token| beta_features(token).is_some_and(|set| set.len() == 1)))
             {
-                return Err(TemplateError::Headers);
+                return Err(TemplateError::Headers
+                    .detail(format!("{} requires a list of tokens", rule.name)));
             }
             let values = match &rule.values {
                 HeaderValues::Any => &[][..],
                 HeaderValues::OneOf(values) | HeaderValues::ListOf(values) => {
                     let mut unique = BTreeSet::new();
                     if values.is_empty() || values.len() > 32 {
-                        return Err(TemplateError::Headers);
+                        return Err(TemplateError::Headers
+                            .detail(format!("{} requires 1 to 32 values", rule.name)));
                     }
                     for value in values {
                         let item = matches!(rule.values, HeaderValues::ListOf(_));
                         if !unique.insert(value)
                             || (item && (value.contains(',') || value.trim() != value))
                         {
-                            return Err(TemplateError::Headers);
+                            return Err(TemplateError::Headers
+                                .detail(format!("invalid or duplicate value for {}", rule.name)));
                         }
                     }
                     values
                 }
             };
             if !header(&rule.name, "")
+                || private.contains(&rule.name)
                 || credential_header(&rule.name)
                 || !names.insert(&rule.name)
                 || values.iter().any(|value| !header(&rule.name, value))
             {
-                return Err(TemplateError::Headers);
+                return Err(TemplateError::Headers.detail(format!(
+                    "invalid, private or duplicate request header {:?}",
+                    rule.name
+                )));
             }
         }
-        // Credentials require HTTPS.
         if resource.tls.is_none() && !self.replace.is_empty() {
-            return Err(TemplateError::Tls);
+            return Err(TemplateError::Tls.detail("replacing credential headers requires HTTPS"));
         }
         if let Some(models) = self.listed_models() {
             let mut unique = BTreeSet::new();
@@ -572,11 +621,13 @@ impl Operation {
                     .iter()
                     .any(|model| model.is_empty() || model.len() > 256 || !unique.insert(model))
             {
-                return Err(TemplateError::Model);
+                return Err(TemplateError::Model.detail(format!(
+                    "models must list 1 to {MAX_MODELS} distinct names of 1 to 256 bytes"
+                )));
             }
         }
         if !self.quirks.is_empty() && self.formats.is_empty() {
-            return Err(TemplateError::Profile);
+            return Err(TemplateError::Profile.detail("quirks require formats"));
         }
         // A model is read from plain JSON: such a body is never encoded.
         let encoded = self
@@ -584,7 +635,8 @@ impl Operation {
             .iter()
             .any(|rule| rule.name == "content-encoding");
         if (self.models.is_some() || self.profile.is_some()) && encoded {
-            return Err(TemplateError::Headers);
+            return Err(TemplateError::Headers
+                .detail("model and profile operations cannot accept content-encoding"));
         }
         if let Some(profile) = &self.profile {
             profile.validate(self)?;
@@ -603,8 +655,8 @@ impl Operation {
             tls: resource.tls.clone(),
             max_response_bytes: self.max_response_bytes,
         }
-        .validate()?;
-        Ok(())
+        .validate()
+        .map_err(|error| TemplateError::Malformed.detail(error.0))
     }
 
     fn overlaps(&self, other: &Self) -> bool {
@@ -778,6 +830,10 @@ mod tests {
         }
     }
 
+    fn invalid(operations: Vec<Operation>) -> TemplateError {
+        resource(operations).validate().unwrap_err().reason
+    }
+
     fn chat() -> Operation {
         let mut operation = Operation::profiled(
             "/v1/chat/completions",
@@ -811,8 +867,8 @@ mod tests {
     fn overlapping_operations_are_refused() {
         let mut segment = Operation::plain("POST", "/v1/{segment}/completions", 64, &[]);
         assert_eq!(
-            resource(vec![chat(), segment.clone()]).validate(),
-            Err(TemplateError::Overlap)
+            invalid(vec![chat(), segment.clone()]),
+            TemplateError::Overlap
         );
         // A distinct method or query does not overlap.
         segment.method = "PUT".into();
@@ -831,7 +887,7 @@ mod tests {
             "openai-project",
         ] {
             let op = Operation::plain("GET", "/", 0, &[name]);
-            assert_eq!(resource(vec![op]).validate(), Err(TemplateError::Headers));
+            assert_eq!(invalid(vec![op]), TemplateError::Headers);
         }
         for name in [
             "traceparent",
@@ -841,20 +897,17 @@ mod tests {
         ] {
             let mut op = chat();
             op.response_headers.push(name.into());
-            assert_eq!(resource(vec![op]).validate(), Err(TemplateError::Headers));
+            assert_eq!(invalid(vec![op]), TemplateError::Headers);
         }
         for name in ["traceparent", "tracestate"] {
             let mut op = chat();
             op.replace = vec![name.into()];
-            assert_eq!(resource(vec![op]).validate(), Err(TemplateError::Headers));
+            assert_eq!(invalid(vec![op]), TemplateError::Headers);
         }
         let mut owner = chat();
         owner.replace.push("x-private-project".into());
         let borrower = Operation::plain("GET", "/other", 0, &["x-private-project"]);
-        assert_eq!(
-            resource(vec![owner, borrower]).validate(),
-            Err(TemplateError::Headers)
-        );
+        assert_eq!(invalid(vec![owner, borrower]), TemplateError::Headers);
         // A credential header cannot be a buyer header rule, nor can a
         // reserved one be replaced, nor can a credential go over plain HTTP.
         let mut listed = chat();
@@ -863,20 +916,14 @@ mod tests {
             values: HeaderValues::Any,
             required: false,
         });
-        assert_eq!(
-            resource(vec![listed]).validate(),
-            Err(TemplateError::Headers)
-        );
+        assert_eq!(invalid(vec![listed]), TemplateError::Headers);
         let mut reserved = chat();
         reserved.replace = vec!["host".into()];
-        assert_eq!(
-            resource(vec![reserved]).validate(),
-            Err(TemplateError::Headers)
-        );
+        assert_eq!(invalid(vec![reserved]), TemplateError::Headers);
         let mut plain = resource(vec![chat()]);
         plain.origin = "http://api.vendor.test".into();
         plain.tls = None;
-        assert_eq!(plain.validate(), Err(TemplateError::Tls));
+        assert_eq!(plain.validate().unwrap_err().reason, TemplateError::Tls);
         assert!(resource(vec![chat()]).account_backed());
         assert!(!resource(vec![Operation::plain("GET", "/", 0, &[])]).account_backed());
     }
@@ -1166,7 +1213,7 @@ mod tests {
         ] {
             let mut op = op.clone();
             op.headers.push(beta(wrong));
-            assert_eq!(resource(vec![op]).validate(), Err(TemplateError::Headers));
+            assert_eq!(invalid(vec![op]), TemplateError::Headers);
         }
         op.headers.push(beta(HeaderValues::ListOf(vec![
             "a".into(),
@@ -1212,12 +1259,9 @@ mod tests {
             .find(|r| r.name == "anthropic-version")
             .unwrap();
         version.required = false;
-        assert_eq!(
-            resource(vec![op.clone()]).validate(),
-            Err(TemplateError::Headers)
-        );
+        assert_eq!(invalid(vec![op.clone()]), TemplateError::Headers);
         op.headers.retain(|r| r.name != "anthropic-version");
-        assert_eq!(resource(vec![op]).validate(), Err(TemplateError::Headers));
+        assert_eq!(invalid(vec![op]), TemplateError::Headers);
     }
 
     #[test]
@@ -1225,16 +1269,12 @@ mod tests {
         for name in ["content-type", "content-encoding", "retry-after"] {
             let mut metered = chat();
             metered.response_headers.retain(|h| h != name);
-            assert_eq!(
-                resource(vec![metered]).validate(),
-                Err(TemplateError::Headers)
-            );
+            let error = resource(vec![metered]).validate().unwrap_err();
+            assert_eq!(error.reason, TemplateError::Headers);
+            assert!(error.to_string().contains(name), "{error}");
             let mut plain = Operation::plain("GET", "/", 0, &[]);
             plain.response_headers.retain(|h| h != name);
-            assert_eq!(
-                resource(vec![plain]).validate(),
-                Err(TemplateError::Headers)
-            );
+            assert_eq!(invalid(vec![plain]), TemplateError::Headers);
         }
     }
 
@@ -1256,7 +1296,7 @@ mod tests {
                 .find(|rule| rule.name == name)
                 .unwrap()
                 .values = HeaderValues::Any;
-            assert_eq!(resource(vec![op]).validate(), Err(TemplateError::Headers));
+            assert_eq!(invalid(vec![op]), TemplateError::Headers);
         }
     }
 
@@ -1293,12 +1333,9 @@ mod tests {
             vec!["x".repeat(257)],
             (0..129).map(|i| format!("model-{i}")).collect(),
         ] {
-            let mut invalid = operation.clone();
-            invalid.models = Some(models.into());
-            assert_eq!(
-                resource(vec![invalid]).validate(),
-                Err(TemplateError::Model)
-            );
+            let mut op = operation.clone();
+            op.models = Some(models.into());
+            assert_eq!(invalid(vec![op]), TemplateError::Model);
         }
     }
 

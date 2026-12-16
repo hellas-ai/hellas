@@ -93,7 +93,7 @@ pub struct GatewayArgs {
 
 #[derive(clap::Args)]
 pub struct ControlArgs {
-    /// Paired node profile; defaults to the only paired node in this home.
+    /// Defaults to the only paired node, or the local owner if none.
     #[arg(long, global = true)]
     pub profile: Option<PathBuf>,
     #[arg(long, global = true)]

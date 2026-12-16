@@ -22,8 +22,7 @@ A node with no owner prints one `hellas-invite:` line and
 waits. `hellas pair INVITE [--name NAME]` claims it with the home principal key.
 The pairing owner receives one year of full node administration, and the
 profile, kept at `<home>/nodes/NAME/profile.json` (`NAME` defaults to
-`default`), retains the node pin from the authenticated invite. `admin` and
-`share` use the only paired node unless `--profile` names another; an explicit
+`default`), retains the node pin from the authenticated invite. An explicit
 different `--node` is rejected. See the
 [sharing section](../README.md#2-share-your-gpu).
 
@@ -43,8 +42,11 @@ checks local TLS and remote QUIC calls. Socket ownership only limits admission.
 It grants no application rights. The node writer rechecks current credentials and
 grants before each effect.
 
-Online commands take a private `--profile` file, by default the only paired
-node's. With a principal key (the home's `principal.key`, or `--passkey`) the
+Online `admin`, `share` and daemon configuration commands use the only paired
+node. With no paired node, they use the local owner profile created by
+`hellas --passkey KEY serve --config FILE` in the same home. Pass `--profile`
+to select a different profile or choose among several paired nodes.
+With a principal key (the home's `principal.key`, or `--passkey`) the
 session is a passkey session; without one, the node key in `<home>/identity`
 opens a daily session:
 

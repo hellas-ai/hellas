@@ -77,24 +77,29 @@ impl super::Backend {
 
 impl Upstream {
     /// Every header an operation replaces has a credential at its origin.
-    pub(crate) fn credentials_cover(
+    pub(super) fn validate_credentials(
+        backend: &str,
         resource: &hellas_fetch::HttpResource,
         credentials: &[super::Credential],
-    ) -> bool {
-        resource
-            .operations
-            .iter()
-            .flat_map(|operation| &operation.replace)
-            .all(|name| {
-                credentials.iter().any(|credential| {
+    ) -> Result<(), crate::daemon::Error> {
+        for operation in &resource.operations {
+            for name in &operation.replace {
+                if !credentials.iter().any(|credential| {
                     credential.origin == resource.origin
                         && credential.header_name == *name
                         && resource
                             .tls
                             .as_ref()
                             .is_some_and(|tls| credential.trust_roots == tls.roots)
-                })
-            })
+                }) {
+                    return Err(format!(
+                        "backend {backend}, {} {}: no credential for {name} matches the origin and trust roots",
+                        operation.method, operation.path
+                    ).into());
+                }
+            }
+        }
+        Ok(())
     }
 
     fn entry(

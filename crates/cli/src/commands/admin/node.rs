@@ -111,7 +111,7 @@ pub async fn run(
     .await
 }
 
-/// Share with the contact on the paired node: one access file, bound to the
+/// Share with the contact on the selected node: one access file, bound to the
 /// contact's device, valid from the time read from `context`.
 pub async fn share(
     args: super::ShareArgs,
@@ -189,7 +189,7 @@ async fn connected(
     let key = passkey.map_or(SessionKey::Node(&identity.node_key), SessionKey::Passkey);
     let profile_path = match args.profile {
         Some(path) => path,
-        None => super::paired_profile(home)?,
+        None => super::default_profile(home)?,
     };
     let (pinned_node, mut addresses) = profile::ClientProfile::remote_node(&profile_path)?
         .map_or((None, vec![]), |(node, addresses)| (Some(node), addresses));

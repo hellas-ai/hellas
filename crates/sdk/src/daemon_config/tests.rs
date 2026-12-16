@@ -69,8 +69,46 @@ fn empty_daemon_is_valid_but_impossible_capacity_is_not() {
     gpu.max_in_flight = NonZeroUsize::new(tokio::sync::Semaphore::MAX_PERMITS + 1).unwrap();
     document.backends.insert("gpu".into(), gpu);
     assert_eq!(
-        document.validate(),
-        Err("backend capacity exceeds the runtime limit")
+        document.validate().unwrap_err().to_string(),
+        "backend capacity exceeds the runtime limit"
+    );
+}
+
+#[test]
+fn upstream_errors_name_the_backend_operation_and_invalid_fields() {
+    use hellas_fetch::http::{MAX_HTTP_REQUEST_BODY_BYTES, MAX_HTTP_RESPONSE_BYTES};
+
+    let error = |edit: fn(&mut hellas_fetch::resource::Operation)| {
+        let mut doc = Document::default();
+        let mut api = upstream("https://example.com/v1", "secret");
+        let Upstream::Http { resource, .. } = &mut api;
+        edit(&mut resource.as_mut().unwrap().operations[1]);
+        doc.backends.insert(
+            "api".into(),
+            backend(BackendKind::Fetch {
+                service: "api".into(),
+                method: "request".into(),
+                upstream: api,
+            }),
+        );
+        doc.validate().unwrap_err().to_string()
+    };
+    let prefix =
+        "invalid HTTP upstream resource for backend api: operations[1] (POST /v1/chat/completions)";
+    assert_eq!(
+        error(|op| op.response_headers = vec!["content-type".into()]),
+        format!("{prefix}: response_headers missing content-encoding, retry-after")
+    );
+    assert_eq!(
+        error(|op| op.max_request_body_bytes = u32::MAX),
+        format!(
+            "{prefix}: max_request_body_bytes is {}, maximum is {MAX_HTTP_REQUEST_BODY_BYTES}",
+            u32::MAX
+        )
+    );
+    assert_eq!(
+        error(|op| op.max_response_bytes = 0),
+        format!("{prefix}: max_response_bytes is 0, expected 1 to {MAX_HTTP_RESPONSE_BYTES}")
     );
 }
 
@@ -109,8 +147,8 @@ fn iroh_only_accepts_local_and_fetch_backends() {
     ] {
         document.backends.insert("remote".into(), backend(kind));
         assert_eq!(
-            document.validate(),
-            Err("iroh listeners only serve local and fetch backends")
+            document.validate().unwrap_err().to_string(),
+            "iroh listeners only serve local and fetch backends"
         );
     }
 }
@@ -434,7 +472,9 @@ fn credential_roots_must_match_the_origin_and_resource_before_publication() {
     credentials[0].trust_roots = hellas_fetch::HttpTrustRoots::Certificates {
         der_base64: vec!["AQ==".into()],
     };
-    assert!(doc.validate().is_err());
+    let error = doc.validate().unwrap_err().to_string();
+    assert!(error.contains("POST /v1/responses"), "{error}");
+    assert!(error.contains("authorization"), "{error}");
 }
 
 #[test]
@@ -853,7 +893,10 @@ fn local_execution_queue_counts_active_work_and_allows_no_waiters() {
     document.execution.queue_capacity = Some(tokio::sync::Semaphore::MAX_PERMITS);
     assert!(document.validate().is_err());
     document.execution.queue_capacity = Some(usize::MAX);
-    assert!(document.validate().is_err());
+    assert_eq!(
+        document.validate().unwrap_err().to_string(),
+        "execution.queue_capacity: executor capacity overflow"
+    );
 }
 
 #[tokio::test]
@@ -885,7 +928,7 @@ async fn one_credential_per_origin_and_header_serves_segment_operations() {
     };
     credentials.push(credentials[0].clone());
     assert_eq!(
-        document.validate().unwrap_err(),
+        document.validate().unwrap_err().to_string(),
         "two HTTP credentials for one origin and header"
     );
 }

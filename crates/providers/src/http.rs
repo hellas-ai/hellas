@@ -97,6 +97,45 @@ fn fault(message: &'static str) -> FetchProviderError {
     FetchProviderError::failed(message)
 }
 
+// Only report error kinds to the caller. The full cause stays on the provider.
+fn transport_reason(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut source = Some(error);
+    let mut reason = "transport failed".to_owned();
+    while let Some(cause) = source {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            if io.kind() == std::io::ErrorKind::TimedOut {
+                return "connection timed out".into();
+            }
+            reason = io.kind().to_string();
+            // Both hyper-rustls and tokio-rustls wrap the cause in io::Error.
+            source = io.get_ref().map(|inner| inner as _);
+            continue;
+        }
+        if cause.is::<tower::timeout::error::Elapsed>() {
+            return "connection timed out".into();
+        }
+        if let Some(tls) = cause.downcast_ref::<rustls::Error>() {
+            return match tls {
+                rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::ApplicationVerificationFailure,
+                ) => "TLS certificate verification failed (SPKI pin mismatch)",
+                rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented => {
+                    "TLS certificate verification failed"
+                }
+                _ => "TLS handshake failed",
+            }
+            .into();
+        }
+        if let Some(http) = cause.downcast_ref::<hyper::Error>()
+            && http.is_incomplete_message()
+        {
+            return "connection closed before the response head was complete".into();
+        }
+        source = cause.source();
+    }
+    reason
+}
+
 impl HttpFetchProvider {
     pub fn new(
         policy: HttpEgressPolicy,
@@ -308,7 +347,7 @@ impl HttpFetchProvider {
             None => {
                 trace.fail("head_timeout");
                 return Err(FetchProviderError::unavailable(
-                    "HTTPS response head timed out",
+                    "HTTP response head timed out",
                 ));
             }
             Some(Ok(response)) => response,
@@ -320,11 +359,13 @@ impl HttpFetchProvider {
                 trace.fail("malformed_response");
                 return Err(fault("malformed HTTP response head"));
             }
-            Some(Err(_)) => {
+            Some(Err(error)) => {
                 trace.fail("transport_error");
-                return Err(FetchProviderError::unavailable(
-                    "HTTPS transport or certificate verification failed",
-                ));
+                let reason = transport_reason(&error);
+                tracing::warn!(%origin, %reason, ?error, "HTTP upstream transport failed");
+                return Err(FetchProviderError::unavailable(format!(
+                    "HTTP upstream: {reason}"
+                )));
             }
         };
         let status = response.status().as_u16();

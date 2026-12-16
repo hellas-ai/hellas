@@ -3,7 +3,9 @@
 //! than tokens, reads usage, terminals and errors from the response, or
 //! bounds a model listing request. Each is a versioned name in signed terms.
 use crate::dialect::Dialect;
-use crate::resource::{FeeBearingTool, Fixed, HeaderRule, HeaderValues, Operation, TemplateError};
+use crate::resource::{
+    FeeBearingTool, Fixed, HeaderRule, HeaderValues, InvalidResource, Operation, TemplateError,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -127,34 +129,43 @@ impl Profile {
         }
     }
 
-    pub(crate) fn validate(&self, operation: &Operation) -> Result<(), TemplateError> {
+    pub(crate) fn validate(&self, operation: &Operation) -> Result<(), InvalidResource> {
         let rule = |name: &str| operation.headers.iter().find(|r| r.name == name);
         if self.anthropic() && !rule("anthropic-version").is_some_and(|r| r.required &&
             matches!(&r.values, HeaderValues::OneOf(v) if v.as_slice() == [ANTHROPIC_VERSION])) {
-            return Err(TemplateError::Headers);
+            return Err(TemplateError::Headers.detail(format!(
+                "profile requires anthropic-version: {ANTHROPIC_VERSION}"
+            )));
         }
         // The classifier reads only an identity body.
         if !rule("accept-encoding").is_some_and(|r| {
             r.required
                 && matches!(&r.values, HeaderValues::OneOf(v) if v.as_slice() == ["identity"])
         }) {
-            return Err(TemplateError::Headers);
+            return Err(TemplateError::Headers.detail("profile requires accept-encoding: identity"));
         }
         match self.dialect() {
             Some(dialect) => {
                 if rule("accept").is_some_and(|r| !matches!(&r.values, HeaderValues::OneOf(v)
                         if v.iter().all(|v| matches!(v.as_str(), "application/json" | "text/event-stream"))))
                 {
-                    return Err(TemplateError::Headers);
+                    return Err(TemplateError::Headers.detail(
+                        "profile only allows application/json or text/event-stream in accept",
+                    ));
                 }
                 if self.max_output_tokens() == Some(0) {
-                    return Err(TemplateError::GenerationCap);
+                    return Err(
+                        TemplateError::GenerationCap.detail("max_output_tokens must be positive")
+                    );
                 }
                 if operation.method != "POST"
                     || operation.max_request_body_bytes == 0
                     || !operation.formats.contains(&dialect)
                 {
-                    return Err(TemplateError::Profile);
+                    return Err(TemplateError::Profile.detail(
+                        "generation requires POST, a positive max_request_body_bytes \
+                         and the profile dialect in formats",
+                    ));
                 }
             }
             None => {
@@ -162,7 +173,9 @@ impl Profile {
                     || operation.max_request_body_bytes != 0
                     || operation.models.is_some()
                 {
-                    return Err(TemplateError::Profile);
+                    return Err(TemplateError::Profile.detail(
+                        "model listing requires GET, max_request_body_bytes = 0 and no models",
+                    ));
                 }
             }
         }
