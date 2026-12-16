@@ -168,7 +168,7 @@ impl Config {
         for model in self.models {
             context.add(&mut document, &model, offers).await?;
         }
-        document.validate().map_err(anyhow::Error::msg)?;
+        document.validate().map_err(anyhow::Error::from_boxed)?;
         Ok((document, self.paid_policy))
     }
 }

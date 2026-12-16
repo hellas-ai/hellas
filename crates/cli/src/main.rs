@@ -148,7 +148,7 @@ enum Commands {
         #[arg(long, default_value = "127.0.0.1")]
         metrics_addr: std::net::IpAddr,
     },
-    /// Replace a paired node's daemon configuration from a TOML file.
+    /// Replace the node's daemon configuration from a TOML file.
     Configure {
         #[command(flatten)]
         control: commands::daemon::ControlArgs,

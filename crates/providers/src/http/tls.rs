@@ -73,7 +73,9 @@ impl ServerCertVerifier for PinnedVerifier {
                 })?;
             let digest: [u8; 32] = Sha256::digest(spki).into();
             if !self.pins.contains(&digest) {
-                return Err(rustls::Error::General("SPKI pin mismatch".into()));
+                return Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::ApplicationVerificationFailure,
+                ));
             }
         }
         Ok(verified)

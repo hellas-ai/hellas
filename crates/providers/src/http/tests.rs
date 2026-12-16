@@ -388,8 +388,20 @@ async fn wrong_pin_wrong_roots_and_wrong_hostname_send_no_http_request() {
     .unwrap();
     let response = configured.run(prepared(&valid)).await.unwrap();
     assert_eq!(collect(response).await, b"ok");
-    for request in [wrong_pin, wrong_root, wrong_name] {
-        assert!(configured.run(prepared(&request)).await.is_err());
+    let verification = "TLS certificate verification failed";
+    for (request, reason) in [
+        (
+            wrong_pin,
+            "TLS certificate verification failed (SPKI pin mismatch)",
+        ),
+        (wrong_root, verification),
+        (wrong_name, verification),
+    ] {
+        let error = configured.run(prepared(&request)).await.err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            format!("fetch provider failed: HTTP upstream: {reason}")
+        );
     }
     assert_eq!(
         calls.load(Ordering::SeqCst),
@@ -1022,6 +1034,59 @@ async fn accept_get(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream
     socket
 }
 
+#[tokio::test]
+async fn a_refused_plaintext_connection_reports_the_socket_error() {
+    let (listener, provider, mut request) = plaintext_origin().await;
+    drop(listener);
+    request.url.push_str("?token=private");
+    let error = provider.run(prepared(&request)).await.err().unwrap();
+    assert_eq!(
+        error.kind(),
+        hellas_executor::FetchProviderErrorKind::Unavailable
+    );
+    assert_eq!(
+        error.to_string(),
+        "fetch provider failed: HTTP upstream: connection refused"
+    );
+}
+
+#[tokio::test]
+async fn a_malformed_head_is_a_provider_fault() {
+    let (listener, provider, request) = plaintext_origin().await;
+    let upstream = async {
+        let mut socket = accept_get(&listener).await;
+        socket
+            .write_all(b"invalid head\r\n\r\nprivate body")
+            .await
+            .unwrap();
+    };
+    let (_, response) = tokio::join!(upstream, provider.run(prepared(&request)));
+    let error = response.err().unwrap();
+    assert_eq!(
+        error.kind(),
+        hellas_executor::FetchProviderErrorKind::Failed
+    );
+    assert_eq!(
+        error.to_string(),
+        "fetch provider failed: malformed HTTP response head"
+    );
+}
+
+#[test]
+fn transport_errors_report_timeouts_and_omit_private_details() {
+    use std::io::{Error, ErrorKind};
+    assert_eq!(
+        transport_reason(&tower::timeout::error::Elapsed::new()),
+        "connection timed out"
+    );
+    assert_eq!(
+        transport_reason(&Error::from(ErrorKind::TimedOut)),
+        "connection timed out"
+    );
+    let reset = Error::new(ErrorKind::ConnectionReset, "private details");
+    assert_eq!(transport_reason(&reset), "connection reset");
+}
+
 /// An upstream that takes the request and never answers fails at the head
 /// limit, not the exchange's total deadline, and as unreachable: it produced
 /// nothing, so the outcome table pays zero. The clock is paused once the
@@ -1054,7 +1119,7 @@ async fn an_upstream_that_never_sends_a_head_fails_at_the_head_limit() {
     );
     assert_eq!(
         error.to_string(),
-        "fetch provider failed: HTTPS response head timed out"
+        "fetch provider failed: HTTP response head timed out"
     );
     upstream.abort();
 }

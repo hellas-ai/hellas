@@ -305,11 +305,10 @@ impl Document {
         }
     }
 
-    pub fn validate(&self) -> Result<(), &'static str> {
-        if self.execution.queue_capacity.is_some_and(|queued| {
-            hellas_executor::ExecutorSpawnConfig::capacity_total(1, queued).is_err()
-        }) {
-            return Err("execution queue capacity exceeds the runtime limit");
+    pub fn validate(&self) -> Result<(), crate::daemon::Error> {
+        if let Some(queued) = self.execution.queue_capacity {
+            hellas_executor::ExecutorSpawnConfig::capacity_total(1, queued)
+                .map_err(|error| format!("execution.queue_capacity: {error}"))?;
         }
         // One provider enrollment owns one transport identity and set of paid journals.
         if self
@@ -319,7 +318,7 @@ impl Document {
             .count()
             > 1
         {
-            return Err("a daemon has one iroh provider identity");
+            return Err("a daemon has one iroh provider identity".into());
         }
         if self
             .backends
@@ -327,16 +326,16 @@ impl Document {
             .chain(self.listeners.keys())
             .any(|id| id.is_empty() || id.len() > 64)
         {
-            return Err("invalid listener or backend id");
+            return Err("invalid listener or backend id".into());
         }
         if self
             .backends
             .values()
             .any(|backend| backend.max_in_flight.get() > tokio::sync::Semaphore::MAX_PERMITS)
         {
-            return Err("backend capacity exceeds the runtime limit");
+            return Err("backend capacity exceeds the runtime limit".into());
         }
-        for backend in self.backends.values() {
+        for (id, backend) in &self.backends {
             if let BackendKind::Fetch {
                 upstream:
                     Upstream::Http {
@@ -352,36 +351,34 @@ impl Document {
                         other.origin == credential.origin
                             && other.header_name == credential.header_name
                     }) {
-                        return Err("two HTTP credentials for one origin and header");
+                        return Err("two HTTP credentials for one origin and header".into());
                     }
                 }
                 if let Some(resource) = resource {
-                    resource
-                        .validate()
-                        .map_err(|_| "invalid HTTP upstream resource")?;
-                    if !Upstream::credentials_cover(resource, credentials) {
-                        return Err(
-                            "an HTTP upstream operation replaces a header it has no credential for",
-                        );
-                    }
+                    resource.validate().map_err(|error| {
+                        format!("invalid HTTP upstream resource for backend {id}: {error}")
+                    })?;
+                    Upstream::validate_credentials(id, resource, credentials)?;
                 }
             }
         }
         if self.listeners.values().any(|listener| {
             matches!(listener, Listener::Http { bind, require_auth: false, .. } if !bind.ip().is_loopback())
         }) {
-            return Err("an HTTP listener without authentication must bind a loopback address");
+            return Err("an HTTP listener without authentication must bind a loopback address".into());
         }
         for listener in self.listeners.values() {
             if let Listener::Iroh { backends, .. } = listener {
                 let mut ids = std::collections::BTreeSet::new();
                 for id in backends {
                     if !ids.insert(id) {
-                        return Err("duplicate iroh backend");
+                        return Err("duplicate iroh backend".into());
                     }
                     match &self.backends.get(id).ok_or("unknown iroh backend")?.kind {
                         BackendKind::Local { .. } | BackendKind::Fetch { .. } => {}
-                        _ => return Err("iroh listeners only serve local and fetch backends"),
+                        _ => {
+                            return Err("iroh listeners only serve local and fetch backends".into());
+                        }
                     }
                 }
             }
@@ -392,7 +389,7 @@ impl Document {
         }) {
             for resource in &self.resources {
                 if !backends.contains(&resource.backend) {
-                    return Err("resource has no backend allowed by the iroh listener");
+                    return Err("resource has no backend allowed by the iroh listener".into());
                 }
             }
         }

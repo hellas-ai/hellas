@@ -14,6 +14,7 @@ use hellas_sdk::node_control::{RemoteControlAdmission, bootstrap, profile};
 use serde::{Deserialize, Serialize};
 
 const CREDENTIAL: &str = "provider/startup-profile/credential";
+pub(super) const STARTUP_PROFILE: &str = "provider/startup-profile/profile.json";
 
 /// Waits for the owner to pair, which can take longer than any one reading
 /// of the clock stays current; `context` supplies the time throughout.
@@ -114,9 +115,7 @@ impl Startup {
     fn load(home: &StoreLocation) -> Result<Option<Self>> {
         if !home.join("provider/startup.json").try_exists()? {
             ensure!(
-                !home
-                    .join("provider/startup-profile/profile.json")
-                    .try_exists()?,
+                !home.join(STARTUP_PROFILE).try_exists()?,
                 "local startup metadata is missing; refusing implicit reinitialization"
             );
             return Ok(None);
@@ -236,7 +235,7 @@ pub(super) async fn prepare_local(
     let canonical = home.join(CREDENTIAL);
     let secret = profile::read_credential(&canonical)?;
     profile::write_local(
-        &root.join("startup-profile/profile.json"),
+        &home.join(STARTUP_PROFILE),
         authority,
         state.root_grant(),
         &canonical,

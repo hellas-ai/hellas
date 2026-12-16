@@ -272,7 +272,16 @@ async fn declarative_serve_bootstraps_and_converges_without_pairing() {
     let root = tempfile::tempdir().unwrap();
     let owner = Cli::new(root.path(), "declarative", ROOT_PASSKEY);
     let config = root.path().join("provider.toml");
-    let initial = "[listeners.work]\nkind = 'iroh'\nport = 0\nbackends = []\n";
+    let initial = "
+[listeners.work]
+kind = 'iroh'
+port = 0
+backends = ['api']
+
+[upstreams.api]
+url = 'https://example.com/v1'
+secret = 'test-key'
+";
     let recipe: Value = serde_json::from_str(include_str!(
         "../../../../docs/examples/faucet-provider.json"
     ))
@@ -283,15 +292,16 @@ async fn declarative_serve_bootstraps_and_converges_without_pairing() {
     let args = ["serve", "--config", string(&config)];
     let mut first = owner.spawn(&args, "declarative-first.log");
     first.wait_for("Daemon ready;").await;
-    owner
-        .run(&[
-            "routes",
-            "--profile",
-            string(&owner.home.join("provider/startup-profile/profile.json")),
-            "--control-socket",
-            string(&owner.home.join("provider/control.sock")),
-        ])
+    owner.run(&["routes"]).await;
+    owner.run(&["admin", "status"]).await;
+    let contact = Cli::new(root.path(), "friend", AGENT_PASSKEY)
+        .contact()
         .await;
+    let access = root.path().join("friend.access");
+    owner
+        .run(&["share", "--to", &contact, "--out", string(&access)])
+        .await;
+    assert!(access.is_file());
 
     let identity = owner.run(&["identity", "show-enrollment-id"]).await;
     first.stop().await;

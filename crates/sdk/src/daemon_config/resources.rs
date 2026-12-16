@@ -248,12 +248,7 @@ impl Resource {
                     ..
                 },
             ) => {
-                if !Upstream::credentials_cover(http, credentials) {
-                    return Err(
-                        "an HTTP resource replaces a header its backend has no credential for"
-                            .into(),
-                    );
-                }
+                Upstream::validate_credentials(&self.backend, http, credentials)?;
                 // Plain HTTP reaches only hosts the owner names.
                 let host = url::Url::parse(&http.origin)?
                     .host_str()

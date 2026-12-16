@@ -1,4 +1,4 @@
-//! Checked node administration through the profile of a paired node.
+//! Checked node administration through a paired or local profile.
 use anyhow::Context as _;
 use std::path::{Path, PathBuf};
 mod node;
@@ -11,16 +11,16 @@ fn paired_nodes(home: &Path) -> PathBuf {
     home.join("nodes")
 }
 
-/// The profile of the only node this home has paired with.
-fn paired_profile(home: &Path) -> anyhow::Result<PathBuf> {
+fn default_profile(home: &Path) -> anyhow::Result<PathBuf> {
     let directory = paired_nodes(home);
-    let mut profiles = Vec::new();
+    let mut paired = None;
     match std::fs::read_dir(&directory) {
         Ok(entries) => {
             for entry in entries {
                 let profile = entry?.path().join("profile.json");
                 if profile.try_exists()? {
-                    profiles.push(profile);
+                    anyhow::ensure!(paired.is_none(), "several paired nodes: pass --profile");
+                    paired = Some(profile);
                 }
             }
         }
@@ -29,19 +29,23 @@ fn paired_profile(home: &Path) -> anyhow::Result<PathBuf> {
             return Err(error).with_context(|| format!("failed to read {}", directory.display()));
         }
     }
-    match <[PathBuf; 1]>::try_from(profiles) {
-        Ok([profile]) => Ok(profile),
-        Err(profiles) if profiles.is_empty() => {
-            anyhow::bail!("no paired node: run `hellas pair INVITE` or pass --profile")
-        }
-        Err(_) => anyhow::bail!("several paired nodes: pass --profile"),
+    if let Some(profile) = paired {
+        return Ok(profile);
     }
+    let local = home.join(super::bootstrap::STARTUP_PROFILE);
+    anyhow::ensure!(
+        local.try_exists()?,
+        "no paired node or local owner profile in {}: run `hellas pair INVITE`, \
+         start `hellas --passkey KEY serve --config FILE` in this home, or pass --profile",
+        home.display()
+    );
+    Ok(local)
 }
 
 #[derive(clap::Args)]
 pub struct AdminArgs {
     /// Private application credential and independently provisioned server
-    /// trust (default: the only node paired with `hellas pair`).
+    /// trust. Defaults to the only paired node, or the local owner if none.
     #[arg(long, global = true)]
     pub profile: Option<PathBuf>,
     /// Local node socket; defaults to this identity's control.sock.
@@ -113,7 +117,7 @@ pub struct ShareArgs {
     /// Provider display name shown to the contact.
     #[arg(long)]
     pub label: Option<String>,
-    /// The node's profile (default: the only node paired with `hellas pair`).
+    /// Defaults to the only paired node, or the local owner if none.
     #[arg(long)]
     pub profile: Option<PathBuf>,
     /// Local node socket for a local profile; defaults to this home's control.sock.
@@ -278,6 +282,30 @@ fn parse_limit(value: &str) -> Result<hellas_authority::model::grant::budget::Li
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+
+    #[test]
+    fn paired_nodes_take_precedence_over_the_local_owner() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = || super::default_profile(home.path());
+        let error = profile().unwrap_err().to_string();
+        for option in ["pair INVITE", "serve --config", "--profile"] {
+            assert!(error.contains(option), "{error}");
+        }
+        let install = |name: &str| {
+            let dir = home.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("profile.json");
+            std::fs::write(&path, "").unwrap();
+            path
+        };
+        let local = install("provider/startup-profile");
+        assert_eq!(profile().unwrap(), local);
+        let paired = install("nodes/one");
+        assert_eq!(profile().unwrap(), paired);
+        install("nodes/two");
+        let error = profile().unwrap_err().to_string();
+        assert!(error.contains("several paired"), "{error}");
+    }
 
     #[test]
     fn share_needs_a_contact_and_an_output_and_parses_limits() {

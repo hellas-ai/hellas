@@ -149,8 +149,8 @@ mode: pair its invite, then use `hellas backend`, `hellas route` and
 `hellas routes`. An existing paired authority without the local startup
 credential is refused by `serve --config`; it is never replaced or recovered
 implicitly. Declarative startup's retained local control profile lives at
-`HOME/provider/startup-profile/profile.json`; pass it with `--profile` and use
-`--control-socket HOME/provider/control.sock` for later operator edits. The next
+`HOME/provider/startup-profile/profile.json`. With no paired node, operator
+commands use it and `HOME/provider/control.sock` by default. The next
 declarative restart restores the declared document. Preserve the whole home
 across restarts; losing the authority journal after initialization fails closed.
 The root owner scope and canonical credential use the standard one-year

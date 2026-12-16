@@ -547,7 +547,7 @@ impl Core {
             .into_iter()
             .map(|(id, entry)| (id, runtime::PreparedBackend::ready(entry)))
             .collect();
-        document.validate().map_err(Error::from)?;
+        document.validate()?;
         let old = self.snapshot.load_full();
         let mut reuse = BTreeSet::new();
         for (id, backend) in &document.backends {
