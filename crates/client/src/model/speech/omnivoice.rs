@@ -67,6 +67,7 @@ impl OmniVoice {
             Arg::U64(ids.len() as u64),
             Arg::U64(frames as u64),
             Arg::U64(0),
+            Arg::U32(omnivoice::DEFAULT_NUM_STEP),
         ];
         args.extend(self.weights.iter().cloned());
         let call = Call {

@@ -44,21 +44,21 @@ axum = "0.8"
 base64 = "0.23"
 bytes = "1"
 catena-lang = { git = "https://github.com/hellas-ai/catena-lang.git", branch = "master", default-features = false }
-catena-models = { git = "https://github.com/georgewhewell/catena-models.git", rev = "bc267a27ea06a1fe739760e9b1f7cfb11628fba9" }
+catena-models = { git = "https://github.com/hellas-ai/catena-models.git", rev = "11712ddef97252a67b3bf85c058ee93de1e9a1a8" }
 cc = "1"
 ciborium = "0.2"
-commonware-actor = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8" }
-commonware-broadcast = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8" }
-commonware-codec = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8", default-features = false }
-commonware-consensus = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8" }
-commonware-cryptography = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8", default-features = false }
-commonware-glue = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8" }
-commonware-p2p = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8" }
-commonware-parallel = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8", default-features = false }
-commonware-resolver = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8" }
-commonware-runtime = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8" }
-commonware-storage = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8", default-features = false }
-commonware-utils = { git = "https://github.com/georgewhewell/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8", default-features = false }
+commonware-actor = { git = "https://github.com/hellas-ai/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8" }
+commonware-broadcast = { git = "https://github.com/hellas-ai/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8" }
+commonware-codec = { git = "https://github.com/hellas-ai/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8", default-features = false }
+commonware-consensus = { git = "https://github.com/hellas-ai/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8" }
+commonware-cryptography = { git = "https://github.com/hellas-ai/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8", default-features = false }
+commonware-glue = { git = "https://github.com/hellas-ai/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8" }
+commonware-p2p = { git = "https://github.com/hellas-ai/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8" }
+commonware-parallel = { git = "https://github.com/hellas-ai/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8", default-features = false }
+commonware-resolver = { git = "https://github.com/hellas-ai/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8" }
+commonware-runtime = { git = "https://github.com/hellas-ai/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8" }
+commonware-storage = { git = "https://github.com/hellas-ai/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8", default-features = false }
+commonware-utils = { git = "https://github.com/hellas-ai/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8", default-features = false }
 dirs = "7"
 ed25519-dalek = { version = "3.0.0", default-features = false }
 futures = "0.3"

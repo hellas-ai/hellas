@@ -111,7 +111,7 @@ and [NixOS settings](nix.md).
 ```sh
 hellas faucet
 hellas transcribe --model hf://unsloth/whisper-tiny@34457cb234c8624f23ac716000773b367000df6e --audio speech.wav --pay 20 --provider ENROLLMENT_ID@NODE_ID \
-  --backend hellas/catena-dfad87438018-hip-gfx1151
+  --backend hellas/catena-b6ce4019110e-hip-gfx1151
 hellas transact --settle --provider ENROLLMENT_ID@NODE_ID
 ```
 
@@ -269,7 +269,7 @@ max_in_flight = 4
 provider = "ENROLLMENT_ID@NODE_ID"
 addresses = ["203.0.113.7:31145"]
 max_price = 20
-evaluator = "hellas/catena-dfad87438018-cuda-sm_120"
+evaluator = "hellas/catena-b6ce4019110e-cuda-sm_120"
 ```
 
 Optional `assurance`, `require_apple_app_id` and `require_apple_cdhash` fields
