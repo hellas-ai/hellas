@@ -63,7 +63,7 @@ async fn authenticated_prefixes_arrive_before_the_paid_terminal() {
                     0u64.to_le_bytes().to_vec()
                 )]
             );
-            assert_eq!(job.plan.step.unwrap().stop.max_steps, 1);
+            assert_eq!(job.plan.step.unwrap().max_steps, 1);
             let payment_ack = self.payment_ack.clone();
             Ok(Box::pin(async_stream::try_stream! {
                 yield ComputeEvent::Output(hellas_rpc::protocol::invocation::output::ArtifactChunk { name: "emitted".into(), format: "catena.u64le.v1".into(), offset: 0, bytes: hellas_rpc::JsonBytes(1u64.to_le_bytes().to_vec()) });
@@ -837,7 +837,7 @@ async fn output_budgets_are_cut_to_the_terms() {
     let jobs = work.0.jobs.lock().unwrap();
     let steps = jobs
         .iter()
-        .map(|job| job.plan.step.as_ref().unwrap().stop.max_steps)
+        .map(|job| job.plan.step.as_ref().unwrap().max_steps)
         .collect::<Vec<_>>();
     assert_eq!(steps, [3, 2]);
 }
@@ -1024,7 +1024,7 @@ async fn opencode_session_creates_a_job() {
     let jobs = work.jobs.lock().unwrap();
     assert_eq!(jobs.len(), 1, "{}", String::from_utf8_lossy(&bytes));
     assert!(!jobs[0].inputs[0].bytes.as_bytes().is_empty());
-    assert_eq!(jobs[0].plan.step.as_ref().unwrap().stop.max_steps, 128);
+    assert_eq!(jobs[0].plan.step.as_ref().unwrap().max_steps, 128);
 }
 
 #[tokio::test]
@@ -1112,7 +1112,7 @@ async fn failover_renders_against_the_selected_backends_token_bound() {
     let jobs = work.0.jobs.lock().unwrap();
     assert_eq!(
         jobs.iter()
-            .map(|job| job.plan.step.as_ref().unwrap().stop.max_steps)
+            .map(|job| job.plan.step.as_ref().unwrap().max_steps)
             .collect::<Vec<_>>(),
         [5, 2]
     );

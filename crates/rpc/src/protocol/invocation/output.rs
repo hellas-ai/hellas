@@ -69,13 +69,23 @@ fn cbor_header(bytes: u64) -> u64 {
     }
 }
 
-/// Reserve the signed output allowance plus its actual codec framing. A step
-/// emits one event; final artifacts use MAX_CHUNK_BYTES and may each be empty.
-pub(super) fn compute_bounds(limits: super::Limits) -> Result<OutputBounds, CanonicalDecodeError> {
+/// Manifest staging bounds all possible plans. Admission knows the declared chunk count.
+pub(super) fn compute_bounds(
+    limits: super::Limits,
+    plan: Option<&super::compute::Plan>,
+) -> Result<OutputBounds, CanonicalDecodeError> {
     let bytes = limits.max_output_bytes;
-    let chunks = limits
-        .max_steps
-        .min(bytes / 8)
+    let step_events = match plan {
+        None => limits
+            .max_steps
+            .saturating_mul(super::MAX_ARTIFACTS as u64)
+            .min(bytes),
+        Some(plan) => plan.step.as_ref().map_or(0, |step| {
+            step.max_steps.saturating_mul(step.chunks.len() as u64)
+        }),
+    };
+    // Final artifacts may each be empty.
+    let chunks = step_events
         .saturating_add(bytes.div_ceil(MAX_CHUNK_BYTES as u64))
         .saturating_add(super::MAX_ARTIFACTS as u64);
     let events = chunks.saturating_add(1);
@@ -349,6 +359,11 @@ pub struct OutputStream<'a> {
 }
 
 impl<'a> OutputStream<'a> {
+    /// The contiguous bytes signed so far for one artifact.
+    pub fn artifact(&self, name: &str) -> Option<&Artifact> {
+        self.artifacts.get(name)
+    }
+
     pub fn maximum_payload_bytes(&self) -> usize {
         self.maximum_payload_bytes
     }

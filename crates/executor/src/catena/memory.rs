@@ -109,8 +109,9 @@ pub(super) fn device(dialect: GpuDialect) -> Result<(c_int, String)> {
 }
 
 /// Upstream exposes typed reads only; declared byte buffers can have odd lengths.
-pub fn download(memory: &MemOwn) -> Result<Vec<u8>> {
-    let len = usize::try_from(memory.byte_len())?;
+pub fn download(memory: &MemOwn, len: u64) -> Result<Vec<u8>> {
+    assert!(len <= memory.byte_len());
+    let len = usize::try_from(len)?;
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(len)?;
     bytes.resize(len, 0);

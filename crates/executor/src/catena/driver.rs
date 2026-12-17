@@ -39,7 +39,7 @@ pub trait Device {
 
 #[derive(Debug)]
 pub struct Completed {
-    pub emitted: Vec<u64>,
+    pub steps: u64,
     pub outputs: BTreeMap<String, Vec<u8>>,
     pub stop: Option<StopReason>,
     cancel: super::Cancellation,
@@ -72,7 +72,7 @@ fn asset_ranges(env: &Environment, plan: &Plan) -> BTreeMap<ContentRef, Vec<(u64
     if let Some(step) = &plan.step {
         for arg in &step.args {
             add(arg.at(0));
-            if step.stop.max_steps > 1
+            if step.max_steps > 1
                 && let StepArg::FirstThen { then, .. } = arg
             {
                 add(then);
@@ -97,6 +97,56 @@ impl Slot {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(super) enum ChunkError {
+    #[error("chunk slot {0} must contain a u64 or a buffer")]
+    Slot(String),
+    #[error("chunk slot {0} must contain exactly one u64")]
+    Word(String),
+    #[error("chunk {name} has length {len}, buffer size {size}, maximum {max}")]
+    Length {
+        name: String,
+        len: u64,
+        size: u64,
+        max: u64,
+    },
+}
+
+fn read_chunk(slots: &BTreeMap<String, Slot>, chunk: &Chunk) -> Result<Vec<u8>> {
+    let length = |size: u64| -> Result<u64> {
+        let len = match &chunk.len {
+            None => size,
+            Some(name) => match slots.get(name) {
+                Some(Slot::Private(Value::U64(n))) => *n,
+                Some(slot)
+                    if let Some(memory) = slot.memory()
+                        && memory.byte_len() == 8 =>
+                {
+                    memory.try_to_u64_vec()?[0]
+                }
+                _ => return Err(ChunkError::Word(name.clone()).into()),
+            },
+        };
+        if len > size || size > chunk.max_bytes {
+            return Err(ChunkError::Length {
+                name: chunk.name.clone(),
+                len,
+                size,
+                max: chunk.max_bytes,
+            }
+            .into());
+        }
+        Ok(len)
+    };
+    match slots.get(&chunk.slot) {
+        Some(Slot::Private(Value::U64(n))) => Ok(n.to_le_bytes()[..length(8)? as usize].to_vec()),
+        Some(slot) if let Some(memory) = slot.memory() => {
+            memory::download(memory, length(memory.byte_len())?)
+        }
+        _ => Err(ChunkError::Slot(chunk.slot.clone()).into()),
+    }
+}
+
 struct SetupCache<'a> {
     assets: &'a Assets,
     manifest: Option<hellas_rpc::ContentId>,
@@ -104,7 +154,7 @@ struct SetupCache<'a> {
     cancel: &'a super::Cancellation,
 }
 
-/// `emit` publishes each step before its stop rule is evaluated.
+/// Publish every nonempty chunk, including those after the stop value on the last step.
 #[allow(clippy::too_many_arguments)]
 pub fn execute(
     device: &mut impl Device,
@@ -116,7 +166,7 @@ pub fn execute(
     assets: &Assets,
     approval: Option<(hellas_rpc::ContentId, &BTreeSet<String>)>,
     readers: &mut BTreeMap<hellas_rpc::ContentId, VerifiedReader>,
-    mut emit: impl FnMut(u64) -> Result<()>,
+    mut emit: impl FnMut(&Chunk, &[u8]) -> Result<()>,
 ) -> Result<Completed> {
     let descriptors = inputs
         .iter()
@@ -170,10 +220,11 @@ pub fn execute(
                 0,
             )?;
         }
-        let mut emitted = Vec::new();
+        let mut steps = 0;
         let mut stop = None;
         if let Some(step) = &plan.step {
-            for i in 0..step.stop.max_steps {
+            let control = step.control()?;
+            for i in 0..step.max_steps {
                 check_time()?;
                 call_once(
                     device,
@@ -188,20 +239,27 @@ pub fn execute(
                     &cache,
                     i,
                 )?;
-                let value = match slots.get(&step.emit).ok_or("emit slot absent")? {
-                    Slot::Private(Value::U64(n)) => *n,
-                    slot if let Some(memory) = slot.memory()
-                        && memory.byte_len() == 8 =>
+                for chunk in &step.chunks {
+                    let bytes = read_chunk(&slots, chunk)?;
+                    if let Some((rule, control)) = control
+                        && chunk.name == control.name
                     {
-                        memory.try_to_u64_vec()?[0]
+                        let word = bytes
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| ChunkError::Word(chunk.slot.clone()))?;
+                        let value = u64::from_le_bytes(word);
+                        if rule.any_of.contains(&value) {
+                            stop = Some(StopReason::Matched(value));
+                        }
                     }
-                    _ => return Err("emit must contain exactly one u64".into()),
-                };
-                emit(value)?;
-                check_time()?;
-                emitted.push(value);
-                if step.stop.any_of.contains(&value) {
-                    stop = Some(StopReason::Matched(value));
+                    if !bytes.is_empty() {
+                        emit(chunk, &bytes)?;
+                    }
+                    check_time()?;
+                }
+                steps += 1;
+                if stop.is_some() {
                     break;
                 }
             }
@@ -217,7 +275,7 @@ pub fn execute(
                     if let Some(memory) = slot.memory()
                         && memory.byte_len() <= *max_bytes =>
                 {
-                    memory::download(memory)?
+                    memory::download(memory, memory.byte_len())?
                 }
                 (OutputKind::Scalar(_), Slot::Private(Value::Bool(n))) => vec![*n],
                 (OutputKind::Scalar(_), Slot::Private(Value::U16(n))) => n.to_le_bytes().to_vec(),
@@ -232,7 +290,7 @@ pub fn execute(
         }
         check_time()?;
         Ok(Completed {
-            emitted,
+            steps,
             outputs,
             stop,
             cancel: cancel.clone(),
@@ -470,7 +528,7 @@ pub(crate) fn execute_signed_in(
     if request.runner_public_key != key.public_key() {
         return Err("runner key mismatch".into());
     }
-    let mut offset = 0;
+    let mut published = 0;
     let mut publish_error = None;
     let execution = execute(
         device,
@@ -482,13 +540,16 @@ pub(crate) fn execute_signed_in(
         assets,
         Some((request.execution_environment, setup_entries)),
         readers,
-        |value| {
-            let event = stream.push("emitted", "catena.u64le.v1", offset, &value.to_le_bytes())?;
+        |chunk, bytes| {
+            let offset = stream
+                .artifact(&chunk.name)
+                .map_or(0, |a| a.bytes.0.len() as u64);
+            let event = stream.push(&chunk.name, &chunk.format, offset, bytes)?;
             if let Err(error) = publish(event) {
                 publish_error = Some(error);
                 return Err("compute publication failed".into());
             }
-            offset += 8;
+            published += 1;
             Ok(())
         },
     );
@@ -516,7 +577,7 @@ pub(crate) fn execute_signed_in(
     };
     let cancel = completed.cancel;
     let metadata = RunMetadata {
-        steps: completed.emitted.len() as u64,
+        steps: completed.steps,
         stop: completed.stop,
     };
     let mut artifacts: Vec<_> = plan
@@ -524,16 +585,12 @@ pub(crate) fn execute_signed_in(
         .iter()
         .map(|d| Artifact::new(&d.slot, d.kind.format(), completed.outputs[&d.slot].clone()))
         .collect();
-    if plan.step.is_some() {
-        artifacts.push(Artifact::new(
-            "emitted",
-            "catena.u64le.v1",
-            completed
-                .emitted
-                .into_iter()
-                .flat_map(u64::to_le_bytes)
-                .collect(),
-        ));
+    if let Some(step) = &plan.step {
+        artifacts.extend(
+            step.chunks
+                .iter()
+                .filter_map(|chunk| stream.artifact(&chunk.name).cloned()),
+        );
     }
     artifacts.sort_by(|a, b| a.name.cmp(&b.name));
     let output = InvocationOutput {
@@ -548,7 +605,6 @@ pub(crate) fn execute_signed_in(
     }
     let maximum_payload_bytes = stream.maximum_payload_bytes();
     let (output, mut events) = stream.finish_or_fail(output, 64 << 10)?;
-    let mut published = offset as usize / 8;
     while published < events.len() {
         if let Some(reason) = cancel.interruption().map(Interruption::reason) {
             events.truncate(published);
