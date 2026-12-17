@@ -6,6 +6,12 @@ pub type AdaptorResult<T> = Result<T, AdaptorError>;
 pub enum AdaptorError {
     #[error("invalid JSON request: {0}")]
     InvalidJson(#[from] serde_json::Error),
+    #[error("invalid input_audio base64: {0}")]
+    AudioBase64(#[from] base64::DecodeError),
+    #[error("invalid input_audio WAV: {0}")]
+    AudioInput(#[from] hound::Error),
+    #[error("failed to encode WAV: {0}")]
+    AudioOutput(#[source] hound::Error),
     #[error("invalid request: {0}")]
     InvalidRequest(String),
     #[error("unsupported wire feature: {0}")]

@@ -283,6 +283,13 @@ where
                 Ok(request) => request,
                 Err(e) => return crate::dispatch::adaptor_error(&adaptor, surface, e),
             };
+            if execution.canonical.requests_audio() {
+                return crate::dispatch::backend_error(
+                    &adaptor,
+                    surface,
+                    BackendError::rejected("chat audio is not supported by this model"),
+                );
+            }
             let mut selected_candidate = None;
             let mut observed = Observation::new(&state.metrics, uri.path(), selection.job.jobs());
             observed.model(selection.model.as_deref());

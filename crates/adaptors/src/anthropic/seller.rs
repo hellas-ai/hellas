@@ -232,6 +232,7 @@ fn content_block(part: &ContentPart) -> AdaptorResult<JsonValue> {
         }
         ContentPart::Image { .. } => Err(refused("an image without a source")),
         ContentPart::File { .. } => Err(refused("a file")),
+        ContentPart::Audio { .. } => Err(refused("chat audio")),
         ContentPart::Json(_) => Err(refused("another protocol's content part")),
     }
 }

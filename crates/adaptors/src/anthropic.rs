@@ -134,7 +134,7 @@ impl WireAdaptor for AnthropicMessagesAdaptor {
             "id": context.response_id,
             "type": "message",
             "role": "assistant",
-            "content": output_blocks_json(&result.output),
+            "content": output_blocks_json(&result.output)?,
             "model": request.model,
             "stop_reason": stop_reason_json(result.stop_reason),
         });
@@ -223,6 +223,9 @@ impl WireAdaptor for AnthropicMessagesAdaptor {
             | OutputEvent::TextAnnotation(_)
             | OutputEvent::ReasoningItem(ReasoningItem::Responses(_))
             | OutputEvent::Logprobs(_) => Ok(Vec::new()),
+            OutputEvent::AudioDelta(_) => Err(AdaptorError::invalid_response(
+                "audio requires Chat Completions",
+            )),
             OutputEvent::Adaptor(_) => Err(AdaptorError::unsupported(
                 "Anthropic Messages cannot render adaptor-specific events",
             )),
@@ -687,7 +690,7 @@ fn validate_context_management(value: &JsonValue) -> AdaptorResult<()> {
     Ok(())
 }
 
-fn output_blocks_json(output: &[OutputItem]) -> Vec<JsonValue> {
+fn output_blocks_json(output: &[OutputItem]) -> AdaptorResult<Vec<JsonValue>> {
     let mut text = String::new();
     let mut blocks = Vec::new();
     // Signed thinking blocks hold the reasoning text and open the message.
@@ -709,6 +712,11 @@ fn output_blocks_json(output: &[OutputItem]) -> Vec<JsonValue> {
                 channel: TextChannel::Output | TextChannel::Reasoning,
             } => text.push_str(part),
             OutputItem::StructuredJson(value) => text.push_str(&json_to_wire_string(value)),
+            OutputItem::Audio(_) => {
+                return Err(AdaptorError::invalid_response(
+                    "audio requires Chat Completions",
+                ));
+            }
             OutputItem::ToolCall {
                 id,
                 name,
@@ -731,7 +739,7 @@ fn output_blocks_json(output: &[OutputItem]) -> Vec<JsonValue> {
     if !text.is_empty() || blocks.is_empty() && thinking.is_empty() {
         blocks.insert(0, json!({"type": "text", "text": text}));
     }
-    thinking.into_iter().chain(blocks).collect()
+    Ok(thinking.into_iter().chain(blocks).collect())
 }
 
 /// A signed thinking block ends the thinking streamed so far with its

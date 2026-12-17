@@ -85,7 +85,7 @@ impl WireAdaptor for OpenAiCompletionsAdaptor {
             "model": request.model,
             "choices": [{
                 "index": 0,
-                "text": output_text(&result.output),
+                "text": output_text(&result.output)?,
                 "finish_reason": finish_reason_json(result.stop_reason),
             }],
         });
@@ -126,6 +126,9 @@ impl WireAdaptor for OpenAiCompletionsAdaptor {
                     completion_chunk_json(state, json_to_wire_string(&value), None),
                 )])
             }
+            OutputEvent::AudioDelta(_) => Err(AdaptorError::invalid_response(
+                "unexpected audio in text completions",
+            )),
             OutputEvent::ToolCallStart(_)
             | OutputEvent::ToolCallArgumentsDelta(_)
             | OutputEvent::ToolCallEnd(_)
@@ -210,30 +213,32 @@ impl ParsedCompletionRequest {
     }
 }
 
-fn output_text(output: &[OutputItem]) -> String {
+fn output_text(output: &[OutputItem]) -> AdaptorResult<String> {
     output
         .iter()
         .map(|item| match item {
-            OutputItem::Text { text, .. } => text.clone(),
+            OutputItem::Audio(_) => Err(AdaptorError::invalid_response(
+                "unexpected audio in text completions",
+            )),
+            OutputItem::Text { text, .. } => Ok(text.clone()),
             OutputItem::StructuredJson(value) | OutputItem::Raw(value) => {
-                json_to_wire_string(value)
+                Ok(json_to_wire_string(value))
             }
             OutputItem::Annotation(_) | OutputItem::Reasoning(_) | OutputItem::Logprobs(_) => {
-                String::new()
+                Ok(String::new())
             }
             OutputItem::ToolCall {
                 id,
                 name,
                 arguments,
                 ..
-            } => json_to_wire_string(&json!({
+            } => Ok(json_to_wire_string(&json!({
                 "id": id,
                 "name": name,
                 "arguments": arguments,
-            })),
+            }))),
         })
-        .collect::<Vec<_>>()
-        .join("")
+        .collect()
 }
 
 fn completion_chunk_json(
