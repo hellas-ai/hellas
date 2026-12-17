@@ -121,7 +121,6 @@ let
       rustToolchain
       perl
       pkg-config
-      protobuf
       llvmPackages.lld
       pre-commit
       protobuf-language-server

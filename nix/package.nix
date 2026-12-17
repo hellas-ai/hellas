@@ -56,7 +56,6 @@ let
 
   workspaceNativeBuildInputs = with pkgs.buildPackages; [
     pkg-config
-    protobuf
     llvmPackages.lld
   ];
 
