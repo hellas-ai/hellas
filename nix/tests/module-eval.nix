@@ -230,6 +230,14 @@ let
     passkey = "/run/secrets/owner";
     credentials.api = "/run/secrets/api";
   };
+  workerProvider = evalProvider {
+    passkey = "/var/lib/hellas-secrets/owner.cred";
+    identityFile = "/var/lib/hellas-secrets/identity.cred";
+    encryptCredentials = true;
+    gpuRenderNodes = [ "/dev/dri/renderD129" ];
+    scratchDir = "/var/tmp/hellas";
+  };
+  workerService = workerProvider.config.systemd.services.hellas;
   dockerConfig =
     backend:
     (import ../docker.nix {
@@ -278,6 +286,27 @@ in
       ];
     assert lib.hasInfix "--passkey %d/owner-passkey"
       credentialProvider.config.systemd.services.hellas.serviceConfig.ExecStart;
+    assert
+      workerService.serviceConfig.LoadCredentialEncrypted == [
+        "owner-passkey:/var/lib/hellas-secrets/owner.cred"
+        "identity:/var/lib/hellas-secrets/identity.cred"
+      ];
+    assert !(workerService.serviceConfig ? LoadCredential);
+    assert lib.hasInfix "--durability crash --identity %d/identity serve"
+      workerService.serviceConfig.ExecStart;
+    assert
+      workerService.serviceConfig.DeviceAllow == [
+        "/dev/kfd rw"
+        "/dev/dri/renderD129 rw"
+      ];
+    assert builtins.elem "char-drm rw" defaultProviderService.serviceConfig.DeviceAllow;
+    assert workerService.environment.TMPDIR == "/var/tmp/hellas";
+    assert builtins.elem "/var/tmp/hellas" workerService.serviceConfig.ReadWritePaths;
+    assert defaultProviderService.environment.TMPDIR == "/run/hellas";
+    assert
+      !(assertion "may not override" (evalProvider {
+        extraArgs = [ "--identity=/tmp/id" ];
+      }));
     assert assertion "cannot embed" (evalProvider {
       settings.backends.secret = {
         kind = "local";

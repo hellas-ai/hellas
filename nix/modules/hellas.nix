@@ -223,6 +223,7 @@ rec {
   protectedServeExtraArgs = [
     "--durability"
     "--home"
+    "--identity"
     "--log-file"
     "--config"
     "--port"
@@ -511,8 +512,9 @@ rec {
       serve.home
       "--durability"
       serve.durability
-      "serve"
     ]
+    ++ optArg "--identity" (serve.identity or null)
+    ++ [ "serve" ]
     ++ optArg "--config" serve.configFile
     ++ lib.optionals (serve.configFile == null) (optArg "--port" serve.port)
     ++ optArg "--chain" serve.chain
