@@ -1,7 +1,7 @@
 //! Model families render the same opaque program-and-bytes Compute contract.
 use super::{
     ModelSpec,
-    flux::{Flux, Image, ImageRequest},
+    flux::{Flux, ImageRequest},
     native,
     qwen3::Qwen3,
     source,
@@ -101,8 +101,8 @@ pub enum ModelResponse {
     Tokens(Vec<u32>),
     /// Final-position vocabulary logits of each decision prompt.
     Logits(Vec<Vec<f32>>),
-    Transcription(super::whisper::Transcription),
-    Image(Image),
+    Transcription(catena_models::harness::Transcript),
+    Image(catena_models::harness::Picture),
     Speech(Audio),
 }
 
@@ -279,13 +279,12 @@ impl ModelPackage {
                 tokio::task::spawn_blocking(move || model.render_job(&text, &voice, speed)).await?
             }
             (Family::Flux(model), ModelRequest::Image(request)) => {
-                let model = model.clone();
+                let render = model.clone();
                 let prompt = request.prompt.to_owned();
                 let (seed, width, height, steps) =
                     (request.seed, request.width, request.height, request.steps);
-                let render = model.clone();
-                let (plan, inputs, source) = tokio::task::spawn_blocking(move || {
-                    render.render_job(&ImageRequest {
+                let rendered = tokio::task::spawn_blocking(move || {
+                    render.render(&ImageRequest {
                         prompt: &prompt,
                         seed,
                         width,
@@ -294,13 +293,7 @@ impl ModelPackage {
                     })
                 })
                 .await??;
-                let (environment, content) = model.native().environment(&source).await?;
-                Ok(ComputeJob {
-                    environment,
-                    plan,
-                    inputs,
-                    content,
-                })
+                model.job(rendered).await
             }
             (
                 Family::Qwen3(model),
@@ -349,7 +342,7 @@ impl ModelPackage {
         );
         match &self.family {
             Family::Speech(model) => Ok(ModelResponse::Speech(model.decode(output)?)),
-            Family::Flux(_) => Ok(ModelResponse::Image(Image::decode(output)?)),
+            Family::Flux(model) => Ok(ModelResponse::Image(model.decode(output)?)),
             Family::Whisper(model) => Ok(ModelResponse::Transcription(model.decode(output)?)),
             Family::Qwen3(model) if model.is_decision() => {
                 Ok(ModelResponse::Logits(model.decode_logits(output)?))

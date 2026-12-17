@@ -1,6 +1,14 @@
 use super::*;
 use crate::model::{ModelPackage, ModelRequest, ModelResponse};
-use hellas_rpc::{ContentRef, JsonBytes, protocol::invocation::output::Outcome};
+use catena_models::whisper::{Config, OUTPUT, audio};
+use hellas_rpc::{
+    ContentRef, JsonBytes,
+    protocol::invocation::{
+        Artifact,
+        compute::*,
+        output::{InvocationOutput, Outcome},
+    },
+};
 use std::path::Path;
 
 fn fixture() -> &'static Path {
@@ -106,7 +114,15 @@ async fn jobs_bind_original_ranges_and_only_cast_float_weights() {
     );
     assert_eq!(
         job.inputs.iter().find(|a| a.name == "features").unwrap(),
-        &floats("features", &audio::log_mel(&[0.; 400]).unwrap())
+        &Artifact::new(
+            "features",
+            "catena.f32le.v1",
+            audio::log_mel(&[0.; 400])
+                .unwrap()
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect(),
+        )
     );
 }
 

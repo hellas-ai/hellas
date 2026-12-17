@@ -1,5 +1,6 @@
 use super::*;
-use hellas_rpc::protocol::invocation::output::Outcome;
+use catena_models::{harness, phonon};
+use hellas_rpc::protocol::invocation::compute::Arg;
 
 #[test]
 fn voice_names_and_catalog_files_cannot_leave_their_directory() {
@@ -23,15 +24,8 @@ fn voice_names_and_catalog_files_cannot_leave_their_directory() {
     }
 }
 
-#[test]
-fn voices_must_be_whole_frames_that_leave_room_for_text() {
-    assert_eq!(phonon::voice_frames(&[1, 512, 250]).unwrap(), 250);
-    assert!(phonon::voice_frames(&[1, 512, 0]).is_err());
-    assert!(phonon::voice_frames(&[1, 256, 250]).is_err());
-}
-
 #[tokio::test]
-async fn one_model_selects_f32_and_bf16_voices_by_range() -> Result<()> {
+async fn catalog_voices_are_read_as_requests_name_them() -> Result<()> {
     use crate::model::native::{Kind, Origin, Snapshot};
     use safetensors::{Dtype, tensor::TensorView};
 
@@ -75,7 +69,7 @@ async fn one_model_selects_f32_and_bf16_voices_by_range() -> Result<()> {
             &voices.join(file),
         )?;
     }
-    let source = Arc::new(
+    let source = std::sync::Arc::new(
         Snapshot::open(
             Origin::Local(root.to_owned()),
             Kind::Phonon,
@@ -83,7 +77,7 @@ async fn one_model_selects_f32_and_bf16_voices_by_range() -> Result<()> {
         )?
         .resolve(None)?,
     );
-    let (env, content) = source.environment("test").await?;
+    let (env, _) = source.environment("test").await?;
     // A split local install and an assembled snapshot describe exactly the same model.
     let spec = crate::model::ModelSpec {
         model: root.join("model/model.safetensors"),
@@ -135,96 +129,23 @@ async fn one_model_selects_f32_and_bf16_voices_by_range() -> Result<()> {
     };
     let other_voices_id = spec.identify().await?;
     assert_ne!(other_voices_id, other_codec_id);
-    let phonon = Phonon {
-        tokenizer: tokenizers::Tokenizer::from_bytes(include_bytes!(
-            "../../whisper/mini/tokenizer.json"
-        ))
-        .map_err(anyhow::Error::msg)?,
-        source,
-        program: Program {
-            source: String::new(),
-            raw: vec![],
-            outputs: 0,
-            setup: vec![],
-            synth: vec![],
-            latents: [Binding::Prepared(0), Binding::Prepared(1)],
-        },
-    };
-    let first = phonon.render_job(&env, &content, "hi", "default", 1.)?;
-    let second = phonon.render_job(&env, &content, "hi", "Zoey", 1.)?;
-    assert_eq!(first.environment, second.environment);
-    assert_eq!(first.plan.calls[1].entry, VOICE_ENTRY);
+    for (file, dtype, frames, bytes) in [
+        ("voices/one.safetensors", Dtype::F32, 3, 3 * 512 * 4),
+        ("voices/two.safetensors", Dtype::BF16, 5, 5 * 512 * 2),
+    ] {
+        let stored = harness::Tensors::stored(&*source, file, "speaker_wavs")?;
+        assert_eq!((stored.dtype, stored.shape), (dtype, vec![1, 512, frames]));
+        let tensor = harness::Tensor {
+            file: file.into(),
+            name: "speaker_wavs".into(),
+        };
+        assert!(matches!(
+            crate::model::harness::Assets::asset(&*source, &tensor)?,
+            Arg::Asset { name, bytes: b, .. } if name == file && b == bytes
+        ));
+    }
     assert!(
-        matches!(&first.plan.calls[1].args[0], Arg::Asset { name, bytes, .. }
-        if name == "voices/one.safetensors" && *bytes == 3 * 512 * 4)
-    );
-    assert_eq!(second.plan.calls[1].entry, "phonon.setup");
-    assert!(
-        matches!(&second.plan.calls[1].args[0], Arg::Asset { name, bytes, .. }
-        if name == "voices/two.safetensors" && *bytes == 5 * 512 * 2)
-    );
-    assert_eq!(second.plan.calls[1].args[1], Arg::U64(5));
-    assert!(
-        phonon
-            .render_job(&env, &content, "hi", "unknown", 1.)
-            .is_err()
+        harness::Tensors::stored(&*source, "voices/three.safetensors", "speaker_wavs").is_err()
     );
     Ok(())
-}
-
-fn output(utterances: &[(&[f32], u64, u64)]) -> InvocationOutput {
-    InvocationOutput {
-        outcome: Outcome::Succeeded,
-        metadata: hellas_rpc::JsonBytes(vec![]),
-        artifacts: utterances
-            .iter()
-            .enumerate()
-            .flat_map(|(i, (samples, count, status))| {
-                [
-                    Artifact::new(
-                        format!("result-{i:02}"),
-                        "catena.bytes.v1",
-                        [count.to_le_bytes(), status.to_le_bytes()].concat(),
-                    ),
-                    Artifact::new(
-                        format!("waveform-{i:02}"),
-                        "catena.bytes.v1",
-                        samples.iter().flat_map(|x| x.to_le_bytes()).collect(),
-                    ),
-                ]
-            })
-            .collect(),
-    }
-}
-
-#[test]
-fn utterances_are_joined_by_pauses_and_statuses_are_checked() {
-    let audio = decode(&output(&[(&[0.5, 0.25, 9.], 2, 0), (&[-0.5], 1, 0)])).unwrap();
-    assert_eq!(audio.sample_rate, 24_000);
-    let mut expected = vec![0.5, 0.25];
-    expected.resize(2 + phonon::PAUSE_SAMPLES, 0.);
-    expected.push(-0.5);
-    assert_eq!(audio.samples, expected);
-    for invalid in [
-        output(&[]),
-        output(&[(&[0.5], 1, 1)]),
-        output(&[(&[0.5], 2, 0)]),
-        output(&[(&[f32::NAN], 1, 0)]),
-    ] {
-        assert!(decode(&invalid).is_err());
-    }
-    for (artifact, extra) in [(0, 8), (1, 1)] {
-        let mut ragged = output(&[(&[0.5], 1, 0)]);
-        let mut bytes = ragged.artifacts[artifact].bytes.as_bytes().to_vec();
-        bytes.resize(bytes.len() + extra, 0);
-        ragged.artifacts[artifact] = Artifact::new(
-            ragged.artifacts[artifact].name.clone(),
-            "catena.bytes.v1",
-            bytes,
-        );
-        assert!(decode(&ragged).is_err(), "{artifact}");
-    }
-    let mut missing = output(&[(&[0.5], 1, 0), (&[0.5], 1, 0)]);
-    missing.artifacts.remove(2);
-    assert!(decode(&missing).is_err());
 }
