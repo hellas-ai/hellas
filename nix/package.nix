@@ -44,7 +44,6 @@ let
       ../clippy.toml
       ../.config/nextest.toml
       ../crates
-      ../proto
       # Documentation that tests check against the implementation.
       ../docs/admin.md
       ../docs/examples/faucet-provider.json
