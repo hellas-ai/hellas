@@ -47,7 +47,7 @@ let
   # that needs them instead of a repository-root tool configuration file.
   bufLintConfig = builtins.toJSON {
     version = "v2";
-    modules = [ { path = "proto"; } ];
+    modules = [ { path = "crates/rpc/proto"; } ];
     lint = {
       use = [ "STANDARD" ];
       except = [

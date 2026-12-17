@@ -2,7 +2,7 @@
 //!
 //! Pipeline:
 //!
-//! 1. Parse all `.proto` files at the workspace `proto/` root with `protox`
+//! 1. Parse all `.proto` files under this crate's `proto/` root with `protox`
 //!    (pure-Rust, no `protoc` dependency).
 //! 2. Walk the resulting `FileDescriptorSet` to build an in-memory schema
 //!    table, extract the service surface, and derive per-method 32-bit IDs
@@ -48,7 +48,7 @@ fn regenerate() {
     let manifest_dir = PathBuf::from(
         std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set by cargo"),
     );
-    let proto_root = manifest_dir.join("../../proto");
+    let proto_root = manifest_dir.join("proto");
     let mut protos = Vec::new();
     collect_proto_files(&proto_root.join("hellas"), &mut protos);
     protos.sort();
