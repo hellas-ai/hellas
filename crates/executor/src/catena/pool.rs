@@ -283,9 +283,10 @@ struct PoolState {
 pub struct Pool {
     state: Arc<Mutex<PoolState>>,
     max_programs: usize,
+    device: i32,
 }
 impl Pool {
-    pub fn new(workers: usize, max_programs: usize) -> Result<Self> {
+    pub fn new(workers: usize, max_programs: usize, device: i32) -> Result<Self> {
         if workers == 0 || max_programs == 0 {
             return Err("worker and program counts must be positive".into());
         }
@@ -300,6 +301,7 @@ impl Pool {
                 consecutive_failures: 0,
             })),
             max_programs,
+            device,
         })
     }
     fn record_initialization_error(&self, error: &SpawnError) {
@@ -383,6 +385,9 @@ impl Device for Lease {
         }
         if self.loaded || key(module)? != self.key {
             return Err("lease module mismatch or repeated load".into());
+        }
+        if module.dialect == GpuDialect::Cuda {
+            super::memory::bind_cuda_device(self.pool.device)?;
         }
         if self
             .worker

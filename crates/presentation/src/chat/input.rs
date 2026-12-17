@@ -193,9 +193,7 @@ fn raw_text_chat_message(value: &serde_json::Value) -> anyhow::Result<ChatMessag
         ),
         "unsupported chat role {role:?}"
     );
-    let value = message
-        .get("content")
-        .context("chat message requires text content")?;
+    let value = hellas_adaptors::openai::chat_completions::message_content(message)?;
     let content = if value.is_null() {
         String::new()
     } else if let Some(text) = value.as_str() {
@@ -303,6 +301,31 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn assistant_tool_history_renders_without_text() {
+        for content in [None, Some(json!(null)), Some(json!(""))] {
+            let mut call = json!({"role": "assistant", "tool_calls": [{
+                "id": "a", "type": "function", "function": {"name": "read", "arguments": "{}"}
+            }]});
+            if let Some(content) = content {
+                call["content"] = content;
+            }
+            let input = Input::Items(vec![
+                InputItem::Raw(json!({"role": "user", "content": "Read it"})),
+                InputItem::Raw(call),
+                InputItem::Raw(json!({"role": "tool", "tool_call_id": "a", "content": "done"})),
+                InputItem::Raw(json!({"role": "user", "content": "What next?"})),
+            ]);
+            let messages = text_chat_messages(&input, None, false).unwrap();
+            let prompt = crate::tests::template(false)
+                .render(&messages, &[])
+                .unwrap();
+            assert!(prompt.contains("<tool_call>\n{\"name\": \"read\", \"arguments\": {}}"));
+            assert!(prompt.contains("<tool_response>\ndone\n</tool_response>"));
+            assert!(prompt.contains("<|im_start|>user\nWhat next?"));
+        }
     }
 
     #[test]

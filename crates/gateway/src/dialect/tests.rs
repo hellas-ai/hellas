@@ -466,6 +466,31 @@ async fn namespaces_are_flattened_for_a_vendor_that_refuses_them() {
     );
 }
 
+#[tokio::test]
+async fn chat_tool_history_translates_to_messages_and_responses() {
+    for body in crate::test_support::chat_tool_history() {
+        for dialect in [Dialect::AnthropicMessages, Dialect::OpenaiResponses] {
+            let (router, vendor) = app(seller(dialect), hello(dialect)).await;
+            let (status, reply) = post(router, "/v1/chat/completions", body.clone()).await;
+            assert_eq!(status, 200, "{reply}");
+            let sent = sent(&vendor, dialect);
+            if dialect == Dialect::AnthropicMessages {
+                let messages = &sent["messages"];
+                assert_eq!(messages[1]["content"][0]["type"], "tool_use");
+                assert_eq!(messages[2]["content"][0]["tool_use_id"], "a");
+                assert_eq!(messages[2]["content"][0]["content"], "ok");
+                assert_eq!(messages[2]["content"][1]["text"], "next");
+            } else {
+                let input = &sent["input"];
+                assert_eq!(input[1]["type"], "function_call");
+                assert_eq!(input[2]["call_id"], "a");
+                assert_eq!(input[2]["output"], "ok");
+                assert_eq!(input[3]["content"][0]["text"], "next");
+            }
+        }
+    }
+}
+
 /// Prompt cache hints reach a seller that takes them, as the client sent
 /// them, and are left out for one that has no equivalent.
 #[tokio::test]

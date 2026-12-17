@@ -607,6 +607,7 @@ mod tests {
         {
             config.gpu_config = Some(crate::GpuConfig::new(crate::catena::Gpu {
                 dialect: crate::GpuDialect::Hip,
+                ordinal: 0,
                 arch: "gfx1151".into(),
             }));
         }

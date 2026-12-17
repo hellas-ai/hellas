@@ -403,6 +403,41 @@ impl WorkExecutionBackend for Capturing {
     }
 }
 
+#[tokio::test]
+async fn chat_accepts_tool_history_without_assistant_text() {
+    use tower::ServiceExt as _;
+
+    let app = test_router(
+        Arc::new(Accepting {
+            provenance: ExecutionProvenance {
+                commitment_id: [1; 32],
+                provider: hellas_auth::PublicKey::Secp256k1([2; 33]),
+            },
+            transcript: vec![],
+        }),
+        text_model(),
+        "m",
+    )
+    .await;
+    for body in crate::test_support::chat_tool_history() {
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    }
+}
+
 /// Responses string input is a user message, so it must produce the same
 /// prepared tokens as the equivalent one-message array.
 #[tokio::test]

@@ -514,6 +514,7 @@ pub(crate) fn open_gpu(
     match dialect {
         hellas_executor::GpuDialect::Hip => Ok(hellas_executor::catena::Gpu {
             dialect,
+            ordinal: 0,
             arch: "gfx1151".into(),
         }),
         hellas_executor::GpuDialect::Cuda => Err("no CUDA device".into()),

@@ -19,6 +19,7 @@ struct Fake {
     started: tokio::sync::Notify,
     provenance: Option<(hellas_rpc::provenance::ExecutionProvenance, Vec<u8>)>,
     invalid_output: Option<Outcome>,
+    truncated: bool,
 }
 impl WorkExecutionBackend for Fake {
     crate::test_support::no_fetch!();
@@ -54,7 +55,7 @@ impl WorkExecutionBackend for Fake {
         let artifact = Artifact::new(
             "transcription",
             "catena.bytes.v1",
-            [2u64, 5, 1, 0, 1, 0, 0]
+            [2u64, 5, u64::from(!self.truncated), 0, 1, 0, 0]
                 .into_iter()
                 .flat_map(u64::to_le_bytes)
                 .collect(),
@@ -240,6 +241,36 @@ async fn transcriptions_carry_provenance_through_archive_in_both_formats() {
         }
     }
     assert_eq!(fake.calls.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn truncated_transcription_is_rejected_in_both_formats() {
+    let fake = Arc::new(Fake {
+        truncated: true,
+        ..Default::default()
+    });
+    let app = app(&["tiny"], fake).await;
+    for format in ["json", "text"] {
+        let response = app
+            .clone()
+            .oneshot(request(&[
+                ("model", b"tiny"),
+                ("file", &wav(16000, 160)),
+                ("response_format", format.as_bytes()),
+            ]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body["error"]["message"],
+            "transcription reached the token limit; retry a shorter recording"
+        );
+        assert!(body.get("text").is_none());
+    }
 }
 
 #[tokio::test]

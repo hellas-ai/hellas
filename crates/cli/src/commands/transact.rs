@@ -6,7 +6,7 @@ use hellas_attestation::{AppleAppId, AppleCdHash, ApplePolicy, AttestationError}
 use hellas_auth::authority::ResourceId;
 use hellas_client::model::{ComputeJob, ModelPackage, ModelResponse};
 use hellas_rpc::Assurance;
-use hellas_rpc::protocol::invocation::output::{FailureReason, Outcome};
+use hellas_rpc::protocol::invocation::output::{FailureReason, InvocationOutput, Outcome};
 use hellas_sdk::BackendState;
 use hellas_sdk::daemon_config::PaidAcceptance;
 use hellas_sdk::{
@@ -541,14 +541,20 @@ impl ModelArgs {
                 .await?)
             },
             evidence,
-            |_, completed, _| {
-                show(package.decode(&completed.output)?)?;
-                std::io::stdout().lock().flush()?;
-                Ok(())
-            },
+            |_, completed, _| show_model_output(package, &completed.output, show),
         )
         .await
     }
+}
+
+fn show_model_output(
+    package: &ModelPackage,
+    output: &InvocationOutput,
+    show: impl FnOnce(ModelResponse) -> super::CliResult<()>,
+) -> super::CliResult<()> {
+    show(package.decode(output)?)?;
+    std::io::stdout().lock().flush()?;
+    Ok(())
 }
 
 impl TargetArgs {

@@ -401,14 +401,27 @@ fn apply_sampling(canonical: &mut CanonicalExecution, request: &ParsedChatComple
     }
 }
 
+/// Tool-only assistant turns may omit content or send null or an empty string.
+pub fn message_content(message: &JsonMap<String, JsonValue>) -> AdaptorResult<&JsonValue> {
+    let content = message.get("content");
+    if content.is_none_or(|value| value == "")
+        && message.get("role").is_some_and(|role| role == "assistant")
+        && message
+            .get("tool_calls")
+            .and_then(JsonValue::as_array)
+            .is_some_and(|calls| !calls.is_empty())
+    {
+        return Ok(&JsonValue::Null);
+    }
+    content.ok_or_else(|| AdaptorError::invalid_request("chat message requires text content"))
+}
+
 fn validate_message(value: &JsonValue) -> AdaptorResult<()> {
     let object = value
         .as_object()
         .ok_or_else(|| AdaptorError::invalid_request("chat message must be a JSON object"))?;
     required_string(object, "role")?;
-    if let Some(content) = object.get("content") {
-        validate_message_content(content)?;
-    }
+    validate_message_content(message_content(object)?)?;
     if let Some(tool_calls) = object.get("tool_calls") {
         tool_calls.as_array().ok_or_else(|| {
             AdaptorError::invalid_request("chat message `tool_calls` must be an array")
@@ -685,9 +698,9 @@ pub(crate) fn project_raw_messages(input: Input) -> AdaptorResult<Input> {
             .as_object()
             .ok_or_else(|| AdaptorError::invalid_request("chat message must be a JSON object"))?;
         let role = required_string(object, "role")?;
-        let content = match object.get("content") {
-            None | Some(JsonValue::Null) => Vec::new(),
-            Some(content) => super::responses::project_content(content)?,
+        let content = match message_content(object)? {
+            JsonValue::Null => Vec::new(),
+            content => super::responses::project_content(content)?,
         };
         if role == "tool" {
             projected.push(InputItem::ToolResult {

@@ -695,6 +695,35 @@ async fn run_writes_one_call_job_that_transact_loads_unchanged() {
     );
 }
 
+#[tokio::test]
+async fn truncated_transcription_never_reaches_stdout() {
+    use hellas_client::model::{GpuDialect, evaluator};
+    use hellas_rpc::protocol::invocation::Artifact;
+
+    let model = Path::new(env!("CARGO_MANIFEST_DIR")).join("../client/src/model/whisper/mini");
+    let package = ModelPackage::open(&model, &evaluator(GpuDialect::Hip, "gfx1151"))
+        .await
+        .unwrap();
+    let output = InvocationOutput {
+        outcome: Outcome::Succeeded,
+        artifacts: vec![Artifact::new(
+            "transcription",
+            "catena.bytes.v1",
+            [2u64, 5, 0, 0, 1, 0, 0]
+                .into_iter()
+                .flat_map(u64::to_le_bytes)
+                .collect(),
+        )],
+        metadata: hellas_rpc::JsonBytes(vec![]),
+    };
+    let error =
+        show_model_output(&package, &output, |_| panic!("printed partial text")).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "transcription reached the token limit; retry a shorter recording"
+    );
+}
+
 #[test]
 fn execution_helpers_choose_payment_or_an_imported_offer() {
     let provider = provider();

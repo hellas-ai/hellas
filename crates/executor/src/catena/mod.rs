@@ -12,6 +12,7 @@ pub use process::{Cancellation, isolate_child};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Gpu {
     pub dialect: catena_lang::codegen::GpuDialect,
+    pub ordinal: i32,
     pub arch: String,
 }
 /// Opens a dialect's runtime. [`Gpu::open`] probes the host; tests pass a
@@ -50,8 +51,12 @@ impl Gpu {
 
     /// Open `dialect`'s runtime on the host's current device.
     pub fn open(dialect: catena_lang::codegen::GpuDialect) -> Result<Self, String> {
-        let arch = memory::architecture(dialect).map_err(|error| error.to_string())?;
-        Ok(Self { dialect, arch })
+        let (ordinal, arch) = memory::device(dialect).map_err(|error| error.to_string())?;
+        Ok(Self {
+            dialect,
+            ordinal,
+            arch,
+        })
     }
 
     pub fn evaluator(&self) -> String {
