@@ -217,11 +217,12 @@ impl<A: Assets> Remote<A> {
                 })
                 .collect::<Result<_>>()?,
             bind: bind(step.bind),
-            emit: step.emit,
-            stop: Stop {
+            chunks: vec![Chunk::tokens(&step.emit)],
+            stop: Some(Stop {
+                slot: step.emit,
                 any_of: step.stop,
-                max_steps: step.max_steps,
-            },
+            }),
+            max_steps: step.max_steps,
         })
     }
 }
@@ -351,11 +352,12 @@ mod tests {
                     StepArg::Arg(range),
                 ],
                 bind: vec![Bind::Discard, Bind::Name("next".into())],
-                emit: "next".into(),
-                stop: Stop {
+                chunks: vec![Chunk::tokens("next")],
+                stop: Some(Stop {
+                    slot: "next".into(),
                     any_of: vec![2],
-                    max_steps: 4,
-                },
+                }),
+                max_steps: 4,
             })
         );
         assert_eq!(

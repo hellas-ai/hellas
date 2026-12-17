@@ -570,9 +570,8 @@ pub async fn seed_content(
         return;
     };
     if authorization.retention.should_retain() {
-        let facts = policy.classify_manifest(prepared.manifest()).unwrap();
         store
-            .reserve_retained(work, facts.max_spool_bytes)
+            .reserve_retained(work, authorization.max_transcript_bytes)
             .await
             .unwrap();
     }
