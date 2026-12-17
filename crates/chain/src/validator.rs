@@ -15,7 +15,9 @@ use crate::{
 use commonware_broadcast::buffered;
 use commonware_codec::{DecodeExt, Encode};
 use commonware_consensus::{
+    Application as ConsensusApplication,
     marshal::{
+        ancestry::Ancestry,
         resolver::p2p as marshal_resolver,
         standard::{Deferred, Standard},
     },
@@ -31,7 +33,7 @@ use commonware_glue::stateful::{
 };
 use commonware_p2p::{AddressableManager, authenticated::lookup};
 use commonware_parallel::Sequential;
-use commonware_runtime::{Clock, Metrics, Quota, Runner, Spawner, Supervisor as _, tokio};
+use commonware_runtime::{Clock, Handle, Metrics, Quota, Runner, Spawner, Supervisor as _, tokio};
 use commonware_storage::mmr;
 use commonware_utils::{N3f1, NZU64, ordered::Set};
 use futures::FutureExt;
@@ -47,6 +49,7 @@ use std::{
     path::PathBuf,
 };
 use thiserror::Error;
+use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 use tracing::{info, warn};
 
 const MAX_MESSAGE_SIZE: u32 = 1024 * 1024;
@@ -681,6 +684,23 @@ mod genesis_allocation_tests {
         assert_eq!(entry.address, key.to_string());
         assert_eq!(entry.balance, 10);
     }
+
+    #[test]
+    fn shutdown_waits_for_deferred_verification() {
+        commonware_runtime::deterministic::Runner::default().start(|context| async move {
+            let engine = Handle::from_future(std::future::pending());
+            let mailboxes = TaskTracker::new();
+            let verify = mailboxes.token();
+            let mut stop =
+                std::pin::pin!(graceful_stop(context.child("validator"), engine, mailboxes));
+
+            assert!(futures::poll!(&mut stop).is_pending());
+            assert!(context.stopped().now_or_never().is_none());
+            drop(verify);
+            stop.await;
+            assert_eq!(context.stopped().await.unwrap(), 0);
+        });
+    }
 }
 
 fn spawn_metrics_server(context: tokio::Context, addr: SocketAddr) {
@@ -718,48 +738,43 @@ fn spawn_metrics_server(context: tokio::Context, addr: SocketAddr) {
     });
 }
 
-async fn wait_for_shutdown_signal() -> &'static str {
-    #[cfg(unix)]
-    {
-        use ::tokio::signal::unix::{SignalKind, signal};
-        use futures::future::Either;
+#[cfg(unix)]
+fn shutdown_signal() -> impl Future<Output = &'static str> {
+    use ::tokio::signal::unix::{SignalKind, signal};
 
-        let ctrl_c = ::tokio::signal::ctrl_c();
-        match signal(SignalKind::terminate()) {
-            Ok(mut sigterm) => {
-                let sigterm_wait = sigterm.recv();
-                futures::pin_mut!(ctrl_c);
-                futures::pin_mut!(sigterm_wait);
-                match futures::future::select(ctrl_c, sigterm_wait).await {
-                    Either::Left((res, _)) => {
-                        if let Err(err) = res {
-                            warn!(?err, "failed waiting for SIGINT");
-                        }
-                        "sigint"
-                    }
-                    Either::Right((_res, _)) => "sigterm",
-                }
+    let interrupt = signal(SignalKind::interrupt());
+    let terminate = signal(SignalKind::terminate());
+    async move {
+        let mut interrupt = match interrupt {
+            Ok(signal) => signal,
+            Err(err) => {
+                warn!(?err, "failed to install SIGINT handler");
+                return "sigint";
             }
+        };
+        match terminate {
+            Ok(mut terminate) => ::tokio::select! {
+                _ = interrupt.recv() => "sigint",
+                _ = terminate.recv() => "sigterm",
+            },
             Err(err) => {
                 warn!(
                     ?err,
                     "failed to install SIGTERM handler, falling back to SIGINT only"
                 );
-                if let Err(wait_err) = ctrl_c.await {
-                    warn!(?wait_err, "failed waiting for SIGINT");
-                }
+                interrupt.recv().await;
                 "sigint"
             }
         }
     }
+}
 
-    #[cfg(not(unix))]
-    {
-        if let Err(err) = ::tokio::signal::ctrl_c().await {
-            warn!(?err, "failed waiting for shutdown signal");
-        }
-        "ctrl_c"
+#[cfg(not(unix))]
+async fn shutdown_signal() -> &'static str {
+    if let Err(err) = ::tokio::signal::ctrl_c().await {
+        warn!(?err, "failed waiting for shutdown signal");
     }
+    "ctrl_c"
 }
 
 #[derive(Clone, Copy)]
@@ -772,26 +787,52 @@ enum ShutdownTrigger {
     RelayExited,
 }
 
-async fn graceful_stop(context: tokio::Context, monitor_second_signal: bool) {
-    if monitor_second_signal {
-        let stop = context.stop(0, Some(SHUTDOWN_TIMEOUT));
-        let second_signal = wait_for_shutdown_signal();
-        futures::pin_mut!(stop);
-        futures::pin_mut!(second_signal);
-        match futures::future::select(stop, second_signal).await {
-            futures::future::Either::Left((stop_result, _)) => {
-                if let Err(err) = stop_result {
-                    warn!(?err, "runtime stop failed or timed out");
-                }
-            }
-            futures::future::Either::Right((second, _)) => {
-                eprintln!("received second shutdown signal ({second}), forcing exit");
-                std::process::exit(1);
-            }
-        }
-        return;
+// Deferred clones the application into each background proposal and verification.
+#[derive(Clone)]
+struct ConsensusMailbox {
+    mailbox: crate::execution::pipeline::Mailbox,
+    _guard: TaskTrackerToken,
+}
+
+impl ConsensusApplication<tokio::Context> for ConsensusMailbox {
+    type SigningScheme = Scheme;
+    type Context = crate::domain::Context;
+    type Block = crate::HellasBlock;
+
+    async fn propose(
+        &mut self,
+        context: (tokio::Context, Self::Context),
+        ancestry: impl Ancestry<Self::Block>,
+    ) -> Option<Self::Block> {
+        self.mailbox.propose(context, ancestry).await
     }
 
+    async fn verify(
+        &mut self,
+        context: (tokio::Context, Self::Context),
+        ancestry: impl Ancestry<Self::Block>,
+    ) -> bool {
+        self.mailbox.verify(context, ancestry).await
+    }
+}
+
+async fn graceful_stop(context: impl Spawner + Clock, engine: Handle<()>, mailboxes: TaskTracker) {
+    let stop_consensus = async move {
+        engine.abort();
+        let _ = engine.await;
+        // Cancellation can race a verification running on another worker.
+        // Keep Stateful alive until the last consensus caller exits.
+        mailboxes.close();
+        mailboxes.wait().await;
+    };
+    if let Err(err) = context.timeout(SHUTDOWN_TIMEOUT, stop_consensus).await {
+        warn!(?err, "consensus shutdown timed out, forcing exit");
+        std::process::exit(1);
+    }
+    stop_runtime(context).await;
+}
+
+async fn stop_runtime(context: impl Spawner) {
     if let Err(err) = context.stop(0, Some(SHUTDOWN_TIMEOUT)).await {
         warn!(?err, "runtime stop failed or timed out");
     }
@@ -1176,9 +1217,14 @@ fn run(
             archive_blocks,
         );
 
+        let simplex_context = context.child("simplex");
+        let consensus_mailboxes = TaskTracker::new();
         let deferred = Deferred::new(
-            context.child("deferred"),
-            stateful_mailbox.clone(),
+            simplex_context.child("deferred"),
+            ConsensusMailbox {
+                mailbox: stateful_mailbox.clone(),
+                _guard: consensus_mailboxes.token(),
+            },
             marshal_mailbox.clone(),
             epocher,
         );
@@ -1211,7 +1257,7 @@ fn run(
             fetch_concurrent,
             forwarding: ForwardingPolicy::Disabled,
         };
-        let simplex_engine = simplex::Engine::new(context.child("simplex"), simplex_config);
+        let simplex_engine = simplex::Engine::new(simplex_context, simplex_config);
 
         let marshal_handle = marshal_actor.start(stateful_mailbox.clone(), buffer, resolver);
         // Serve peers' floor probes from this validator's marshal.
@@ -1237,13 +1283,15 @@ fn run(
             );
         }
         let startup_root = databases.read().await.root();
+        // Install signal handlers before consensus can issue its first request.
+        let signal_waiter = shutdown_signal().map(ShutdownTrigger::Signal).boxed();
         info!(?startup_root, "application startup barrier passed");
 
         // Simplex can immediately ask Marshal for its proposal parent. If that
         // overtakes Stateful's startup block lookup, startup waits in a circle.
         // Start consensus only once the application database handoff is
         // complete.
-        let engine_handle = simplex_engine.start(vote, certificate, consensus_resolver);
+        let mut engine_handle = simplex_engine.start(vote, certificate, consensus_resolver);
 
         let light_client = LocalLightClient::new(
             databases.clone(),
@@ -1329,13 +1377,12 @@ fn run(
             })
             .collect();
 
-        let signal_waiter = wait_for_shutdown_signal()
-            .map(ShutdownTrigger::Signal)
-            .boxed();
         let network_waiter = network_handle
             .map(|_| ShutdownTrigger::NetworkExited)
             .boxed();
-        let engine_waiter = engine_handle.map(|_| ShutdownTrigger::EngineExited).boxed();
+        let engine_waiter = (&mut engine_handle)
+            .map(|_| ShutdownTrigger::EngineExited)
+            .boxed();
         let marshal_waiter = marshal_handle
             .map(|_| ShutdownTrigger::EngineExited)
             .boxed();
@@ -1381,10 +1428,16 @@ fn run(
         // below would otherwise drop mid-connection.
         peer_endpoint.close().await;
 
-        let signal_triggered = matches!(trigger, ShutdownTrigger::Signal(_));
         match trigger {
             ShutdownTrigger::Signal(signal) => {
                 info!(signal, "received shutdown signal");
+                ::tokio::select! {
+                    () = graceful_stop(context, engine_handle, consensus_mailboxes) => return,
+                    second = shutdown_signal() => {
+                        eprintln!("received second shutdown signal ({second}), forcing exit");
+                        std::process::exit(1);
+                    }
+                }
             }
             ShutdownTrigger::NetworkExited => {
                 warn!("network task exited unexpectedly; triggering shutdown");
@@ -1403,13 +1456,9 @@ fn run(
             }
         }
 
-        graceful_stop(context, signal_triggered).await;
-
-        // Any non-signal trigger means a sibling actor died unexpectedly. Exit non-zero so
-        // systemd's `Restart=on-failure` kicks in instead of treating us as a clean shutdown.
-        if !signal_triggered {
-            std::process::exit(1);
-        }
+        // Let systemd restart the validator after an unexpected task exit.
+        stop_runtime(context).await;
+        std::process::exit(1);
     });
     Ok(())
 }
