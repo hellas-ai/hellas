@@ -37,18 +37,19 @@ pub use backend::{
 };
 pub use error::{AdaptorError, AdaptorResult};
 pub use execution::{
-    CacheBreakpoint, CanonicalExecution, ContentPart, ExecutionErrorInfo, ExecutionRequest,
-    ExecutionResult, HistoricalToolCall, Input, InputItem, Message, ModelRef, OutputItem,
-    Provenance, ReasoningEffort, ReasoningOptions, ReasoningSummary, ResponseFormat,
-    SamplingOptions, ToolChoice, ToolKind, ToolNamespace, ToolSpec,
+    Audio, AudioFormat, AudioOutput, CacheBreakpoint, CanonicalExecution, ContentPart,
+    ExecutionErrorInfo, ExecutionRequest, ExecutionResult, HistoricalToolCall, Input, InputItem,
+    Message, ModelRef, OutputItem, Provenance, ReasoningEffort, ReasoningOptions, ReasoningSummary,
+    ResponseFormat, SamplingOptions, ToolChoice, ToolKind, ToolNamespace, ToolSpec,
 };
 // The streaming vocabulary the adaptors produce and consume is protocol
 // surface owned by hellas-rpc (it is committed inside signed fetch
 // transcripts); re-exported here because it appears throughout this
 // crate's own API.
 pub use hellas_rpc::output::{
-    AdaptorEvent, OutputEvent, ProviderItem, ReasoningItem, StopReason, StructuredDelta,
-    TextChannel, TokenLogprob, ToolCallArgumentsDelta, ToolCallEnd, ToolCallStart, Usage,
+    AdaptorEvent, AudioDelta, OutputEvent, ProviderItem, ReasoningItem, StopReason,
+    StructuredDelta, TextChannel, TokenLogprob, ToolCallArgumentsDelta, ToolCallEnd, ToolCallStart,
+    Usage,
 };
 pub use request::RawRequest;
 pub use wire::{

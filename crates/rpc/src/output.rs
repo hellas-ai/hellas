@@ -18,6 +18,7 @@ pub enum OutputEvent {
         delta: String,
         channel: TextChannel,
     },
+    AudioDelta(AudioDelta),
     ToolCallStart(ToolCallStart),
     ToolCallArgumentsDelta(ToolCallArgumentsDelta),
     ToolCallEnd(ToolCallEnd),
@@ -103,6 +104,16 @@ pub struct TokenLogprob {
     pub bytes: Option<Vec<u8>>,
     #[serde(default)]
     pub top_logprobs: Vec<TokenLogprob>,
+}
+
+/// Mono signed 16-bit little-endian PCM at 24 kHz.
+pub const PCM16_24KHZ: &str = "audio.pcm_s16le.24000";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioDelta {
+    pub data: crate::JsonBytes,
+    pub format: String,
+    pub transcript_delta: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

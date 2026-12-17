@@ -1,12 +1,12 @@
-//! Decode the native text artifact and project its tokens to wire events.
+//! Decode native chat chunks in signed order.
 use super::super::state::PreparedGeneration;
 use super::provenance::{completed_provenance, stop_reason_from_runtime, usage};
 use async_stream::try_stream;
 use futures::StreamExt;
-use hellas_adaptors::{BackendError, BackendEvent, OutputEvent};
+use hellas_adaptors::{AudioDelta, BackendError, BackendEvent, OutputEvent};
 use hellas_presentation::TextOutputDecoder;
 use hellas_rpc::{
-    compute_event::ComputeEvent, protocol::invocation::compute::RunMetadata,
+    compute_event::ComputeEvent, output::PCM16_24KHZ, protocol::invocation::compute::RunMetadata,
     provenance::ExecutionProvenance,
 };
 
@@ -32,6 +32,7 @@ pub(super) fn text_events(
         let mut decoder = TextOutputDecoder::new(&presentation);
         let mut pending = Vec::new();
         let mut received = 0u64;
+        let mut audio = None;
         while let Some(event) = prepared.next().await {
             let event = match event.map_err(BackendError::from)? {
                 crate::WorkEvent::Output(event) => event,
@@ -42,6 +43,20 @@ pub(super) fn text_events(
                 crate::WorkEvent::Accepted(_) => continue,
             };
             match event {
+                ComputeEvent::Output(chunk) if chunk.format == PCM16_24KHZ => {
+                    let (name, offset) = audio.get_or_insert_with(|| (chunk.name.clone(), 0u64));
+                    let len = chunk.bytes.as_bytes().len();
+                    if chunk.name == "emitted" || chunk.name != *name
+                        || chunk.offset != *offset || !len.is_multiple_of(2) {
+                        Err(invalid("expected one contiguous PCM16 audio stream"))?;
+                    }
+                    *offset += len as u64;
+                    yield OutputEvent::AudioDelta(AudioDelta {
+                        data: chunk.bytes,
+                        format: chunk.format,
+                        transcript_delta: None,
+                    }).into();
+                }
                 ComputeEvent::Output(chunk) => {
                     if chunk.name != "emitted" || chunk.format != "catena.u64le.v1" {
                         Err(invalid("text job returned an unexpected output"))?;
@@ -74,6 +89,12 @@ pub(super) fn text_events(
                         || received != emitted.bytes.as_bytes().len() as u64
                         || metadata.steps.checked_mul(8) != Some(received) {
                         Err(invalid("incomplete text token stream"))?;
+                    }
+                    let pcm = output.artifacts.iter()
+                        .filter(|artifact| artifact.format == PCM16_24KHZ)
+                        .map(|artifact| (artifact.name.clone(), artifact.bytes.as_bytes().len() as u64));
+                    if !pcm.eq(audio) {
+                        Err(invalid("incomplete audio stream"))?;
                     }
                     let output_tokens = metadata.steps;
                     let stop_reason = metadata.stop.ok_or_else(|| invalid("text output has no stop reason"))?;
@@ -228,3 +249,6 @@ mod tests {
         assert!(matches!(error, BackendError::Output(_)), "{error}");
     }
 }
+
+#[cfg(test)]
+mod audio_tests;
