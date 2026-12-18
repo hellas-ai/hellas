@@ -167,3 +167,45 @@ pub fn zeroed(bytes: u64, dialect: GpuDialect) -> Result<MemOwn> {
         }
     }
 }
+
+/// Copy one verified-reader block into a private allocation before publication.
+pub(super) fn write_range(memory: &mut MemOwn, offset: u64, block: &[u8]) -> Result<()> {
+    if offset
+        .checked_add(block.len() as u64)
+        .is_none_or(|end| end > memory.byte_len())
+    {
+        return Err("weight block exceeds device allocation".into());
+    }
+    if block.is_empty() {
+        return Ok(());
+    }
+    let name: &[u8] = match memory.dialect() {
+        GpuDialect::Hip => b"hipMemcpy\0",
+        GpuDialect::Cuda => b"cudaMemcpy\0",
+    };
+    // SAFETY: both runtimes use the same synchronous memcpy signature.
+    // The destination is private and the checked range is within its capacity.
+    // Kind 1 is host-to-device. The borrowed slice lives through the copy.
+    let status = unsafe {
+        let copy = runtime(memory.dialect())?.get::<unsafe extern "C" fn(
+            *mut c_void,
+            *const c_void,
+            usize,
+            c_int,
+        ) -> c_int>(name)?;
+        copy(
+            memory
+                .as_ptr()
+                .cast::<u8>()
+                .wrapping_add(usize::try_from(offset)?)
+                .cast(),
+            block.as_ptr().cast(),
+            block.len(),
+            1,
+        )
+    };
+    if status != 0 {
+        return Err(format!("GPU weight upload failed with status {status}").into());
+    }
+    Ok(())
+}
