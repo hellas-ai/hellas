@@ -236,9 +236,14 @@ impl Assets {
         }
         let padded = layout.bytes;
         state.make_room(padded, self.capacity)?;
-        let words = packed_words(reader, object, &layout)?;
+        // Keep the in-progress buffer private. Corruption, cancellation or an
+        // upload error drops it before any module or cache can see the bytes.
+        let mut memory = super::memory::zeroed(padded, self.dialect)?;
+        stream_ranges(reader, object, &layout, cancel, |offset, block| {
+            super::memory::write_range(&mut memory, offset, block)
+        })?;
         let resident = Arc::new(Resident {
-            memory: MemOwn::from_u16_slice(&words, self.dialect)?,
+            memory,
             layout,
             object,
         });
@@ -272,23 +277,24 @@ impl Assets {
     }
 }
 
-/// Hash the same bytes we copy, including gaps, so a changed lower file never supplies a verified view.
-fn packed_words(
+const BLOCK: usize = 1 << 20;
+
+/// Hash the same blocks we read, including gaps. The destination must start
+/// zeroed for padding and may only be published after this returns success.
+fn stream_ranges(
     mut reader: VerifiedReader,
     object: ContentRef,
     layout: &Layout,
-) -> Result<Vec<u16>> {
-    let count = usize::try_from(layout.bytes / 2)?;
-    let mut words = Vec::new();
-    words.try_reserve_exact(count)?;
-    words.resize(count, 0u16);
-    // All u16 bit patterns are valid and the allocation outlives this exclusive byte slice.
-    let output =
-        unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), count * 2) };
+    cancel: &super::Cancellation,
+    mut write: impl FnMut(u64, &[u8]) -> Result<()>,
+) -> Result<()> {
     let mut hasher = hellas_xet::XetFileHasher::new();
-    let mut buffer = vec![0; 1 << 20];
+    let mut buffer = vec![0; usize::try_from(object.bytes().min(BLOCK as u64))?];
     let mut position = 0;
     while position < object.bytes() {
+        if cancel.is_cancelled() {
+            return Err("asset upload interrupted".into());
+        }
         let len = (object.bytes() - position).min(buffer.len() as u64) as usize;
         let block = &mut buffer[..len];
         reader.read_exact(block)?;
@@ -301,16 +307,20 @@ fn packed_words(
         {
             let from = span.start.max(position);
             let through = span.end.min(end);
-            let offset = (span.device + (from - span.start)) as usize;
-            output[offset..offset + (through - from) as usize]
-                .copy_from_slice(&block[(from - position) as usize..(through - position) as usize]);
+            write(
+                span.device + (from - span.start),
+                &block[(from - position) as usize..(through - position) as usize],
+            )?;
         }
         position = end;
     }
     if reader.read(&mut [0])? != 0 || hasher.finalize() != object.id().digest() {
         return Err("verified asset changed while reading".into());
     }
-    Ok(words)
+    if cancel.is_cancelled() {
+        return Err("asset upload interrupted".into());
+    }
+    Ok(())
 }
 
 pub fn upload(bytes: &[u8], dialect: GpuDialect) -> Result<MemOwn> {
@@ -343,6 +353,31 @@ mod tests {
     fn reader(bytes: &[u8]) -> VerifiedReader {
         VerifiedReader::Memory(std::io::Cursor::new(bytes.to_vec().into()))
     }
+    fn packed_words(
+        reader: VerifiedReader,
+        object: ContentRef,
+        layout: &Layout,
+    ) -> Result<Vec<u16>> {
+        let mut bytes = vec![0u8; layout.bytes as usize];
+        stream_ranges(
+            reader,
+            object,
+            layout,
+            &Default::default(),
+            |offset, block| {
+                let start = offset as usize;
+                bytes[start..start + block.len()].copy_from_slice(block);
+                Ok(())
+            },
+        )?;
+        Ok(bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_ne_bytes)
+            .collect())
+    }
     fn asset_words(reader: VerifiedReader, object: ContentRef) -> Result<Vec<u16>> {
         packed_words(
             reader,
@@ -369,6 +404,81 @@ mod tests {
     }
 
     #[test]
+    fn block_boundaries_and_cancellation() -> Result<()> {
+        let bytes = (0u8..=250).cycle().take(2 * BLOCK + 7).collect::<Vec<_>>();
+        let object = ContentRef::for_bytes(&bytes);
+        let layout = Layout::new(object, vec![(0, object.bytes())])?;
+        let mut next = 0;
+        stream_ranges(
+            reader(&bytes),
+            object,
+            &layout,
+            &Default::default(),
+            |offset, data| {
+                assert_eq!(offset as usize, next);
+                assert!(data.len() <= BLOCK);
+                assert_eq!(data, &bytes[next..next + data.len()]);
+                next += data.len();
+                Ok(())
+            },
+        )?;
+        assert_eq!(next, bytes.len());
+        let cancel = super::super::Cancellation::default();
+        let mut writes = 0;
+        assert!(
+            stream_ranges(reader(&bytes), object, &layout, &cancel, |_, _| {
+                writes += 1;
+                cancel.cancel();
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(writes, 1);
+        assert!(
+            stream_ranges(
+                reader(&bytes),
+                object,
+                &layout,
+                &Default::default(),
+                |_, _| Err("copy failed".into())
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Catena GPU runtime"]
+    fn device_ranges_only_published_after_verification() -> Result<()> {
+        let dialect = match std::env::var("CATENA_GPU_DIALECT").as_deref() {
+            Ok("cuda") => GpuDialect::Cuda,
+            Ok("hip") => GpuDialect::Hip,
+            _ => return Err("set CATENA_GPU_DIALECT to hip or cuda".into()),
+        };
+        let bytes = (0u8..=250).cycle().take(2 * BLOCK + 7).collect::<Vec<_>>();
+        let object = ContentRef::for_bytes(&bytes);
+        let spans = vec![(1, 3), (BLOCK as u64 - 2, BLOCK as u64 + 9)];
+        let layout = Layout::new(object, spans.clone())?;
+        let expected = packed_words(reader(&bytes), object, &layout)?
+            .into_iter()
+            .flat_map(u16::to_ne_bytes)
+            .collect::<Vec<_>>();
+        let assets = Assets::new(layout.bytes, dialect);
+        let mut wrong = bytes.clone();
+        wrong[5] ^= 1;
+        assert!(
+            assets
+                .pin_for_job(reader(&wrong), object, spans.clone(), &Default::default())
+                .is_err()
+        );
+        assert_eq!(assets.state.try_lock().unwrap().used, 0);
+        let resident = assets.pin_for_job(reader(&bytes), object, spans, &Default::default())?;
+        assert_eq!(resident.memory().try_to_u8_vec()?, expected);
+        assert_eq!(assets.state.try_lock().unwrap().used, layout.bytes);
+        Ok(())
+    }
+
+    #[test]
     fn ram_assets_preserve_exact_bytes_and_private_padding() {
         let bytes = [0x11, 0x22, 0x33];
         let object = ContentRef::for_bytes(&bytes);
@@ -380,7 +490,7 @@ mod tests {
         assert!(asset_words(reader(&[0x44, 0x22, 0x33]), object).is_err());
     }
     #[tokio::test]
-    async fn file_mutation_after_verified_open_is_rejected_before_gpu_upload() {
+    async fn file_mutation_after_verified_open_is_rejected_before_publication() {
         use hellas_store::content::{
             ContentStore, DiskStore, IndexMode, LocalStore, Reservations, Scope,
         };
