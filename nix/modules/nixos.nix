@@ -132,13 +132,8 @@ let
     // lib.optionalAttrs (gpuLibraryPath != [ ]) {
       LD_LIBRARY_PATH = lib.concatStringsSep ":" gpuLibraryPath;
     };
-  rocmEnvironment = {
-    ROCM_PATH = rocmToolkit;
-    HIP_PATH = rocmToolkit;
-    HIP_CLANG_PATH = "${rocmToolkit}/bin";
-    DEVICE_LIB_PATH = "${rocmToolkit}/amdgcn/bitcode";
-    HIP_FLAGS = "--rocm-path=${rocmToolkit} --rocm-device-lib-path=${rocmToolkit}/amdgcn/bitcode";
-  };
+  # The toolkit's own build compiles a module with exactly these variables.
+  rocmEnvironment = hellasLib.rocmEnvironment rocmToolkit;
   outsideStorePath = hellas.runtimePathIsOutsideStore lib;
   outsideStoreString = hellas.runtimeStringIsOutsideStore lib;
   userEnvironmentStrings = lib.filter builtins.isString (lib.attrValues cfg.environment);

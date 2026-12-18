@@ -397,6 +397,9 @@ let
     // hydraLints
     // lib.optionalAttrs isX86_64Linux {
       telemetry-collector = pkgs.opentelemetry-collector-contrib;
+      # Building the toolkit compiles a Catena-shaped HIP module in the
+      # provider unit's environment; see mkRocmToolkit.
+      rocm-toolkit = pkgs.hellasLib.rocmToolkit;
     };
 
 in
