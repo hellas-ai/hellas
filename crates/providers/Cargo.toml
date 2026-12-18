@@ -18,7 +18,6 @@ base64.workspace = true
 bytes.workspace = true
 commonware-runtime.workspace = true
 futures.workspace = true
-hellas-adaptors.workspace = true
 hellas-auth.workspace = true
 hellas-executor = { workspace = true, default-features = false }
 hellas-fetch.workspace = true

@@ -500,6 +500,14 @@ async fn package_route(package: ModelSpec, backend: &str, voices: &[String]) -> 
                     voices: voices.to_vec(),
                 },
             },
+            // Audio chat has no HTTP presentation yet; the pair also
+            // transcribes, which is the route it serves.
+            hellas_client::model::ModelKind::AudioChat => Presentation::Model {
+                modality: hellas_client::model::ModelKind::Transcription,
+                model,
+                package,
+                max_tokens: 128,
+            },
             modality => Presentation::Model {
                 modality,
                 model,
@@ -784,6 +792,7 @@ pub fn print(view: &hellas_sdk::daemon::View) {
         let modality = match &route.presentation {
             Presentation::Model { modality, .. } => match modality {
                 hellas_client::model::ModelKind::Text => "text",
+                hellas_client::model::ModelKind::AudioChat => "audio chat",
                 hellas_client::model::ModelKind::Decision => "decision",
                 hellas_client::model::ModelKind::Transcription => "audio",
                 hellas_client::model::ModelKind::Speech => "speech",

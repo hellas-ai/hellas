@@ -375,3 +375,91 @@ fn logprobs_are_requested_and_rendered() {
     let maximal = json!({"model": "m", "messages": [], "reasoning_effort": "maximal"});
     assert!(adaptor().parse(raw(maximal)).is_err());
 }
+
+#[test]
+fn chat_audio_options_are_explicit() {
+    let parse = |mut fields: JsonValue| {
+        fields["model"] = json!("m");
+        fields["messages"] = json!([{"role":"user", "content":"hi"}]);
+        adaptor().parse(raw(fields))
+    };
+    assert!(
+        parse(json!({"modalities":["text"]}))
+            .unwrap()
+            .audio
+            .is_none()
+    );
+    let audio = json!({"voice":"alloy","format":"pcm16"});
+    for fields in [
+        json!({"audio":audio}),
+        json!({"modalities":["text","audio"]}),
+        json!({"modalities":["audio","audio"],"audio":audio}),
+        json!({"modalities":["text","video"]}),
+        json!({"modalities":["text","audio"],"audio":{"format":"wav"}}),
+        json!({"modalities":["text","audio"],"audio":{"voice":" ", "format":"wav"}}),
+        json!({"modalities":["text","audio"],"audio":{"voice":"a","format":"mp3"}}),
+        json!({"modalities":["text","audio"],"audio":{"voice":"a","format":"wav","speed":2}}),
+        json!({"modalities":["text","audio"],"audio":{"voice":"a","format":"wav"},"stream":true}),
+    ] {
+        assert!(parse(fields.clone()).is_err(), "{fields}");
+    }
+    let error = adaptor()
+        .parse(raw(json!({
+            "model":"m","messages":[{"role":"user","content":[
+                {"type":"input_audio","input_audio":{"format":"mp3","data":"YQ=="}}
+            ]}]
+        })))
+        .unwrap_err();
+    assert!(matches!(error, AdaptorError::Unsupported(_)));
+}
+
+#[test]
+fn audio_transcript_deltas_are_separate_from_text() {
+    use crate::{AudioDelta, BackendStream};
+    use hellas_rpc::{JsonBytes, output::PCM16_24KHZ};
+
+    let request = adaptor()
+        .parse(raw(json!({
+            "model":"m", "messages":[], "modalities":["text","audio"],
+            "audio":{"voice":"a","format":"pcm16"}
+        })))
+        .unwrap();
+    let context = RenderContext::new("id", "msg", 1);
+    let mut state = adaptor().initial_state(&request, context.clone());
+    let delta = |text: &str| {
+        OutputEvent::AudioDelta(AudioDelta {
+            data: JsonBytes(vec![1, 0]),
+            format: PCM16_24KHZ.into(),
+            transcript_delta: Some(text.into()),
+        })
+    };
+    let frame = adaptor()
+        .render_stream_event(&request, &mut state, delta("one"))
+        .unwrap();
+    let WireEventData::Json(value) = &frame[0].data else {
+        panic!()
+    };
+    assert_eq!(value["choices"][0]["delta"]["audio"]["transcript"], "one");
+    let events = [
+        delta("one"),
+        delta(" two"),
+        OutputEvent::Finished {
+            stop_reason: StopReason::EndOfText,
+            usage: None,
+        },
+    ];
+    let stream = BackendStream::new(
+        futures_util::stream::iter(events.map(|e| Ok(e.into()))),
+        None,
+    );
+    let result = futures_executor::block_on(stream.collect()).unwrap();
+    let response = adaptor()
+        .render_response(&request, result, context)
+        .unwrap();
+    let crate::WireBody::Json(body) = response.body else {
+        panic!()
+    };
+    let message = &body["choices"][0]["message"];
+    assert_eq!(message["content"], JsonValue::Null);
+    assert_eq!(message["audio"]["transcript"], "one two");
+}

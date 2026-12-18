@@ -424,11 +424,12 @@ fn step_plan() -> compute::Plan {
             entry: "next".into(),
             args: vec![],
             bind: vec![compute::Bind::Name("token".into())],
-            emit: "token".into(),
-            stop: compute::Stop {
+            stop: Some(compute::Stop {
+                slot: "token".into(),
                 any_of: vec![9],
-                max_steps: 2,
-            },
+            }),
+            chunks: vec![compute::Chunk::tokens("token")],
+            max_steps: 2,
         }),
         outputs: vec![],
     }
@@ -708,9 +709,8 @@ fn application_admission_checks_compute_bounds_without_content_acquisition() {
     grant.request.retain = false;
     p.admit(&grant, &caller()).unwrap();
     for mutate in [
-        (|p: &mut compute::Plan| p.step.as_mut().unwrap().stop.max_steps = 0)
-            as fn(&mut compute::Plan),
-        |p| p.step.as_mut().unwrap().stop.max_steps = 3,
+        (|p: &mut compute::Plan| p.step.as_mut().unwrap().max_steps = 0) as fn(&mut compute::Plan),
+        |p| p.step.as_mut().unwrap().max_steps = 3,
         |p| {
             p.outputs.push(compute::Declared {
                 slot: "other".into(),
@@ -734,6 +734,103 @@ fn application_admission_checks_compute_bounds_without_content_acquisition() {
         mutate(&mut invalid);
         assert!(p.admit(&compute_prepared(&p, &invalid), &caller()).is_err());
     }
+}
+
+#[test]
+fn compute_plans_use_one_canonical_tag() {
+    let mut without_step = step_plan();
+    without_step.step = None;
+    for plan in [step_plan(), without_step] {
+        let bytes = plan.canonical_bytes().unwrap();
+        assert_eq!(bytes, encode(&("hellas.compute.plan.v2", &plan)).unwrap());
+        assert_eq!(compute::Plan::from_canonical_bytes(&bytes).unwrap(), plan);
+        let old = encode(&("hellas.compute.plan.v1", &plan)).unwrap();
+        assert!(compute::Plan::from_canonical_bytes(&old).is_err());
+    }
+}
+
+#[test]
+fn compute_chunk_bounds_cover_all_streams() {
+    let mut p = policy();
+    p.limits.max_output_bytes = 48;
+    let mut plan = step_plan();
+    let facts = p.admit(&compute_prepared(&p, &plan), &caller()).unwrap();
+    let framing = 1 + MAX_ARTIFACTS as u64 + 1;
+    assert_eq!(facts.max_output_events, 2 + framing);
+
+    let step = plan.step.as_mut().unwrap();
+    step.chunks.push(compute::Chunk {
+        slot: "buffer".into(),
+        len: Some("count".into()),
+        name: "audio".into(),
+        format: "audio.pcm_s16le.24k".into(),
+        max_bytes: 16,
+    });
+    assert_eq!(plan.validate_bounds(&p.limits).unwrap(), 48);
+    let facts = p.admit(&compute_prepared(&p, &plan), &caller()).unwrap();
+    assert_eq!(facts.max_output_events, 2 * 2 + framing);
+    p.limits.max_output_bytes -= 1;
+    assert!(plan.validate_bounds(&p.limits).is_err());
+
+    let mutations: &[fn(&mut compute::Step)] = &[
+        |s| s.chunks[1].name = "emitted".into(),
+        |s| s.chunks[1].name = "x".repeat(MAX_LABEL_BYTES + 1),
+        |s| s.chunks[1].format.clear(),
+        |s| s.chunks[1].max_bytes = 0,
+        |s| s.chunks[1].max_bytes = output::MAX_CHUNK_BYTES as u64 + 1,
+        |s| s.stop.as_mut().unwrap().slot = "other".into(),
+        |s| s.chunks[0].format = "catena.bytes.v1".into(),
+        |s| s.chunks[0].max_bytes = 7,
+        |s| s.chunks[0].len = Some("count".into()),
+    ];
+    for mutate in mutations {
+        let mut bad = plan.clone();
+        mutate(bad.step.as_mut().unwrap());
+        assert!(bad.validate_bounds(&policy().limits).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn compute_verifies_chunk_totals_against_the_observed_stop() {
+    let mut plan = step_plan();
+    let step = plan.step.as_mut().unwrap();
+    step.chunks[0].name = "control".into();
+    step.chunks.push(compute::Chunk {
+        slot: "samples".into(),
+        len: Some("n".into()),
+        name: "pcm".into(),
+        format: "audio".into(),
+        max_bytes: 4,
+    });
+    let mut result = compute_result(&[9], compute::StopReason::Matched(9));
+    result.artifacts[0].name = "control".into();
+    // The data slot may be empty throughout the run.
+    compute::validate_output(&plan, &result).unwrap();
+    result
+        .artifacts
+        .push(Artifact::new("pcm", "audio", vec![0; 4]));
+    compute::validate_output(&plan, &result).unwrap();
+    for wrong in [
+        Artifact::new("pcm", "audio", vec![0; 5]),
+        Artifact::new("pcm", "audio", vec![]),
+        Artifact::new("pcm", "wrong", vec![0]),
+        Artifact::new("unknown", "audio", vec![0]),
+    ] {
+        result.artifacts[1] = wrong;
+        assert!(compute::validate_output(&plan, &result).is_err());
+    }
+    result.artifacts.clear();
+    assert!(compute::validate_output(&plan, &result).is_err());
+    plan.step.as_mut().unwrap().stop = None;
+    assert!(compute::validate_output(&plan, &result).is_err());
+    result.metadata = JsonBytes(
+        encode(&compute::RunMetadata {
+            steps: 2,
+            stop: Some(compute::StopReason::MaxSteps),
+        })
+        .unwrap(),
+    );
+    compute::validate_output(&plan, &result).unwrap();
 }
 
 #[test]
@@ -897,7 +994,7 @@ fn failed_application_prefixes_still_obey_owner_byte_and_event_bounds() {
     let mut p = policy();
     p.limits.max_output_bytes = 8;
     let mut plan = step_plan();
-    plan.step.as_mut().unwrap().stop.max_steps = 1;
+    plan.step.as_mut().unwrap().max_steps = 1;
     let prepared_compute = compute_prepared(&p, &plan);
     for bytes in [8, 9] {
         let failed = output::InvocationOutput {
@@ -1207,7 +1304,7 @@ fn compute_derived_reservation_covers_actual_signed_framing_and_retained_events(
     p.limits.max_steps = 1000;
     p.limits.max_output_bytes = 8000;
     let mut plan = step_plan();
-    plan.step.as_mut().unwrap().stop.max_steps = 1000;
+    plan.step.as_mut().unwrap().max_steps = 1000;
     let prepared = compute_prepared(&p, &plan);
     let result = compute_result(&vec![7; 1000], compute::StopReason::MaxSteps);
     let events = result.sign(&prepared.request, &runner(), 8).unwrap();
@@ -1506,9 +1603,9 @@ fn the_step_bound_is_the_largest_admitted_step_loop() {
         limits.max_output_bytes = max_output_bytes;
         assert_eq!(limits.step_bound(), bound);
         let mut plan = step_plan();
-        plan.step.as_mut().unwrap().stop.max_steps = bound;
+        plan.step.as_mut().unwrap().max_steps = bound;
         plan.validate_bounds(&limits).unwrap();
-        plan.step.as_mut().unwrap().stop.max_steps = bound + 1;
+        plan.step.as_mut().unwrap().max_steps = bound + 1;
         assert!(plan.validate_bounds(&limits).is_err());
     }
 }

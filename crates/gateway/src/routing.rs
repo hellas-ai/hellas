@@ -303,16 +303,21 @@ impl Routing {
         let backends = work.backends();
         let mut keys = BTreeMap::new();
         for (row, route) in routes.iter().enumerate() {
-            if matches!(
-                route.presentation,
-                crate::Presentation::Model {
-                    modality: hellas_client::model::ModelKind::Speech,
-                    ..
+            if let crate::Presentation::Model { modality, .. } = route.presentation {
+                use hellas_client::model::ModelKind;
+                match modality {
+                    ModelKind::Speech => {
+                        return Err(RoutingError(
+                            "speech packages require a speech target".into(),
+                        ));
+                    }
+                    ModelKind::AudioChat => {
+                        return Err(RoutingError(
+                            "audio chat packages have no gateway presentation".into(),
+                        ));
+                    }
+                    _ => {}
                 }
-            ) {
-                return Err(RoutingError(
-                    "speech packages require a speech target".into(),
-                ));
             }
             let mut unique = std::collections::BTreeSet::new();
             if route.backends.is_empty()

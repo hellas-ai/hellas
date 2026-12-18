@@ -33,9 +33,6 @@ async fn invalid_result_leaves_exact_retained_allowance_available_for_valid_deli
     )
     .unwrap()
     .bytes();
-    let facts = fixture::work_policy()
-        .classify_manifest(&fixture::manifest())
-        .unwrap();
     let replacement = Tree::new(
         closure
             .iter()
@@ -44,7 +41,7 @@ async fn invalid_result_leaves_exact_retained_allowance_available_for_valid_deli
                 String::from("transcript"),
                 Target::Object(ContentRef::new(
                     hellas_rpc::ContentId::from_bytes([0; 32]),
-                    facts.max_spool_bytes,
+                    authorization.max_transcript_bytes,
                 )),
             )])
             .collect(),
@@ -54,7 +51,7 @@ async fn invalid_result_leaves_exact_retained_allowance_available_for_valid_deli
     let capacity = closure.iter().map(|object| object.bytes()).sum::<u64>()
         + initial.len() as u64
         + replacement.len() as u64
-        + facts.max_spool_bytes;
+        + authorization.max_transcript_bytes;
     let node = DiskStore::open(
         hellas_private::StoreLocation::for_test(root.path()).child("content"),
         vec![],

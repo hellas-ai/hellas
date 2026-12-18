@@ -41,6 +41,77 @@ async fn canonical_qwen3_job_bytes_are_stable() {
     );
 }
 
+#[tokio::test]
+async fn signed_qwen3_tokens_verify_the_stop_reason() -> Result<()> {
+    use hellas_rpc::{
+        Assurance, JsonBytes, canonical_dag_cbor,
+        protocol::invocation::{InvocationInput, InvocationRequest, MAX_INVOCATION_BYTES, output},
+    };
+
+    let package = ModelPackage::open(
+        &fixture(),
+        &crate::model::evaluator(crate::model::GpuDialect::Hip, "gfx1151"),
+    )
+    .await?;
+    let job = package.text_job(&[2, 1], 2, &[0, 0]).await?;
+    let step = job.plan.step.as_ref().unwrap();
+    assert_eq!(step.chunks, [Chunk::tokens("next")]);
+    assert_eq!(
+        step.stop,
+        Some(Stop {
+            slot: "next".into(),
+            any_of: vec![0, 3]
+        })
+    );
+
+    let runner = hellas_auth::ProducerSigningKey::generate();
+    let input = InvocationInput {
+        parameters: JsonBytes(job.plan.canonical_bytes()?),
+        artifacts: job.inputs,
+    };
+    let request = InvocationRequest {
+        execution_environment: package.programs()?[0].content_id(),
+        input: input.content_id()?,
+        runner_public_key: runner.public_key(),
+        nonce: [1; 32],
+        assurance: Assurance::ProducerSigned,
+        retain: true,
+    };
+    let chunk = &step.chunks[0];
+    for (tokens, stop) in [
+        ([1u32, 3], StopReason::Matched(3)),
+        ([1, 2], StopReason::MaxSteps),
+    ] {
+        let bytes = tokens
+            .into_iter()
+            .map(u64::from)
+            .flat_map(u64::to_le_bytes)
+            .collect();
+        let result = InvocationOutput {
+            outcome: output::Outcome::Succeeded,
+            artifacts: vec![Artifact::new(&chunk.name, &chunk.format, bytes)],
+            metadata: JsonBytes(canonical_dag_cbor(&RunMetadata {
+                steps: 2,
+                stop: Some(stop),
+            })?),
+        };
+        let events = result.sign(&request, &runner, 8)?;
+        let verified = output::verify(
+            &request,
+            &runner.public_key(),
+            &events,
+            MAX_INVOCATION_BYTES,
+        )?;
+        validate_output(&job.plan, &verified)?;
+        assert_eq!(verified.metadata, result.metadata);
+        let ModelResponse::Tokens(decoded) = package.decode(&verified)? else {
+            panic!("expected Qwen3 tokens")
+        };
+        assert_eq!(decoded, tokens);
+    }
+    Ok(())
+}
+
 /// `hellas program` prints what `serve --program` admits: it must be the
 /// manifest of every job the model renders, whatever the request.
 #[tokio::test]
@@ -212,14 +283,7 @@ async fn tiny_gguf_renders_the_complete_qwen3_step_job() {
             Bind::Name("next".into())
         ]
     );
-    assert_eq!(step.emit, "next");
-    assert_eq!(
-        step.stop,
-        Stop {
-            any_of: vec![0, 3],
-            max_steps: 2
-        }
-    );
+    assert_eq!(step.max_steps, 2);
 }
 
 #[tokio::test]

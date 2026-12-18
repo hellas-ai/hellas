@@ -180,6 +180,7 @@ impl TextState {
         if default_max_tokens == 0 {
             return Err(crate::GatewayConfigError::MaxTokens.into());
         }
+        execution.require_kind(hellas_client::model::ModelKind::Text)?;
         let package = execution
             .packages
             .values()

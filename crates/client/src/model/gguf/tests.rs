@@ -96,6 +96,44 @@ fn patch64(bytes: &mut [u8], at: usize, value: u64) {
     bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
 }
 
+#[cfg(feature = "models")]
+#[test]
+fn lfm3_resolution_binds_the_codebook_across_hash_blocks() -> anyhow::Result<()> {
+    use crate::model::{
+        ModelSpec,
+        lfm3_audio::{MAIN, PROJECTOR},
+        source::{Resolved, Source},
+    };
+    let dir = tempfile::tempdir()?;
+    let mut main = prefix(0, 0);
+    main.resize(32, 0);
+    std::fs::write(dir.path().join(MAIN), main)?;
+    let path = dir.path().join(PROJECTOR);
+    let spec = ModelSpec::from(dir.path());
+    let mut data = prefix(1, 0);
+    let table = tensor(
+        &mut data,
+        "a.gen.wav.quant.first.codebook.weight",
+        &[4, 2016],
+        0,
+        (1 << 20) - 256,
+    );
+    data.resize(data.len().next_multiple_of(32) + (1 << 20) - 256, 0);
+    let codebook = vec![17; 2016 * 4 * 4];
+    data.extend_from_slice(&codebook);
+    std::fs::write(&path, &data)?;
+    let Resolved::Lfm3Audio(pair) = Source::open(&spec)?.resolve(None)? else {
+        panic!()
+    };
+    let original = hellas_store::content::file_content(&path)?;
+    patch32(&mut data, table.dtype, 30);
+    std::fs::write(&path, data)?;
+    assert!(Source::open(&spec)?.resolve(None).is_err());
+    assert_eq!(pair.projector.weights, original);
+    assert_eq!(pair.codebook, codebook);
+    Ok(())
+}
+
 #[test]
 fn actual_ranges_and_logical_shapes_are_pinned_without_reading_tensor_payloads() {
     let fixture = fixture();

@@ -268,11 +268,10 @@ kind = { kind = "scalar", value = "u64" }
 listed in the environment but not in `objects` must already be held by the
 provider. `inputs` entries have `name`, `format` and `path`.
 
-A multi-step job is written by hand: edit a saved folder's plan. The `calls`
-run once; then the provider runs `step` repeatedly, emits the `u64` in slot
-`emit` after each step, and stops after a value in `stop.any_of` or after
-`stop.max_steps` steps (the provider's policy also caps steps). The provider
-signs one chained event per step. Step arguments may name a slot (`slot`), the
+To write a multi-step job, edit a saved folder's plan. The provider runs
+`calls` once, then repeats `step` up to `max_steps` times. After each step it
+signs the nonempty chunks in declaration order, including on the step that
+matches the optional `stop` rule. Step arguments may name a slot (`slot`), the
 step number plus a base (`counter`), a byte range of an asset (`asset`), or a
 different argument on the first step (`first-then`):
 
@@ -289,15 +288,31 @@ args = [
   { kind = "arg", value = { kind = "u64", value = 1 } },
 ]
 bind = [{ kind = "name", value = "value" }]
-emit = "value"
-stop = { any_of = [5], max_steps = 64 }
+max_steps = 64
+stop = { slot = "value", any_of = [5] }
+chunks = [
+  { slot = "value", name = "emitted", format = "catena.u64le.v1", max_bytes = 8 },
+]
 
 [[compute.plan.outputs]]
 slot = "value"
 kind = { kind = "scalar", value = "u64" }
 ```
 
-The result then also carries an `emitted` output with every emitted value.
+Each chunk names a buffer or `u64` slot and a unique output name. Its
+`max_bytes` is between 1 and 65536. An optional `len` names a `u64` slot
+holding the valid prefix length in bytes. Omit it to publish the whole slot.
+Each name has its own contiguous byte offset. A name that never produces
+bytes has no result artifact.
+
+The stop slot must publish a whole `catena.u64le.v1` chunk with `max_bytes = 8`
+and no `len`. The verifier reads those values to check the step count and
+the first match in `stop.any_of`. Without `stop` the job runs all `max_steps`.
+
+Every Compute plan uses the canonical tag `hellas.compute.plan.v2`, including
+text jobs and jobs without a step. Other tags are rejected. Rebuild and
+sign jobs created with the previous encoding. Text jobs keep the same token
+stream and stop rules, but the plan bytes and signatures change.
 
 ## Image jobs
 
