@@ -443,6 +443,10 @@ let
     // hydraLints
     // lib.optionalAttrs isX86_64Linux {
       telemetry-collector = pkgs.opentelemetry-collector-contrib;
+      precompiled = import ./tests/precompiled.nix {
+        inherit pkgs;
+        package = nativePackages.cli.override { compute = true; };
+      };
     };
 
 in
