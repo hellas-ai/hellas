@@ -153,6 +153,7 @@ impl Disk {
             // The OS lock already excludes another owner. Keep this one
             // connection until close so its EXCLUSIVE lock stays live.
             let mut connection = db.acquire().await.map_err(database)?;
+            #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
             if let Err(error) = sqlx::raw_sql("BEGIN IMMEDIATE; COMMIT")
                 .execute(&mut *connection)
                 .await
@@ -162,6 +163,7 @@ impl Disk {
                 return Err(database(error));
             }
             drop(connection);
+            #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
             let version: i64 = sqlx::query_scalar("PRAGMA user_version")
                 .fetch_one(&db)
                 .await
@@ -169,13 +171,19 @@ impl Disk {
             if version != 0 && version != 1 {
                 return Err(Error::Invalid("unsupported content database version"));
             }
+            #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
             sqlx::raw_sql("CREATE TABLE IF NOT EXISTS pins (name TEXT PRIMARY KEY NOT NULL, value BLOB NOT NULL); CREATE TABLE IF NOT EXISTS head (id INTEGER PRIMARY KEY CHECK(id=1), generation BLOB NOT NULL); INSERT OR IGNORE INTO head VALUES(1, x'0000000000000000'); CREATE TABLE IF NOT EXISTS work_owned (id INTEGER PRIMARY KEY CHECK(id=1)); PRAGMA user_version=1;").execute(&db).await.map_err(database)?;
+            #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
             sqlx::query("CREATE TABLE IF NOT EXISTS hub_files (object BLOB NOT NULL, size INTEGER NOT NULL, repo TEXT NOT NULL, revision TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY(object,size,repo,revision,path))").execute(&db).await.map_err(database)?;
+            #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
             sqlx::query("CREATE TABLE IF NOT EXISTS declarations (name TEXT PRIMARY KEY NOT NULL, digest BLOB NOT NULL)").execute(&db).await.map_err(database)?;
+            #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
             sqlx::raw_sql("CREATE TABLE IF NOT EXISTS identity (id INTEGER PRIMARY KEY CHECK(id=1), value BLOB NOT NULL CHECK(length(value)=16)); INSERT OR IGNORE INTO identity VALUES(1, randomblob(16));").execute(&db).await.map_err(database)?;
+            #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
             let identity: Vec<u8> = sqlx::query_scalar("SELECT value FROM identity WHERE id=1")
                 .fetch_one(&db).await.map_err(database)?;
             let identity = identity.try_into().map_err(|_| Error::Invalid("content store identity"))?;
+            #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
             let work_owned: bool =
                 sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM work_owned WHERE id=1)")
                     .fetch_one(&db)
@@ -236,6 +244,7 @@ impl Disk {
         self.recovered.load(Ordering::Acquire)
     }
     pub(crate) async fn pins(&self) -> Result<(u64, BTreeMap<PinName, PinValue>)> {
+        #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
         let generation: Vec<u8> = sqlx::query_scalar("SELECT generation FROM head WHERE id=1")
             .fetch_one(&self.db)
             .await
@@ -246,6 +255,7 @@ impl Disk {
                 .map_err(|_| Error::Invalid("content generation"))?,
         );
         let mut pins = BTreeMap::new();
+        #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
         for row in sqlx::query("SELECT name,value FROM pins")
             .fetch_all(&self.db)
             .await
@@ -260,7 +270,11 @@ impl Disk {
         Ok((generation, pins))
     }
     pub(crate) async fn declaration_matches(&self, name: &PinName, digest: Digest) -> Result<bool> {
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM declarations WHERE name=? AND digest=?)")
+        #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
+        let query = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM declarations WHERE name=? AND digest=?)",
+        );
+        query
             .bind(name.as_str())
             .bind(digest.as_bytes().as_slice())
             .fetch_one(&self.db)
@@ -275,12 +289,14 @@ impl Disk {
     ) -> Result<()> {
         let mut tx = self.db.begin().await.map_err(database)?;
         for (name, value) in changes {
+            #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
             sqlx::query("DELETE FROM declarations WHERE name=?")
                 .bind(name.as_str())
                 .execute(&mut *tx)
                 .await
                 .map_err(database)?;
             if let Some(value) = value {
+                #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
                 sqlx::query("INSERT INTO pins(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value")
                     .bind(name.as_str())
                     .bind(super::wire::pin_value(&value).encode_to_vec())
@@ -288,6 +304,7 @@ impl Disk {
                     .await
                     .map_err(database)?;
             } else {
+                #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
                 sqlx::query("DELETE FROM pins WHERE name=?")
                     .bind(name.as_str())
                     .execute(&mut *tx)
@@ -296,8 +313,10 @@ impl Disk {
             }
         }
         if let Some((name, digest)) = declaration {
+            #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
             sqlx::query("INSERT INTO declarations(name,digest) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET digest=excluded.digest").bind(name.as_str()).bind(digest.as_bytes().as_slice()).execute(&mut *tx).await.map_err(database)?;
         }
+        #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
         sqlx::query("UPDATE head SET generation=? WHERE id=1")
             .bind(generation.to_be_bytes().as_slice())
             .execute(&mut *tx)
@@ -821,6 +840,7 @@ impl DiskStore {
             let _gate = core.effect_gate(&Scope::Owner).await?;
             let disk = core.disk.as_ref().unwrap();
             if !disk.work_owned.load(Ordering::Acquire) {
+                #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
                 sqlx::query("INSERT OR IGNORE INTO work_owned(id) VALUES(1)")
                     .execute(&disk.db)
                     .await
@@ -1242,6 +1262,7 @@ impl super::core::Core {
         if let Some(disk) = &self.disk {
             let mut tx = disk.db.begin().await.map_err(database)?;
             for (path, object) in files {
+                #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
                 sqlx::query("INSERT OR IGNORE INTO hub_files(object,size,repo,revision,path) VALUES(?,?,?,?,?)")
                     .bind(object.id().as_bytes().to_vec()).bind(i64::try_from(object.bytes()).map_err(|_| Error::Capacity)?)
                     .bind(repo).bind(revision).bind(path).execute(&mut *tx).await.map_err(database)?;
@@ -1273,9 +1294,16 @@ impl super::LocalStore {
         let core = self.core();
         let core = core.lower.as_deref().unwrap_or(core);
         if let Some(disk) = &core.disk {
-            sqlx::query_as("SELECT repo,revision,path FROM hub_files WHERE object=? AND size=? ORDER BY repo,revision,path")
-                .bind(object.id().as_bytes().to_vec()).bind(i64::try_from(object.bytes()).map_err(|_| Error::Capacity)?)
-                .fetch_all(&disk.db).await.map_err(database)
+            #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
+            let query = sqlx::query_as(
+                "SELECT repo,revision,path FROM hub_files WHERE object=? AND size=? ORDER BY repo,revision,path",
+            );
+            query
+                .bind(object.id().as_bytes().to_vec())
+                .bind(i64::try_from(object.bytes()).map_err(|_| Error::Capacity)?)
+                .fetch_all(&disk.db)
+                .await
+                .map_err(database)
         } else {
             let state = core
                 .state

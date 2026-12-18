@@ -58,7 +58,9 @@ async fn failed_sqlite_commit_never_exposes_a_pin_to_an_existing_watch() {
         .await
         .unwrap();
     let disk = store.core.disk.as_ref().unwrap();
+    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
     sqlx::raw_sql("CREATE TRIGGER keep_base_insert BEFORE INSERT ON pins WHEN NEW.name='base' BEGIN SELECT RAISE(ABORT,'unchanged pin written'); END; CREATE TRIGGER keep_base_update BEFORE UPDATE ON pins WHEN OLD.name='base' BEGIN SELECT RAISE(ABORT,'unchanged pin written'); END; CREATE TRIGGER keep_base_delete BEFORE DELETE ON pins WHEN OLD.name='base' BEGIN SELECT RAISE(ABORT,'unchanged pin written'); END;").execute(&disk.db).await.unwrap();
+    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
     sqlx::raw_sql("CREATE TRIGGER reject_pin BEFORE INSERT ON pins BEGIN SELECT RAISE(ABORT,'injected'); END;").execute(&disk.db).await.unwrap();
     let value = PinValue {
         target: Target::Object(object),
@@ -79,11 +81,13 @@ async fn failed_sqlite_commit_never_exposes_a_pin_to_an_existing_watch() {
             .is_none()
     );
     assert!(watch.next().now_or_never().is_none());
+    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM pins WHERE name='new'")
         .fetch_one(&disk.db)
         .await
         .unwrap();
     assert_eq!(count, 0);
+    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
     sqlx::raw_sql("DROP TRIGGER reject_pin")
         .execute(&disk.db)
         .await
@@ -95,6 +99,7 @@ async fn failed_sqlite_commit_never_exposes_a_pin_to_an_existing_watch() {
     assert!(
         matches!(watch.next().await.unwrap().unwrap(),PinEvent::Set{name,..}if name.as_str()=="new")
     );
+    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM pins WHERE name='new'")
         .fetch_one(&disk.db)
         .await
@@ -315,6 +320,7 @@ async fn failed_promotion_remains_scope_protected_until_retry_or_journal_recover
         .unwrap();
     session.accept_chunk(b"retain me").await.unwrap();
     drop(session);
+    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
     sqlx::raw_sql("CREATE TRIGGER reject_pin BEFORE INSERT ON pins BEGIN SELECT RAISE(ABORT,'injected'); END;").execute(&store.core.disk.as_ref().unwrap().db).await.unwrap();
     assert!(
         store
@@ -324,6 +330,7 @@ async fn failed_promotion_remains_scope_protected_until_retry_or_journal_recover
     );
     assert_eq!(store.collect(&Scope::Owner).await.unwrap().bytes, 0);
     assert_eq!(store.stats().unwrap().used, object.bytes());
+    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
     sqlx::raw_sql("DROP TRIGGER reject_pin")
         .execute(&store.core.disk.as_ref().unwrap().db)
         .await
@@ -406,6 +413,7 @@ async fn jobs_wait_for_provider_pin_commit_and_ignore_failed_pending_policy() {
         .await
         .unwrap();
     let local = LocalStore::Job(job.clone());
+    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
     sqlx::raw_sql("CREATE TRIGGER reject_pin BEFORE INSERT ON pins BEGIN SELECT RAISE(ABORT,'injected'); END;").execute(&store.core.disk.as_ref().unwrap().db).await.unwrap();
     let tx = store.core.disk.as_ref().unwrap().db.begin().await.unwrap();
     let generation = store.core.state.lock().unwrap().generation;
@@ -608,6 +616,7 @@ async fn failed_root_reconciliation_stays_protected_and_retry_cleans_its_tempora
         .await
         .unwrap();
     let disk = store.core.disk.as_ref().unwrap();
+    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
     sqlx::raw_sql("CREATE TRIGGER reject_pin BEFORE INSERT ON pins BEGIN SELECT RAISE(ABORT,'injected'); END;").execute(&disk.db).await.unwrap();
     assert!(
         store
@@ -627,6 +636,7 @@ async fn failed_root_reconciliation_stays_protected_and_retry_cleans_its_tempora
             .await,
         Err(Error::Denied)
     ));
+    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
     sqlx::raw_sql("DROP TRIGGER reject_pin")
         .execute(&disk.db)
         .await
@@ -733,6 +743,7 @@ async fn acquired_pin_deletion_can_retry_after_sql_failure_even_when_work_has_en
         local.acquire_missing(&scope, vec![object]).await.unwrap();
         serving.join().unwrap();
         let disk = store.core.disk.as_ref().unwrap();
+        #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
         sqlx::raw_sql("CREATE TRIGGER reject_delete BEFORE DELETE ON pins BEGIN SELECT RAISE(ABORT,'injected'); END;").execute(&disk.db).await.unwrap();
         let end = async {
             match &local {
@@ -751,6 +762,7 @@ async fn acquired_pin_deletion_can_retry_after_sql_failure_even_when_work_has_en
                 .len(),
             1
         );
+        #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
         sqlx::raw_sql("DROP TRIGGER reject_delete")
             .execute(&disk.db)
             .await
@@ -805,6 +817,7 @@ async fn work_owned_is_durable_before_the_first_scope_and_survives_all_pin_remov
         )
         .await
         .unwrap();
+    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM work_owned")
         .fetch_one(&store.core.disk.as_ref().unwrap().db)
         .await
@@ -846,6 +859,7 @@ async fn work_owned_is_durable_before_the_first_scope_and_survives_all_pin_remov
     );
     let daemon = open(root.path()).await;
     daemon.claim_work().await.unwrap();
+    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM work_owned")
         .fetch_one(&daemon.core.disk.as_ref().unwrap().db)
         .await
@@ -858,6 +872,7 @@ async fn work_owned_is_durable_before_the_first_scope_and_survives_all_pin_remov
 async fn a_failed_ownership_commit_cannot_open_a_work_scope_or_reserve_content() {
     let root = tempfile::tempdir().unwrap();
     let store = open(root.path()).await;
+    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
     sqlx::raw_sql("CREATE TRIGGER refuse_work_owned BEFORE INSERT ON work_owned BEGIN SELECT RAISE(FAIL, 'ownership write refused'); END;")
         .execute(&store.core.disk.as_ref().unwrap().db).await.unwrap();
     let job = JobId {
@@ -920,14 +935,17 @@ async fn durability_modes_apply_real_sqlite_pragmas() {
         .await
         .unwrap();
         let db = &store.core.disk.as_ref().unwrap().db;
+        #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
         let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
             .fetch_one(db)
             .await
             .unwrap();
+        #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
         let synchronous: i64 = sqlx::query_scalar("PRAGMA synchronous")
             .fetch_one(db)
             .await
             .unwrap();
+        #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
         let busy: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
             .fetch_one(db)
             .await
@@ -937,6 +955,7 @@ async fn durability_modes_apply_real_sqlite_pragmas() {
         assert_eq!(busy, SQLITE_BUSY_TIMEOUT.as_millis() as i64);
         #[cfg(target_os = "macos")]
         {
+            #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
             let fullfsync: i64 = sqlx::query_scalar("PRAGMA fullfsync")
                 .fetch_one(db)
                 .await

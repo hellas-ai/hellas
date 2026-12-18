@@ -1,4 +1,5 @@
 /target
+/.pre-commit-config.yaml
 /result*
 .direnv
 .envrc

@@ -1014,6 +1014,7 @@ mod tests {
         let mut connection = sqlx::SqliteConnection::connect_with(&options)
             .await
             .unwrap();
+        #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
         sqlx::raw_sql("UPDATE journal SET kind = 4")
             .execute(&mut connection)
             .await

@@ -3,6 +3,7 @@
   clippyArgs,
   cargoSelections,
   denyCommand,
+  sqlxPrepare,
   cargoVendorDir,
   pkgs,
   lib,
@@ -139,6 +140,14 @@ let
     cargo-sources =
       mkCargo "check-cargo-sources" "cargo metadata --locked --format-version 1 > /dev/null"
         (cargoEnv rustToolchain);
+    sqlx-prepare = mkCargo "check-sqlx-prepare" (lib.getExe sqlxPrepare) (cargoEnv rustToolchain);
+    sqruff = mk "check-sqruff" ''
+      shopt -s nullglob
+      files=(crates/*/{migrations,queries}/*.sql)
+      if (( ''${#files[@]} )); then
+        sqruff lint --dialect sqlite "''${files[@]}"
+      fi
+    '' [ pkgs.sqruff ];
     fmt = mk "check-fmt" "cargo fmt --all -- --check" [ rustToolchain ];
     clippy = mkCargo "check-clippy" "cargo clippy ${clippyArgs}" (cargoEnv rustToolchain);
     # The default CLI includes client, gateway and daemon. Check the optional
@@ -381,6 +390,8 @@ let
     "fmt"
     "clippy"
     "sort"
+    "sqlx-prepare"
+    "sqruff"
     "taplo"
     "buf"
     "deny"

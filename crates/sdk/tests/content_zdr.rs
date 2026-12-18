@@ -94,6 +94,7 @@ async fn scan(root: &Path, canaries: &[Vec<u8>]) -> Result<(), PathBuf> {
         let mut db = sqlx::SqliteConnection::connect_with(&options)
             .await
             .unwrap();
+        #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
         let tables: Vec<String> =
             sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type='table'")
                 .fetch_all(&mut db)
@@ -102,6 +103,7 @@ async fn scan(root: &Path, canaries: &[Vec<u8>]) -> Result<(), PathBuf> {
         for table in tables {
             let quoted = table.replace('"', "\"\"");
             // The fixture DB supplies an identifier; double quotes were escaped above.
+            #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
             let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT * FROM \"{quoted}\"")))
                 .fetch_all(&mut db)
                 .await
@@ -146,6 +148,7 @@ async fn checkpoint(root: &Path) {
         let mut db = sqlx::SqliteConnection::connect_with(&options)
             .await
             .unwrap();
+        #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
         sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
             .fetch_all(&mut db)
             .await

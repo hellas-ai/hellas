@@ -48,7 +48,9 @@ pub(super) async fn after_append(path: &Path, payload: &[u8]) {
 impl Journal {
     /// Query the synchronous mode of the connection that owns this journal.
     pub async fn synchronous_for_test(&mut self) -> i64 {
-        sqlx::query_scalar("PRAGMA synchronous")
+        #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
+        let query = sqlx::query_scalar("PRAGMA synchronous");
+        query
             .fetch_one(self.connection.as_mut().unwrap())
             .await
             .unwrap()
@@ -96,6 +98,7 @@ impl Journal {
     /// Makes the database itself refuse every `operation` on `table`,
     /// the way a full disk or an I/O error would.
     pub async fn refuse(&mut self, operation: &str, table: &str) {
+        #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "CREATE TEMP TRIGGER refuse_{operation}_{table} BEFORE {operation} ON {table} \
              BEGIN SELECT RAISE(ABORT, 'refused'); END"

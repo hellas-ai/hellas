@@ -329,16 +329,19 @@ impl Journal {
             .await
             .map_err(sqlx_error)?;
         let initialized = async {
+            #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
             sqlx::raw_sql("BEGIN IMMEDIATE; COMMIT")
                 .execute(&mut connection)
                 .await
                 .map_err(sqlx_error)?;
             durability.sync_directory(&directory.join(PARTITION))?;
+            #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
             let version: i64 = sqlx::query_scalar("PRAGMA user_version")
                 .fetch_one(&mut connection)
                 .await
                 .map_err(sqlx_error)?;
             if version == 0 && create {
+                #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
                 let tables: i64 =
                     sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE type='table'")
                         .fetch_one(&mut connection)
@@ -348,12 +351,14 @@ impl Journal {
                     return Err(JournalError::Version { found: version });
                 }
                 let mut transaction = connection.begin().await.map_err(sqlx_error)?;
+                #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
                 sqlx::raw_sql(include_str!("journal/schema.sql"))
                     .execute(&mut *transaction)
                     .await
                     .map_err(sqlx_error)?;
                 // Spelled out because SQLite takes no parameter here.
                 const _: () = assert!(SCHEMA_VERSION == 2);
+                #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
                 sqlx::raw_sql("PRAGMA user_version = 2")
                     .execute(&mut *transaction)
                     .await
@@ -561,6 +566,7 @@ impl Journal {
         // `secure_delete` zeroes the database pages, but the WAL still holds the
         // frames the deleted records were written in until it is truncated. The
         // rotation is already committed, so a failure here is reported, not fatal.
+        #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
         if let Err(error) = sqlx::raw_sql("PRAGMA wal_checkpoint(TRUNCATE)")
             .execute(&mut *connection)
             .await
@@ -648,6 +654,7 @@ async fn read_head(
     directory: &StoreLocation,
     path: &Path,
 ) -> Result<Option<Head>, JournalError> {
+    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&mut *connection)
         .await

@@ -264,6 +264,7 @@ async fn failed_cosign_journal_append_never_pins_and_reupload_after_restart_reco
         retained_tree: None,
     }
     .encode()[0];
+    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE TRIGGER reject_cosign BEFORE INSERT ON record WHEN hex(substr(NEW.payload,1,1)) = '{tag:02X}' BEGIN SELECT RAISE(ABORT, 'injected cosign storage failure'); END"))).execute(&mut database).await.unwrap();
     database.close().await.unwrap();
     let (service, node) = self::service(&provider_root, &ready).await;
@@ -368,6 +369,7 @@ async fn failed_cosign_journal_append_never_pins_and_reupload_after_restart_reco
     let mut database = sqlx::SqliteConnection::connect_with(&options)
         .await
         .unwrap();
+    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
     sqlx::raw_sql("DROP TRIGGER reject_cosign")
         .execute(&mut database)
         .await

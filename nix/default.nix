@@ -116,6 +116,45 @@ let
       ;
   };
 
+  sqlxCli =
+    assert lib.versions.majorMinor pkgs.sqlx-cli.version == "0.9";
+    pkgs.sqlx-cli;
+  sqlxPrepare = pkgs.writeShellApplication {
+    name = "check-sqlx-prepare";
+    runtimeInputs = [
+      sqlxCli
+      rustToolchain
+      pkgs.coreutils
+    ];
+    text = ''
+      scratch=$(mktemp -d)
+      trap 'rm -rf "$scratch"' EXIT
+      export CARGO_TARGET_DIR
+      CARGO_TARGET_DIR="$(realpath -m "''${CARGO_TARGET_DIR:-target}")"
+      unset SQLX_OFFLINE
+      shopt -s nullglob
+      for migrations in crates/*/migrations; do
+        (
+          cd "$migrations/.."
+          export DATABASE_URL="sqlite:$scratch/''${PWD##*/}.sqlite"
+          sqlx database create
+          sqlx migrate run
+          cargo sqlx prepare --check -- --all-targets
+        )
+      done
+    '';
+  };
+  gitHooks = self.inputs.git-hooks.lib.${system}.run {
+    src = ../.;
+    hooks.sqlx-prepare = {
+      enable = true;
+      name = "Check SQLx query metadata";
+      entry = lib.getExe sqlxPrepare;
+      files = "\\.(rs|sql)$";
+      pass_filenames = false;
+    };
+  };
+
   devShellPackages =
     (with pkgs; [
       rustToolchain
@@ -128,17 +167,19 @@ let
       cargo-machete
       cargo-udeps
       skopeo
-      sqlx-cli
+      sqlxCli
+      sqruff
     ])
     ++ cargoToolPackages
     ++ commonToolPackages;
 
-  envShellHook = ''
+  envShellHook = gitHooks.shellHook + ''
     if [ -f .env ]; then
       set -a
       source .env
       set +a
     fi
+    export PATH="${sqlxCli}/bin:$PATH"
   '';
 
   defaultDevShell = pkgs.mkShell {
@@ -150,6 +191,7 @@ let
     inherit (nativePkg) clippyArgs cargoSelections;
     inherit
       bufLintCommand
+      sqlxPrepare
       denyCommand
       pkgs
       lib
@@ -373,6 +415,7 @@ let
     lib.genAttrs [
       "actions"
       "sort"
+      "sqruff"
       "fmt"
       "taplo"
       "buf"

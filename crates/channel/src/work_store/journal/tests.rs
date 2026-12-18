@@ -27,24 +27,29 @@ async fn the_durability_configuration_is_pinned() {
         let dir = tempfile::tempdir().unwrap();
         let location = StoreLocation::for_test(dir.path()).with_durability(durability);
         let (mut journal, _) = Journal::open_latest(&location, "duty", id()).await.unwrap();
+        #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
         let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
             .fetch_one(journal.connection.as_mut().unwrap())
             .await
             .unwrap();
+        #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
         let synchronous: i64 = sqlx::query_scalar("PRAGMA synchronous")
             .fetch_one(journal.connection.as_mut().unwrap())
             .await
             .unwrap();
+        #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
         let locking_mode: String = sqlx::query_scalar("PRAGMA locking_mode")
             .fetch_one(journal.connection.as_mut().unwrap())
             .await
             .unwrap();
+        #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
         let secure_delete: i64 = sqlx::query_scalar("PRAGMA secure_delete")
             .fetch_one(journal.connection.as_mut().unwrap())
             .await
             .unwrap();
         assert_eq!(journal_mode, "wal");
         assert_eq!(synchronous, expected);
+        #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
         let busy: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
             .fetch_one(journal.connection.as_mut().unwrap())
             .await
@@ -52,6 +57,7 @@ async fn the_durability_configuration_is_pinned() {
         assert_eq!(busy, SQLITE_BUSY_TIMEOUT.as_millis() as i64);
         #[cfg(target_os = "macos")]
         {
+            #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
             let flush: i64 = sqlx::query_scalar("PRAGMA fullfsync")
                 .fetch_one(journal.connection.as_mut().unwrap())
                 .await
@@ -214,10 +220,12 @@ async fn pre_cutover_journals_are_refused_without_migration_or_legacy_replay() {
         .filename(&path)
         .create_if_missing(true);
     let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
+    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
     sqlx::raw_sql(include_str!("schema.sql"))
         .execute(&mut connection)
         .await
         .unwrap();
+    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
     sqlx::query("INSERT INTO record(payload) VALUES (?)")
         .bind(b"old private metadata".as_slice())
         .execute(&mut connection)
@@ -237,11 +245,13 @@ async fn pre_cutover_journals_are_refused_without_migration_or_legacy_replay() {
         Err(JournalError::Version { found: 0 })
     ));
     let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
+    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
     let bytes: Vec<u8> = sqlx::query_scalar("SELECT payload FROM record")
         .fetch_one(&mut connection)
         .await
         .unwrap();
     assert_eq!(bytes, b"old private metadata");
+    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&mut connection)
         .await
@@ -260,6 +270,7 @@ async fn a_block_cursor_journal_is_refused_without_migration() {
     drop(journal);
     let options = SqliteConnectOptions::new().filename(Journal::path(&location, "v1"));
     let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
+    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
     sqlx::raw_sql("PRAGMA user_version = 1")
         .execute(&mut connection)
         .await
@@ -289,6 +300,7 @@ async fn a_channel_journal_without_loss_totals_is_refused_by_name() {
     journal.close().await;
     let options = SqliteConnectOptions::new().filename(Journal::path(&location, "old"));
     let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
+    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
     sqlx::raw_sql("UPDATE journal SET kind = 5")
         .execute(&mut connection)
         .await

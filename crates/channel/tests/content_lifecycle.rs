@@ -1399,6 +1399,7 @@ async fn a_previous_format_paid_channel_names_the_store_to_reset() {
     let mut connection = sqlx::SqliteConnection::connect_with(&options)
         .await
         .unwrap();
+    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
     sqlx::raw_sql("UPDATE journal SET kind = 6")
         .execute(&mut connection)
         .await
