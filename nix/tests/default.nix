@@ -17,6 +17,10 @@
     package
     ;
 })
+// (import ./provider-credentials.nix {
+  inherit self pkgs;
+  package = portablePackage;
+})
 // (import ./e2e.nix {
   inherit pkgs lib;
   validatorPackage = validatorPackage.override { otel = true; };
