@@ -81,9 +81,11 @@ let
     ++ lib.filter (path: !(lib.hasPrefix "credential:" path)) (
       lib.mapAttrsToList (_: upstream: upstream.key_file) (settings.upstreams or { })
     );
-  providerWritablePaths = lib.optional (outsideManagedRoots [ hellasLib.defaultStateDir ] cfg.home) (
-    normalizeRuntimePath cfg.home
-  );
+  providerWritablePaths =
+    lib.optional (outsideManagedRoots [ hellasLib.defaultStateDir ] cfg.home) (
+      normalizeRuntimePath cfg.home
+    )
+    ++ lib.optional (cfg.scratchDir != null) (normalizeRuntimePath cfg.scratchDir);
   gatewayContentPaths = modelPaths gateway.settings;
   gatewayWritablePaths = lib.optional (!(pathWithin "/var/lib/hellas-gateway" gateway.home)) (
     normalizeRuntimePath gateway.home
@@ -149,6 +151,8 @@ let
       service.chainConfig
       service.passkey
       service.environmentFile
+      (service.identityFile or null)
+      (service.scratchDir or null)
     ]
     ++ lib.optionals service.enable (settingPaths service.settings);
   providerRuntimePaths = runtimePaths cfg;
@@ -162,10 +166,14 @@ let
       "video"
     ];
     DeviceAllow =
-      lib.optionals useHip [
-        "/dev/kfd rw"
-        "char-drm rw"
-      ]
+      lib.optionals useHip (
+        [ "/dev/kfd rw" ]
+        # ROCm needs a GPU's render node to use it, so listing nodes confines
+        # the provider to those GPUs even though /dev/kfd lists every one.
+        ++ (
+          if cfg.gpuRenderNodes == [ ] then [ "char-drm rw" ] else map (node: "${node} rw") cfg.gpuRenderNodes
+        )
+      )
       ++ lib.optionals useCuda [
         "char-nvidia-frontend rw"
         "char-nvidiactl rw"
@@ -221,6 +229,50 @@ in
           evaluation before this module can validate the path.
         '';
       };
+      identityFile = mkOption {
+        type = types.nullOr (types.strMatching "/.*");
+        default = null;
+        example = "/var/lib/hellas-secrets/identity.cred";
+        description = ''
+          Provider device identity, delivered as a systemd credential and
+          passed as --identity. It must already exist; without it the provider
+          creates `identity` in its home on first start. The identity signs
+          channel and transcript state kept in the home, so keep or replace
+          the two together: never reuse an identity with a lost or restored
+          home.
+        '';
+      };
+      encryptCredentials = mkOption {
+        type = types.bool;
+        default = false;
+        description = ''
+          Deliver the provider's configFile, passkey, identityFile and named
+          credentials with LoadCredentialEncrypted, so each path is a
+          `systemd-creds encrypt` blob (for example TPM-sealed) rather than
+          plaintext.
+        '';
+      };
+      gpuRenderNodes = mkOption {
+        type = types.listOf (types.strMatching "/dev/dri/renderD[0-9]+");
+        default = [ ];
+        example = [ "/dev/dri/renderD129" ];
+        description = ''
+          HIP only. DRM render nodes the provider may use. Empty allows every
+          DRM node. Pair with HIP_VISIBLE_DEVICES/ROCR_VISIBLE_DEVICES in
+          `environment` so the runtime's current device is one of these.
+        '';
+      };
+      scratchDir = mkOption {
+        type = types.nullOr (types.strMatching "/.*");
+        default = null;
+        example = "/var/tmp/hellas";
+        description = ''
+          Executable on-disk directory for Catena's compiler scratch (TMPDIR),
+          which the provider dlopens. Null uses its private RuntimeDirectory,
+          a tmpfs charged to the unit's memory. Provision it writable by the
+          service, on a filesystem not mounted noexec.
+        '';
+      };
       memoryMaxBytes = mkOption {
         type = types.nullOr types.ints.positive;
         default = null;
@@ -250,6 +302,10 @@ in
         message = "services.hellas credential names must be simple names other than reserved hellas-config/owner-passkey.";
       }
 
+      {
+        assertion = cfg.gpuRenderNodes == [ ] || useHip;
+        message = "services.hellas.gpuRenderNodes applies to the HIP backend only.";
+      }
       {
         assertion = !cfg.enable || cfg.configFile == null || cfg.settings == { };
         message = "services.hellas.settings and configFile are mutually exclusive.";
@@ -348,7 +404,7 @@ in
           # them. CacheDirectory is deliberately mounted noexec for a
           # DynamicUser, so use the private, ephemeral RuntimeDirectory for
           # executable compiler scratch instead.
-          TMPDIR = "/run/hellas";
+          TMPDIR = if cfg.scratchDir == null then "/run/hellas" else cfg.scratchDir;
           XDG_CACHE_HOME = "/var/cache/hellas";
         }
         // lib.optionalAttrs providerGpuConfigured gpuEnvironment
@@ -361,11 +417,14 @@ in
             serve = cfg // {
               configFile = providerConfig;
               passkey = if cfg.passkey == null then null else "%d/owner-passkey";
+              identity = if cfg.identityFile == null then null else "%d/identity";
             };
             inherit (cfg) otel;
           }
         );
-        LoadCredential = hellas.loadCredentials lib cfg;
+        ${if cfg.encryptCredentials then "LoadCredentialEncrypted" else "LoadCredential"} =
+          hellas.loadCredentials lib cfg
+          ++ lib.optional (cfg.identityFile != null) "identity:${cfg.identityFile}";
         Restart = "on-failure";
         DynamicUser = true;
         RuntimeDirectory = "hellas";
