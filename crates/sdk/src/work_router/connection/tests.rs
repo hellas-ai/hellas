@@ -1,4 +1,5 @@
 use super::*;
+use hellas_auth::Digest;
 
 #[tokio::test]
 async fn refused_and_malformed_paid_requests_do_not_return_admission_tokens() {

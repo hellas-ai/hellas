@@ -13,6 +13,15 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 pub const FORMAT: &str = "hellas.job.v1";
+
+// Human-readable configuration uses names. The protocol encodes assurance as a byte.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(remote = "hellas_rpc::Assurance", rename_all = "kebab-case")]
+#[doc(hidden)]
+pub enum AssuranceName {
+    ProducerSigned,
+    AppleAppAttest,
+}
 // Model plans name hundreds of weight views; their TOML exceeds 64 KiB.
 const MAX_DOCUMENT_BYTES: usize = 1 << 20;
 #[derive(Debug, thiserror::Error)]
@@ -97,7 +106,7 @@ struct FetchFiles {
     service: String,
     method: String,
     request: String,
-    #[serde(with = "crate::assurance_name::AssuranceName")]
+    #[serde(with = "AssuranceName")]
     assurance: Assurance,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     require_apple_app_id: Option<Vec<AppleAppId>>,
@@ -230,7 +239,8 @@ impl JobInput {
         clippy::too_many_arguments,
         reason = "invocation identity and admission terms"
     )]
-    pub(crate) fn prepare_for(
+    #[doc(hidden)]
+    pub fn prepare_for(
         &self,
         manifest: &ProgramManifest,
         key: &ProducerSigningKey,
@@ -754,7 +764,8 @@ impl Job {
     }
 }
 
-pub(crate) fn purchase_nonce(
+#[doc(hidden)]
+pub fn purchase_nonce(
     job: Digest,
     channel: Digest,
     proposal_nonce: u64,

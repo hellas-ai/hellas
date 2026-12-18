@@ -27,7 +27,6 @@ pub use settlement::{
 pub(crate) use settlement::{recover_close, settle_attempt};
 type Result<T, E = PaidClientError> = std::result::Result<T, E>;
 use crate::client_owner::ClientOwner;
-use crate::work_link::WorkLink as ProviderDialer;
 use hellas_chain::client::RemoteLightClient;
 use hellas_chain::{FinalizedWorkView as _, WorkBlocks, WorkChannelQuery};
 use hellas_channel::model::acceptance::ChainNotReady;
@@ -43,6 +42,7 @@ use hellas_channel::work_handshake::{
 };
 use hellas_channel::work_open::{SetupAdvance, SetupProgress};
 use hellas_channel::work_store::SetupStore;
+use hellas_client::grant::link::WorkLink as ProviderDialer;
 use hellas_client::work::payment::pay_for_result;
 use hellas_kernel::{EdgeId, Funding, Secp256k1Signer, Secp256k1Verifier};
 use hellas_rpc::protocol::invocation::PreparedInvocation;

@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 const VERSION: u8 = 1;
 
 /// Race the exchange against the deadline its caller already owns.
-pub(super) async fn bounded<T>(
+pub async fn bounded<T>(
     exchange: impl Future<Output = Result<T, WireStatus>>,
     expired: impl Future<Output = ()>,
     message: &'static str,
@@ -29,7 +29,7 @@ pub(super) async fn bounded<T>(
 }
 
 /// A peer can reach its deadline first. Keep that reason across the QUIC close.
-pub(super) fn iroh_failure(
+pub fn iroh_failure(
     connection: &iroh::endpoint::Connection,
     status: WireStatus,
     message: &'static str,
@@ -51,7 +51,7 @@ pub(super) fn iroh_failure(
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Framing {
+pub enum Framing {
     /// A dedicated QUIC stream must finish before ordinary RPC streams begin.
     Substream,
     /// Mux frames follow the authentication acknowledgement on this byte stream.
@@ -59,7 +59,7 @@ pub(super) enum Framing {
 }
 
 /// A challenge this host issued, waiting for its one response.
-pub(super) struct Issued {
+pub struct Issued {
     pending: PendingAuthentication,
 }
 
@@ -67,13 +67,13 @@ impl Issued {
     /// The challenge's own expiry on the node's clock, which issued it. The
     /// response may wait on a person approving a passkey, so it is bounded by
     /// the lifetime the challenge states, not by the transport deadline.
-    pub(super) fn deadline(&self) -> SystemTime {
+    pub fn deadline(&self) -> SystemTime {
         SystemTime::from(self.pending.challenge().deadline)
     }
 }
 
 /// Read the client's opening byte and send it a fresh challenge.
-pub(super) async fn issue<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+pub async fn issue<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     node: &NodeCoordinator,
     binding: Digest,
     recv: &mut R,
@@ -96,7 +96,7 @@ pub(super) async fn issue<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 
 /// Issue a challenge and complete authentication with its response, as one
 /// step for a caller whose client proves with its node key.
-pub(super) async fn accept<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+pub async fn accept<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     node: &NodeCoordinator,
     binding: Digest,
     recv: &mut R,
@@ -108,7 +108,7 @@ pub(super) async fn accept<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 }
 
 /// Read the one response to `issued` and complete authentication.
-pub(super) async fn complete<R: AsyncRead + Unpin>(
+pub async fn complete<R: AsyncRead + Unpin>(
     node: &NodeCoordinator,
     issued: Issued,
     binding: Digest,
@@ -129,7 +129,7 @@ pub(super) async fn complete<R: AsyncRead + Unpin>(
 }
 
 /// Confirm only after the host has reserved the authenticated session's capacity.
-pub(super) async fn acknowledge<W: AsyncWrite + Unpin>(
+pub async fn acknowledge<W: AsyncWrite + Unpin>(
     send: &mut W,
     framing: Framing,
 ) -> Result<(), WireStatus> {
@@ -145,7 +145,7 @@ pub(super) async fn acknowledge<W: AsyncWrite + Unpin>(
 /// The host's challenge on an open exchange. Proving it may wait on a person
 /// approving a passkey, so it is a step of its own between the two network
 /// exchanges, which the caller bounds.
-pub(super) struct Challenged<R, W> {
+pub struct Challenged<R, W> {
     recv: R,
     send: W,
     binding: Digest,
@@ -154,7 +154,7 @@ pub(super) struct Challenged<R, W> {
 }
 
 /// Open the exchange and read the host's challenge.
-pub(super) async fn challenge<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+pub async fn challenge<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     binding: Digest,
     mut recv: R,
     mut send: W,
@@ -175,7 +175,7 @@ pub(super) async fn challenge<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 }
 
 /// Authenticate in one step with a key that answers at once, such as a node key.
-pub(super) async fn connect<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+pub async fn connect<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     authority: AuthorityId,
     binding: Digest,
     credential: &CredentialSecret,
@@ -191,7 +191,7 @@ pub(super) async fn connect<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Challenged<R, W> {
-    pub(super) async fn prove(
+    pub async fn prove(
         &self,
         authority: AuthorityId,
         credential: CredentialId,
@@ -205,7 +205,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Challenged<R, W> {
     /// The host refuses a response after the challenge's deadline. Judged on
     /// this client's clock from `started`, read before the exchange opened: it
     /// starts before the host's, so a live challenge never reads as expired.
-    pub(super) fn live(&self, started: SystemTime, now: SystemTime) -> Result<(), WireStatus> {
+    pub fn live(&self, started: SystemTime, now: SystemTime) -> Result<(), WireStatus> {
         let lifetime = self
             .challenge
             .deadline
@@ -225,7 +225,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Challenged<R, W> {
 
     /// Send the proof and read the host's acknowledgement. Returns the
     /// session's length on the host's clock; the caller places it on its own.
-    pub(super) async fn respond(
+    pub async fn respond(
         &mut self,
         credential: &CredentialSecret,
         proof: &SessionProof,
@@ -253,7 +253,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Challenged<R, W> {
         Ok(lifetime)
     }
 
-    pub(super) fn into_parts(self) -> (R, W, SessionChallenge) {
+    pub fn into_parts(self) -> (R, W, SessionChallenge) {
         (self.recv, self.send, self.challenge)
     }
 }

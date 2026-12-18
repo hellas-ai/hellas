@@ -2,8 +2,8 @@
 //! These files are client configuration; node authority remains in NodeStore.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use super::HostControl;
 use hellas_auth::authority::{AuthorityId, CredentialId, CredentialSecret, GrantId};
+use hellas_rpc::services::host_control::HostControl;
 use hellas_wire::ServiceMarker;
 use rustls::{ClientConfig, RootCertStore, ServerConfig, pki_types::*};
 use serde::{Deserialize, Serialize};
@@ -278,7 +278,7 @@ pub fn install_remote(
     Ok(path)
 }
 
-pub(crate) fn parent(path: &Path) -> &Path {
+pub fn parent(path: &Path) -> &Path {
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."))

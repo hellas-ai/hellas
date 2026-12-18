@@ -117,7 +117,7 @@ windows-sys = { version = "0.101", optional = true, features = [
 ] }
 
 [dev-dependencies]
-iroh = { workspace = true, features = ["tls-ring"] }
+iroh = { workspace = true, features = ["tls-aws-lc-rs"] }
 rcgen = "0.14"
 tokio = { workspace = true, features = ["full"] }
 tracing-subscriber = { workspace = true }
