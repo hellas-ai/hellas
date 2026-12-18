@@ -33,10 +33,7 @@ pub enum TransactError {
 }
 type Result<T> = std::result::Result<T, TransactError>;
 
-/// Called once a provider has accepted a job, before any of its output,
-/// with the work id it accepted and its key.
-pub type Accepted =
-    std::sync::Arc<dyn Fn(hellas_rpc::provenance::ExecutionProvenance) + Send + Sync>;
+pub use hellas_client::work::Accepted;
 
 #[derive(Default)]
 pub struct TransactionOptions<'a> {

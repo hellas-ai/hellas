@@ -122,6 +122,9 @@ let
       cli-only-otel = cliOnly "otel";
       cloud = "-p hellas-cloud";
       client-work = "-p hellas-client --features work";
+      # A device's client: grant sessions and Fetch, without hellas-sdk.
+      client-grant = "-p hellas-client --no-default-features --features grant";
+      client-fetch = "-p hellas-client --no-default-features --features fetch";
       http = "-p hellas-gateway -p hellas-providers -p hellas-private -p hellas-store";
       rpc = "-p hellas-rpc --no-default-features";
       rpc-work = "-p hellas-rpc --features work";
@@ -129,6 +132,8 @@ let
       channel-authority = "-p hellas-channel -p hellas-authority";
       sdk-integration = "-p hellas-sdk --features integration-tests";
       sdk-all = "-p hellas-sdk --all-features";
+      # hellas-sdk without its host parts.
+      sdk-client = "-p hellas-sdk --no-default-features";
       executor = "-p hellas-executor --features compute";
       executor-fetch = "-p hellas-executor";
       kernel = "-p hellas-kernel --all-features";

@@ -214,7 +214,7 @@ async fn a_forged_stale_nonce_refusal_never_fast_forwards() {
         let mut session = f.session().await;
         if matches!(forgery, Forgery::BelowRefused) {
             let now = session.now();
-            session.store.advance_nonce(4, now).await.unwrap();
+            session.store_mut().advance_nonce(4, now).await.unwrap();
         }
         let sent = session.store().next_nonce().unwrap();
         let (outer, code, mark) = match forgery {

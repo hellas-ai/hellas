@@ -104,7 +104,7 @@ pub enum BackendKind {
         resource: Option<ResourceId>,
         #[serde(default)]
         evaluator: Option<String>,
-        #[serde(default, with = "crate::assurance_name::AssuranceName")]
+        #[serde(default, with = "hellas_client::job::AssuranceName")]
         assurance: hellas_rpc::Assurance,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         require_apple_app_id: Option<Vec<AppleAppId>>,
@@ -124,7 +124,7 @@ pub enum BackendKind {
         acceptance: Box<PaidAcceptance>,
         #[serde(default)]
         evaluator: Option<String>,
-        #[serde(default, with = "crate::assurance_name::AssuranceName")]
+        #[serde(default, with = "hellas_client::job::AssuranceName")]
         assurance: hellas_rpc::Assurance,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         require_apple_app_id: Option<Vec<AppleAppId>>,

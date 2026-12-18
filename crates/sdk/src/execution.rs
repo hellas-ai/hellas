@@ -217,6 +217,34 @@ impl GrantAttempt {
         Ok(())
     }
 }
+impl crate::grant_client::ProposalJournal for GrantAttempt {
+    fn bind_proposal(
+        &mut self,
+        authorization: &hellas_channel::model::grant::GrantJobAuthorizationV1,
+        work: Digest,
+    ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Ok(GrantAttempt::bind_proposal(self, authorization, work)?)
+    }
+    fn rebind_proposal(
+        &mut self,
+        refused: Digest,
+        authorization: &hellas_channel::model::grant::GrantJobAuthorizationV1,
+        work: Digest,
+    ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Ok(GrantAttempt::rebind_proposal(
+            self,
+            refused,
+            authorization,
+            work,
+        )?)
+    }
+    fn mark_rejected(
+        &mut self,
+        work: Digest,
+    ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Ok(GrantAttempt::mark_rejected(self, work)?)
+    }
+}
 
 enum AttemptRecord {
     Paid(Purchase),
@@ -456,15 +484,7 @@ pub struct PaidReceipt {
     pub settled: Option<u64>,
 }
 
-/// A verified result and the funding policy that admitted its input.
-pub type VerifiedExecution = Arc<
-    dyn Fn(
-            &hellas_rpc::protocol::invocation::InvocationPolicy,
-            hellas_rpc::protocol::invocation::AdmissionFacts,
-            &hellas_rpc::protocol::invocation::output::InvocationOutput,
-        ) + Send
-        + Sync,
->;
+pub use hellas_client::work::VerifiedExecution;
 
 #[derive(Default)]
 pub struct ExecutionObservers {
@@ -739,11 +759,10 @@ impl ExecutionAttempt {
         let AttemptRecord::Grant(tracker) = &mut self.record else {
             return Err(ExecutionError::Identity);
         };
-        let target = session.execution_target()?;
         if tracker.record.target.as_ref()
             != Some(&GrantTarget {
-                network: target.network.as_str().into(),
-                provider: target.provider,
+                network: session.network().as_str().into(),
+                provider: session.provider()?,
             })
         {
             return Err(ExecutionError::Identity);
@@ -1095,7 +1114,7 @@ pub(crate) async fn run_grant(
             &content,
             &request.source_hints(),
             Some(proposed),
-            tracker,
+            tracker.map(|tracker| tracker as &mut dyn crate::grant_client::ProposalJournal),
         ),
     )
     .await?;

@@ -123,8 +123,11 @@ rejects a weaker output scheme.
   The daemon observes each funded channel across requests and configuration changes,
   and its gateway sessions attach to that channel. `hellas_sdk::transact` executes folders and helper-built jobs.
 - `grant_client::GrantSession` owns a private grant channel and its proposal
-  journal. Both session types use `WorkLink` for authenticated transport and the
-  common Work policy and transcript verification code.
+  journal. It lives in `hellas-client` (`hellas_client::grant`, the `grant`
+  feature), so a device can run granted Fetch without the host parts;
+  `hellas_client::grant::AccessClient` opens one access file and runs Fetch
+  jobs under it. Both session types use `WorkLink` for authenticated transport
+  and the common Work policy and transcript verification code.
 - `PreparedInvocation` and `InvocationPolicy` select Compute or Fetch. Each
   profile validates its own canonical input, bounds and terminal result; the
   payment lifecycle does not interpret HTTP or model output.

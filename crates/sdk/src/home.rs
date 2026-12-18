@@ -167,22 +167,7 @@ pub fn select_attempt(
     Ok(attempt)
 }
 
-pub fn select_policy<'a>(
-    policies: impl IntoIterator<Item = &'a hellas_authority::model::grant::records::GrantPolicy>,
-    resource: Option<ResourceId>,
-) -> anyhow::Result<&'a hellas_authority::model::grant::records::GrantPolicy> {
-    let mut selected = policies
-        .into_iter()
-        .filter(|policy| resource.is_none_or(|id| policy.resource == id));
-    let policy = selected
-        .next()
-        .context("grant contains no matching resource")?;
-    ensure!(
-        selected.next().is_none(),
-        "grant resource is ambiguous; select --resource"
-    );
-    Ok(policy)
-}
+pub use hellas_client::grant::{data_root, select_policy};
 
 /// Inputs for placement. Model rendering stays with the client.
 pub enum TargetSpec {
@@ -364,11 +349,6 @@ pub(crate) fn access_target(
     ))
 }
 
-/// One private tree per principal, named by its curve and compressed key.
-pub fn data_root(home: &Path, principal: &PrincipalId) -> anyhow::Result<PathBuf> {
-    let base = crate::identity::grant_data_path(home);
-    Ok(base.join(format!("p256-{}", hex::encode(principal.as_bytes()))))
-}
 impl Target {
     /// Construct a job executor using the existing journals and attempt format.
     pub fn executor(

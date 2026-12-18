@@ -8,21 +8,43 @@ repository.workspace = true
 documentation.workspace = true
 
 [features]
+# The host parts. Without them this crate is hellas-client's grant and
+# Fetch client and local identities.
+default = ["gateway"]
+# The HTTP gateway, daemon, paid and granted execution and the provider
+# host. They are one graph, so this needs every other host part.
+gateway = [
+    "chain",
+    "executor",
+    "providers",
+    "dep:arc-swap",
+    "dep:axum",
+    "dep:hellas-adaptors",
+    "dep:hellas-gateway",
+    "dep:tower",
+    "dep:url",
+]
+# The chain client: chain directory, work watching and settlement.
+chain = ["dep:hellas-chain"]
+# Fetch routes and the native executor.
+executor = ["dep:hellas-executor"]
+# Configured HTTP providers.
+providers = ["dep:hellas-providers"]
 # Opt in to tests that start local nodes or exercise complete host processes.
-integration-tests = []
+integration-tests = ["gateway"]
 # Local Catena Compute through the executor's native runtime.
-compute = ["hellas-executor/compute"]
+compute = ["gateway", "hellas-executor/compute"]
 
 [dependencies]
 anyhow.workspace = true
-arc-swap = "1"
+arc-swap = { version = "1", optional = true }
 async-stream = { workspace = true }
-axum.workspace = true
+axum = { workspace = true, optional = true }
 base64 = { workspace = true }
 commonware-runtime.workspace = true
 futures = { workspace = true }
 futures-core = { workspace = true }
-hellas-adaptors.workspace = true
+hellas-adaptors = { workspace = true, optional = true }
 hellas-admission.workspace = true
 hellas-attestation = { workspace = true, features = ["apple-app-attest"] }
 hellas-auth = { workspace = true }
@@ -32,18 +54,23 @@ hellas-chain = { workspace = true, default-features = false, features = [
     "client",
     "client-core",
     "work-watcher",
-] }
+], optional = true }
 hellas-channel = { workspace = true }
-hellas-client = { workspace = true, features = ["iroh", "work"] }
-hellas-executor = { workspace = true, default-features = false }
+hellas-client = { workspace = true, features = [
+    "fetch",
+    "grant",
+    "iroh",
+    "work",
+] }
+hellas-executor = { workspace = true, default-features = false, optional = true }
 hellas-fetch.workspace = true
-hellas-gateway = { workspace = true }
+hellas-gateway = { workspace = true, optional = true }
 hellas-kernel = { workspace = true, default-features = false, features = [
     "secp256k1",
     "webauthn",
 ] }
 hellas-private = { workspace = true }
-hellas-providers = { workspace = true }
+hellas-providers = { workspace = true, optional = true }
 hellas-rpc = { workspace = true, features = [
     "execute",
     "fetch",
@@ -59,7 +86,6 @@ hellas-wire = { workspace = true, features = [
     "tls",
     "discovery-mdns",
 ] }
-hellas-xet.workspace = true
 hex = { workspace = true }
 iroh = { workspace = true, features = ["tls-aws-lc-rs"] }
 iroh-mdns-address-lookup = { workspace = true }
@@ -81,10 +107,9 @@ tokio = { workspace = true, features = [
     "rt-multi-thread",
     "sync",
 ] }
-toml.workspace = true
-tower = { version = "0.5", features = ["util"] }
+tower = { version = "0.5", features = ["util"], optional = true }
 tracing = { workspace = true }
-url = { version = "2" }
+url = { version = "2", optional = true }
 zeroize = { version = "1.9" }
 
 [dev-dependencies]
@@ -102,6 +127,7 @@ hellas-client = { workspace = true, features = ["test-support"] }
 # Provider fixtures run Compute in this test binary's Catena child.
 hellas-executor = { workspace = true, features = ["compute"] }
 hellas-gateway = { workspace = true, features = ["test-support"] }
+hellas-xet.workspace = true
 libloading = "0.9"
 rcgen = "0.14"
 reqwest = { workspace = true, features = ["json"] }
@@ -116,6 +142,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = [
     "tls12",
 ] }
 tokio-tungstenite.workspace = true
+toml.workspace = true
 tracing-subscriber.workspace = true
 zstd = "0.14"
 
@@ -130,3 +157,11 @@ required-features = ["integration-tests"]
 [[test]]
 name = "content_zdr"
 required-features = ["integration-tests"]
+
+[[test]]
+name = "content_clients"
+required-features = ["gateway"]
+
+[[test]]
+name = "content_rpc"
+required-features = ["gateway"]

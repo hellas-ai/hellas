@@ -6,7 +6,7 @@
 //! signed offer against their own provider requirements.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use crate::node_control::profile::{self, ClientProfile};
+use super::profile::{self, ClientProfile};
 use hellas_auth::authority::{
     AuthorityId, CredentialId, CredentialSecret, GrantId, NodeKey, PrincipalId, UnixMillis,
 };

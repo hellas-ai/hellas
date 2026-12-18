@@ -1,5 +1,20 @@
 //! Collect and authenticate the selected provider's signed invocation result.
 pub mod payment;
+
+/// Called once a provider has accepted a job, before any of its output,
+/// with the work id it accepted and its key.
+pub type Accepted =
+    std::sync::Arc<dyn Fn(hellas_rpc::provenance::ExecutionProvenance) + Send + Sync>;
+
+/// A verified result and the funding policy that admitted its input.
+pub type VerifiedExecution = std::sync::Arc<
+    dyn Fn(
+            &hellas_rpc::protocol::invocation::InvocationPolicy,
+            hellas_rpc::protocol::invocation::AdmissionFacts,
+            &hellas_rpc::protocol::invocation::output::InvocationOutput,
+        ) + Send
+        + Sync,
+>;
 use hellas_channel::model::setup::ReadyChannel;
 use hellas_channel::model::work::WorkResult;
 use hellas_channel::work::{ClientChannel, DeliverError, fetch_result_stream};

@@ -96,7 +96,7 @@ impl Pair {
         let identity = principal(1).1;
         let (server, client) = tokio::join!(router.accept_iroh(&self.incoming, proof()), async {
             self.open().await;
-            crate::work_router::connect_work(
+            hellas_client::grant::link::connect_work(
                 &self.outgoing,
                 application.map(|a| (a, &identity)),
                 &hellas_channel::test_support::context(),
@@ -252,7 +252,7 @@ async fn work_rejects_wrong_application_identity_audience_and_grant_binding() {
                     );
                     let credential =
                         CredentialSecret::from_parts(f.application.credential.id(), [99; 32]);
-                    let result = crate::application_handshake::connect(
+                    let result = hellas_client::grant::handshake::connect(
                         if attack == ApplicationAttack::Audience {
                             AuthorityId(Digest::hash(b"other authority"))
                         } else {
@@ -274,7 +274,7 @@ async fn work_rejects_wrong_application_identity_audience_and_grant_binding() {
                         ),
                         &mut recv,
                         &mut send,
-                        crate::application_handshake::Framing::Substream,
+                        hellas_client::grant::handshake::Framing::Substream,
                     )
                     .await;
                     assert_eq!(
@@ -421,7 +421,7 @@ async fn public_connections_leave_grant_capacity_and_sessions_recover_after_clos
             let (server, client) =
                 tokio::join!(router.accept_iroh(&pair.incoming, proof()), async {
                     pair.open().await;
-                    crate::work_router::connect_work(
+                    hellas_client::grant::link::connect_work(
                         &pair.outgoing,
                         application.map(|a| (a, &identity)),
                         &hellas_channel::test_support::context(),

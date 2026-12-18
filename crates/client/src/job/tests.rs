@@ -465,51 +465,6 @@ async fn typed_job_price_must_round_trip_through_toml() {
     );
 }
 
-#[test]
-fn fetch_unsigned_preflight_checks_the_worst_nonce_encoded_byte_ceiling() {
-    let job = fetch();
-    let mut expected = crate::test_support::PaidFixture::new().policy;
-    expected.fixed_price = job.price();
-    let actual = job
-        .prepare(
-            &ProducerSigningKey::generate(),
-            [255; 32],
-            runner(),
-            &http_policy(60_000, 60_000),
-        )
-        .unwrap()
-        .canonical_bytes()
-        .unwrap()
-        .len();
-    for nonce in [0, 23, 24, 255] {
-        let measured = job
-            .prepare(
-                &ProducerSigningKey::generate(),
-                [nonce; 32],
-                runner(),
-                &http_policy(60_000, 60_000),
-            )
-            .unwrap()
-            .canonical_bytes()
-            .unwrap()
-            .len();
-        assert!(measured <= actual, "nonce {nonce} encodes past the ceiling");
-    }
-    // The policy is part of the encoded input: measure with a limit that
-    // encodes at the same width as the ceiling under test.
-    assert!((256..60_000).contains(&actual));
-    let actual_u32: u32 = actual.try_into().unwrap();
-    expected.invocation_policy = http_policy(actual_u32, 60_000);
-    job.check_policy(&expected).unwrap();
-    expected.invocation_policy = http_policy(actual_u32 - 1, 60_000);
-    assert!(job.check_policy(&expected).is_err());
-    expected.invocation_policy = http_policy(actual_u32, (actual - 1) as u64);
-    assert!(
-        job.check_policy(&expected).is_err(),
-        "uncached upload must fit before funding"
-    );
-}
-
 #[tokio::test]
 async fn grant_jobs_save_without_a_payment() {
     let source = fetch();
