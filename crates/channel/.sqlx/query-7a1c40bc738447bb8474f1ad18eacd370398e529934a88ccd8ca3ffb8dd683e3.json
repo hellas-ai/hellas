@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "DELETE FROM record",
+  "query": "DELETE FROM record;\n",
   "describe": {
     "columns": [],
     "parameters": {
@@ -8,5 +8,5 @@
     },
     "nullable": []
   },
-  "hash": "116f4ee082b351f8734f53a00ca8b90e1dec4b45d8a64984f799c40033d89280"
+  "hash": "7a1c40bc738447bb8474f1ad18eacd370398e529934a88ccd8ca3ffb8dd683e3"
 }

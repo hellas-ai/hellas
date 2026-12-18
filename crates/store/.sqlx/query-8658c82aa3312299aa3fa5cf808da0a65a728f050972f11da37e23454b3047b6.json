@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO work_owned (id) VALUES (1) ON CONFLICT (id) DO NOTHING;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "8658c82aa3312299aa3fa5cf808da0a65a728f050972f11da37e23454b3047b6"
+}

@@ -21,4 +21,12 @@ disallowed-methods = [
     { path = "tokio::time::interval", reason = "wait with commonware_runtime::Clock::sleep_until" },
     { path = "tokio::time::interval_at", reason = "wait with commonware_runtime::Clock::sleep_until" },
     { path = "std::thread::sleep", reason = "wait with commonware_runtime::Clock::sleep" },
+    { path = "sqlx::query", reason = "use sqlx::query_file! to check SQL at compile time" },
+    { path = "sqlx::query_as", reason = "use sqlx::query_file_as! to check SQL at compile time" },
+    { path = "sqlx::query_scalar", reason = "use sqlx::query_file! to check SQL at compile time" },
+    { path = "sqlx::query_with", reason = "use sqlx::query_file! to check SQL at compile time" },
+    { path = "sqlx::query_as_with", reason = "use sqlx::query_file_as! to check SQL at compile time" },
+    { path = "sqlx::query_scalar_with", reason = "use sqlx::query_file! to check SQL at compile time" },
+    { path = "sqlx::raw_sql", reason = "use sqlx::query_file! to check SQL at compile time" },
+    { path = "sqlx::QueryBuilder::new", reason = "use sqlx::query_file! to check SQL at compile time" },
 ]

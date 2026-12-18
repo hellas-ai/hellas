@@ -1,0 +1,5 @@
+[macros.type-overrides]
+# SQLite gives the three integer counters from PRAGMA wal_checkpoint no
+# declared type, and SQLx cannot step a checkpoint during preparation.
+# Only the checkpoint function defines this type.
+NULL = "WalCounter"

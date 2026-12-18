@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO journal (id, key, kind, role)\nVALUES (1, ?, ?, ?)\nON CONFLICT (id) DO NOTHING;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "64a73c94f37cec50394e4bbcbf09d7336f9c0ed46df889e088d7ba303785ae5a"
+}

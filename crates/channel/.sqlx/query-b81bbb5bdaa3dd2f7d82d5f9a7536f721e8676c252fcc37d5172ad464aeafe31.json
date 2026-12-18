@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE journal SET checkpoint = ?, generation = generation + 1 WHERE id = 1;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "b81bbb5bdaa3dd2f7d82d5f9a7536f721e8676c252fcc37d5172ad464aeafe31"
+}

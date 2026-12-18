@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO pins (name, value) VALUES (?, ?)\nON CONFLICT (name) DO UPDATE SET value = excluded.value;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "8f88de4fbd957687c959bbdd0f1f06696db64fa39d6435fb0ca6f98e0d18f15c"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "CREATE TRIGGER reject_pin\nBEFORE INSERT ON pins\nBEGIN\nSELECT raise(ABORT, 'injected');\nEND;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "6b0abb51ba8464d789f57c9eaa5e0c1bf27525564ff0697693cc942cb6f360c8"
+}

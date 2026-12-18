@@ -1,0 +1,28 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n    count(*) AS \"tables!\",\n    count(CASE WHEN name = '_sqlx_migrations' THEN 1 END) AS \"managed!\"\nFROM sqlite_schema\nWHERE type = 'table';\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "tables!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "managed!",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "639d0f0df7a7bc46033b85bf9a6e52f63894777fed4e3978660e60148e1ba9e4"
+}

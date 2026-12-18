@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT payload FROM record ORDER BY seq",
+  "query": "SELECT payload FROM record ORDER BY seq;\n",
   "describe": {
     "columns": [
       {
@@ -22,5 +22,5 @@
       false
     ]
   },
-  "hash": "78ee59a9a596949c1d903da3f977dac0a23385114ea6e43011280085fe4b6ed9"
+  "hash": "a0863eedadacbcbf06b8c7d11c0145869bcf21fd356f868ddcd857b286fd3586"
 }

@@ -991,7 +991,6 @@ mod tests {
     #[tokio::test]
     async fn a_previous_format_grant_channel_names_the_store_to_reset() {
         use hellas_channel::work_store::journal::{Journal, JournalError, JournalKind};
-        use sqlx::Connection as _;
         let directory = tempfile::tempdir().unwrap();
         let (provider, _) = setup(&directory.path().join("provider")).await;
         let (template, _, _) = proposal(&provider, 1);
@@ -1010,15 +1009,7 @@ mod tests {
             panic!("one grant channel journal");
         };
         let path = Journal::path(&location, stem);
-        let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&path);
-        let mut connection = sqlx::SqliteConnection::connect_with(&options)
-            .await
-            .unwrap();
-        sqlx::raw_sql("UPDATE journal SET kind = 4")
-            .execute(&mut connection)
-            .await
-            .unwrap();
-        connection.close().await.unwrap();
+        hellas_channel::work_store::journal::test_support::set_kind(&path, 4).await;
         let error = GrantClientStore::open(
             &location,
             network(),

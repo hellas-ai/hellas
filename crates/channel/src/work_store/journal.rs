@@ -14,10 +14,9 @@ use hex::encode as hex;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use sqlx::Connection as _;
-use sqlx::sqlite::{
-    SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqliteLockingMode, SqliteSynchronous,
-};
+mod sqlite;
+mod storage;
+use storage::Log;
 
 use hellas_rpc::observe::{LEVEL, TARGET, Timing};
 
@@ -27,12 +26,6 @@ const EXTENSION: &str = "sqlite";
 const SQLITE_BUSY: i32 = 5;
 const SQLITE_LOCKED: i32 = 6;
 const SQLITE_NOTADB: i32 = 26;
-
-/// Version 2 carries certified-state observations rather than a
-/// contiguous block cursor. Journals live under their chain's own
-/// directory, so a version-1 file belongs to a chain this binary no
-/// longer follows and is refused, not read.
-const SCHEMA_VERSION: i64 = 2;
 
 /// Largest metadata/result record this journal writes or reads back.
 /// Compute input bodies live in verified payload objects referenced by the
@@ -109,8 +102,10 @@ pub enum JournalError {
     Io(#[from] std::io::Error),
     #[error("journal database failed: {0}")]
     Sqlx(#[from] sqlx::Error),
-    #[error("unsupported journal schema version {found}")]
-    Version { found: i64 },
+    #[error("legacy journal database at {path}; move the Hellas home aside and start again")]
+    Legacy { path: PathBuf },
+    #[error("journal migration failed: {0}")]
+    Migration(#[from] sqlx::migrate::MigrateError),
     #[error("journal generation space exhausted")]
     GenerationExhausted,
     /// Another handle, in this process or another, holds this journal.
@@ -190,7 +185,7 @@ const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 #[derive(Debug)]
 pub struct Journal {
     /// Present until explicit close or final drop.
-    connection: Option<SqliteConnection>,
+    log: Option<Log<hellas_storage::sqlite::Database>>,
     ownership: Option<JournalLock>,
     durability: hellas_private::Durability,
     id: JournalId,
@@ -211,9 +206,9 @@ impl Drop for Journal {
         if test_support::defer_drop(self) {
             return;
         }
-        if let Some(connection) = self.connection.take() {
+        if let Some(log) = self.log.take() {
             // The worker is a plain thread, so this wait needs no runtime.
-            let _ = futures::executor::block_on(connection.close());
+            let _ = futures::executor::block_on(log.0.close_writer());
         }
     }
 }
@@ -301,132 +296,31 @@ impl Journal {
             return Err(missing());
         }
         let ownership = lock_journal(&path)?;
-        let options = SqliteConnectOptions::new()
-            .filename(&path)
-            .create_if_missing(create)
-            .locking_mode(SqliteLockingMode::Exclusive)
-            .journal_mode(SqliteJournalMode::Wal)
-            .synchronous(match durability {
-                hellas_private::Durability::Crash => SqliteSynchronous::Normal,
-                hellas_private::Durability::Power => SqliteSynchronous::Full,
-            })
-            // A rotation deletes records a channel journal may hold payloads
-            // in; zero them rather than leave them in free pages.
-            .pragma("secure_delete", "ON")
-            // The OS lock already excludes another Hellas journal owner.
-            .busy_timeout(SQLITE_BUSY_TIMEOUT);
-        #[cfg(target_os = "macos")]
-        let options = options.pragma(
-            "fullfsync",
-            if durability == hellas_private::Durability::Power {
-                "ON"
-            } else {
-                "OFF"
-            },
-        );
-        let sqlx_error = |error| JournalError::from_sqlx(error, &path);
-        let mut connection = SqliteConnection::connect_with(&options)
-            .await
-            .map_err(sqlx_error)?;
-        let initialized = async {
-            sqlx::raw_sql("BEGIN IMMEDIATE; COMMIT")
-                .execute(&mut connection)
-                .await
-                .map_err(sqlx_error)?;
-            durability.sync_directory(&directory.join(PARTITION))?;
-            let version: i64 = sqlx::query_scalar("PRAGMA user_version")
-                .fetch_one(&mut connection)
-                .await
-                .map_err(sqlx_error)?;
-            if version == 0 && create {
-                let tables: i64 =
-                    sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE type='table'")
-                        .fetch_one(&mut connection)
-                        .await
-                        .map_err(sqlx_error)?;
-                if tables != 0 {
-                    return Err(JournalError::Version { found: version });
-                }
-                let mut transaction = connection.begin().await.map_err(sqlx_error)?;
-                sqlx::raw_sql(include_str!("journal/schema.sql"))
-                    .execute(&mut *transaction)
-                    .await
-                    .map_err(sqlx_error)?;
-                // Spelled out because SQLite takes no parameter here.
-                const _: () = assert!(SCHEMA_VERSION == 2);
-                sqlx::raw_sql("PRAGMA user_version = 2")
-                    .execute(&mut *transaction)
-                    .await
-                    .map_err(sqlx_error)?;
-                transaction.commit().await.map_err(sqlx_error)?;
-            } else if version != SCHEMA_VERSION {
-                return Err(JournalError::Version { found: version });
-            }
-            let (found, generation, checkpoint) =
-                match read_head(&mut connection, directory, &path).await? {
-                    Some(head) => head,
-                    None if create => {
-                        let (key, kind, role) = (&id.key[..], id.kind as i64, id.side as i64);
-                        sqlx::query!(
-                            "INSERT INTO journal (key, kind, role, generation) VALUES (?, ?, ?, 0)",
-                            key,
-                            kind,
-                            role,
-                        )
-                        .execute(&mut connection)
-                        .await
-                        .map_err(sqlx_error)?;
-                        (id, 0, None)
-                    }
-                    None => return Err(missing()),
-                };
-            if found != id {
-                return Err(JournalError::HeaderMismatch {
-                    path: path.clone(),
-                    kind: id.kind,
-                });
-            }
-            let records = read_records(&mut connection, &path).await?;
-            let bytes = checkpoint
-                .iter()
-                .chain(&records)
-                .map(|r| r.len() as u64)
-                .sum();
-            Ok::<_, JournalError>((generation, checkpoint, records, bytes))
-        }
-        .await;
-        let (generation, checkpoint, records, bytes) = match initialized {
-            Ok(opened) => opened,
-            Err(error) => {
-                let _ = connection.close().await;
-                return Err(error);
-            }
-        };
-        let (connection, records_len) = (Some(connection), records.len() as u64);
+        let log = Log(sqlite::open(&path, durability, create).await?);
+        durability.sync_directory(&directory.join(PARTITION))?;
+        let (generation, replay) = log.recover(directory, &path, id, create).await?;
+        let bytes = replay
+            .checkpoint
+            .iter()
+            .chain(&replay.records)
+            .map(|r| r.len() as u64)
+            .sum();
         let journal = Self {
-            connection,
+            log: Some(log),
             ownership: Some(ownership),
             durability,
             id,
             generation,
-            records: records_len,
+            records: replay.records.len() as u64,
             bytes,
             poisoned: false,
             #[cfg(any(test, feature = "test-support"))]
             test_path: path,
         };
-        Ok((
-            journal,
-            Replay {
-                checkpoint,
-                records,
-            },
-        ))
+        Ok((journal, replay))
     }
 
-    /// Reads a journal without writing to it or taking its owner's lock. A
-    /// journal open elsewhere is [`JournalError::Locked`]: its owner holds
-    /// the database exclusively.
+    /// Inspect without modifying the database. The owner lock excludes live writers.
     pub async fn inspect(
         directory: &StoreLocation,
         stem: &str,
@@ -438,33 +332,7 @@ impl Journal {
             });
         }
         let _ownership = lock_journal(&path)?;
-        let options = SqliteConnectOptions::new()
-            .filename(&path)
-            .read_only(true)
-            .busy_timeout(SQLITE_BUSY_TIMEOUT);
-        let sqlx_error = |error| JournalError::from_sqlx(error, &path);
-        let mut connection = SqliteConnection::connect_with(&options)
-            .await
-            .map_err(sqlx_error)?;
-        let result = async {
-            let Some((id, _, checkpoint)) = read_head(&mut connection, directory, &path).await?
-            else {
-                return Err(JournalError::NotAJournal { path: path.clone() });
-            };
-            let records = read_records(&mut connection, &path).await?;
-            Ok((
-                id,
-                Replay {
-                    checkpoint,
-                    records,
-                },
-            ))
-        }
-        .await;
-        let closed = connection.close().await.map_err(sqlx_error);
-        let result = result?;
-        closed?;
-        Ok(result)
+        sqlite::inspect(directory, &path).await
     }
 
     /// Returns how many rotations this journal has been through.
@@ -491,7 +359,7 @@ impl Journal {
     /// Authority checks cannot use cached state after an ambiguous append
     /// or rotation, including cancellation before an error could be returned.
     pub fn check_authority(&self) -> Result<(), JournalError> {
-        if self.poisoned || self.connection.is_none() {
+        if self.poisoned || self.log.is_none() {
             return Err(JournalError::Poisoned);
         }
         Ok(())
@@ -501,8 +369,8 @@ impl Journal {
     /// replay it. Every later call is refused like a poisoned handle.
     /// Await this after draining users and before publishing an ownership handover.
     pub async fn close(&mut self) {
-        if let Some(connection) = self.connection.take() {
-            let _ = connection.close().await;
+        if let Some(log) = self.log.take() {
+            let _ = log.0.close().await;
         }
         self.ownership.take();
     }
@@ -535,36 +403,20 @@ impl Journal {
                 len: checkpoint.len(),
             });
         }
-        let generation = self.generation.checked_add(1);
-        let stored = generation.and_then(|generation| i64::try_from(generation).ok());
-        let (Some(generation), Some(stored)) = (generation, stored) else {
+        if self.generation >= i64::MAX as u64 {
             return Err(JournalError::GenerationExhausted);
-        };
-        let Some(connection) = self.connection.as_mut() else {
-            return Err(JournalError::Poisoned);
-        };
+        }
+        let generation = self.generation + 1;
+        let log = self.log.as_ref().ok_or(JournalError::Poisoned)?;
         let (rotation, frames, bytes) = (Timing::start(), self.records, self.bytes);
         self.poisoned = true;
-        let mut transaction = connection.begin().await?;
-        let update = sqlx::query!(
-            "UPDATE journal SET checkpoint = ?, generation = ?",
-            checkpoint,
-            stored,
-        );
-        update.execute(&mut *transaction).await?;
-        sqlx::query!("DELETE FROM record")
-            .execute(&mut *transaction)
-            .await?;
-        transaction.commit().await?;
+        log.rotate(checkpoint).await?;
         (self.generation, self.records, self.bytes) = (generation, 0, checkpoint.len() as u64);
         self.poisoned = false;
         // `secure_delete` zeroes the database pages, but the WAL still holds the
         // frames the deleted records were written in until it is truncated. The
         // rotation is already committed, so a failure here is reported, not fatal.
-        if let Err(error) = sqlx::raw_sql("PRAGMA wal_checkpoint(TRUNCATE)")
-            .execute(&mut *connection)
-            .await
-        {
+        if let Err(error) = sqlite::truncate(&log.0).await {
             tracing::warn!(target: TARGET, kind = ?self.id.kind, %error, "journal WAL was not truncated after rotation");
         }
         if let Some(ms) = rotation.ms() {
@@ -594,15 +446,12 @@ impl Journal {
         if frames >= MAX_ACTIVE_FRAMES || bytes.saturating_add(len) > MAX_ACTIVE_JOURNAL_BYTES {
             return Err(JournalError::Full { frames, bytes });
         }
-        let Some(connection) = self.connection.as_mut() else {
-            return Err(JournalError::Poisoned);
-        };
+        let log = self.log.as_ref().ok_or(JournalError::Poisoned)?;
         let commit = Timing::start();
         // Cancellation is an ambiguous append too: the statement runs on
         // sqlx's worker whether or not this future is still polled.
         self.poisoned = true;
-        let insert = sqlx::query!("INSERT INTO record (payload) VALUES (?)", payload);
-        insert.execute(connection).await?;
+        log.append(payload).await?;
         #[cfg(any(test, feature = "test-support"))]
         test_support::after_append(&self.test_path, payload).await;
         if let Some(ms) = commit.ms() {
@@ -635,80 +484,6 @@ impl Journal {
 fn valid_stem(stem: &str) -> bool {
     let allowed = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
     !stem.is_empty() && stem.bytes().all(allowed)
-}
-
-/// What the journal is about, its generation and its checkpoint.
-type Head = (JournalId, u64, Option<Vec<u8>>);
-
-/// Reads the journal's one row. A code this binary does not write is not a
-/// journal it can describe, so it is refused rather than mapped to a
-/// nearby value.
-async fn read_head(
-    connection: &mut SqliteConnection,
-    directory: &StoreLocation,
-    path: &Path,
-) -> Result<Option<Head>, JournalError> {
-    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
-        .fetch_one(&mut *connection)
-        .await
-        .map_err(|error| JournalError::from_sqlx(error, path))?;
-    if version != SCHEMA_VERSION {
-        return Err(JournalError::Version { found: version });
-    }
-    let not_a_journal = || JournalError::NotAJournal { path: path.into() };
-    let row = sqlx::query!("SELECT key, kind, role, generation, checkpoint FROM journal")
-        .fetch_optional(connection)
-        .await
-        .map_err(|error| match JournalError::from_sqlx(error, path) {
-            // A database without our tables is somebody else's database.
-            JournalError::Sqlx(sqlx::Error::Database(_)) => not_a_journal(),
-            error => error,
-        })?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    use JournalKind::*;
-    let Some(kind) = [Setup, Channel, Grant]
-        .into_iter()
-        .find(|k| *k as i64 == row.kind)
-    else {
-        if let Some((_, kind)) = RETIRED.iter().find(|(code, _)| *code == row.kind) {
-            return Err(JournalError::Retired {
-                path: path.into(),
-                store: directory.to_path_buf(),
-                kind: *kind,
-                found: row.kind,
-                expected: *kind as i64,
-            });
-        }
-        return Err(JournalError::UnknownKind {
-            path: path.into(),
-            kind: row.kind,
-        });
-    };
-    let side = hellas_kernel::Side::ALL
-        .into_iter()
-        .find(|r| *r as i64 == row.role);
-    let key = <[u8; 32]>::try_from(row.key).ok();
-    let generation = u64::try_from(row.generation).ok();
-    let (Some(side), Some(key), Some(generation)) = (side, key, generation) else {
-        return Err(not_a_journal());
-    };
-    Ok(Some((
-        JournalId { kind, side, key },
-        generation,
-        row.checkpoint,
-    )))
-}
-
-async fn read_records(
-    connection: &mut SqliteConnection,
-    path: &Path,
-) -> Result<Vec<Vec<u8>>, JournalError> {
-    sqlx::query_scalar!("SELECT payload FROM record ORDER BY seq")
-        .fetch_all(connection)
-        .await
-        .map_err(|error| JournalError::from_sqlx(error, path))
 }
 
 #[cfg(test)]

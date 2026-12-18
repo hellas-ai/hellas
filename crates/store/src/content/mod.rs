@@ -73,6 +73,14 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     #[error("another process holds the content database")]
     Locked,
+    #[error("legacy content database; move the Hellas home aside and start again")]
+    Legacy,
+    #[error("content database failed: {0}")]
+    Database(#[source] sqlx::Error),
+    #[error("content migration failed: {0}")]
+    Migration(#[from] sqlx::migrate::MigrateError),
+    #[error("invalid stored pin: {0}")]
+    StoredPin(#[source] prost::DecodeError),
     #[error("invalid content: {0}")]
     Invalid(&'static str),
     #[error("remote content operation failed ({0:?})")]

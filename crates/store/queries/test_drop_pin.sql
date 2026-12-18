@@ -1,0 +1,1 @@
+DROP TRIGGER IF EXISTS reject_pin;

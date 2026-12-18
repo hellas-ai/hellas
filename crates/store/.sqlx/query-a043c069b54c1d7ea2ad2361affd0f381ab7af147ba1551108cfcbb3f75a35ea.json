@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DROP TRIGGER IF EXISTS reject_pin;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "a043c069b54c1d7ea2ad2361affd0f381ab7af147ba1551108cfcbb3f75a35ea"
+}

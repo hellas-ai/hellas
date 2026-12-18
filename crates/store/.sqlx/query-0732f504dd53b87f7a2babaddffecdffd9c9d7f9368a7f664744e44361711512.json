@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT count(*) AS \"owned!\" FROM work_owned;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "owned!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "0732f504dd53b87f7a2babaddffecdffd9c9d7f9368a7f664744e44361711512"
+}

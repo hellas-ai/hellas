@@ -29,6 +29,7 @@ hellas-fetch = { workspace = true, features = ["usage"] }
 hellas-kernel = { workspace = true, features = ["secp256k1", "webauthn"] }
 hellas-private.workspace = true
 hellas-rpc = { workspace = true, features = ["fetch", "work"] }
+hellas-storage = { workspace = true, features = ["sqlite"] }
 hellas-store.workspace = true
 hellas-webauthn.workspace = true
 hellas-wire.workspace = true
@@ -39,7 +40,7 @@ prost = { version = "0.14", default-features = false, features = ["derive"] }
 serde.workspace = true
 serde_bytes.workspace = true
 serde_json.workspace = true
-sqlx = { workspace = true, features = ["macros"] }
+sqlx = { workspace = true, features = ["macros", "migrate", "sqlx-toml"] }
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
@@ -50,5 +51,6 @@ url = "2"
 bytes.workspace = true
 flate2 = "1"
 hellas-channel = { workspace = true, features = ["test-support"] }
+hellas-storage = { workspace = true, features = ["test-support"] }
 hellas-wire = { workspace = true, features = ["mux"] }
 proptest = "1.11"

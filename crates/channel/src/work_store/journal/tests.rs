@@ -2,6 +2,7 @@ use super::*;
 use hellas_auth::assert_err;
 use hellas_private::StoreLocation;
 
+mod conformance;
 mod ownership;
 
 const fn id() -> JournalId {
@@ -26,34 +27,41 @@ async fn the_durability_configuration_is_pinned() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let location = StoreLocation::for_test(dir.path()).with_durability(durability);
-        let (mut journal, _) = Journal::open_latest(&location, "duty", id()).await.unwrap();
+        let (journal, _) = Journal::open_latest(&location, "duty", id()).await.unwrap();
+        let mut writer = journal.log.as_ref().unwrap().0.writer().await.unwrap();
+        #[expect(clippy::disallowed_methods, reason = "read the connection PRAGMA")]
         let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
-            .fetch_one(journal.connection.as_mut().unwrap())
+            .fetch_one(&mut *writer)
             .await
             .unwrap();
+        #[expect(clippy::disallowed_methods, reason = "read the connection PRAGMA")]
         let synchronous: i64 = sqlx::query_scalar("PRAGMA synchronous")
-            .fetch_one(journal.connection.as_mut().unwrap())
+            .fetch_one(&mut *writer)
             .await
             .unwrap();
+        #[expect(clippy::disallowed_methods, reason = "read the connection PRAGMA")]
         let locking_mode: String = sqlx::query_scalar("PRAGMA locking_mode")
-            .fetch_one(journal.connection.as_mut().unwrap())
+            .fetch_one(&mut *writer)
             .await
             .unwrap();
+        #[expect(clippy::disallowed_methods, reason = "read the connection PRAGMA")]
         let secure_delete: i64 = sqlx::query_scalar("PRAGMA secure_delete")
-            .fetch_one(journal.connection.as_mut().unwrap())
+            .fetch_one(&mut *writer)
             .await
             .unwrap();
         assert_eq!(journal_mode, "wal");
         assert_eq!(synchronous, expected);
+        #[expect(clippy::disallowed_methods, reason = "read the connection PRAGMA")]
         let busy: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
-            .fetch_one(journal.connection.as_mut().unwrap())
+            .fetch_one(&mut *writer)
             .await
             .unwrap();
         assert_eq!(busy, SQLITE_BUSY_TIMEOUT.as_millis() as i64);
         #[cfg(target_os = "macos")]
         {
+            #[expect(clippy::disallowed_methods, reason = "read the connection PRAGMA")]
             let flush: i64 = sqlx::query_scalar("PRAGMA fullfsync")
-                .fetch_one(journal.connection.as_mut().unwrap())
+                .fetch_one(&mut *writer)
                 .await
                 .unwrap();
             assert_eq!(
@@ -61,7 +69,7 @@ async fn the_durability_configuration_is_pinned() {
                 i64::from(durability == hellas_private::Durability::Power)
             );
         }
-        assert_eq!(locking_mode, "exclusive");
+        assert_eq!(locking_mode, "normal");
         assert_eq!(secure_delete, 1);
     }
 }
@@ -159,7 +167,7 @@ async fn a_lost_write_acknowledgement_requires_replay() {
             entered = started => entered.unwrap(),
             result = &mut append => panic!("append completed before cancellation: {result:?}"),
         }
-        // SQLite has started the insert; cancellation loses its acknowledgement.
+        // SQLite has started the commit; cancellation loses its acknowledgement.
     }
     assert_err!(
         journal.append(b"must not append").await,
@@ -209,66 +217,39 @@ async fn pre_cutover_journals_are_refused_without_migration_or_legacy_replay() {
     let directory = tempfile::tempdir().unwrap();
     let location = StoreLocation::for_test(directory.path());
     let path = Journal::path(&location, "old");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let options = SqliteConnectOptions::new()
-        .filename(&path)
-        .create_if_missing(true);
-    let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
-    sqlx::raw_sql(include_str!("schema.sql"))
-        .execute(&mut connection)
+    use sqlx::{Connection as _, SqliteConnection, sqlite::SqliteConnectOptions};
+    let (mut journal, _) = Journal::open_latest(&location, "old", id()).await.unwrap();
+    journal.append(b"old private metadata").await.unwrap();
+    journal.close().await;
+    let options = SqliteConnectOptions::new().filename(&path);
+    let mut conn = SqliteConnection::connect_with(&options).await.unwrap();
+    sqlx::query_file!("queries/test_drop_migrations.sql")
+        .execute(&mut conn)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO record(payload) VALUES (?)")
-        .bind(b"old private metadata".as_slice())
-        .execute(&mut connection)
-        .await
-        .unwrap();
-    connection.close().await.unwrap();
-    assert!(matches!(
+    conn.close().await.unwrap();
+    assert_err!(
         Journal::open_latest(&location, "old", id()).await,
-        Err(JournalError::Version { found: 0 })
-    ));
-    assert!(matches!(
+        JournalError::Legacy { .. }
+    );
+    assert_err!(
         Journal::open_existing(&location, "old", id()).await,
-        Err(JournalError::Version { found: 0 })
-    ));
-    assert!(matches!(
+        JournalError::Legacy { .. }
+    );
+    assert_err!(
         Journal::inspect(&location, "old").await,
-        Err(JournalError::Version { found: 0 })
-    ));
-    let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
-    let bytes: Vec<u8> = sqlx::query_scalar("SELECT payload FROM record")
-        .fetch_one(&mut connection)
-        .await
-        .unwrap();
-    assert_eq!(bytes, b"old private metadata");
-    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
-        .fetch_one(&mut connection)
-        .await
-        .unwrap();
-    assert_eq!(version, 0);
-    connection.close().await.unwrap();
-}
-
-/// A version-1 journal recorded a contiguous block cursor. It belongs to a
-/// chain this binary no longer follows, so it is refused, not read.
-#[tokio::test]
-async fn a_block_cursor_journal_is_refused_without_migration() {
-    let directory = tempfile::tempdir().unwrap();
-    let location = StoreLocation::for_test(directory.path());
-    let (journal, _) = Journal::open_latest(&location, "v1", id()).await.unwrap();
-    drop(journal);
-    let options = SqliteConnectOptions::new().filename(Journal::path(&location, "v1"));
-    let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
-    sqlx::raw_sql("PRAGMA user_version = 1")
-        .execute(&mut connection)
-        .await
-        .unwrap();
-    connection.close().await.unwrap();
-    assert!(matches!(
-        Journal::open_latest(&location, "v1", id()).await,
-        Err(JournalError::Version { found: 1 })
-    ));
+        JournalError::Legacy { .. }
+    );
+    let mut conn = SqliteConnection::connect_with(&options).await.unwrap();
+    assert_eq!(
+        sqlite::read_records(&mut conn).await.unwrap(),
+        [b"old private metadata"]
+    );
+    assert_err!(
+        sqlite::check_schema(&mut conn, &path, true).await,
+        JournalError::Legacy { .. }
+    );
+    conn.close().await.unwrap();
 }
 
 /// A format-5 channel journal predates the loss totals in its checkpoint.
@@ -287,13 +268,7 @@ async fn a_channel_journal_without_loss_totals_is_refused_by_name() {
         .unwrap();
     journal.append(b"format-5 record").await.unwrap();
     journal.close().await;
-    let options = SqliteConnectOptions::new().filename(Journal::path(&location, "old"));
-    let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
-    sqlx::raw_sql("UPDATE journal SET kind = 5")
-        .execute(&mut connection)
-        .await
-        .unwrap();
-    connection.close().await.unwrap();
+    test_support::set_kind(&Journal::path(&location, "old"), 5).await;
     let opened = Journal::open_existing(&location, "old", channel).await;
     let Err(error @ JournalError::UnknownKind { kind: 5, .. }) = opened else {
         panic!("a format-5 journal opened: {:?}", opened.map(|_| ()));

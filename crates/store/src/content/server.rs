@@ -110,6 +110,9 @@ fn status(error: Error) -> WireStatus {
         Error::Conflict => (WireCode::Aborted, "pin or cursor changed"),
         Error::Capacity => (WireCode::ResourceExhausted, "content reservation exhausted"),
         Error::Invalid(message) => (WireCode::InvalidArgument, message),
+        Error::Database(_) => (WireCode::InvalidArgument, "content database"),
+        Error::StoredPin(_) => (WireCode::InvalidArgument, "stored pin"),
+        Error::Legacy | Error::Migration(_) => (WireCode::Internal, "content database failed"),
         Error::Io(_) => (WireCode::Internal, "content IO failed"),
         Error::Remote(code) => (code, "remote content operation failed"),
     };

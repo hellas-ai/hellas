@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO hub_files (object, size, repo, revision, path)\nVALUES (?, ?, ?, ?, ?)\nON CONFLICT DO NOTHING;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "7e87eba026706616308e6ffe768a938364b38416678dfd97d8034533248698a5"
+}

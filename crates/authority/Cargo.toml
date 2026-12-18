@@ -40,7 +40,6 @@ prost = { version = "0.14", default-features = false, features = ["derive"] }
 serde.workspace = true
 serde_bytes.workspace = true
 serde_json.workspace = true
-sqlx.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "sync"] }

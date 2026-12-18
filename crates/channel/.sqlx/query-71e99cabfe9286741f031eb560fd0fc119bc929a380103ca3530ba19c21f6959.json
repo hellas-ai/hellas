@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT key, kind, role, generation, checkpoint FROM journal",
+  "query": "SELECT key, kind, role, generation, checkpoint\nFROM journal\nWHERE id = 1;\n",
   "describe": {
     "columns": [
       {
@@ -70,5 +70,5 @@
       true
     ]
   },
-  "hash": "c7f20a6c9b3b5e2331d96e2e3f717319a0553e48e26bfa9c4a468f87cad25c80"
+  "hash": "71e99cabfe9286741f031eb560fd0fc119bc929a380103ca3530ba19c21f6959"
 }
