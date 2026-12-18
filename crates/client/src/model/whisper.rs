@@ -3,7 +3,7 @@ use super::{native::Native, package::ComputeJob};
 use anyhow::{Context, Result, bail, ensure};
 use catena_models::{
     weights::preparation::Binding,
-    whisper::{Config, Generation, audio, setup},
+    whisper::{CHUNK, CHUNK_STEPS, Config, Generation, START, audio, graph, setup},
 };
 use hellas_rpc::protocol::invocation::{Artifact, compute::*, output::InvocationOutput};
 use hellas_store::content::{LocalStore, Scope};
@@ -16,6 +16,9 @@ pub const CHECKPOINT: [&str; 4] = [
     "model.safetensors",
 ];
 pub const OUTPUT: &str = "transcription";
+const STATUS: &str = "status";
+/// Chunk statuses that end decoding: end of text, or nonfinite logits.
+const FINISHED: [u64; 2] = [1, 2];
 
 pub(super) struct Whisper {
     config: Config,
@@ -129,32 +132,56 @@ impl Whisper {
         let input = |name: &str| Arg::Input {
             object: name.into(),
         };
+        // The decode state between chunks. The token buffer is the result.
+        let layers = self.config.decoder_layers;
+        let mut state = vec!["control".to_owned(), OUTPUT.into()];
+        for kind in ["self", "cross"] {
+            state
+                .extend((0..layers).flat_map(|l| [format!("{kind}-k{l}"), format!("{kind}-v{l}")]));
+        }
         let mut args = vec![
             input("features"),
-            Arg::U64(max_new_tokens as u64),
             Arg::U64(language.into()),
             Arg::U64(self.config.decoder_start_token_id.into()),
             Arg::U64(self.generation.task_to_id["transcribe"].into()),
             Arg::U64(self.generation.no_timestamps_token_id.into()),
-            Arg::U64(self.config.eos_token_id.into()),
             input("language-mask"),
-            input("text-mask"),
             input("begin-mask"),
         ];
         args.extend_from_slice(&self.weights);
         let mut calls = Vec::from_iter(self.setup.iter().cloned());
         calls.push(Call {
-            entry: "whisper.transcribe".into(),
+            entry: START.into(),
             args,
-            bind: vec![Bind::Name(OUTPUT.into())],
+            bind: state.iter().cloned().map(Bind::Name).collect(),
         });
+        let mut args = vec![
+            Arg::U64(max_new_tokens as u64),
+            Arg::U64(self.config.eos_token_id.into()),
+            input("text-mask"),
+            input("begin-mask"),
+        ];
+        args.extend(state.iter().map(|name| Arg::Slot { name: name.clone() }));
+        let decoder = graph::decoder_names(&self.config).len();
+        args.extend_from_slice(&self.weights[self.weights.len() - decoder..]);
+        let mut bind: Vec<_> = state.into_iter().map(Bind::Name).collect();
+        bind.push(Bind::Name(STATUS.into()));
         Ok(ComputeJob {
             environment: self.environment.clone(),
             content: self.content.clone(),
             inputs,
             plan: Plan {
                 calls,
-                step: None,
+                step: Some(Step {
+                    entry: CHUNK.into(),
+                    args: args.into_iter().map(StepArg::Arg).collect(),
+                    bind,
+                    emit: STATUS.into(),
+                    stop: Stop {
+                        any_of: FINISHED.into(),
+                        max_steps: (max_new_tokens as u64).div_ceil(CHUNK_STEPS),
+                    },
+                }),
                 outputs: vec![Declared {
                     slot: OUTPUT.into(),
                     kind: OutputKind::Buffer {
@@ -170,12 +197,13 @@ impl Whisper {
             .context("result size overflow")
     }
     pub fn decode(&self, output: &InvocationOutput) -> Result<Transcription> {
-        let [artifact] = output.artifacts.as_slice() else {
-            bail!("expected one transcription artifact")
-        };
+        let artifact = output
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.name == OUTPUT)
+            .context("missing transcription artifact")?;
         ensure!(
-            artifact.name == OUTPUT
-                && artifact.format == "catena.bytes.v1"
+            artifact.format == "catena.bytes.v1"
                 && artifact.bytes.as_bytes().len() as u64 == self.output_bytes()?,
             "invalid transcription artifact"
         );
