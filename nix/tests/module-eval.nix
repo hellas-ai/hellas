@@ -303,6 +303,11 @@ in
     assert workerService.environment.TMPDIR == "/var/tmp/hellas";
     assert builtins.elem "/var/tmp/hellas" workerService.serviceConfig.ReadWritePaths;
     assert defaultProviderService.environment.TMPDIR == "/run/hellas";
+    assert workerService.serviceConfig.ExecPaths == [ "/var/tmp/hellas" ];
+    assert defaultProviderService.serviceConfig.ExecPaths == [ "/run/hellas" ];
+    assert
+      (evalProvider { scratchDir = "/var/lib/hellas/./scratch/"; })
+      .config.systemd.services.hellas.serviceConfig.ExecPaths == [ "/var/lib/hellas/scratch" ];
     assert
       !(assertion "may not override" (evalProvider {
         extraArgs = [ "--identity=/tmp/id" ];
