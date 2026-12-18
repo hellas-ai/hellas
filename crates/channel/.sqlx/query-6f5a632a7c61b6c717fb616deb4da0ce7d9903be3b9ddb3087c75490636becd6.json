@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO record (payload) VALUES (?);\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "6f5a632a7c61b6c717fb616deb4da0ce7d9903be3b9ddb3087c75490636becd6"
+}

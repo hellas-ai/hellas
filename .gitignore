@@ -1,4 +1,5 @@
 /target
+/crates/*/target/sqlx/
 /.pre-commit-config.yaml
 /result*
 .direnv

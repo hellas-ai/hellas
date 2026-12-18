@@ -1374,7 +1374,6 @@ async fn a_previous_format_paid_channel_names_the_store_to_reset() {
         WorkStoreError,
         journal::{Journal, JournalError, JournalKind},
     };
-    use sqlx::Connection as _;
     let root = tempfile::tempdir().unwrap();
     let location = hellas_private::StoreLocation::for_test(root.path());
     let ready = fixture::ready();
@@ -1395,16 +1394,7 @@ async fn a_previous_format_paid_channel_names_the_store_to_reset() {
         hex::encode(ChannelStore::journal_key(ready.channel()))
     );
     let path = Journal::path(&location, &stem);
-    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&path);
-    let mut connection = sqlx::SqliteConnection::connect_with(&options)
-        .await
-        .unwrap();
-    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
-    sqlx::raw_sql("UPDATE journal SET kind = 6")
-        .execute(&mut connection)
-        .await
-        .unwrap();
-    connection.close().await.unwrap();
+    hellas_channel::work_store::journal::test_support::set_kind(&path, 6).await;
     let error = ChannelStore::recover(
         &location,
         ready.channel().clone(),

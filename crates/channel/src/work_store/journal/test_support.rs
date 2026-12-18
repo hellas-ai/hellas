@@ -46,17 +46,18 @@ pub(super) async fn after_append(path: &Path, payload: &[u8]) {
 }
 
 impl Journal {
-    /// Query the synchronous mode of the connection that owns this journal.
-    pub async fn synchronous_for_test(&mut self) -> i64 {
-        #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
-        let query = sqlx::query_scalar("PRAGMA synchronous");
-        query
-            .fetch_one(self.connection.as_mut().unwrap())
-            .await
-            .unwrap()
+    async fn writer(&self) -> tokio::sync::MappedMutexGuard<'_, sqlx::SqliteConnection> {
+        self.log.as_ref().unwrap().0.writer().await.unwrap()
     }
 
-    /// Pause the next statement on SQLite's worker until the sender is dropped.
+    /// Query the synchronous mode of the connection that owns this journal.
+    pub async fn synchronous_for_test(&mut self) -> i64 {
+        #[expect(clippy::disallowed_methods, reason = "read the connection PRAGMA")]
+        let query = sqlx::query_scalar("PRAGMA synchronous");
+        query.fetch_one(&mut *self.writer().await).await.unwrap()
+    }
+
+    /// Pause the next commit on SQLite's worker until the sender is dropped.
     /// Tokio's blocking pool does not control sqlx's dedicated SQLite thread.
     pub async fn pause_next_statement(
         &mut self,
@@ -67,13 +68,12 @@ impl Journal {
         let (entered, started) = tokio::sync::oneshot::channel();
         let (release, blocked) = std::sync::mpsc::channel();
         let mut entered = Some(entered);
-        self.connection
-            .as_mut()
-            .unwrap()
+        self.writer()
+            .await
             .lock_handle()
             .await
             .unwrap()
-            .set_progress_handler(1, move || {
+            .set_commit_hook(move || {
                 if let Some(entered) = entered.take() {
                     let _ = entered.send(());
                     let _ = blocked.recv();
@@ -86,24 +86,26 @@ impl Journal {
     /// Release the paused statement and remove its one-shot test hook.
     pub async fn resume_statements(&mut self, release: std::sync::mpsc::Sender<()>) {
         drop(release);
-        self.connection
-            .as_mut()
-            .unwrap()
+        self.writer()
+            .await
             .lock_handle()
             .await
             .unwrap()
-            .remove_progress_handler();
+            .remove_commit_hook();
     }
 
     /// Makes the database itself refuse every `operation` on `table`,
     /// the way a full disk or an I/O error would.
     pub async fn refuse(&mut self, operation: &str, table: &str) {
-        #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "SQLite trigger operations and table names cannot be bound"
+        )]
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "CREATE TEMP TRIGGER refuse_{operation}_{table} BEFORE {operation} ON {table} \
              BEGIN SELECT RAISE(ABORT, 'refused'); END"
         )))
-        .execute(self.connection.as_mut().unwrap())
+        .execute(&mut *self.writer().await)
         .await
         .unwrap();
     }
@@ -149,7 +151,7 @@ impl Drop for DelayDropClose {
     }
 }
 pub(super) fn defer_drop(journal: &mut Journal) -> bool {
-    if journal.connection.is_none() {
+    if journal.log.is_none() {
         return false;
     }
     let delay = CLOSE_DELAYS.get().and_then(|delays| {
@@ -163,7 +165,7 @@ pub(super) fn defer_drop(journal: &mut Journal) -> bool {
     let Some(delay) = delay else {
         return false;
     };
-    let connection = journal.connection.take().unwrap();
+    let log = journal.log.take().unwrap();
     let ownership = journal.ownership.take();
     let waiting = delay.clone();
     let worker = std::thread::spawn(move || {
@@ -172,9 +174,23 @@ pub(super) fn defer_drop(journal: &mut Journal) -> bool {
             released = waiting.ready.wait(released).unwrap();
         }
         drop(released);
-        let _ = futures::executor::block_on(connection.close());
+        let _ = futures::executor::block_on(log.0.close_writer());
         drop(ownership);
     });
     delay.workers.lock().unwrap().push(worker);
     true
+}
+
+/// Simulate a file written with an earlier journal format.
+pub async fn set_kind(path: &Path, kind: i64) {
+    use sqlx::Connection as _;
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(path);
+    let mut connection = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .unwrap();
+    sqlx::query_file!("queries/test_kind.sql", kind)
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    connection.close().await.unwrap();
 }
