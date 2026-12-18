@@ -32,3 +32,11 @@ pub use fetch_registry::{
 };
 #[cfg(feature = "otel")]
 pub use metrics::ExecutorMetrics;
+
+/// Trusted roots built by `hellas program --precompile`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Native {
+    pub stores: Vec<std::path::PathBuf>,
+    pub compile: bool,
+}

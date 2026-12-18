@@ -42,6 +42,7 @@ impl GpuArgs {
                 self.evaluator.as_deref(),
             )
             .map_err(anyhow::Error::msg)?,
+            native: None,
             session_programs: self.gpu_session_programs,
             session_asset_bytes: self.gpu_session_asset_bytes,
         })
