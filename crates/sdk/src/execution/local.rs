@@ -176,6 +176,7 @@ pub async fn spawn(
     if let Some(value) = bounds.session_asset_bytes {
         gpu.session_asset_bytes = value.get();
     }
+    gpu.native = bounds.native.clone();
     config.gpu_config = Some(gpu);
     hellas_executor::Executor::spawn_configured(config, context).await
 }

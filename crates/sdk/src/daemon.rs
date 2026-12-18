@@ -294,6 +294,38 @@ impl Core {
         } else {
             core.node().resource_configuration().await?
         };
+        #[cfg(feature = "compute")]
+        if let Some(native) = &candidate.document.execution.native
+            && !native.compile
+        {
+            let evaluators: Vec<_> = candidate
+                .work
+                .info
+                .iter()
+                .filter(|b| {
+                    !b.down
+                        && matches!(
+                            candidate.document.backends[&b.id].kind,
+                            crate::daemon_config::BackendKind::Local { .. }
+                        )
+                })
+                .filter_map(|b| b.evaluator.as_deref())
+                .collect();
+            let stored;
+            let paid = match &approval {
+                Some((_, _, policy)) => policy.as_ref(),
+                None => {
+                    stored = core.node().paid_policy().await?;
+                    stored.as_ref().filter(|p| p.enabled).map(|p| &p.policy)
+                }
+            };
+            if let Some(policy) = paid {
+                native.check_admissions(&policy.invocation_policy.admissions, &evaluators)?;
+            }
+            for resource in configuration.resources() {
+                native.check_admissions(&resource.invocation_policy.admissions, &evaluators)?;
+            }
+        }
         if changed {
             let (redacted, secrets) = candidate.document.redacted();
             let document = ConfigurationDocument {
@@ -594,6 +626,28 @@ impl Core {
             }
         }
         let (models, mut index) = self.runtime.models(&document, &info).await;
+        #[cfg(feature = "compute")]
+        if let Some(native) = &document.execution.native
+            && !native.compile
+        {
+            for (spec, id) in document.model_routes() {
+                if matches!(
+                    document.backends[id].kind,
+                    crate::daemon_config::BackendKind::Local { .. }
+                ) {
+                    let evaluator = hellas_gateway::BackendInfo::evaluator_for(&info, id)
+                        .ok_or("missing local evaluator for precompiled model")?;
+                    let package = models
+                        .get(spec)
+                        .ok_or("missing precompiled model")?
+                        .as_ref()
+                        .map_err(|error| error.clone())?
+                        .get(evaluator)
+                        .ok_or("missing precompiled model evaluator")?;
+                    native.check_admissions(&package.compute_admissions()?, &[evaluator])?;
+                }
+            }
+        }
         let work = prepared::PreparedWork::new(info.clone());
         document.validate_resolved(&info).map_err(Error::from)?;
         let (router, mut failures) = hellas_gateway::router::with_models(
