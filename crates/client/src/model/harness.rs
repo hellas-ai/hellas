@@ -217,10 +217,20 @@ impl<A: Assets> Remote<A> {
                 })
                 .collect::<Result<_>>()?,
             bind: bind(step.bind),
-            chunks: vec![Chunk::tokens(&step.emit)],
-            stop: Some(Stop {
-                slot: step.emit,
-                any_of: step.stop,
+            chunks: step
+                .chunks
+                .into_iter()
+                .map(|chunk| Chunk {
+                    slot: chunk.slot,
+                    len: chunk.len,
+                    name: chunk.name,
+                    format: chunk.format,
+                    max_bytes: chunk.max_bytes,
+                })
+                .collect(),
+            stop: step.stop.map(|stop| Stop {
+                slot: stop.slot,
+                any_of: stop.any_of,
             }),
             max_steps: step.max_steps,
         })
@@ -315,8 +325,11 @@ mod tests {
                         harness::StepArg::Arg(tensor),
                     ],
                     bind: vec![None, Some("next".into())],
-                    emit: "next".into(),
-                    stop: vec![2],
+                    chunks: vec![harness::Chunk::tokens("next")],
+                    stop: Some(harness::Stop {
+                        slot: "next".into(),
+                        any_of: vec![2],
+                    }),
                     max_steps: 4,
                 }),
                 ..harness::Plan::default()

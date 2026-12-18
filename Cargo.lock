@@ -783,7 +783,7 @@ dependencies = [
 [[package]]
 name = "catena-models"
 version = "0.1.0"
-source = "git+https://github.com/hellas-ai/catena-models.git?rev=e0c18290c7635f708c6e6dc4ec9cef8696a2d5f5#e0c18290c7635f708c6e6dc4ec9cef8696a2d5f5"
+source = "git+https://github.com/hellas-ai/catena-models.git?rev=35e85c2c64f7e13e2977e37581dd51513cd9a560#35e85c2c64f7e13e2977e37581dd51513cd9a560"
 dependencies = [
  "anyhow",
  "axum",

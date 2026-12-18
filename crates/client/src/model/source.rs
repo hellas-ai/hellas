@@ -1,5 +1,6 @@
 //! Model selection and resolution from immutable Hub references or local checkpoints.
 mod stored;
+use super::lfm3_audio::{MAIN, PROJECTOR, Pair};
 use super::{ModelFiles, ModelKind, ModelSpec, gguf, native, qwen3};
 use anyhow::{Context, Result, ensure};
 use hellas_rpc::ContentRef;
@@ -129,11 +130,13 @@ impl File {
 
 pub(super) enum Resolved {
     Gguf(Gguf),
+    Lfm3Audio(Arc<Pair>),
     Native(native::Kind, Arc<native::Native>),
 }
 
 pub(super) enum Source<'a> {
     Gguf(File),
+    Lfm3Audio([File; 2]),
     Checkpoint(Kind, Origin, Option<&'a ModelSpec>),
 }
 impl<'a> Source<'a> {
@@ -154,6 +157,15 @@ impl<'a> Source<'a> {
             None => {
                 let metadata = std::fs::metadata(path)?;
                 let directory = if metadata.is_dir() {
+                    let pair = [path.join(MAIN), path.join(PROJECTOR)];
+                    if pair.iter().any(|f| f.is_file()) {
+                        ensure!(
+                            pair.iter().all(|f| f.is_file()),
+                            "LFM3-Audio requires both {MAIN} and {PROJECTOR}"
+                        );
+                        ensure!(!spec.has_companions(), "LFM3-Audio has a fixed projector");
+                        return Ok(Self::Lfm3Audio(pair.map(File::Local)));
+                    }
                     path.as_path()
                 } else {
                     ensure!(
@@ -236,6 +248,10 @@ impl<'a> Source<'a> {
                 let name = super::package::model_name(file.path())?.into();
                 (kind, name)
             }
+            Self::Lfm3Audio(_) => (
+                ModelKind::Text,
+                super::package::model_name(Path::new(MAIN))?.into(),
+            ),
             Self::Checkpoint(kind, origin, _) => (
                 match kind {
                     native::Kind::Flux => ModelKind::Image,
@@ -265,6 +281,13 @@ impl<'a> Source<'a> {
                 file.register(&mut files);
                 files
             }
+            Self::Lfm3Audio(pair) => {
+                let mut files = ModelFiles::default();
+                for file in pair {
+                    file.register(&mut files);
+                }
+                files
+            }
             Self::Checkpoint(kind, origin, companions) => {
                 native::Snapshot::open(origin, kind, companions)?.originals
             }
@@ -273,6 +296,10 @@ impl<'a> Source<'a> {
     pub fn resolve(self, store: Option<&DiskStore>) -> Result<Resolved> {
         Ok(match self {
             Self::Gguf(file) => Resolved::Gguf(file.gguf(store)?),
+            Self::Lfm3Audio([main, projector]) => Resolved::Lfm3Audio(Arc::new(Pair {
+                main: main.gguf(store)?,
+                projector: projector.gguf(store)?,
+            })),
             Self::Checkpoint(kind, origin, companions) => Resolved::Native(
                 kind,
                 Arc::new(native::Snapshot::open(origin, kind, companions)?.resolve(store)?),

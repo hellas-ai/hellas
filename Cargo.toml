@@ -45,7 +45,7 @@ axum = "0.8"
 base64 = "0.23"
 bytes = "1"
 catena-lang = { git = "https://github.com/hellas-ai/catena-lang.git", branch = "master", default-features = false }
-catena-models = { git = "https://github.com/hellas-ai/catena-models.git", rev = "e0c18290c7635f708c6e6dc4ec9cef8696a2d5f5" }
+catena-models = { git = "https://github.com/hellas-ai/catena-models.git", rev = "35e85c2c64f7e13e2977e37581dd51513cd9a560" }
 cc = "1"
 ciborium = "0.2"
 commonware-actor = { git = "https://github.com/hellas-ai/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8" }
