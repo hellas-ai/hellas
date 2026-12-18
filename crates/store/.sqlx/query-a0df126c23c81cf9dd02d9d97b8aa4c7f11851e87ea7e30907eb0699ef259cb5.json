@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT repo, revision, path\nFROM hub_files\nWHERE object = ? AND size = ?\nORDER BY repo, revision, path;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "repo",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "hub_files",
+            "name": "repo"
+          }
+        }
+      },
+      {
+        "name": "revision",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "hub_files",
+            "name": "revision"
+          }
+        }
+      },
+      {
+        "name": "path",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "hub_files",
+            "name": "path"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "a0df126c23c81cf9dd02d9d97b8aa4c7f11851e87ea7e30907eb0699ef259cb5"
+}

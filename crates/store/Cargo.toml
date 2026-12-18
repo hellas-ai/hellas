@@ -22,6 +22,7 @@ futures-core.workspace = true
 hellas-auth.workspace = true
 hellas-private.workspace = true
 hellas-rpc.workspace = true
+hellas-storage = { workspace = true, features = ["sqlite"] }
 hellas-wire = { workspace = true, features = ["mux", "iroh"] }
 hellas-xet = { workspace = true, features = ["chunking"] }
 iroh = { workspace = true, features = ["tls-ring"] }
@@ -32,7 +33,7 @@ serde.workspace = true
 serde_ipld_dagcbor.workspace = true
 serde_json = { workspace = true }
 sha2.workspace = true
-sqlx.workspace = true
+sqlx = { workspace = true, features = ["macros", "migrate", "sqlx-toml"] }
 tempfile.workspace = true
 thiserror = { workspace = true }
 tokio = { workspace = true, features = [
@@ -56,6 +57,7 @@ url = "2"
 
 [dev-dependencies]
 hellas-private = { workspace = true, features = ["test-support"] }
+hellas-storage = { workspace = true, features = ["test-support"] }
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = [
     "aws-lc-rs",

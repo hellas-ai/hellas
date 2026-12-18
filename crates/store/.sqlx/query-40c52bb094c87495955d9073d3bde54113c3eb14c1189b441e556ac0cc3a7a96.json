@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM declarations WHERE name = ?;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "40c52bb094c87495955d9073d3bde54113c3eb14c1189b441e556ac0cc3a7a96"
+}

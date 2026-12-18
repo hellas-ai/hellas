@@ -1,0 +1,3 @@
+[common]
+# Channel builds store as a dependency while preparing the journal schema.
+database-url-var = "STORE_DATABASE_URL"

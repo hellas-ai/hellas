@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO declarations (name, digest) VALUES (?, ?)\nON CONFLICT (name) DO UPDATE SET digest = excluded.digest;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "0f7e5e1364405388d2f73bd45ace0f3b96e55fbc35c24a0d4f5fc4eaca666066"
+}

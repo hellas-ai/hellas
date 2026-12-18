@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE head SET generation = ? WHERE id = 1;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "0f695219d5bb5a5ef5e8d0ea73d92e8e6135837959a71dc7af2ccdeef4eb2f0f"
+}

@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT count(*) AS \"matches!\" FROM declarations WHERE name = ? AND digest = ?;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "matches!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "96ec1b4b112cc221ff0167d7ef7585f406c28b953cba18646af708712306f0e3"
+}

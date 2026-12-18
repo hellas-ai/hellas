@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DROP TRIGGER IF EXISTS reject_delete;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "6b22d0522b7974dae5e5cc51bdd7b69812e88e7c49c979ed07363ccf78e1ab0c"
+}

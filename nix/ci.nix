@@ -142,11 +142,7 @@ let
         (cargoEnv rustToolchain);
     sqlx-prepare = mkCargo "check-sqlx-prepare" (lib.getExe sqlxPrepare) (cargoEnv rustToolchain);
     sqruff = mk "check-sqruff" ''
-      shopt -s nullglob
-      files=(crates/*/{migrations,queries}/*.sql)
-      if (( ''${#files[@]} )); then
-        sqruff lint --dialect sqlite "''${files[@]}"
-      fi
+      sqruff lint --dialect sqlite crates/*/{migrations,queries}/*.sql
     '' [ pkgs.sqruff ];
     fmt = mk "check-fmt" "cargo fmt --all -- --check" [ rustToolchain ];
     clippy = mkCargo "check-clippy" "cargo clippy ${clippyArgs}" (cargoEnv rustToolchain);

@@ -3722,6 +3722,7 @@ dependencies = [
  "hellas-auth",
  "hellas-private",
  "hellas-rpc",
+ "hellas-storage",
  "hellas-wire",
  "hellas-xet",
  "iroh",

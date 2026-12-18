@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT identity, generation FROM head WHERE id = 1;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "identity",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "head",
+            "name": "identity"
+          }
+        }
+      },
+      {
+        "name": "generation",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "head",
+            "name": "generation"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "1b7cd415be938e2f8244df3ee3907db23a2b9fdf573f64663117704ad8955f13"
+}

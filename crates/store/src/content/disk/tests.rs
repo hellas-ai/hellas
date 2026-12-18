@@ -1,6 +1,35 @@
 use super::*;
 use futures::{FutureExt, StreamExt};
+use hellas_storage::{Storage, Transaction};
+use metadata::Read as _;
 use std::io::Write;
+
+mod conformance;
+
+impl DiskStore {
+    async fn refuse_pins(&self) {
+        sqlx::query_file!("queries/test_reject_pin.sql")
+            .execute(&mut *self.writer().await)
+            .await
+            .unwrap();
+    }
+
+    async fn allow_pins(&self) {
+        sqlx::query_file!("queries/test_drop_pin.sql")
+            .execute(&mut *self.writer().await)
+            .await
+            .unwrap();
+    }
+
+    fn db(&self) -> &Database {
+        &self.core.disk.as_ref().unwrap().db.0
+    }
+
+    async fn writer(&self) -> tokio::sync::MappedMutexGuard<'_, sqlx::SqliteConnection> {
+        self.db().writer().await.unwrap()
+    }
+}
+
 fn pin(name: &str) -> PinTarget {
     PinTarget {
         name: PinName::new(name.into()).unwrap(),
@@ -57,11 +86,30 @@ async fn failed_sqlite_commit_never_exposes_a_pin_to_an_existing_watch() {
         .watch(&Scope::Owner, "new", cursor.clone())
         .await
         .unwrap();
-    let disk = store.core.disk.as_ref().unwrap();
-    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
-    sqlx::raw_sql("CREATE TRIGGER keep_base_insert BEFORE INSERT ON pins WHEN NEW.name='base' BEGIN SELECT RAISE(ABORT,'unchanged pin written'); END; CREATE TRIGGER keep_base_update BEFORE UPDATE ON pins WHEN OLD.name='base' BEGIN SELECT RAISE(ABORT,'unchanged pin written'); END; CREATE TRIGGER keep_base_delete BEFORE DELETE ON pins WHEN OLD.name='base' BEGIN SELECT RAISE(ABORT,'unchanged pin written'); END;").execute(&disk.db).await.unwrap();
-    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
-    sqlx::raw_sql("CREATE TRIGGER reject_pin BEFORE INSERT ON pins BEGIN SELECT RAISE(ABORT,'injected'); END;").execute(&disk.db).await.unwrap();
+    let persisted = async || {
+        store
+            .db()
+            .read()
+            .await
+            .unwrap()
+            .pins()
+            .await
+            .unwrap()
+            .contains_key(&pin("new").name)
+    };
+    sqlx::query_file!("queries/test_keep_base_insert.sql")
+        .execute(&mut *store.writer().await)
+        .await
+        .unwrap();
+    sqlx::query_file!("queries/test_keep_base_update.sql")
+        .execute(&mut *store.writer().await)
+        .await
+        .unwrap();
+    sqlx::query_file!("queries/test_keep_base_delete.sql")
+        .execute(&mut *store.writer().await)
+        .await
+        .unwrap();
+    store.refuse_pins().await;
     let value = PinValue {
         target: Target::Object(object),
         policy: PinPolicy::Public,
@@ -81,17 +129,8 @@ async fn failed_sqlite_commit_never_exposes_a_pin_to_an_existing_watch() {
             .is_none()
     );
     assert!(watch.next().now_or_never().is_none());
-    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM pins WHERE name='new'")
-        .fetch_one(&disk.db)
-        .await
-        .unwrap();
-    assert_eq!(count, 0);
-    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
-    sqlx::raw_sql("DROP TRIGGER reject_pin")
-        .execute(&disk.db)
-        .await
-        .unwrap();
+    assert!(!persisted().await);
+    store.allow_pins().await;
     store
         .set_pin(&Scope::Owner, &pin("new").name, None, Some(value))
         .await
@@ -99,12 +138,7 @@ async fn failed_sqlite_commit_never_exposes_a_pin_to_an_existing_watch() {
     assert!(
         matches!(watch.next().await.unwrap().unwrap(),PinEvent::Set{name,..}if name.as_str()=="new")
     );
-    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM pins WHERE name='new'")
-        .fetch_one(&disk.db)
-        .await
-        .unwrap();
-    assert_eq!(count, 1);
+    assert!(persisted().await);
 }
 #[tokio::test]
 async fn cancelling_the_caller_during_sqlite_wait_still_commits_before_watch_and_reopen() {
@@ -121,9 +155,9 @@ async fn cancelling_the_caller_during_sqlite_wait_still_commits_before_watch_and
         .await
         .unwrap();
     let disk = store.core.disk.as_ref().unwrap().clone();
-    // Keep the sole connection occupied while the effect updates its pending
+    // Keep the writer occupied while the effect updates its pending
     // state. Its returned watcher must remain behind the shared commit gate.
-    let tx = disk.db.begin().await.unwrap();
+    let tx = disk.db.0.write().await.unwrap();
     let authority = Arc::new(tokio::sync::Mutex::new(()));
     let acquiring = authority.clone();
     let scope = Scope::Owner.bind(
@@ -320,8 +354,7 @@ async fn failed_promotion_remains_scope_protected_until_retry_or_journal_recover
         .unwrap();
     session.accept_chunk(b"retain me").await.unwrap();
     drop(session);
-    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
-    sqlx::raw_sql("CREATE TRIGGER reject_pin BEFORE INSERT ON pins BEGIN SELECT RAISE(ABORT,'injected'); END;").execute(&store.core.disk.as_ref().unwrap().db).await.unwrap();
+    store.refuse_pins().await;
     assert!(
         store
             .restore_root(job, Target::Object(object), pin("retained"), None)
@@ -330,11 +363,7 @@ async fn failed_promotion_remains_scope_protected_until_retry_or_journal_recover
     );
     assert_eq!(store.collect(&Scope::Owner).await.unwrap().bytes, 0);
     assert_eq!(store.stats().unwrap().used, object.bytes());
-    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
-    sqlx::raw_sql("DROP TRIGGER reject_pin")
-        .execute(&store.core.disk.as_ref().unwrap().db)
-        .await
-        .unwrap();
+    store.allow_pins().await;
     // A restarted host restores its already-journaled reference before the
     // recovery barrier; global publication alone has not made it collectible.
     store.close().await;
@@ -413,9 +442,8 @@ async fn jobs_wait_for_provider_pin_commit_and_ignore_failed_pending_policy() {
         .await
         .unwrap();
     let local = LocalStore::Job(job.clone());
-    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
-    sqlx::raw_sql("CREATE TRIGGER reject_pin BEFORE INSERT ON pins BEGIN SELECT RAISE(ABORT,'injected'); END;").execute(&store.core.disk.as_ref().unwrap().db).await.unwrap();
-    let tx = store.core.disk.as_ref().unwrap().db.begin().await.unwrap();
+    store.refuse_pins().await;
+    let tx = store.db().write().await.unwrap();
     let generation = store.core.state.lock().unwrap().generation;
     let applying = store.clone();
     let pending = tokio::spawn(async move {
@@ -545,7 +573,7 @@ async fn root_reconciliation_preserves_an_owner_policy_change_queued_before_publ
         .remove(0)
         .1;
     let disk = store.core.disk.as_ref().unwrap();
-    let tx = disk.db.begin().await.unwrap();
+    let tx = disk.db.0.write().await.unwrap();
     let generation = store.core.state.lock().unwrap().generation;
     let owner = store.clone();
     let update = tokio::spawn(async move {
@@ -615,9 +643,7 @@ async fn failed_root_reconciliation_stays_protected_and_retry_cleans_its_tempora
         .set_pin(&Scope::Owner, &pin("cache").name, Some(&old), None)
         .await
         .unwrap();
-    let disk = store.core.disk.as_ref().unwrap();
-    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
-    sqlx::raw_sql("CREATE TRIGGER reject_pin BEFORE INSERT ON pins BEGIN SELECT RAISE(ABORT,'injected'); END;").execute(&disk.db).await.unwrap();
+    store.refuse_pins().await;
     assert!(
         store
             .restore_root(
@@ -636,11 +662,7 @@ async fn failed_root_reconciliation_stays_protected_and_retry_cleans_its_tempora
             .await,
         Err(Error::Denied)
     ));
-    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
-    sqlx::raw_sql("DROP TRIGGER reject_pin")
-        .execute(&disk.db)
-        .await
-        .unwrap();
+    store.allow_pins().await;
     store
         .restore_root(
             recovery_job(),
@@ -674,7 +696,7 @@ async fn an_opener_cannot_adopt_the_temporary_root_scope_while_its_pin_is_commit
     // pauses pin commit, rather than the preceding durable ownership claim.
     store.claim_work().await.unwrap();
     let disk = store.core.disk.as_ref().unwrap();
-    let tx = disk.db.begin().await.unwrap();
+    let tx = disk.db.0.write().await.unwrap();
     let generation = store.core.state.lock().unwrap().generation;
     let recovering = store.clone();
     let restored = tokio::spawn(async move {
@@ -742,9 +764,10 @@ async fn acquired_pin_deletion_can_retry_after_sql_failure_even_when_work_has_en
         };
         local.acquire_missing(&scope, vec![object]).await.unwrap();
         serving.join().unwrap();
-        let disk = store.core.disk.as_ref().unwrap();
-        #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
-        sqlx::raw_sql("CREATE TRIGGER reject_delete BEFORE DELETE ON pins BEGIN SELECT RAISE(ABORT,'injected'); END;").execute(&disk.db).await.unwrap();
+        sqlx::query_file!("queries/test_reject_delete.sql")
+            .execute(&mut *store.writer().await)
+            .await
+            .unwrap();
         let end = async {
             match &local {
                 LocalStore::Job(work) => work.end().await,
@@ -762,9 +785,8 @@ async fn acquired_pin_deletion_can_retry_after_sql_failure_even_when_work_has_en
                 .len(),
             1
         );
-        #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
-        sqlx::raw_sql("DROP TRIGGER reject_delete")
-            .execute(&disk.db)
+        sqlx::query_file!("queries/test_drop_delete.sql")
+            .execute(&mut *store.writer().await)
             .await
             .unwrap();
         match &local {
@@ -817,12 +839,7 @@ async fn work_owned_is_durable_before_the_first_scope_and_survives_all_pin_remov
         )
         .await
         .unwrap();
-    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM work_owned")
-        .fetch_one(&store.core.disk.as_ref().unwrap().db)
-        .await
-        .unwrap();
-    assert_eq!(count, 1);
+    assert!(store.db().read().await.unwrap().work_owned().await.unwrap());
     store.end_work(&scope).await.unwrap();
     let page = store
         .pins(&Scope::Owner, "", Cursor::default())
@@ -859,12 +876,16 @@ async fn work_owned_is_durable_before_the_first_scope_and_survives_all_pin_remov
     );
     let daemon = open(root.path()).await;
     daemon.claim_work().await.unwrap();
-    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM work_owned")
-        .fetch_one(&daemon.core.disk.as_ref().unwrap().db)
-        .await
-        .unwrap();
-    assert_eq!(count, 1);
+    assert!(
+        daemon
+            .db()
+            .read()
+            .await
+            .unwrap()
+            .work_owned()
+            .await
+            .unwrap()
+    );
     daemon.close().await;
 }
 
@@ -872,9 +893,10 @@ async fn work_owned_is_durable_before_the_first_scope_and_survives_all_pin_remov
 async fn a_failed_ownership_commit_cannot_open_a_work_scope_or_reserve_content() {
     let root = tempfile::tempdir().unwrap();
     let store = open(root.path()).await;
-    #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
-    sqlx::raw_sql("CREATE TRIGGER refuse_work_owned BEFORE INSERT ON work_owned BEGIN SELECT RAISE(FAIL, 'ownership write refused'); END;")
-        .execute(&store.core.disk.as_ref().unwrap().db).await.unwrap();
+    sqlx::query_file!("queries/test_refuse_work_owned.sql")
+        .execute(&mut *store.writer().await)
+        .await
+        .unwrap();
     let job = JobId {
         channel: Digest::hash(b"channel"),
         id: Digest::hash(b"work"),
@@ -934,20 +956,20 @@ async fn durability_modes_apply_real_sqlite_pragmas() {
         )
         .await
         .unwrap();
-        let db = &store.core.disk.as_ref().unwrap().db;
-        #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
+        let mut db = store.writer().await;
+        #[expect(clippy::disallowed_methods, reason = "read the connection PRAGMA")]
         let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
-            .fetch_one(db)
+            .fetch_one(&mut *db)
             .await
             .unwrap();
-        #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
+        #[expect(clippy::disallowed_methods, reason = "read the connection PRAGMA")]
         let synchronous: i64 = sqlx::query_scalar("PRAGMA synchronous")
-            .fetch_one(db)
+            .fetch_one(&mut *db)
             .await
             .unwrap();
-        #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
+        #[expect(clippy::disallowed_methods, reason = "read the connection PRAGMA")]
         let busy: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
-            .fetch_one(db)
+            .fetch_one(&mut *db)
             .await
             .unwrap();
         assert_eq!(mode, "wal");
@@ -955,13 +977,14 @@ async fn durability_modes_apply_real_sqlite_pragmas() {
         assert_eq!(busy, SQLITE_BUSY_TIMEOUT.as_millis() as i64);
         #[cfg(target_os = "macos")]
         {
-            #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
+            #[expect(clippy::disallowed_methods, reason = "read the connection PRAGMA")]
             let fullfsync: i64 = sqlx::query_scalar("PRAGMA fullfsync")
-                .fetch_one(db)
+                .fetch_one(&mut *db)
                 .await
                 .unwrap();
             assert_eq!(fullfsync, i64::from(durability == Durability::Power));
         }
+        drop(db);
         store.close().await;
     }
 }
@@ -1212,5 +1235,20 @@ async fn failed_reads_retire_only_the_bad_backing_and_preserve_replacements() {
             );
             store.close().await;
         }
+    }
+}
+
+#[tokio::test]
+async fn an_unmanaged_content_database_is_refused_without_baselining() {
+    let root = tempfile::tempdir().unwrap();
+    let store = open(root.path()).await;
+    sqlx::query_file!("queries/test_drop_migrations.sql")
+        .execute(&mut *store.writer().await)
+        .await
+        .unwrap();
+    store.close().await;
+    let location = StoreLocation::for_test(root.path());
+    for _ in 0..2 {
+        assert!(matches!(sqlite::open(&location).await, Err(Error::Legacy)));
     }
 }
