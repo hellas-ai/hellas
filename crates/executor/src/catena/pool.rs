@@ -512,6 +512,11 @@ impl Drop for Lease {
         if self.failed {
             self.worker = None;
         }
+        // Scratch (BW #264): retire the worker child after every job when asked.
+        if std::env::var_os("HELLAS_RECYCLE_WORKER").is_some_and(|v| v == "1") {
+            tracing::info!("retiring the Catena worker after its job (HELLAS_RECYCLE_WORKER=1)");
+            self.worker = None;
+        }
         let mut state = self
             .pool
             .state
