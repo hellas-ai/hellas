@@ -36,9 +36,35 @@ pub(crate) use storage::charged;
 /// The content reference of one regular file, hashed in one pass; a file
 /// that changes while it is read is an error, never a wrong identity.
 pub fn file_content(path: &std::path::Path) -> std::io::Result<ContentRef> {
+    file_content_with_range(path, |_| Ok(((), 0..0))).map(|(object, _, _)| object)
+}
+
+/// Select a bounded range using the open file's header and retain those
+/// bytes from the same stream that determines the content reference.
+pub fn file_content_with_range<T>(
+    path: &std::path::Path,
+    select: impl FnOnce(&mut std::fs::File) -> std::io::Result<(T, Range<u64>)>,
+) -> std::io::Result<(ContentRef, T, Vec<u8>)> {
+    use std::io::{Error, ErrorKind, Seek};
     let mut file = crate::open_regular_file(path)?;
     let stat = file.metadata()?;
-    let indexed = crate::hash_exact_length(&mut file, stat.len())?.ok_or_else(|| {
+    let (value, range) = select(&mut file)?;
+    if range.start > range.end || range.end > stat.len() {
+        return Err(Error::new(ErrorKind::InvalidInput, "invalid file range"));
+    }
+    file.rewind()?;
+    let mut bytes = Vec::new();
+    let mut offset = 0;
+    let indexed = crate::index_stream(&mut file, stat.len(), None, |chunk| {
+        let start = range.start.saturating_sub(offset);
+        let end = range.end.saturating_sub(offset).min(chunk.len() as u64);
+        if start < end {
+            bytes.extend_from_slice(&chunk[start as usize..end as usize]);
+        }
+        offset += chunk.len() as u64;
+        Ok(())
+    })?
+    .ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("{} changed while hashing", path.display()),
@@ -49,7 +75,7 @@ pub fn file_content(path: &std::path::Path) -> std::io::Result<ContentRef> {
             crate::StoreError::Read { source, .. } => source,
             error => std::io::Error::new(std::io::ErrorKind::InvalidData, error),
         })?;
-    Ok(indexed.object())
+    Ok((indexed.object(), value, bytes))
 }
 pub(crate) use acquire::Publication;
 pub use acquire::validate_https;

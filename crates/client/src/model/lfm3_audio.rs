@@ -2,7 +2,7 @@
 //! The caller supplies the conversation on every request. Only model setup
 //! can be shared between jobs on the worker.
 use super::{
-    GpuDialect,
+    GpuDialect, gguf,
     harness::{self, Assets, Remote},
     package::ComputeJob,
     program,
@@ -19,9 +19,30 @@ use std::{path::Path, sync::Arc};
 pub(super) const MAIN: &str = "LFM3-Audio-2B-BF16.gguf";
 pub(super) const PROJECTOR: &str = "mmproj-LFM3-Audio-2B-BF16.gguf";
 
+pub(super) fn codebook_range(
+    file: &mut std::fs::File,
+) -> std::io::Result<(gguf::Header, std::ops::Range<u64>)> {
+    use std::io::{Error, ErrorKind};
+    let header = gguf::read_header(file).map_err(Error::other)?;
+    let table = header
+        .tensors
+        .iter()
+        .find(|t| t.name == "a.gen.wav.quant.first.codebook.weight")
+        .filter(|t| t.dtype == gguf::Dtype::F32 && t.shape == [2016, 4])
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::InvalidData,
+                "missing or invalid LFM3-Audio FSQ table",
+            )
+        })?;
+    let range = table.offset..table.offset + table.bytes;
+    Ok((header, range))
+}
+
 pub(super) struct Pair {
     pub main: Gguf,
     pub projector: Gguf,
+    pub codebook: Vec<u8>,
 }
 impl Pair {
     pub fn model(&self) -> Result<Model> {
@@ -62,7 +83,9 @@ impl Lfm3Audio {
         let (voice, rendered, pair) = tokio::task::spawn_blocking(move || -> Result<_> {
             let checkpoint =
                 Checkpoint::from_gguf(&pair.main.path.source, &pair.projector.path.source)?;
-            let voice = checkpoint.checked_gguf_voice(dialect)?;
+            let mut voice = checkpoint.voice(&checkpoint.tensors(), dialect)?;
+            // The GGUF inspection plan has one F32 output, the FSQ table.
+            voice.inspected(&[("inspect-0".into(), pair.codebook.clone())])?;
             let rendered = program::render(&voice.program().source, dialect)?;
             Ok((voice, rendered, pair))
         })
@@ -112,6 +135,25 @@ mod tests {
         assert_eq!(Source::open(&spec)?.files()?.local.len(), 2);
         spec.codec = Some(root.path().into());
         assert!(Source::open(&spec).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires LFM3_MODEL_DIR, no GPU"]
+    async fn inspection_uses_the_hashed_codebook() -> Result<()> {
+        use super::super::source::{Resolved, Source};
+        let spec = ModelSpec::from(std::env::var("LFM3_MODEL_DIR")?);
+        let Resolved::Lfm3Audio(mut pair) = Source::open(&spec)?.resolve(None)? else {
+            panic!("expected an audio pair")
+        };
+        Arc::get_mut(&mut pair).unwrap().codebook.fill(0);
+        let Err(error) = Lfm3Audio::open(pair, GpuDialect::Hip).await else {
+            panic!("accepted an invalid FSQ table")
+        };
+        assert!(
+            error.to_string().contains("FSQ table is incompatible"),
+            "{error:#}"
+        );
         Ok(())
     }
 

@@ -136,7 +136,7 @@ pub(super) enum Resolved {
 
 pub(super) enum Source<'a> {
     Gguf(File),
-    Lfm3Audio([File; 2]),
+    Lfm3Audio([PathBuf; 2]),
     Checkpoint(Kind, Origin, Option<&'a ModelSpec>),
 }
 impl<'a> Source<'a> {
@@ -164,7 +164,7 @@ impl<'a> Source<'a> {
                             "LFM3-Audio requires both {MAIN} and {PROJECTOR}"
                         );
                         ensure!(!spec.has_companions(), "LFM3-Audio has a fixed projector");
-                        return Ok(Self::Lfm3Audio(pair.map(File::Local)));
+                        return Ok(Self::Lfm3Audio(pair));
                     }
                     path.as_path()
                 } else {
@@ -281,13 +281,10 @@ impl<'a> Source<'a> {
                 file.register(&mut files);
                 files
             }
-            Self::Lfm3Audio(pair) => {
-                let mut files = ModelFiles::default();
-                for file in pair {
-                    file.register(&mut files);
-                }
-                files
-            }
+            Self::Lfm3Audio(pair) => ModelFiles {
+                local: pair.into(),
+                ..Default::default()
+            },
             Self::Checkpoint(kind, origin, companions) => {
                 native::Snapshot::open(origin, kind, companions)?.originals
             }
@@ -296,10 +293,24 @@ impl<'a> Source<'a> {
     pub fn resolve(self, store: Option<&DiskStore>) -> Result<Resolved> {
         Ok(match self {
             Self::Gguf(file) => Resolved::Gguf(file.gguf(store)?),
-            Self::Lfm3Audio([main, projector]) => Resolved::Lfm3Audio(Arc::new(Pair {
-                main: main.gguf(store)?,
-                projector: projector.gguf(store)?,
-            })),
+            Self::Lfm3Audio([main, projector]) => {
+                let (weights, header, codebook) = hellas_store::content::file_content_with_range(
+                    &projector,
+                    super::lfm3_audio::codebook_range,
+                )?;
+                Resolved::Lfm3Audio(Arc::new(Pair {
+                    main: File::Local(main).gguf(store)?,
+                    projector: Gguf {
+                        path: Arc::new(GgufPath {
+                            source: projector,
+                            header: None,
+                        }),
+                        header: Arc::new(header),
+                        weights,
+                    },
+                    codebook,
+                }))
+            }
             Self::Checkpoint(kind, origin, companions) => Resolved::Native(
                 kind,
                 Arc::new(native::Snapshot::open(origin, kind, companions)?.resolve(store)?),
