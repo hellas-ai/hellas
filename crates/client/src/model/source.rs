@@ -249,7 +249,7 @@ impl<'a> Source<'a> {
                 (kind, name)
             }
             Self::Lfm3Audio(_) => (
-                ModelKind::Text,
+                ModelKind::AudioChat,
                 super::package::model_name(Path::new(MAIN))?.into(),
             ),
             Self::Checkpoint(kind, origin, _) => (

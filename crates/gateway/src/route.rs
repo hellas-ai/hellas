@@ -91,6 +91,7 @@ impl Route {
             } => (
                 match modality {
                     ModelKind::Text => crate::state::PATHS.to_vec(),
+                    ModelKind::AudioChat => Vec::new(),
                     ModelKind::Decision => vec![crate::decision::PATH],
                     ModelKind::Transcription => vec![crate::audio::PATH],
                     ModelKind::Speech => vec![crate::speech::PATH],
@@ -138,10 +139,19 @@ pub(crate) struct RouteExecution {
 
 impl RouteExecution {
     pub fn require_kind(&self, kind: ModelKind) -> crate::GatewayResult<()> {
-        if self.packages.is_empty() || self.packages.values().any(|package| package.kind() != kind)
+        if self.packages.is_empty() {
+            return Err(crate::GatewayError::Presentation(
+                "missing model package".into(),
+            ));
+        }
+        if let Some(actual) = self
+            .packages
+            .values()
+            .map(|p| p.kind())
+            .find(|&k| k != kind)
         {
             return Err(crate::GatewayError::Presentation(
-                "model package does not match presentation".into(),
+                format!("{actual:?} model cannot serve a {kind:?} presentation").into(),
             ));
         }
         Ok(())
