@@ -107,7 +107,7 @@ mod tests {
         std::fs::write(root.path().join(MAIN), [])?;
         assert_eq!(
             ModelKind::named(root.path())?,
-            (ModelKind::Text, "LFM3-Audio-2B-BF16".into())
+            (ModelKind::AudioChat, "LFM3-Audio-2B-BF16".into())
         );
         assert_eq!(Source::open(&spec)?.files()?.local.len(), 2);
         spec.codec = Some(root.path().into());
@@ -124,7 +124,7 @@ mod tests {
             .open(&evaluator(GpuDialect::Hip, "gfx1151"), None)
             .await?;
         assert_eq!(pkg.model().content_id()?, expected);
-        assert!(pkg.supports_audio_chat());
+        assert_eq!(pkg.kind(), ModelKind::AudioChat);
         assert_eq!(pkg.compute_admissions()?.len(), 1);
         let samples = catena_models::lfm3_audio::audio::read_wav(Path::new(&std::env::var(
             "LFM3_AUDIO_WAV",

@@ -9,6 +9,30 @@ fn text_model() -> std::path::PathBuf {
         .join("../client/src/model/package/mini-qwen3.gguf")
 }
 
+#[tokio::test]
+async fn a_text_route_checks_the_package_kind_before_loading_its_tokenizer() {
+    let execution = crate::test_support::execution(
+        Arc::new(Capturing {
+            jobs: Default::default(),
+        }),
+        crate::Presentation::Model {
+            modality: hellas_client::model::ModelKind::Text,
+            model: "mini".into(),
+            package: text_model().with_file_name("mini-d1.gguf").into(),
+            max_tokens: 128,
+        },
+    )
+    .await;
+    let Err(error) = TextState::open(128, execution).await else {
+        panic!("opened a decision package for text")
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("Decision model cannot serve a Text presentation")
+    );
+}
+
 async fn open(work: Arc<dyn WorkExecutionBackend>) -> TextState {
     TextState::open(
         128,

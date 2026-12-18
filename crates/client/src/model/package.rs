@@ -38,6 +38,8 @@ pub struct ModelPackage {
 pub enum ModelKind {
     /// A local or pinned Hub text GGUF.
     Text,
+    /// A streamed audio chat job with text, PCM and control chunks.
+    AudioChat,
     /// A local or pinned Hub d1 GGUF.
     Decision,
     /// A local or pinned Whisper checkpoint.
@@ -275,14 +277,12 @@ impl ModelPackage {
             Family::Whisper(_) => ModelKind::Transcription,
             Family::Speech(_) => ModelKind::Speech,
             Family::Qwen3(model) if model.is_decision() => ModelKind::Decision,
-            Family::Lfm3Audio(_) | Family::Qwen3(_) => ModelKind::Text,
+            Family::Lfm3Audio(_) => ModelKind::AudioChat,
+            Family::Qwen3(_) => ModelKind::Text,
             Family::Flux(_) => ModelKind::Image,
         }
     }
     /// Maximum generated tokens when this is a transcription model.
-    pub fn supports_audio_chat(&self) -> bool {
-        matches!(self.family, Family::Lfm3Audio(_))
-    }
     pub fn transcription_capacity(&self) -> Option<usize> {
         match &self.family {
             Family::Whisper(model) => Some(model.transcription_capacity()),
