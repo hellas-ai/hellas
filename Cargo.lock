@@ -3701,6 +3701,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hellas-storage"
+version = "0.1.0"
+dependencies = [
+ "sqlx",
+ "sqlx-core",
+ "tokio",
+]
+
+[[package]]
 name = "hellas-store"
 version = "0.1.0"
 dependencies = [
