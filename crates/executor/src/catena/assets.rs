@@ -180,7 +180,9 @@ impl State {
                 .min_by_key(|(_, entry)| entry.accessed)
                 .map(|(key, _)| key.clone())
                 .ok_or("resident capacity pinned by running jobs")?;
-            self.used -= self.entries.remove(&victim).unwrap().bytes;
+            let evicted = self.entries.remove(&victim).unwrap().bytes;
+            self.used -= evicted;
+            tracing::info!(evicted, used = self.used, capacity, needed = bytes, "resident cache evicted an entry");
         }
         Ok(())
     }
@@ -232,9 +234,11 @@ impl Assets {
         let layout = Layout::new(object, ranges)?;
         let key = CacheKey::Asset(object, layout.clone());
         if let Some(Allocation::Asset(resident)) = state.get(&key) {
+            tracing::info!(object = ?object.id(), bytes = layout.bytes, "resident asset hit");
             return Ok(resident.clone());
         }
         let padded = layout.bytes;
+        tracing::info!(object = ?object.id(), bytes = padded, used = state.used, capacity = self.capacity, "resident asset miss: pinning");
         state.make_room(padded, self.capacity)?;
         // Keep the in-progress buffer private. Corruption, cancellation or an
         // upload error drops it before any module or cache can see the bytes.
@@ -260,6 +264,7 @@ impl Assets {
         let mut state = cancel.block_on(self.state.lock())?;
         let key = CacheKey::Setup(key);
         if let Some(Allocation::Setup(buffers)) = state.get(&key) {
+            tracing::info!("setup hit");
             return Ok(buffers.clone());
         }
         let buffers = run()?;
@@ -270,6 +275,7 @@ impl Assets {
         if bytes == 0 {
             return Err("setup result must contain weight data".into());
         }
+        tracing::info!(bytes, used = state.used, capacity = self.capacity, "setup miss: prepared");
         state.make_room(bytes, self.capacity)?;
         let owner = Arc::new(PreparedBuffers(buffers));
         state.insert(key, Allocation::Setup(owner.clone()), bytes);
