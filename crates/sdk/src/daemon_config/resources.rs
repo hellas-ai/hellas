@@ -64,14 +64,17 @@ impl Resource {
     }
 }
 impl Document {
-    /// All native packages and the backends that serve them, from routes and grants alike.
-    pub(crate) fn model_bindings(&self) -> impl Iterator<Item = (&ModelSpec, &String)> {
+    pub(crate) fn model_routes(&self) -> impl Iterator<Item = (&ModelSpec, &String)> {
         let routes = self
             .routes
             .iter()
             .filter_map(|r| Some((r.model_package()?.1, &r.backends)));
-        routes
-            .flat_map(|(spec, ids)| ids.iter().map(move |id| (spec, id)))
+        routes.flat_map(|(spec, ids)| ids.iter().map(move |id| (spec, id)))
+    }
+
+    /// All native packages and the backends that serve them, from routes and grants alike.
+    pub(crate) fn model_bindings(&self) -> impl Iterator<Item = (&ModelSpec, &String)> {
+        self.model_routes()
             .chain(self.resources.iter().filter_map(|r| match &r.kind {
                 ResourceKind::Model { package, .. } => Some((package, &r.backend)),
                 _ => None,

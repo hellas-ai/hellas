@@ -39,6 +39,8 @@ pub struct Execution {
     pub queue_capacity: Option<usize>,
     pub session_programs: Option<NonZeroUsize>,
     pub session_asset_bytes: Option<std::num::NonZeroU64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<hellas_executor::Native>,
 }
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -306,6 +308,16 @@ impl Document {
     }
 
     pub fn validate(&self) -> Result<(), crate::daemon::Error> {
+        if let Some(native) = &self.execution.native {
+            if !cfg!(feature = "compute") {
+                return Err("execution.native requires the compute build".into());
+            }
+            if (!native.compile && native.stores.is_empty())
+                || native.stores.iter().any(|p| !p.is_absolute())
+            {
+                return Err("execution.native requires absolute store paths and at least one store when compilation is disabled".into());
+            }
+        }
         if let Some(queued) = self.execution.queue_capacity {
             hellas_executor::ExecutorSpawnConfig::capacity_total(1, queued)
                 .map_err(|error| format!("execution.queue_capacity: {error}"))?;

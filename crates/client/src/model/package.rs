@@ -235,22 +235,35 @@ impl ModelPackage {
     pub fn model(&self) -> &hellas_rpc::protocol::invocation::compute::Model {
         match &self.family {
             Family::Flux(flux) => &flux.native().model,
-            Family::Qwen3(model) => &model.environment().model,
-            Family::Lfm3Audio(model) => &model.environment().model,
-            Family::Whisper(model) => &model.environment().model,
-            Family::Speech(model) => &model.environment().model,
+            Family::Qwen3(model) => &model.remote.environment().model,
+            Family::Lfm3Audio(model) => &model.remote.environment().model,
+            Family::Whisper(model) => &model.remote.environment().model,
+            Family::Speech(model) => &model.remote.environment().model,
         }
     }
     /// The exact programs this package can render for its evaluator.
     pub fn programs(&self) -> Result<Vec<ProgramManifest>> {
         let environment = match &self.family {
-            Family::Lfm3Audio(model) => model.environment(),
-            Family::Whisper(model) => model.environment(),
-            Family::Speech(model) => model.environment(),
-            Family::Qwen3(model) => model.environment(),
+            Family::Lfm3Audio(model) => model.remote.environment(),
+            Family::Whisper(model) => model.remote.environment(),
+            Family::Speech(model) => model.remote.environment(),
+            Family::Qwen3(model) => model.remote.environment(),
             Family::Flux(model) => return model.programs(&self.evaluator),
         };
         Ok(vec![environment.manifest(&self.evaluator)?])
+    }
+
+    /// The Catena sources in the same order as `programs`. Read the exact
+    /// bytes shipped with jobs, without preparing an inference request.
+    pub async fn program_sources(&self) -> Result<Vec<String>> {
+        let source = match &self.family {
+            Family::Qwen3(model) => model.remote.source().await?,
+            Family::Lfm3Audio(model) => model.remote.source().await?,
+            Family::Whisper(model) => model.remote.source().await?,
+            Family::Speech(model) => model.remote.source().await?,
+            Family::Flux(model) => return model.sources().collect(),
+        };
+        Ok(vec![source])
     }
 
     /// Provider policy for exact rendered programs and their known setup contracts.

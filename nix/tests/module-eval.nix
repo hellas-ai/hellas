@@ -56,6 +56,18 @@ let
     (lib.findFirst (
       item: lib.hasInfix text item.message
     ) (throw "missing module assertion: ${text}") evaluation.config.assertions).assertion;
+  offline =
+    (evalProvider {
+      precompiled = [
+        (pkgs.runCommand "test-store" {
+          passthru = {
+            evaluator = "hellas/catena-test-hip-gfx1151";
+            runtime = pkgs.rocmPackages.clr;
+          };
+        } "mkdir -p $out")
+      ];
+      settings.paid_policy.invocation_policy.admissions = [ ];
+    }).config.systemd.services.hellas;
   defaultProviderService = (evalProvider { }).config.systemd.services.hellas;
   gateway = (evalGateway { }).config.systemd.services.hellas-gateway;
   remote =
@@ -302,6 +314,10 @@ in
     assert builtins.elem "char-drm rw" defaultProviderService.serviceConfig.DeviceAllow;
     assert workerService.environment.TMPDIR == "/var/tmp/hellas";
     assert builtins.elem "/var/tmp/hellas" workerService.serviceConfig.ReadWritePaths;
+    assert offline.environment.ROCM_PATH == toString pkgs.rocmPackages.clr;
+    assert !(offline.environment ? HIP_CLANG_PATH);
+    assert !(lib.hasInfix "hellas-rocm-toolkit" offline.environment.PATH);
+    assert lib.hasInfix "--config" offline.serviceConfig.ExecStart;
     assert defaultProviderService.environment.TMPDIR == "/run/hellas";
     assert workerService.serviceConfig.ExecPaths == [ "/var/tmp/hellas" ];
     assert defaultProviderService.serviceConfig.ExecPaths == [ "/run/hellas" ];

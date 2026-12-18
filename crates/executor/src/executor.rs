@@ -31,6 +31,7 @@ pub const DEFAULT_GPU_SESSION_ASSET_BYTES: u64 = 128 * 1024 * 1024 * 1024;
 #[derive(Clone, Debug)]
 pub struct GpuConfig {
     pub gpu: catena::Gpu,
+    pub native: Option<crate::Native>,
     pub session_programs: usize,
     pub session_asset_bytes: u64,
 }
@@ -39,6 +40,7 @@ impl GpuConfig {
     pub fn new(gpu: catena::Gpu) -> Self {
         Self {
             gpu,
+            native: None,
             session_programs: DEFAULT_GPU_SESSION_PROGRAMS,
             session_asset_bytes: DEFAULT_GPU_SESSION_ASSET_BYTES,
         }
@@ -126,7 +128,8 @@ impl Executor {
             Some(gpu) => Some(Arc::new(Compute {
                 evaluator: gpu.gpu.evaluator(),
                 pool: catena::pool::Pool::new(1, gpu.session_programs, gpu.gpu.ordinal)
-                    .map_err(|e| ExecutorError::Execution(e.to_string()))?,
+                    .map_err(|e| ExecutorError::Execution(e.to_string()))?
+                    .with_native(gpu.native.clone()),
                 assets: catena::assets::Assets::new(gpu.session_asset_bytes, gpu.gpu.dialect),
                 dialect: gpu.gpu.dialect,
             })),
@@ -285,14 +288,17 @@ impl ExecutorHandle {
                                 if control.is_cancelled() {
                                     return Err("compute preparation cancelled".into());
                                 }
-                                let program = catena::program::BoundProgram::compile_cancellable(
-                                    environment,
-                                    sources,
-                                    &prepared,
-                                    &limits,
-                                    &std::env::current_exe()?,
+                                let module = compute.pool.module(
+                                    prepared.manifest(),
+                                    &sources,
                                     &control,
                                     compute.dialect,
+                                )?;
+                                let program = catena::program::BoundProgram::bind(
+                                    environment,
+                                    module,
+                                    &prepared,
+                                    &limits,
                                 )?;
                                 let worker = compute
                                     .pool

@@ -51,6 +51,16 @@ async fn image_job_bundles_three_stages_and_passes_state_in_slots() {
     assert_eq!(job.environment.model.assets.len(), 3 + METADATA.len());
     let programs = package.programs().unwrap();
     assert_eq!(programs.len(), SHAPES.len());
+    assert_ne!(programs[0], programs[1]);
+    let sources = package.program_sources().await.unwrap();
+    assert_eq!(sources.len(), programs.len());
+    for (source, manifest) in sources.iter().zip(&programs) {
+        let env = crate::model::program::describe(source, package.model().clone());
+        assert_eq!(
+            &env.manifest(manifest.application().evaluator()).unwrap(),
+            manifest
+        );
+    }
     assert!(
         programs
             .iter()

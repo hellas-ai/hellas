@@ -6,7 +6,7 @@ use crate::ContentRef;
 /// The locked Catena compiler. A GPU runtime that compiles its programs
 /// registers an evaluator id that extends it with the runtime's name and the
 /// architecture of the device it opened: results differ across architectures.
-pub const EVALUATOR: &str = "hellas/catena-b6ce4019110e";
+pub const EVALUATOR: &str = "hellas/catena-d995f399f6b1";
 /// Exact evaluator registered by a Catena runtime on a device architecture.
 pub fn evaluator(runtime: &str, arch: &str) -> String {
     format!("{EVALUATOR}-{runtime}-{arch}")

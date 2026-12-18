@@ -283,9 +283,32 @@ struct PoolState {
 pub struct Pool {
     state: Arc<Mutex<PoolState>>,
     max_programs: usize,
+    native: Option<crate::Native>,
     device: i32,
 }
 impl Pool {
+    pub(crate) fn with_native(mut self, native: Option<crate::Native>) -> Self {
+        self.native = native;
+        self
+    }
+
+    pub(crate) fn module(
+        &self,
+        manifest: &hellas_rpc::ProgramManifest,
+        sources: &[String],
+        cancel: &Cancellation,
+        dialect: GpuDialect,
+    ) -> Result<RuntimeModule> {
+        if let Some(native) = &self.native
+            && let Some(module) = native
+                .module(manifest.application().evaluator(), manifest.content_id())
+                .map_err(|e| e as Box<dyn std::error::Error>)?
+        {
+            return Ok(module);
+        }
+        super::compile::compile_cancellable(sources, &std::env::current_exe()?, cancel, dialect)
+    }
+
     pub fn new(workers: usize, max_programs: usize, device: i32) -> Result<Self> {
         if workers == 0 || max_programs == 0 {
             return Err("worker and program counts must be positive".into());
@@ -301,6 +324,7 @@ impl Pool {
                 consecutive_failures: 0,
             })),
             max_programs,
+            native: None,
             device,
         })
     }
@@ -424,7 +448,12 @@ impl Device for Lease {
         let worker = self.worker.as_mut().unwrap();
         if !worker.artifacts.contains_key(&self.key) {
             let watchdog = Watchdog::with_cancel(worker.pid, self.cancel.clone());
-            let artifact = worker.runtime.load(module.clone());
+            let artifact = match &self.pool.native {
+                Some(native) => worker
+                    .runtime
+                    .load_with_native(module.clone(), native.config()),
+                None => worker.runtime.load(module.clone()),
+            };
             let interrupted = watchdog.finish();
             match artifact {
                 Ok(artifact) if !interrupted && !self.cancel.is_cancelled() => {

@@ -2,7 +2,7 @@
 use super::{harness::Remote, native::Native, package::ComputeJob};
 use anyhow::Result;
 use catena_models::harness::{Transcribe, Transcript};
-use hellas_rpc::protocol::invocation::{compute::Environment, output::InvocationOutput};
+use hellas_rpc::protocol::invocation::output::InvocationOutput;
 use std::sync::Arc;
 
 pub const CHECKPOINT: [&str; 4] = [
@@ -14,7 +14,7 @@ pub const CHECKPOINT: [&str; 4] = [
 
 pub(super) struct Whisper {
     model: catena_models::whisper::Whisper,
-    remote: Remote<Arc<Native>>,
+    pub(super) remote: Remote<Arc<Native>>,
 }
 impl Whisper {
     pub async fn open(source: Arc<Native>, dialect: super::GpuDialect) -> Result<Self> {
@@ -27,9 +27,6 @@ impl Whisper {
         let environment = source.environment(&rendered).await?;
         let remote = Remote::new(environment, source, model.program());
         Ok(Self { model, remote })
-    }
-    pub(super) fn environment(&self) -> &Environment {
-        self.remote.environment()
     }
     pub fn transcription_capacity(&self) -> usize {
         self.model.limits().max_tokens

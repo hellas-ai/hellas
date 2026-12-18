@@ -13,6 +13,8 @@ pub mod daemon;
 pub mod identity;
 pub mod monitor;
 mod owner;
+#[cfg(feature = "compute")]
+pub mod program;
 pub mod rpc;
 pub mod store;
 pub mod transact;

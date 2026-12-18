@@ -138,6 +138,48 @@ converges on retry. Startup never requests faucet coins or delegates a deposit.
 Fund the owner and delegate a deposit scope to the node's settlement key explicitly as
 described in that guide.
 
+### Precompiled Compute providers
+
+Use `pkgs.hellasLib.precompiled` from the Hellas overlay to build a program
+store without a GPU. For example, with a pinned public GGUF and an existing
+provider policy, the following selects HIP on gfx1151.
+
+```nix
+services.hellas.precompiled = [
+  (pkgs.hellasLib.precompiled {
+    evaluator = "hellas/catena-d995f399f6b1-hip-gfx1151";
+    inherit (pkgs) rocmPackages;
+    models = [ { inherit url hash; name = "model.gguf"; } ];
+  })
+];
+```
+
+For CUDA use `cudaPackages` and the matching evaluator, for example
+`hellas/catena-d995f399f6b1-cuda-sm_89`. A model may also be a directory
+derivation assembled from fixed-output fetches for all files in a checkpoint.
+These build inputs enter the Nix store, so use only models suitable for the
+store and its caches. Provision the same weights separately on the provider.
+
+The module sets `execution.native.stores` and `compile = false` in generated
+`settings`, removes the JIT toolkit from the provider and selects the runtime
+used by the build. When `settings.paid_policy` is present the stores supply
+all Compute admissions. Fetch rules and payment terms stay in the policy.
+Keep prior stores installed while funded channels still need those programs.
+
+For a private TOML configuration, the equivalent store references are
+`execution.native = { stores = ["/path/to/store"], compile = false }` and
+`{ kind = "compute", precompiled = "/path/to/store" }` in
+`paid_policy.invocation_policy.admissions`. Build a store directly with
+`hellas program MODEL --backend EVALUATOR --precompile OUT` using the
+Compute CLI and the target toolkit. The command logs elapsed compilation
+time per program to stderr. Install the complete output read-only.
+It contains `admissions.json`, rendered modules in `programs/` and native
+libraries in `native/`. Treat it as trusted executable code. Startup checks
+each exact program against the local evaluator and installed modules.
+Changing weights changes admissions even when the native library can be reused.
+
+### Runtime configuration
+
 Both services accept `configFile = "/run/hellas.toml"` instead of `settings`.
 Declare firewall rules for the TOML listeners explicitly. Generated settings
 reject store paths and credential `secret`/`access` fields, not backend names.

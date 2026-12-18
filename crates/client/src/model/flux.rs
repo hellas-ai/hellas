@@ -97,12 +97,15 @@ impl Flux {
         &self.source
     }
 
+    pub(super) fn sources(&self) -> impl Iterator<Item = Result<String>> + '_ {
+        SHAPES.iter().map(|&shape| Ok(self.program(shape)?.1))
+    }
+
     pub fn programs(&self, evaluator: &str) -> Result<Vec<hellas_rpc::ProgramManifest>> {
-        SHAPES
-            .iter()
-            .map(|&shape| {
+        self.sources()
+            .map(|source| {
                 Ok(
-                    super::program::describe(&self.program(shape)?.1, self.source.model.clone())
+                    super::program::describe(&source?, self.source.model.clone())
                         .manifest(evaluator)?,
                 )
             })

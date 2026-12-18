@@ -21,13 +21,61 @@ pub(super) struct Config {
     models: Vec<String>,
     #[serde(default)]
     upstreams: std::collections::BTreeMap<String, Upstream>,
-    #[serde(default, deserialize_with = "owner_paid_policy")]
-    pub paid_policy: Option<PaidPolicy>,
+    #[serde(default)]
+    pub paid_policy: Option<serde_json::Value>,
 }
-fn owner_paid_policy<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<PaidPolicy>, D::Error> {
-    hellas_channel::model::paid_policy::deserialize_owner_config(deserializer).map(Some)
+
+// Expand only owner configuration. The journal and wire policy still contain
+// ordinary exact Compute rules and never interpret paths sent by a peer.
+fn owner_paid_policy(mut value: serde_json::Value, document: &Document) -> Result<PaidPolicy> {
+    use hellas_rpc::protocol::invocation::{Admission, policy::MAX_POLICY_BYTES};
+    if let Some(rules) = value
+        .pointer_mut("/invocation_policy/admissions")
+        .and_then(|v| v.as_array_mut())
+    {
+        for entry in std::mem::take(rules) {
+            let Some(path) = entry.get("precompiled") else {
+                rules.push(entry);
+                continue;
+            };
+            let root = Path::new(path.as_str().context("expected a precompiled store path")?);
+            ensure!(
+                entry == serde_json::json!({"kind":"compute","precompiled":root}),
+                "unexpected fields in precompiled admission"
+            );
+            ensure!(
+                document
+                    .execution
+                    .native
+                    .as_ref()
+                    .is_some_and(|native| native.stores.iter().any(|store| store == root)),
+                "precompiled admission {} is not in execution.native.stores",
+                root.display()
+            );
+            let path = root.join("admissions.json");
+            let bytes = crate::commands::read_bounded_regular_file(
+                &path,
+                "precompiled admissions",
+                MAX_POLICY_BYTES,
+            )?;
+            let admissions: Vec<Admission> = serde_json::from_slice(&bytes)
+                .with_context(|| format!("invalid admissions in {}", path.display()))?;
+            ensure!(
+                !admissions.is_empty(),
+                "empty admissions in {}",
+                path.display()
+            );
+            for admission in admissions {
+                ensure!(
+                    matches!(&admission, Admission::Compute(rule) if rule.program.is_some() && rule.evaluator.is_some() && rule.model.is_some()),
+                    "expected exact Compute admissions in {}",
+                    path.display()
+                );
+                rules.push(serde_json::to_value(admission)?);
+            }
+        }
+    }
+    Ok(hellas_channel::model::paid_policy::deserialize_owner_config(value)?)
 }
 
 impl Config {
@@ -126,9 +174,6 @@ impl Config {
                 .unwrap_or_default();
             anyhow::anyhow!("{cause}{location}")
         })?;
-        if let Some(policy) = &config.paid_policy {
-            policy.check()?;
-        }
         Ok(config)
     }
     pub async fn resolve(
@@ -138,6 +183,10 @@ impl Config {
         keys: Keys,
     ) -> Result<(Document, Option<PaidPolicy>)> {
         let mut document = self.document;
+        let paid_policy = self
+            .paid_policy
+            .map(|value| owner_paid_policy(value, &document))
+            .transpose()?;
         for route in &mut document.routes {
             if let Presentation::Model { package, .. }
             | Presentation::Speech {
@@ -169,13 +218,47 @@ impl Config {
             context.add(&mut document, &model, offers).await?;
         }
         document.validate().map_err(anyhow::Error::from_boxed)?;
-        Ok((document, self.paid_policy))
+        Ok((document, paid_policy))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paid_policy_expands_only_installed_exact_programs() -> Result<()> {
+        use serde_json::json;
+        let root = tempfile::tempdir()?;
+        let recipe: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../docs/examples/faucet-provider.json"
+        ))?;
+        let mut policy = recipe["SetPaidPolicy"]["policy"].clone();
+        let rule = json!({
+            "kind":"compute", "evaluator":"hellas/test", "program":"23".repeat(32),
+            "model":"45".repeat(32), "pure_setup_entries":["prepare"]
+        });
+        let admissions = root.path().join("admissions.json");
+        std::fs::write(&admissions, serde_json::to_vec(&[&rule])?)?;
+        policy["invocation_policy"]["admissions"] = json!([{
+            "kind":"compute","precompiled":root.path()
+        }]);
+        let text = toml::to_string(&json!({
+            "paid_policy":policy,
+            "execution":{"native":{"compile":false,"stores":[root.path()]}}
+        }))?;
+        let config = Config::parse(&text)?;
+        let value = config.paid_policy.unwrap();
+        assert!(owner_paid_policy(value.clone(), &Document::default()).is_err());
+        let expanded = owner_paid_policy(value.clone(), &config.document)?;
+        assert_eq!(
+            serde_json::to_value(&expanded.invocation_policy.admissions[0])?,
+            rule
+        );
+        std::fs::write(admissions, r#"[{"kind":"compute"}]"#)?;
+        assert!(owner_paid_policy(value, &config.document).is_err());
+        Ok(())
+    }
 
     #[test]
     fn paid_speech_backend_requires_capacity() {
