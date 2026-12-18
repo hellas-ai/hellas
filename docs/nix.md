@@ -147,7 +147,7 @@ provider policy, the following selects HIP on gfx1151.
 ```nix
 services.hellas.precompiled = [
   (pkgs.hellasLib.precompiled {
-    evaluator = "hellas/catena-d995f399f6b1-hip-gfx1151";
+    evaluator = "hellas/catena-1d4cdab8b476-hip-gfx1151";
     inherit (pkgs) rocmPackages;
     models = [ { inherit url hash; name = "model.gguf"; } ];
   })
@@ -155,7 +155,7 @@ services.hellas.precompiled = [
 ```
 
 For CUDA use `cudaPackages` and the matching evaluator, for example
-`hellas/catena-d995f399f6b1-cuda-sm_89`. A model may also be a directory
+`hellas/catena-1d4cdab8b476-cuda-sm_89`. A model may also be a directory
 derivation assembled from fixed-output fetches for all files in a checkpoint.
 These build inputs enter the Nix store, so use only models suitable for the
 store and its caches. Provision the same weights separately on the provider.

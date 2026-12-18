@@ -117,7 +117,7 @@ For remote transcription, ask the provider to share its `whisper-tiny` resource.
 
 ```sh
 hellas transcribe --model hf://unsloth/whisper-tiny@34457cb234c8624f23ac716000773b367000df6e --audio speech.wav --access whisper.access \
-  --backend hellas/catena-d995f399f6b1-hip-gfx1151
+  --backend hellas/catena-1d4cdab8b476-hip-gfx1151
 ```
 
 A paid job uses devnet coins and checks the quoted price before signing:
@@ -125,7 +125,7 @@ A paid job uses devnet coins and checks the quoted price before signing:
 ```sh
 hellas faucet
 hellas transcribe --model hf://unsloth/whisper-tiny@34457cb234c8624f23ac716000773b367000df6e --audio speech.wav --pay 20 \
-  --provider "$DEVNET_PROVIDER" --backend hellas/catena-d995f399f6b1-hip-gfx1151
+  --provider "$DEVNET_PROVIDER" --backend hellas/catena-1d4cdab8b476-hip-gfx1151
 ```
 
 `--local` is available in GPU builds. A provider's evaluator names its GPU runtime and architecture, such as `-cuda-sm_120` for an RTX 5090.
