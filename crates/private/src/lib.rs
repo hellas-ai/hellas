@@ -172,9 +172,11 @@ pub fn is_private(file: &File) -> io::Result<bool> {
     imp::is_private(file)
 }
 
-/// Check the opened descriptor before handling key or credential bytes.
+/// Check the opened descriptor before handling key or credential bytes. It
+/// must be private to this user or, read from `destination`, be a credential
+/// systemd passed to this unit (Unix: LoadCredential= under DynamicUser).
 pub fn require_secret_file(file: &File, destination: &Path) -> io::Result<()> {
-    if is_private(file)? {
+    if is_private(file)? || imp::is_unit_credential(file, destination) {
         return Ok(());
     }
     Err(io::Error::new(

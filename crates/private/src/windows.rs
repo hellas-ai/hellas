@@ -234,6 +234,11 @@ pub(super) fn open_nofollow(path: &Path, writable: bool) -> io::Result<File> {
     Ok(file)
 }
 
+/// systemd credentials do not exist on Windows.
+pub(super) fn is_unit_credential(_file: &File, _path: &Path) -> bool {
+    false
+}
+
 pub(super) fn is_private(file: &File) -> io::Result<bool> {
     let user = ProcessUser::current()?;
     let mut owner: PSID = null_mut();

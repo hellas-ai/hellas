@@ -175,6 +175,7 @@ let
       vms = lib.optionals x86 [
         "basic"
         "provider-content-eval"
+        "provider-credentials"
       ];
     };
     gpu = {

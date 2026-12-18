@@ -81,6 +81,9 @@ let
     ++ lib.filter (path: !(lib.hasPrefix "credential:" path)) (
       lib.mapAttrsToList (_: upstream: upstream.key_file) (settings.upstreams or { })
     );
+  # Catena compiles generated shared objects below TMPDIR and dlopens them.
+  providerScratch =
+    if cfg.scratchDir == null then "/run/hellas" else normalizeRuntimePath cfg.scratchDir;
   providerWritablePaths =
     lib.optional (outsideManagedRoots [ hellasLib.defaultStateDir ] cfg.home) (
       normalizeRuntimePath cfg.home
@@ -400,11 +403,10 @@ in
         // cfg.environment
         // {
           HOME = hellasLib.defaultStateDir;
-          # Catena compiles generated shared objects below TMPDIR and dlopens
-          # them. CacheDirectory is deliberately mounted noexec for a
-          # DynamicUser, so use the private, ephemeral RuntimeDirectory for
-          # executable compiler scratch instead.
-          TMPDIR = if cfg.scratchDir == null then "/run/hellas" else cfg.scratchDir;
+          # CacheDirectory is deliberately mounted noexec for a DynamicUser,
+          # so compiler scratch defaults to the private, ephemeral
+          # RuntimeDirectory instead.
+          TMPDIR = providerScratch;
           XDG_CACHE_HOME = "/var/cache/hellas";
         }
         // lib.optionalAttrs providerGpuConfigured gpuEnvironment
@@ -434,6 +436,12 @@ in
         CacheDirectory = "hellas";
         CacheDirectoryMode = "0700";
         WorkingDirectory = hellasLib.defaultStateDir;
+        # Under DynamicUser systemd mounts the state and cache directories
+        # noexec inside the unit, including a scratchDir placed below them,
+        # so mapping a compiled object fails with EPERM there even though
+        # the host mount allows exec. Lift noexec for the scratch directory
+        # only; state and cache stay noexec.
+        ExecPaths = [ providerScratch ];
         UMask = "0077";
         # Keep memory exhaustion inside this unit. OOMPolicy=kill sets
         # memory.oom.group=1, so a child OOM cannot leave a half-alive parent.
