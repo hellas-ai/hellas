@@ -61,7 +61,7 @@ hellas-wire = { workspace = true, features = [
 ] }
 hellas-xet.workspace = true
 hex = { workspace = true }
-iroh = { workspace = true, features = ["tls-ring"] }
+iroh = { workspace = true, features = ["tls-aws-lc-rs"] }
 iroh-mdns-address-lookup = { workspace = true }
 prost = { version = "0.14" }
 rand = { workspace = true }

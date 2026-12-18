@@ -51,6 +51,6 @@ bytes.workspace = true
 flate2 = "1"
 hellas-authority = { workspace = true, features = ["test-support"] }
 hellas-wire = { workspace = true, features = ["mux"] }
-iroh = { workspace = true, features = ["tls-ring"] }
+iroh = { workspace = true, features = ["tls-aws-lc-rs"] }
 proptest = "1.11"
 zstd = "0.14"

@@ -200,7 +200,7 @@ hellas-private = { workspace = true, optional = true }
 hellas-rpc = { workspace = true, optional = true, features = ["chain"] }
 hellas-wire = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
-iroh = { workspace = true, optional = true, features = ["tls-ring"] }
+iroh = { workspace = true, optional = true, features = ["tls-aws-lc-rs"] }
 opentelemetry = { workspace = true, optional = true }
 p256 = { workspace = true, optional = true }
 prometheus-client = { workspace = true, optional = true }

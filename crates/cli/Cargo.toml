@@ -91,7 +91,7 @@ hellas-wire = { workspace = true, features = [
 ] }
 hellas-xet = { workspace = true }
 hex.workspace = true
-iroh = { workspace = true, features = ["tls-ring"] }
+iroh = { workspace = true, features = ["tls-aws-lc-rs"] }
 iroh-metrics = { version = "1", default-features = false, features = [
     "metrics",
 ], optional = true }

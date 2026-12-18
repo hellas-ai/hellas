@@ -77,7 +77,7 @@ hellas-wire.workspace = true
 hellas-xet = { workspace = true, features = ["chunking"], optional = true }
 hexpr = { version = "0.3", optional = true }
 hound = { version = "3.5", optional = true }
-iroh = { workspace = true, features = ["tls-ring"], optional = true }
+iroh = { workspace = true, features = ["tls-aws-lc-rs"], optional = true }
 iroh-mdns-address-lookup = { workspace = true, optional = true }
 metacat = { version = "0.3", optional = true }
 png = { version = "0.18", optional = true }

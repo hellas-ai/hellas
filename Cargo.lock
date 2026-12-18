@@ -5568,6 +5568,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "554fa94a7dd9ef63d7b2dbf7d851466945d4ee6a0f76f512dba1f3a406d2a872"
 dependencies = [
  "aes-gcm",
+ "aws-lc-rs",
  "bytes",
  "derive_more",
  "enum-assoc",
@@ -5576,7 +5577,6 @@ dependencies = [
  "lru-slab",
  "rand 0.10.5",
  "rand_pcg",
- "ring",
  "rustc-hash",
  "rustls",
  "rustls-pki-types",
@@ -7205,7 +7205,6 @@ dependencies = [
  "aws-lc-rs",
  "log",
  "once_cell",
- "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -8521,6 +8520,7 @@ version = "0.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d52efb639344a7c6adb8e62c6f3d2c19c001ff1b79a5041ba1c6ed42e19c6aa5"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "bytes",
  "futures-core",
@@ -8529,7 +8529,6 @@ dependencies = [
  "http",
  "httparse",
  "rand 0.10.5",
- "ring",
  "rustls-pki-types",
  "sha1_smol",
  "simdutf8",

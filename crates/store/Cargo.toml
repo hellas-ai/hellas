@@ -25,7 +25,7 @@ hellas-rpc.workspace = true
 hellas-storage = { workspace = true, features = ["sqlite"] }
 hellas-wire = { workspace = true, features = ["mux", "iroh"] }
 hellas-xet = { workspace = true, features = ["chunking"] }
-iroh = { workspace = true, features = ["tls-ring"] }
+iroh = { workspace = true, features = ["tls-aws-lc-rs"] }
 lz4_flex = { version = "0.14", default-features = false, features = ["frame"] }
 percent-encoding = "2"
 prost = { version = "0.14", default-features = false, features = ["derive"] }
