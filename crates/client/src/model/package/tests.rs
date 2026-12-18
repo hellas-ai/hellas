@@ -102,6 +102,9 @@ async fn tiny_gguf_renders_the_complete_qwen3_step_job() {
     let [source] = job.environment.sources[..] else {
         panic!("one rendered source")
     };
+    let sources = package.program_sources().await.unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(ContentRef::for_bytes(sources[0].as_bytes()), source);
     assert!(
         std::str::from_utf8(
             &hellas_channel::content::read(

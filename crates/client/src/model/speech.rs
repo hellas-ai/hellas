@@ -40,7 +40,7 @@ fn metadata(dir: &Path) -> Result<(tts::Config, tts::tokenizer::Tokenizer)> {
 }
 pub(super) struct Speech {
     environment: Environment,
-    content: (LocalStore, Scope),
+    pub(super) content: (LocalStore, Scope),
     model: Model,
 }
 enum Model {

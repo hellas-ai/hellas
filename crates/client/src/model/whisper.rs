@@ -22,7 +22,7 @@ pub(super) struct Whisper {
     generation: Generation,
     tokenizer: tokenizers::Tokenizer,
     environment: Environment,
-    content: (LocalStore, Scope),
+    pub(super) content: (LocalStore, Scope),
     setup: Option<Call>,
     weights: Vec<Arg>,
 }

@@ -36,7 +36,7 @@ pub(super) struct Qwen3 {
     pub(super) path: Arc<super::source::GgufPath>,
     config: ModelConfig,
     environment: Environment,
-    content: (LocalStore, Scope),
+    pub(super) content: (LocalStore, Scope),
     views: Vec<(u64, u64)>,
     states: Vec<String>,
     /// The request format and readout of a decision model.
