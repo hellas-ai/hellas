@@ -194,3 +194,16 @@ pub async fn set_kind(path: &Path, kind: i64) {
         .unwrap();
     connection.close().await.unwrap();
 }
+
+pub use super::sqlite::truncate_wal;
+
+/// Enumerate every table when testing copies of a node's SQLite files.
+pub async fn table_names(conn: &mut sqlx::SqliteConnection) -> Vec<String> {
+    sqlx::query_file!("queries/test_tables.sql")
+        .fetch_all(conn)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.name)
+        .collect()
+}

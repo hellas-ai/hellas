@@ -12,7 +12,10 @@ use hellas_channel::{
         WorkService, fetch_result_stream, propose_work,
     },
     work_close::CloseChannel as _,
-    work_store::ChannelStore,
+    work_store::{
+        ChannelStore,
+        journal::test_support::{table_names, truncate_wal},
+    },
 };
 use hellas_kernel::Secp256k1Verifier;
 use hellas_rpc::{
@@ -94,16 +97,13 @@ async fn scan(root: &Path, canaries: &[Vec<u8>]) -> Result<(), PathBuf> {
         let mut db = sqlx::SqliteConnection::connect_with(&options)
             .await
             .unwrap();
-        #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
-        let tables: Vec<String> =
-            sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type='table'")
-                .fetch_all(&mut db)
-                .await
-                .unwrap();
-        for table in tables {
+        for table in table_names(&mut db).await {
             let quoted = table.replace('"', "\"\"");
             // The fixture DB supplies an identifier; double quotes were escaped above.
-            #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the scanner reads every table discovered in the database"
+            )]
             let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT * FROM \"{quoted}\"")))
                 .fetch_all(&mut db)
                 .await
@@ -148,11 +148,7 @@ async fn checkpoint(root: &Path) {
         let mut db = sqlx::SqliteConnection::connect_with(&options)
             .await
             .unwrap();
-        #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
-        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-            .fetch_all(&mut db)
-            .await
-            .unwrap();
+        truncate_wal(&mut db).await.unwrap();
         db.close().await.unwrap();
     }
 }

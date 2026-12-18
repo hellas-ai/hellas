@@ -1140,7 +1140,6 @@ async fn previous_home_format_is_rejected_before_journal_replay_or_rotation() {
 #[tokio::test]
 async fn a_previous_format_grant_journal_names_the_store_to_reset() {
     use hellas_channel::work_store::journal::{Journal, JournalError, JournalKind};
-    use sqlx::Connection as _;
     for rotated in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let (mut store, _) = bootstrap(root.path()).await;
@@ -1150,16 +1149,7 @@ async fn a_previous_format_grant_journal_names_the_store_to_reset() {
         store.close().await;
         let location = StoreLocation::for_test(root.path());
         let path = Journal::path(&location, "grants");
-        let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&path);
-        let mut connection = sqlx::SqliteConnection::connect_with(&options)
-            .await
-            .unwrap();
-        #[expect(clippy::disallowed_methods, reason = "converted later in this PR")]
-        sqlx::raw_sql("UPDATE journal SET kind = 4")
-            .execute(&mut connection)
-            .await
-            .unwrap();
-        connection.close().await.unwrap();
+        hellas_channel::work_store::journal::test_support::set_kind(&path, 4).await;
         let error = NodeStore::open(&location, network(), None, UnixMillis(2))
             .await
             .err()
