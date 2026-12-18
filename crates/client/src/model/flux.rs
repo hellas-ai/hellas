@@ -97,6 +97,10 @@ impl Flux {
         &self.source
     }
 
+    pub(super) fn sources(&self) -> impl Iterator<Item = Result<String>> + '_ {
+        self.variants.iter().map(|&variant| self.program(variant))
+    }
+
     pub fn programs(&self, evaluator: &str) -> Result<Vec<hellas_rpc::ProgramManifest>> {
         SHAPES
             .iter()

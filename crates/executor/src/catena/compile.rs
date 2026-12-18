@@ -22,8 +22,7 @@ use {
 // Compilation runs in a child process so it can be killed. It has no
 // deadline of its own, only explicit cancellation.
 const COMPILE_ENV: &str = "HELLAS_CATENA_COMPILE";
-#[cfg(target_os = "linux")]
-const MAX_MODULE_BYTES: u64 = 256 << 20;
+pub(super) const MAX_MODULE_BYTES: u64 = 256 << 20;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -52,7 +51,8 @@ pub fn child_main() -> Result<bool> {
             .with_limit(MAX_SOURCE_BYTES)
             .reject_trailing_bytes()
             .deserialize(&bytes)?;
-        let module = compile_sources(&sources, dialect)?;
+        let module =
+            compile_sources(&sources, dialect).map_err(|e| e as Box<dyn std::error::Error>)?;
         bincode::serialize_into(std::io::stdout().lock(), &module)?;
         return Ok(true);
     }
@@ -67,7 +67,10 @@ pub(crate) fn name(dialect: GpuDialect) -> &'static str {
     }
 }
 
-pub fn compile_sources(sources: &[String], dialect: GpuDialect) -> Result<RuntimeModule> {
+pub fn compile_sources(
+    sources: &[String],
+    dialect: GpuDialect,
+) -> std::result::Result<RuntimeModule, Box<dyn std::error::Error + Send + Sync>> {
     let raw = metacat::theory::RawTheorySet::from_texts(sources.iter().map(String::as_str))?;
     Ok(catena_lang::compile::compile(
         &mut CompileReport::new(raw),

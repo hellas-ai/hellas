@@ -197,6 +197,10 @@ enum Commands {
             conflicts_with = "model_id"
         )]
         backend: Option<String>,
+        /// Build a native module store and exact admissions without opening a GPU.
+        #[cfg(feature = "compute")]
+        #[arg(long, value_name = "OUT", requires = "backend")]
+        precompile: Option<PathBuf>,
     },
     /// Inspect and manage node content with Owner authority.
     Store(commands::store::StoreArgs),
@@ -393,6 +397,8 @@ async fn dispatch(
             companions,
             model,
             backend,
+            #[cfg(feature = "compute")]
+            precompile,
         } => {
             let model = hub::Revisions::default()
                 .pin_spec(&companions.spec(&model))
@@ -403,7 +409,13 @@ async fn dispatch(
                 let backend = backend
                     .as_deref()
                     .ok_or_else(|| anyhow::anyhow!("missing evaluator"))?;
-                for program in model.open(backend, None).await?.programs()? {
+                let package = model.open(backend, None).await?;
+                #[cfg(feature = "compute")]
+                if let Some(out) = precompile {
+                    commands::program::precompile(&package, backend, &out, context).await?;
+                    return Ok(());
+                }
+                for program in package.programs()? {
                     println!(
                         "{}/{}",
                         program.application().evaluator(),

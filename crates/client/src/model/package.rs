@@ -253,6 +253,28 @@ impl ModelPackage {
         Ok(vec![environment.manifest(&self.evaluator)?])
     }
 
+    /// The Catena sources in the same order as `programs`. Read the exact
+    /// bytes shipped with jobs, without preparing an inference request.
+    pub async fn program_sources(&self) -> Result<Vec<String>> {
+        let (environment, content) = match &self.family {
+            Family::Whisper(model) => (model.environment(), &model.content),
+            Family::Speech(model) => (model.environment(), &model.content),
+            Family::Qwen3(model) => (model.environment(), &model.content),
+            Family::Flux(model) => return model.sources().collect(),
+        };
+        let [source] = environment.sources[..] else {
+            bail!("expected one source per rendered program");
+        };
+        let bytes = hellas_channel::content::read(
+            &content.0,
+            &content.1,
+            source,
+            hellas_rpc::protocol::invocation::compute::MAX_SOURCE_BYTES,
+        )
+        .await?;
+        Ok(vec![std::str::from_utf8(&bytes)?.to_owned()])
+    }
+
     /// Provider policy for exact rendered programs and their known setup contracts.
     pub fn compute_admissions(&self) -> Result<Vec<hellas_rpc::protocol::invocation::Admission>> {
         use hellas_rpc::protocol::invocation::Admission;
