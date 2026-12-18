@@ -523,26 +523,55 @@ fn slot_moves_asset_ownership_and_recurrent_flow_are_checked() {
         .unwrap(),
     };
     assert!(validate::validate(&module, &env, &BTreeMap::new(), &plan, &limits(),).is_err());
+    // A step may read a scalar slot it never rebinds: it is copied.
     let mut plan = counter();
-    plan.calls[0].bind = vec![Bind::Name("initial".into())];
-    plan.step.as_mut().unwrap().args[0] = StepArg::FirstThen {
-        first: Arg::Slot {
-            name: "initial".into(),
-        },
-        then: Arg::Slot {
-            name: "initial".into(),
-        },
+    plan.calls.push(Call {
+        entry: "initialize".into(),
+        args: vec![],
+        bind: vec![Bind::Name("increment".into())],
+    });
+    plan.step.as_mut().unwrap().args[1] = StepArg::Arg(Arg::Slot {
+        name: "increment".into(),
+    });
+    validate::validate(
+        super_module(),
+        &environment(),
+        &BTreeMap::new(),
+        &plan,
+        &limits(),
+    )
+    .unwrap();
+    // Owned memory it does not rebind is gone after the first step.
+    let step = |entry: &str, args: Vec<Arg>| Step {
+        entry: entry.into(),
+        args: args.into_iter().map(StepArg::Arg).collect(),
+        bind: vec![Bind::Name("next".into())],
+        stop: None,
+        chunks: vec![],
+        max_steps: 2,
     };
-    assert!(
-        validate::validate(
-            super_module(),
-            &environment(),
-            &BTreeMap::new(),
-            &plan,
-            &limits(),
+    let mut plan = Plan {
+        calls: vec![Call {
+            entry: "init".into(),
+            args: vec![],
+            bind: vec![Bind::Name("s".into())],
+        }],
+        step: Some(step("take", vec![Arg::Slot { name: "s".into() }])),
+        outputs: vec![],
+    };
+    let error = validate::validate(&module, &environment(), &BTreeMap::new(), &plan, &limits())
+        .unwrap_err();
+    assert_eq!(error.call, 1);
+    // A borrow leaves it in place: the step that rebinds what it takes
+    // and borrows the rest is a fixpoint.
+    plan.step = Some(Step {
+        bind: vec![],
+        ..step(
+            "borrow-take",
+            vec![Arg::Slot { name: "s".into() }, Arg::Zeroed { bytes: 8 }],
         )
-        .is_err()
-    );
+    });
+    validate::validate(&module, &environment(), &BTreeMap::new(), &plan, &limits()).unwrap();
 }
 fn super_module() -> &'static RuntimeModule {
     module()

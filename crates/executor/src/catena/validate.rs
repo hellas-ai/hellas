@@ -163,8 +163,17 @@ pub(super) fn validate_setup(
                 _ => None,
             })
             .collect();
-        for (index, arg) in step.args.iter().enumerate() {
+        // A step moves only the slots it takes as owned memory; it copies
+        // scalars and borrows references, so those stay for the next step.
+        let parameters = &module
+            .functions
+            .iter()
+            .find(|f| f.source_name == step.entry)
+            .expect("the first step was checked against its entry")
+            .inputs;
+        for (index, (arg, parameter)) in step.args.iter().zip(parameters).enumerate() {
             if let Arg::Slot { name } = arg.at(1)
+                && kind(*parameter) == ValueKind::MemOwn
                 && !rebound.contains(name)
             {
                 return Err(invalid(i, Some(index), "slot rebound by step", name));
