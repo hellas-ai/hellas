@@ -40,8 +40,11 @@ impl WorkExecutionBackend for Fake {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.started.notify_one();
         assert_eq!(job.plan.calls[0].entry, "whisper.setup");
-        assert_eq!(job.plan.calls[1].entry, "whisper.transcribe");
-        assert!(job.plan.step.is_none());
+        assert_eq!(job.plan.calls[1].entry, "whisper.transcribe-start");
+        assert_eq!(
+            job.plan.step.as_ref().unwrap().entry,
+            "whisper.transcribe-chunk"
+        );
         assert_eq!(
             job.inputs
                 .iter()

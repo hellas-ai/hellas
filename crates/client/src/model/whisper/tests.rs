@@ -51,21 +51,55 @@ async fn jobs_bind_original_ranges_and_only_cast_float_weights() {
             .await
             .is_err()
     );
-    let [setup, transcribe] = job.plan.calls.as_slice() else {
-        panic!("expected setup and transcription")
+    let [setup, start] = job.plan.calls.as_slice() else {
+        panic!("expected setup and the decoder prefix")
     };
     assert_eq!(setup.entry, "whisper.setup");
-    assert_eq!(transcribe.entry, "whisper.transcribe");
+    assert_eq!(start.entry, START);
+    // Language, start, task and no-timestamps tokens.
     assert_eq!(
-        transcribe.args[1..7],
-        [
-            Arg::U64(4),
-            Arg::U64(5),
-            Arg::U64(4),
-            Arg::U64(6),
-            Arg::U64(7),
-            Arg::U64(3)
-        ]
+        start.args[1..5],
+        [Arg::U64(5), Arg::U64(4), Arg::U64(6), Arg::U64(7)]
+    );
+    let step = job.plan.step.as_ref().unwrap();
+    assert_eq!(step.entry, CHUNK);
+    // The token limit and the end-of-text token.
+    assert_eq!(
+        step.args[..2],
+        [StepArg::Arg(Arg::U64(4)), StepArg::Arg(Arg::U64(3))]
+    );
+    // Four tokens fit one chunk, and the job stops at end of text.
+    assert_eq!(
+        step.stop,
+        Stop {
+            any_of: vec![1, 2],
+            max_steps: 1
+        }
+    );
+    assert_eq!(step.emit, STATUS);
+    // Every state slot START binds is carried through each chunk, and the
+    // token buffer is the declared result.
+    let state: Vec<_> = start
+        .bind
+        .iter()
+        .map(|b| match b {
+            Bind::Name(name) => StepArg::Arg(Arg::Slot { name: name.clone() }),
+            Bind::Discard => panic!("discarded decode state"),
+        })
+        .collect();
+    assert_eq!(step.args[4..4 + state.len()], state);
+    assert_eq!(step.bind[..start.bind.len()], start.bind);
+    assert_eq!(step.bind.last(), Some(&Bind::Name(STATUS.into())));
+    assert_eq!(start.bind[1], Bind::Name(OUTPUT.into()));
+    assert_eq!(job.plan.outputs[0].slot, OUTPUT);
+    let decoder = step.args.len() - 4 - state.len();
+    assert_eq!(
+        step.args[4 + state.len()..],
+        start.args[start.args.len() - decoder..]
+            .iter()
+            .cloned()
+            .map(StepArg::Arg)
+            .collect::<Vec<_>>()
     );
     let config = Config::read(path).unwrap();
     let names = catena_models::whisper::graph::encoder_names(&config)
@@ -79,7 +113,7 @@ async fn jobs_bind_original_ranges_and_only_cast_float_weights() {
         .into_iter()
         .collect::<std::collections::BTreeMap<_, _>>();
     let mut i = 0;
-    for (arg, name) in transcribe.args[10..].iter().zip(names) {
+    for (arg, name) in start.args[7..].iter().zip(names) {
         let tensor = &tensors[&name];
         let (start, end) = tensor.data_offsets;
         let range = Arg::Asset {
@@ -99,7 +133,7 @@ async fn jobs_bind_original_ranges_and_only_cast_float_weights() {
         }
     }
     assert_eq!(i, setup.args.len());
-    assert!(i > 0 && i < transcribe.args.len() - 10);
+    assert!(i > 0 && i < start.args.len() - 7);
     assert_eq!(
         job.plan.outputs[0].kind,
         OutputKind::Buffer { max_bytes: 56 }
