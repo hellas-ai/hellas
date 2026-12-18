@@ -18,6 +18,19 @@ pub struct TranscriptionForm {
     file: Option<Vec<u8>>,
     language: Option<String>,
     response_format: Option<String>,
+    stream: Option<String>,
+}
+
+/// A complete transcription request.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Transcription {
+    pub file: Vec<u8>,
+    pub language: Option<String>,
+    /// Respond with `text` rather than `json`.
+    pub text: bool,
+    /// Respond with server-sent `transcript.text.delta` events and a final
+    /// `transcript.text.done`, where the model streams its text.
+    pub stream: bool,
 }
 
 impl TranscriptionForm {
@@ -26,6 +39,7 @@ impl TranscriptionForm {
             "model" => Some(&mut self.model),
             "language" => Some(&mut self.language),
             "response_format" => Some(&mut self.response_format),
+            "stream" => Some(&mut self.stream),
             _ => None,
         }
     }
@@ -66,12 +80,8 @@ impl TranscriptionForm {
             .ok_or_else(|| bad("model field is required"))
     }
 
-    /// The audio file, its language, and whether the response is `text`
-    /// rather than `json`, if the form names `served_model` and is complete.
-    pub fn finish(
-        self,
-        served_model: &str,
-    ) -> Result<(Vec<u8>, Option<String>, bool), RequestError> {
+    /// The request, if the form names `served_model` and is complete.
+    pub fn finish(self, served_model: &str) -> Result<Transcription, RequestError> {
         if self.model()? != served_model {
             return Err(RequestError::new(404, "unknown model"));
         }
@@ -80,8 +90,18 @@ impl TranscriptionForm {
             "text" => true,
             _ => return Err(bad("response_format must be json or text")),
         };
+        let stream = match self.stream.as_deref().unwrap_or("false") {
+            "false" => false,
+            "true" => true,
+            _ => return Err(bad("stream must be true or false")),
+        };
         let file = self.file.ok_or_else(|| bad("file field is required"))?;
-        Ok((file, self.language, text))
+        Ok(Transcription {
+            file,
+            language: self.language,
+            text,
+            stream,
+        })
     }
 }
 

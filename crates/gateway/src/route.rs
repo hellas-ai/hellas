@@ -147,8 +147,8 @@ impl RouteExecution {
         if let Some(actual) = self
             .packages
             .values()
+            .find(|p| !p.serves(kind))
             .map(|p| p.kind())
-            .find(|&k| k != kind)
         {
             return Err(crate::GatewayError::Presentation(
                 format!("{actual:?} model cannot serve a {kind:?} presentation").into(),

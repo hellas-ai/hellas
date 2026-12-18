@@ -2,7 +2,7 @@
 use super::{
     ModelSpec,
     flux::{Flux, ImageRequest},
-    lfm3_audio::Lfm3Audio,
+    lfm3_audio::{self, Lfm3Audio, TranscriptStream},
     native,
     qwen3::Qwen3,
     source,
@@ -42,7 +42,7 @@ pub enum ModelKind {
     AudioChat,
     /// A local or pinned Hub d1 GGUF.
     Decision,
-    /// A local or pinned Whisper checkpoint.
+    /// A local or pinned Whisper checkpoint, or an LFM3-Audio pair.
     Transcription,
     /// A local or pinned Flux checkpoint.
     Image,
@@ -272,6 +272,15 @@ impl ModelPackage {
             .map(|manifest| Ok(Admission::exact(manifest, entries)?))
             .collect()
     }
+    /// Whether this package renders requests of `kind`: its own kind, and
+    /// transcription for an audio chat pair.
+    pub fn serves(&self, kind: ModelKind) -> bool {
+        self.kind() == kind
+            || matches!(
+                (&self.family, kind),
+                (Family::Lfm3Audio(_), ModelKind::Transcription)
+            )
+    }
     pub fn kind(&self) -> ModelKind {
         match &self.family {
             Family::Whisper(_) => ModelKind::Transcription,
@@ -286,7 +295,16 @@ impl ModelPackage {
     pub fn transcription_capacity(&self) -> Option<usize> {
         match &self.family {
             Family::Whisper(model) => Some(model.transcription_capacity()),
-            Family::Lfm3Audio(_) | Family::Qwen3(_) | Family::Flux(_) | Family::Speech(_) => None,
+            Family::Lfm3Audio(model) => Some(model.transcription_capacity()),
+            Family::Qwen3(_) | Family::Flux(_) | Family::Speech(_) => None,
+        }
+    }
+    /// The text of a transcription job as its chunks arrive, for models
+    /// that publish it while generating.
+    pub fn transcript_stream(&self) -> Option<TranscriptStream> {
+        match &self.family {
+            Family::Lfm3Audio(model) => Some(TranscriptStream::new(model.clone())),
+            _ => None,
         }
     }
     pub async fn render_job(&self, request: &ModelRequest<'_>) -> Result<ComputeJob> {
@@ -358,6 +376,29 @@ impl ModelPackage {
                 tokio::task::spawn_blocking(move || model.render_decisions(&prompts)).await?
             }
             (
+                Family::Lfm3Audio(model),
+                ModelRequest::Transcription {
+                    samples,
+                    language,
+                    max_new_tokens,
+                },
+            ) => {
+                let model = model.clone();
+                let (samples, language, max_tokens) = (
+                    samples.to_vec(),
+                    language.map(str::to_owned),
+                    *max_new_tokens,
+                );
+                tokio::task::spawn_blocking(move || {
+                    model.render_transcription(catena_models::harness::Transcribe {
+                        samples: &samples,
+                        language: language.as_deref(),
+                        max_tokens,
+                    })
+                })
+                .await?
+            }
+            (
                 Family::Whisper(model),
                 ModelRequest::Transcription {
                     samples,
@@ -386,7 +427,13 @@ impl ModelPackage {
             output.outcome
         );
         match &self.family {
-            Family::Lfm3Audio(_) => bail!("consume the audio chat stream as chunks"),
+            // Chat publishes speech; consume its stream as chunks instead.
+            Family::Lfm3Audio(_) if output.artifacts.iter().any(|a| a.name == "audio") => {
+                bail!("consume the audio chat stream as chunks")
+            }
+            Family::Lfm3Audio(model) => Ok(ModelResponse::Transcription(
+                lfm3_audio::decode_transcript(model.clone(), output)?,
+            )),
             Family::Speech(model) => Ok(ModelResponse::Speech(model.decode(output)?)),
             Family::Flux(model) => Ok(ModelResponse::Image(model.decode(output)?)),
             Family::Whisper(model) => Ok(ModelResponse::Transcription(model.decode(output)?)),
