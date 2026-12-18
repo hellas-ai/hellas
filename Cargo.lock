@@ -761,7 +761,7 @@ dependencies = [
 [[package]]
 name = "catena-lang"
 version = "0.1.0"
-source = "git+https://github.com/hellas-ai/catena-lang.git?branch=master#b6ce4019110eb2dc5b85a7ed440a59ed9902cc56"
+source = "git+https://github.com/hellas-ai/catena-lang.git?branch=master#d995f399f6b16b39eae13e846034e7fb141e2d90"
 dependencies = [
  "anyhow",
  "bincode",
