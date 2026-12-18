@@ -1,4 +1,5 @@
-use std::fs::{File, OpenOptions};
+use std::ffi::OsStr;
+use std::fs::{File, Metadata, OpenOptions};
 use std::io;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
@@ -17,6 +18,101 @@ pub(super) fn open_nofollow_rw(path: &Path) -> io::Result<File> {
         .write(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
+}
+
+/// Whether `file`, opened from `path`, is a credential systemd passed to this
+/// unit with LoadCredential= or LoadCredentialEncrypted=. systemd writes each
+/// one as root:root 0400 into a root:root 0500 directory and grants the unit's
+/// user read access with an ACL entry, which `stat` shows as 0440 and 0550. A
+/// DynamicUser service can never own such a file, so the owner check in
+/// `is_private` refuses it. Accept it only when `path` names an entry directly
+/// inside `$CREDENTIALS_DIRECTORY`, that entry is the file that was opened,
+/// and both still have that layout: root-owned, and nothing granted to other
+/// users or to a group beyond what the ACL mask allows. Any doubt refuses.
+pub(super) fn is_unit_credential(file: &File, path: &Path) -> bool {
+    unit_credential(
+        file,
+        path,
+        std::env::var_os("CREDENTIALS_DIRECTORY").as_deref(),
+    )
+}
+
+fn unit_credential(file: &File, path: &Path, directory: Option<&OsStr>) -> bool {
+    let Some(directory) = directory.map(Path::new) else {
+        return false;
+    };
+    if !directly_inside(path, directory) {
+        return false;
+    }
+    let (Ok(listed), Ok(entry), Ok(opened)) = (
+        std::fs::symlink_metadata(directory),
+        std::fs::symlink_metadata(path),
+        file.metadata(),
+    ) else {
+        return false;
+    };
+    same_file(&entry, &opened) && is_credential_layout(Stat::of(&listed), Stat::of(&opened))
+}
+
+/// `path` names an entry of the absolute `directory` itself, not of a
+/// subdirectory, of a parent through `..`, or of a relative location.
+fn directly_inside(path: &Path, directory: &Path) -> bool {
+    directory.is_absolute() && path.parent() == Some(directory) && path.file_name().is_some()
+}
+
+/// The directory entry, not followed if it is a symlink, is the opened file.
+fn same_file(entry: &Metadata, opened: &Metadata) -> bool {
+    (entry.dev(), entry.ino()) == (opened.dev(), opened.ino())
+}
+
+/// What a `stat` result says about who may reach a file.
+#[derive(Clone, Copy, Debug)]
+struct Stat {
+    kind: Kind,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Directory,
+    File,
+    Other,
+}
+
+impl Stat {
+    fn of(metadata: &Metadata) -> Self {
+        let kind = if metadata.is_dir() {
+            Kind::Directory
+        } else if metadata.is_file() {
+            Kind::File
+        } else {
+            Kind::Other
+        };
+        Self {
+            kind,
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            mode: metadata.mode(),
+        }
+    }
+}
+
+/// systemd's credential layout: a root:root directory nobody else may write
+/// or enter, holding a root:root regular file nobody else may write or read.
+/// The group bits are the ACL mask over the entry systemd adds for the unit
+/// user. The ACL itself is not read: only root can add other entries, and
+/// root can read the file anyway.
+fn is_credential_layout(directory: Stat, file: Stat) -> bool {
+    directory.kind == Kind::Directory
+        && directory.uid == 0
+        && directory.gid == 0
+        && directory.mode & 0o027 == 0
+        && file.kind == Kind::File
+        && file.uid == 0
+        && file.gid == 0
+        && file.mode & 0o037 == 0
 }
 
 pub(super) fn is_private(file: &File) -> io::Result<bool> {
