@@ -20,7 +20,7 @@ use catena_models::{
 };
 use hellas_rpc::protocol::invocation::{
     MAX_ARTIFACTS,
-    compute::{Environment, Model, NamedAsset},
+    compute::{Model, NamedAsset},
     output::InvocationOutput,
 };
 use std::{path::Path, sync::Arc};
@@ -37,7 +37,7 @@ pub(super) fn model(object: hellas_rpc::ContentRef) -> Result<Model> {
 pub(super) struct Qwen3 {
     pub(super) path: Arc<super::source::GgufPath>,
     model: Text,
-    remote: Remote<Gguf>,
+    pub(super) remote: Remote<Gguf>,
     /// The request format and readout of a decision model.
     decisions: Option<Decisions>,
 }
@@ -90,9 +90,6 @@ impl Qwen3 {
         })
     }
 
-    pub(super) fn environment(&self) -> &Environment {
-        self.remote.environment()
-    }
     pub(super) fn is_decision(&self) -> bool {
         self.decisions.is_some()
     }
