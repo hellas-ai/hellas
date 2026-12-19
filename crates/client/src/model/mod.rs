@@ -13,6 +13,8 @@ pub use catena_models::lfm3_audio::{
     ChatRequest as AudioChatRequest, reply_limit as audio_chat_reply_limit,
 };
 #[cfg(feature = "models")]
+pub use lfm3_audio::TranscriptStream;
+#[cfg(feature = "models")]
 mod native;
 #[cfg(feature = "models")]
 mod package;

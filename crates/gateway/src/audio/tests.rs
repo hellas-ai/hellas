@@ -469,3 +469,183 @@ async fn zdr_accepts_large_valid_multipart_wav() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn whisper_ignores_stream_as_openai_does_for_whisper_1() {
+    let fake = Arc::new(Fake::default());
+    let response = app(&["tiny"], fake.clone())
+        .await
+        .oneshot(request(&[
+            ("model", b"tiny"),
+            ("file", &wav(16000, 160)),
+            ("stream", b"true"),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "application/json");
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["text"], "hi there");
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+}
+
+/// Token IDs as text: each u64le word is one character.
+struct Letters {
+    bytes: Vec<u8>,
+}
+impl TextChunks for Letters {
+    fn push(&mut self, chunk: &ArtifactChunk) -> Result<String, String> {
+        if chunk.name != "emitted" {
+            return Ok(String::new());
+        }
+        self.bytes.extend_from_slice(chunk.bytes.as_bytes());
+        Ok(chunk
+            .bytes
+            .as_bytes()
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|word| char::from(word[0]))
+            .collect())
+    }
+    fn finish(self, output: &InvocationOutput) -> Result<(String, String), String> {
+        if !output.is_success() {
+            return Err("transcription failed".into());
+        }
+        let text = self
+            .bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|w| char::from(w[0]));
+        Ok(("!".into(), text.collect()))
+    }
+}
+
+fn chunk(name: &str, offset: u64, text: &str) -> ComputeEvent {
+    ComputeEvent::Output(ArtifactChunk {
+        name: name.into(),
+        format: "catena.u64le.v1".into(),
+        offset,
+        bytes: JsonBytes(
+            text.bytes()
+                .flat_map(|b| u64::from(b).to_le_bytes())
+                .collect(),
+        ),
+    })
+}
+
+fn done(outcome: Outcome) -> ComputeEvent {
+    ComputeEvent::Done {
+        output: InvocationOutput {
+            outcome,
+            artifacts: vec![],
+            metadata: JsonBytes(vec![]),
+        },
+        provider: hellas_auth::ProducerSigningKey::from_secret_bytes([9; 32])
+            .unwrap()
+            .public_key(),
+    }
+}
+
+async fn sse(events: Vec<Result<WorkEvent<ComputeEvent>, WorkGatewayError>>) -> Vec<String> {
+    use futures::StreamExt as _;
+    let accepted = hellas_rpc::provenance::ExecutionProvenance {
+        commitment_id: [0xab; 32],
+        provider: hellas_auth::ProducerSigningKey::from_secret_bytes([9; 32])
+            .unwrap()
+            .public_key(),
+    };
+    let stream = transcript_events(
+        Box::pin(futures::stream::iter(events)),
+        Some(accepted),
+        Letters { bytes: Vec::new() },
+    );
+    let response = crate::sse_response(stream.boxed());
+    let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+        .await
+        .unwrap();
+    String::from_utf8(body.to_vec())
+        .unwrap()
+        .split("\n\n")
+        .filter(|event| !event.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test]
+async fn streamed_transcripts_send_deltas_then_the_signed_whole() {
+    use base64::Engine as _;
+    let events = sse(vec![
+        Ok(WorkEvent::Output(chunk("emitted", 0, "hi"))),
+        Ok(WorkEvent::Output(chunk("control", 0, "\0"))),
+        Ok(WorkEvent::Output(chunk("emitted", 16, " you"))),
+        Ok(WorkEvent::Transcript(b"signed".to_vec())),
+        Ok(WorkEvent::Output(done(Outcome::Succeeded))),
+    ])
+    .await;
+    let data: Vec<serde_json::Value> = events
+        .iter()
+        .map(|event| serde_json::from_str(event.strip_prefix("data: ").unwrap()).unwrap())
+        .collect();
+    let deltas: Vec<_> = data[..3]
+        .iter()
+        .map(|d| d["delta"].as_str().unwrap())
+        .collect();
+    assert_eq!(deltas, ["hi", " you", "!"]);
+    assert!(
+        data[..3]
+            .iter()
+            .all(|d| d["type"] == "transcript.text.delta")
+    );
+    assert_eq!(data[3]["type"], "transcript.text.done");
+    assert_eq!(data[3]["text"], "hi you");
+    assert_eq!(data[3]["hellas"]["commitment"], "ab".repeat(32));
+    assert_eq!(
+        data[3]["hellas"]["transcript"],
+        base64::engine::general_purpose::STANDARD.encode(b"signed")
+    );
+    assert_eq!(data.len(), 4);
+}
+
+#[tokio::test]
+async fn streamed_transcript_failures_end_with_an_error_event() {
+    use hellas_rpc::protocol::invocation::output::FailureReason;
+    for (events, message) in [
+        (
+            vec![
+                Ok(WorkEvent::Output(chunk("emitted", 0, "hi"))),
+                Ok(WorkEvent::Output(done(Outcome::Failed(
+                    FailureReason::Execution,
+                )))),
+            ],
+            "transcription failed",
+        ),
+        (
+            vec![Ok(WorkEvent::Output(chunk("emitted", 0, "hi")))],
+            "execution stream ended without terminal outcome",
+        ),
+        (
+            vec![Err(WorkGatewayError::Execution(
+                "provider went away".into(),
+            ))],
+            "provider went away",
+        ),
+    ] {
+        let events = sse(events).await;
+        let last = events.last().unwrap();
+        let data = last.strip_prefix("event: error\ndata: ").unwrap();
+        let value: serde_json::Value = serde_json::from_str(data).unwrap();
+        assert!(
+            value["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(message),
+            "{value}"
+        );
+        assert!(!events.iter().any(|e| e.contains("transcript.text.done")));
+    }
+}
