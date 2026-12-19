@@ -7,7 +7,7 @@ use super::{
 };
 use anyhow::{Result, ensure};
 use catena_models::{harness::Speak, omnivoice, phonon as model_phonon, tts};
-use hellas_rpc::protocol::invocation::{MAX_ARTIFACTS, compute::*, output::InvocationOutput};
+use hellas_rpc::protocol::invocation::{MAX_ARTIFACTS, output::InvocationOutput};
 use std::{path::Path, sync::Arc};
 
 pub mod phonon;
@@ -37,45 +37,42 @@ fn check_metadata(dir: &Path) -> Result<()> {
     Ok(())
 }
 pub(super) struct Speech {
-    environment: Environment,
+    pub(super) remote: Remote<Arc<Native>>,
     model: Model,
 }
 enum Model {
-    Mms(Box<Harnessed<tts::Mms>>),
-    Phonon(Box<Harnessed<model_phonon::Phonon>>),
-    OmniVoice(Box<Harnessed<omnivoice::OmniVoice>>),
-}
-/// A catena-models harness model and the jobs of its rendered program.
-struct Harnessed<M> {
-    model: M,
-    remote: Remote<Arc<Native>>,
-}
-/// A model before its program's environment is known.
-enum Opened {
     Mms(tts::Mms),
     OmniVoice(Box<omnivoice::OmniVoice>),
     Phonon(Box<model_phonon::Phonon>),
 }
+impl Model {
+    fn program(&self) -> &catena_models::harness::Program {
+        match self {
+            Self::Mms(m) => m.program(),
+            Self::Phonon(m) => m.program(),
+            Self::OmniVoice(m) => m.program(),
+        }
+    }
+}
+
 impl Speech {
     pub async fn open_native(
         source: std::sync::Arc<super::native::Native>,
         kind: super::native::Kind,
         dialect: super::GpuDialect,
     ) -> Result<Self> {
-        let (model, bundle, native) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let (model, bundle) = match kind {
+        let (model, rendered, native) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let model = match kind {
                 super::native::Kind::Mms => {
                     check_metadata(source.dir())?;
                     let model =
                         tts::Mms::open(source.dir(), &*source, tts::Sampling::default(), false)?;
-                    let bundle = model.program().source.clone();
-                    (Opened::Mms(model), bundle)
+                    Model::Mms(model)
                 }
                 super::native::Kind::Phonon => {
                     let layout = model_phonon::Layout::of(source.dir());
                     let model = model_phonon::Phonon::open(&layout, &*source, 0)?;
-                    let bundle = model.program().source.clone();
-                    (Opened::Phonon(Box::new(model)), bundle)
+                    Model::Phonon(Box::new(model))
                 }
                 super::native::Kind::OmniVoice => {
                     let model = omnivoice::OmniVoice::open(
@@ -85,31 +82,17 @@ impl Speech {
                         omnivoice::Options::default(),
                         false,
                     )?;
-                    let bundle = model.program().source.clone();
-                    (Opened::OmniVoice(Box::new(model)), bundle)
+                    Model::OmniVoice(Box::new(model))
                 }
                 super::native::Kind::Flux | super::native::Kind::Whisper => unreachable!(),
             };
-            Ok((model, super::program::render(&bundle, dialect)?, source))
+            let rendered = super::program::render(&model.program().source, dialect)?;
+            Ok((model, rendered, source))
         })
         .await??;
-        let (environment, content) = native.environment(&bundle).await?;
-        let remote = |program| Remote::new((environment.clone(), content.clone()), native, program);
-        let model = match model {
-            Opened::Mms(model) => Model::Mms(Box::new(Harnessed {
-                remote: remote(model.program()),
-                model,
-            })),
-            Opened::OmniVoice(model) => Model::OmniVoice(Box::new(Harnessed {
-                remote: remote(model.program()),
-                model: *model,
-            })),
-            Opened::Phonon(model) => Model::Phonon(Box::new(Harnessed {
-                remote: remote(model.program()),
-                model: *model,
-            })),
-        };
-        Ok(Self { environment, model })
+        let environment = native.environment(&rendered).await?;
+        let remote = Remote::new(environment, native, model.program());
+        Ok(Self { remote, model })
     }
     pub(super) fn setup_entries(&self) -> &'static [&'static str] {
         match &self.model {
@@ -121,32 +104,30 @@ impl Speech {
             ],
         }
     }
-    pub(super) fn environment(&self) -> &Environment {
-        &self.environment
-    }
     pub fn render_job(&self, text: &str, voice: &str, speed: f32) -> Result<ComputeJob> {
         ensure!(
             speed.is_finite() && (0.25..=4.).contains(&speed),
             "speed must be between 0.25 and 4"
         );
         let request = Speak { text, voice, speed };
-        match &self.model {
-            Model::Mms(mms) => mms.remote.job(mms.model.plan(request)?),
-            Model::OmniVoice(omni) => omni.remote.job(omni.model.plan(request)?),
+        let plan = match &self.model {
+            Model::Mms(mms) => mms.plan(request)?,
+            Model::OmniVoice(omni) => omni.plan(request)?,
             Model::Phonon(phonon) => {
-                let plan = phonon.model.plan(request, &**phonon.remote.assets())?;
+                let plan = phonon.plan(request, &**self.remote.assets())?;
                 ensure!(
                     plan.outputs.len() <= MAX_ARTIFACTS,
                     "text splits into more than {} utterances",
                     MAX_ARTIFACTS / 2
                 );
-                phonon.remote.job(plan)
+                plan
             }
-        }
+        };
+        self.remote.job(plan)
     }
     pub fn decode(&self, output: &InvocationOutput) -> Result<Audio> {
         match &self.model {
-            Model::Mms(mms) => Self::decode_mms(&mms.model, output),
+            Model::Mms(mms) => Self::decode_mms(mms, output),
             Model::Phonon(phonon) => {
                 ensure!(
                     output
@@ -155,14 +136,14 @@ impl Speech {
                         .all(|a| a.format == "catena.bytes.v1"),
                     "invalid speech artifact"
                 );
-                Ok(phonon.model.decode(&outputs(output))?)
+                Ok(phonon.decode(&outputs(output))?)
             }
             Model::OmniVoice(omni) => {
                 ensure!(
                     matches!(output.artifacts.as_slice(), [wave] if wave.format == "catena.bytes.v1"),
                     "expected one OmniVoice waveform"
                 );
-                Ok(omni.model.decode(&outputs(output))?)
+                Ok(omni.decode(&outputs(output))?)
             }
         }
     }

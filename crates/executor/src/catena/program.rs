@@ -96,6 +96,16 @@ impl BoundProgram {
         cancel: &super::Cancellation,
         dialect: GpuDialect,
     ) -> Result<Self> {
+        let module = compile::compile_cancellable(&sources, executable, cancel, dialect)?;
+        Self::bind(environment, module, prepared, limits)
+    }
+
+    pub(crate) fn bind(
+        environment: Environment,
+        module: RuntimeModule,
+        prepared: &PreparedInvocation,
+        limits: &Limits,
+    ) -> Result<Self> {
         let plan = Plan::from_canonical_bytes(prepared.input.parameters.as_bytes())?;
         let inputs = prepared
             .input
@@ -103,7 +113,6 @@ impl BoundProgram {
             .iter()
             .map(|a| (a.name.clone(), ContentRef::for_bytes(a.bytes.as_bytes())))
             .collect();
-        let module = compile::compile_cancellable(&sources, executable, cancel, dialect)?;
         validate::validate(&module, &environment, &inputs, &plan, limits)?;
         Ok(Self {
             environment,

@@ -24,10 +24,34 @@ let
     || normalizedPath == normalizedRoot
     || lib.hasPrefix "${normalizedRoot}/" normalizedPath;
   outsideManagedRoots = roots: path: !(lib.any (root: pathWithin root path) roots);
+  precompiled = cfg.precompiled != [ ];
+  stores = map toString cfg.precompiled;
+  paid = cfg.settings.paid_policy or { };
+  # Only provider configuration expands these references. Never import a
+  # derivation during evaluation or replace the owner's Fetch admissions.
+  providerSettings = lib.recursiveUpdate cfg.settings (
+    lib.optionalAttrs precompiled (
+      {
+        execution.native = {
+          inherit stores;
+          compile = false;
+        };
+      }
+      // lib.optionalAttrs (cfg.settings ? paid_policy) {
+        paid_policy.invocation_policy.admissions =
+          builtins.filter (rule: rule.kind != "compute") (paid.invocation_policy.admissions or [ ])
+          ++ map (store: {
+            kind = "compute";
+            precompiled = store;
+          }) stores;
+      }
+    )
+  );
   providerConfig = hellas.mkConfiguration {
     inherit pkgs;
     name = "hellas-provider.toml";
-    inherit (cfg) settings configFile;
+    inherit (cfg) configFile;
+    settings = providerSettings;
   };
   gatewayConfig = hellas.mkConfiguration {
     inherit pkgs;
@@ -126,6 +150,26 @@ let
       "/run/opengl-driver/lib"
     ]
     ++ lib.optional (cfg.environment ? LD_LIBRARY_PATH) (toString cfg.environment.LD_LIBRARY_PATH);
+  inherit (builtins.head cfg.precompiled) runtime;
+  providerEnvironment =
+    if !precompiled then
+      gpuEnvironment
+    else if useHip then
+      {
+        ROCM_PATH = runtime;
+        HIP_PATH = runtime;
+      }
+    else
+      {
+        CUDA_PATH = runtime;
+        LD_LIBRARY_PATH = lib.concatStringsSep ":" (
+          [
+            "${runtime}/lib"
+            "/run/opengl-driver/lib"
+          ]
+          ++ lib.optional (cfg.environment ? LD_LIBRARY_PATH) (toString cfg.environment.LD_LIBRARY_PATH)
+        );
+      };
   gpuEnvironment =
     lib.optionalAttrs useHip rocmEnvironment
     // lib.optionalAttrs useCuda {
@@ -209,6 +253,15 @@ in
           '';
           description = "The hellas CLI used to run the HTTP gateway.";
         };
+      };
+      precompiled = mkOption {
+        type = types.listOf types.package;
+        default = [ ];
+        description = ''
+          Native program stores built by hellasLib.precompiled for this provider.
+          A nonempty list disables compilation, installs only the GPU runtime
+          and supplies the Compute admissions for settings.paid_policy.
+        '';
       };
       rocmPackages = mkOption {
         type = types.raw;
@@ -306,6 +359,17 @@ in
       }
 
       {
+        assertion = !precompiled || (cfg.configFile == null && providerGpuConfigured);
+        message = "services.hellas.precompiled requires a local Compute provider configured through settings.";
+      }
+      {
+        assertion = lib.all (
+          store:
+          lib.hasInfix (if useHip then "-hip-" else "-cuda-") store.evaluator && store.runtime == runtime
+        ) cfg.precompiled;
+        message = "services.hellas.precompiled stores must use the same runtime and match the provider GPU.";
+      }
+      {
         assertion = cfg.gpuRenderNodes == [ ] || useHip;
         message = "services.hellas.gpuRenderNodes applies to the HIP backend only.";
       }
@@ -394,7 +458,7 @@ in
         # filesystem and make an otherwise satisfiable environment disappear.
         RequiresMountsFor = providerRuntimePaths;
       };
-      path = lib.optionals providerGpuConfigured gpuPackages;
+      path = lib.optionals (providerGpuConfigured && !precompiled) gpuPackages;
       environment = hellas.renderEnvironment (
         hellas.mkOtelEnv {
           inherit lib;
@@ -409,7 +473,7 @@ in
           TMPDIR = providerScratch;
           XDG_CACHE_HOME = "/var/cache/hellas";
         }
-        // lib.optionalAttrs providerGpuConfigured gpuEnvironment
+        // lib.optionalAttrs providerGpuConfigured providerEnvironment
       );
       serviceConfig = {
         ExecStart = lib.escapeShellArgs (

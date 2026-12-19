@@ -1,6 +1,6 @@
 use super::*;
 use crate::model::{GpuDialect, ModelKind, ModelPackage, ModelRequest};
-use hellas_rpc::protocol::invocation::{Artifact, output::Outcome};
+use hellas_rpc::protocol::invocation::{Artifact, compute::Arg, output::Outcome};
 use std::io::Cursor;
 
 #[tokio::test]

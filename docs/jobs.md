@@ -52,7 +52,7 @@ runs every modality; no development shell is needed.
 
 A Compute job names the evaluator its program is rendered for. Remote Compute
 commands render for `--backend EVALUATOR`, the id the provider's GPU runtime
-registers (such as `hellas/catena-b6ce4019110e-hip-gfx1151`), before they ask for a
+registers (such as `hellas/catena-1d4cdab8b476-hip-gfx1151`), before they ask for a
 quote; the provider refuses a program for an evaluator it did not register.
 The id names the architecture of the device the runtime opened, because the
 same program rounds differently on different architectures.
@@ -116,7 +116,7 @@ Signing keys and funding/channel recovery journals remain durable.
 ```sh
 hellas faucet
 hellas run --provider ENROLLMENT_ID@NODE_ID --source counter.hex --entry advance \
-  --arg u64:2 --arg u64:3 --returns u64 --backend hellas/catena-b6ce4019110e-hip-gfx1151 \
+  --arg u64:2 --arg u64:3 --returns u64 --backend hellas/catena-1d4cdab8b476-hip-gfx1151 \
   --pay 20 --save-job ./add
 hellas transact --job ./add --provider ENROLLMENT_ID@NODE_ID@127.0.0.1:9000 -o ./result
 hellas fetch https://example.com/data --provider ENROLLMENT_ID@NODE_ID --pay 20 \
@@ -187,7 +187,7 @@ intentionally have different trust boundaries:
 
 | Application | Root and trusted computation | Outside that guarantee |
 | --- | --- | --- |
-| `hellas/catena-b6ce4019110e-<runtime>-<arch>` (the id a GPU runtime registers for the device it opened, such as `-hip-gfx1151` or `-cuda-sm_120`), `compute-0.0.1` | The GPU runtime and device architecture the program is compiled for, exact Catena Hex sources, named content-addressed assets, inputs, the call plan (calls, optional step loop and stop rule) and declared outputs | Where sources and weights come from, tokenizer, chat template, text decoding, and API presentation |
+| `hellas/catena-1d4cdab8b476-<runtime>-<arch>` (the id a GPU runtime registers for the device it opened, such as `-hip-gfx1151` or `-cuda-sm_120`), `compute-0.0.1` | The GPU runtime and device architecture the program is compiled for, exact Catena Hex sources, named content-addressed assets, inputs, the call plan (calls, optional step loop and stop rule) and declared outputs | Where sources and weights come from, tokenizer, chat template, text decoding, and API presentation |
 | `hellas/fetch-0.0.2`, the contract's adaptor (`http-0.0.3`) | HTTP request and response validation under the signed URL and TLS terms, and, under a shared resource, the one operation the signed request matches. The adaptor version also covers the outcome table, the header value rules, the vendor profiles' error codes and the wire rules, so a change to any of them ships under a new version. | The truth, correctness, and availability of the adversarial upstream service; provider route label; credentials/auth-file location; and access policy |
 
 Fetch's purpose is to attest the exact transformation around a
@@ -242,7 +242,7 @@ are part of the job's content identity.
 format = "hellas.job.v1"
 
 [application]
-evaluator = "hellas/catena-b6ce4019110e-hip-gfx1151"
+evaluator = "hellas/catena-1d4cdab8b476-hip-gfx1151"
 adaptor = "compute-0.0.1"
 
 [payment]
@@ -337,7 +337,7 @@ the selected hardware and step count.
 ```sh
 hellas image --provider ENROLLMENT_ID@NODE_ID --model hf://black-forest-labs/FLUX.2-klein-4B@e7b7dc27f91deacad38e78976d1f2b499d76a294 \
   --prompt 'a small red fox' --seed 42 --width 512 --height 512 --steps 4 \
-  --backend hellas/catena-b6ce4019110e-hip-gfx1151 --pay 20 -o fox.png
+  --backend hellas/catena-1d4cdab8b476-hip-gfx1151 --pay 20 -o fox.png
 ```
 
 `image` saves the job before purchase, writes the PNG to `-o` (default
@@ -397,7 +397,7 @@ The request names a `state` (a string or any JSON value) and one or more
 
 ```sh
 hellas decide --provider ENROLLMENT_ID@NODE_ID --model hf://LiquidAI/d1-2B-GGUF@4a181094d1b6addfaa3a0956f78e7ab2aa406a0c/d1-2B-BF16.gguf \
-  --request request.json --backend hellas/catena-b6ce4019110e-hip-gfx1151 --pay 20
+  --request request.json --backend hellas/catena-1d4cdab8b476-hip-gfx1151 --pay 20
 ```
 
 `decide` reads the request from `--request FILE`, or from standard input by

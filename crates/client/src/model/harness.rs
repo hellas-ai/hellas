@@ -143,6 +143,19 @@ impl<A: Assets> Remote<A> {
     pub fn environment(&self) -> &Environment {
         &self.environment
     }
+    pub async fn source(&self) -> Result<String> {
+        let [source] = self.environment.sources[..] else {
+            anyhow::bail!("expected one source per rendered program");
+        };
+        let bytes = hellas_channel::content::read(
+            &self.content.0,
+            &self.content.1,
+            source,
+            MAX_SOURCE_BYTES,
+        )
+        .await?;
+        Ok(std::str::from_utf8(&bytes)?.to_owned())
+    }
     pub fn assets(&self) -> &A {
         &self.assets
     }

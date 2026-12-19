@@ -41,6 +41,10 @@ jobs:
         run: >-
           nix build --accept-flake-config --print-build-logs --no-link
           .#checks.x86_64-linux.{cargo-sources,channel-dependencies,provider-dependencies,wasm-chain,wasm-rpc,wasm-xet,xet-no-alloc}
+      - name: Precompiled HIP and CUDA programs
+        run: >-
+          nix build --accept-flake-config --print-build-logs --no-link
+          .#checks.x86_64-linux.precompiled
       # The advisory database changes independently of the source revision.
       - name: Dependency lints
         run: |

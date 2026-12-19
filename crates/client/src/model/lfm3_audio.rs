@@ -14,7 +14,7 @@ use catena_models::{
     lfm3_audio::{ChatRequest, Checkpoint, REPLY_BUDGET, TextStream, Voice},
 };
 use hellas_rpc::protocol::invocation::{
-    compute::{Arg, Environment, Model, NamedAsset},
+    compute::{Arg, Model, NamedAsset},
     output::{ArtifactChunk, InvocationOutput},
 };
 use std::{path::Path, sync::Arc};
@@ -78,7 +78,7 @@ impl Assets for Pair {
 
 pub(super) struct Lfm3Audio {
     voice: Voice,
-    remote: Remote<Arc<Pair>>,
+    pub(super) remote: Remote<Arc<Pair>>,
 }
 
 impl Lfm3Audio {
@@ -96,9 +96,6 @@ impl Lfm3Audio {
         let environment = program::environment(&rendered, pair.model()?).await?;
         let remote = Remote::new(environment, pair, voice.program());
         Ok(Self { voice, remote })
-    }
-    pub fn environment(&self) -> &Environment {
-        self.remote.environment()
     }
     pub fn path(&self) -> &Path {
         self.remote.assets().main.path.metadata()
