@@ -62,9 +62,9 @@ mod tests {
             .render_job(&ModelRequest::Image(ImageRequest {
                 prompt: "a red fox",
                 seed: 42,
-                width: 16,
-                height: 16,
-                steps: 1,
+                width: 512,
+                height: 512,
+                steps: 4,
             }))
             .await
             .unwrap();

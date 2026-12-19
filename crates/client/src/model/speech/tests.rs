@@ -1,6 +1,6 @@
 use super::*;
 use crate::model::{GpuDialect, ModelKind, ModelPackage, ModelRequest};
-use hellas_rpc::protocol::invocation::output::Outcome;
+use hellas_rpc::protocol::invocation::{Artifact, output::Outcome};
 use std::io::Cursor;
 
 #[tokio::test]
@@ -37,6 +37,7 @@ async fn original_mms_ranges_prepare_once_for_different_utterances() -> Result<(
         assert_ne!(job.inputs, other.inputs);
         assert_eq!(setup.bind.len(), tts::bindings().len());
         assert_eq!(setup.args.len(), 492);
+        assert_eq!(job.plan.outputs.len(), 2);
         assert!(setup.args.iter().all(|arg| matches!(arg, Arg::Asset { name, offset, bytes }
             if name == "model.safetensors" && *offset > 8 && *bytes > 0 && offset + bytes <= object.bytes())));
         assert_eq!(synth.entry, "tts.synthesize");
@@ -70,7 +71,12 @@ fn output(samples: &[f32], count: u64, status: u64) -> InvocationOutput {
 }
 #[test]
 fn output_descriptor_is_checked_and_only_valid_samples_enter_wav() {
-    let audio = Speech::decode_mms(&output(&[-2., 0., 0.5, 2.], 4, 0)).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    write_test_checkpoint(root.path()).unwrap();
+    let checkpoint = catena_models::harness::local::Checkpoint::new(root.path());
+    let model = tts::Mms::open(root.path(), &checkpoint, Default::default(), false).unwrap();
+    let decode = |output: &InvocationOutput| Speech::decode_mms(&model, output);
+    let audio = decode(&output(&[-2., 0., 0.5, 2.], 4, 0)).unwrap();
     let encoded = audio.wav_bytes().unwrap();
     let mut wav = hound::WavReader::new(Cursor::new(encoded)).unwrap();
     assert_eq!(wav.spec().channels, 1);
@@ -85,11 +91,11 @@ fn output_descriptor_is_checked_and_only_valid_samples_enter_wav() {
         output(&[0.], 1, 1),
         output(&[f32::NAN], 1, 0),
     ] {
-        assert!(Speech::decode_mms(&invalid).is_err());
+        assert!(decode(&invalid).is_err());
     }
     let mut extra = output(&[0.], 1, 0);
     extra
         .artifacts
         .push(Artifact::new("extra", "catena.bytes.v1", vec![]));
-    assert!(Speech::decode_mms(&extra).is_err());
+    assert!(decode(&extra).is_err());
 }

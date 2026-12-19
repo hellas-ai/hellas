@@ -1,8 +1,10 @@
 use super::*;
 use crate::model::{GpuDialect, ModelRequest, ModelResponse, evaluator};
+use catena_models::flux::text;
 use hellas_rpc::ContentRef;
+use hellas_rpc::protocol::invocation::{Artifact, compute::*};
 use hellas_rpc::{JsonBytes, protocol::invocation::output::Outcome};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn directory() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src/model/flux/fixture")
@@ -11,85 +13,17 @@ fn request() -> ImageRequest<'static> {
     ImageRequest {
         prompt: "a small red fox",
         seed: 42,
-        width: 16,
-        height: 16,
-        steps: 1,
-    }
-}
-
-#[tokio::test]
-async fn shared_stage_helpers_must_have_identical_types_and_definitions() {
-    let helper = "(def program flux.shared : unit -> unit = identity)";
-    let model = bundle_stages([helper, helper]).unwrap();
-    let raw =
-        metacat::theory::RawTheorySet::from_texts(catena_models::catena::runtime_sources(&model))
-            .unwrap()
-            .with_extensions()
-            .unwrap();
-    assert!(
-        raw.theories[&"program".parse().unwrap()]
-            .arrows
-            .contains_key(&"stdlib.flux.shared".parse().unwrap())
-    );
-    for conflict in [
-        "(def program flux.shared : unit -> unit = different)",
-        "(def program flux.shared : unit -> other = identity)",
-    ] {
-        assert!(bundle_stages([helper, conflict]).is_err());
-    }
-}
-
-/// The same FluxPipeline used by catena-models' flux2-klein command, with its
-/// native seeded noise and then the client's exported --noise input.
-#[tokio::test]
-#[ignore = "needs HIP, HELLAS_TEST_FLUX_SNAPSHOT and HELLAS_TEST_FLUX_REFERENCE_DIR"]
-async fn flux_reference_checks_seeded_noise() {
-    use catena_models::flux::pipeline::{FluxPipeline, GenerationOptions};
-    let snapshot = PathBuf::from(std::env::var("HELLAS_TEST_FLUX_SNAPSHOT").unwrap());
-    let directory = PathBuf::from(std::env::var("HELLAS_TEST_FLUX_REFERENCE_DIR").unwrap());
-    std::fs::create_dir_all(&directory).unwrap();
-    let noise_path = directory.join("noise.f32");
-    let noise: Vec<_> = noise(42, 512, 512)
-        .unwrap()
-        .into_iter()
-        .flat_map(f32::to_le_bytes)
-        .collect();
-    std::fs::write(&noise_path, &noise).unwrap();
-    let pipeline = FluxPipeline::new(snapshot).unwrap();
-    let mut options = GenerationOptions {
-        prompt: "a small red fox".into(),
-        seed: 42,
         width: 512,
         height: 512,
         steps: 4,
-        output: directory.join("native.png"),
-        dump_dir: None,
-        noise: None,
-    };
-    pipeline.generate(&options).unwrap();
-    options.noise = Some(noise_path);
-    options.output = directory.join("noise.png");
-    pipeline.generate(&options).unwrap();
-    let native = std::fs::read(directory.join("native.png")).unwrap();
-    let explicit = std::fs::read(&options.output).unwrap();
-    assert_eq!(
-        ContentRef::for_bytes(&native),
-        ContentRef::for_bytes(&explicit),
-        "native seed and client --noise must produce identical PNGs"
-    );
-    println!(
-        "Flux reference: seed42, 512x512, steps4, noise={}, png={}",
-        ContentRef::for_bytes(&noise).id(),
-        ContentRef::for_bytes(&explicit).id()
-    );
+    }
 }
 
 #[tokio::test]
 async fn seeded_noise_matches_the_upstream_reference() {
-    // Captured by flux_reference_checks_seeded_noise against catena-models
-    // 2c147f7: native seed 42 and this noise produced identical 512x512 PNGs.
-    let bytes: Vec<_> = noise(42, 512, 512)
-        .unwrap()
+    // Captured against catena-models 2c147f7: native seed 42 and this noise
+    // produced identical 512x512 PNGs. Jobs now carry catena-models' noise.
+    let bytes: Vec<_> = catena_models::flux::noise(42, SHAPES[0])
         .into_iter()
         .flat_map(f32::to_le_bytes)
         .collect();
@@ -114,10 +48,9 @@ async fn image_job_bundles_three_stages_and_passes_state_in_slots() {
     .validate()
     .unwrap();
     assert_eq!(job.environment.sources.len(), 1);
-    assert_eq!(job.environment.model.assets.len(), 3 + METADATA.len() + 1);
+    assert_eq!(job.environment.model.assets.len(), 3 + METADATA.len());
     let programs = package.programs().unwrap();
-    assert_eq!(programs.len(), 2);
-    assert_ne!(programs[0], programs[1]);
+    assert_eq!(programs.len(), SHAPES.len());
     assert!(
         programs
             .iter()
@@ -212,7 +145,7 @@ async fn image_job_bundles_three_stages_and_passes_state_in_slots() {
         [Declared {
             slot: OUTPUT.into(),
             kind: OutputKind::Buffer {
-                max_bytes: 16 * 16 * 12
+                max_bytes: 512 * 512 * 12
             }
         }]
     );
@@ -226,7 +159,7 @@ async fn image_job_bundles_three_stages_and_passes_state_in_slots() {
             .collect::<Vec<_>>()
     );
     assert_eq!(calls[0].args[1], Arg::U64(tokens.valid as u64));
-    assert_eq!(job.inputs[0].bytes.as_bytes().len(), 128 * 4);
+    assert_eq!(job.inputs[0].bytes.as_bytes().len(), 32 * 32 * 128 * 4);
     let next = package
         .render_job(&ModelRequest::Image(ImageRequest {
             seed: 43,
@@ -242,7 +175,7 @@ async fn image_job_bundles_three_stages_and_passes_state_in_slots() {
 }
 
 #[tokio::test]
-async fn image_bounds_are_checked_before_rendering_or_allocating_noise() {
+async fn shapes_outside_the_model_family_are_refused_before_allocating_noise() {
     let model = fixture(&directory(), &evaluator(GpuDialect::Hip, "gfx1151")).unwrap();
     for (width, height, steps) in [
         (0, 16, 1),
@@ -251,8 +184,8 @@ async fn image_bounds_are_checked_before_rendering_or_allocating_noise() {
         (16, 528, 1),
         (usize::MAX, 16, 1),
         (16, 16, 0),
-        (16, 16, MAX_STEPS + 1),
-        (16, 16, 2), // valid dimensions and steps, outside the package's variants
+        (512, 512, 5),
+        (1024, 512, 4),
     ] {
         assert!(
             model
@@ -266,17 +199,19 @@ async fn image_bounds_are_checked_before_rendering_or_allocating_noise() {
                 .is_err()
         );
     }
-    assert!(noise(0, usize::MAX, 512).is_err());
-    assert!(
-        ImageRequest {
-            width: 512,
-            height: 512,
-            steps: MAX_STEPS,
-            ..request()
-        }
-        .validate()
-        .is_ok()
-    );
+    for shape in SHAPES {
+        assert!(
+            model
+                .render_job(&ModelRequest::Image(ImageRequest {
+                    width: shape.width,
+                    height: shape.height,
+                    steps: shape.steps,
+                    ..request()
+                }))
+                .await
+                .is_ok()
+        );
+    }
     assert!(
         ImageRequest {
             prompt: "",
@@ -290,7 +225,7 @@ async fn image_bounds_are_checked_before_rendering_or_allocating_noise() {
 #[tokio::test]
 async fn tokenizer_ids_outside_the_model_vocabulary_are_refused() {
     let temp = tempfile::tempdir().unwrap();
-    for name in METADATA.into_iter().chain([VARIANTS_FILE]) {
+    for name in METADATA {
         let target = temp.path().join(name);
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
         std::fs::copy(directory().join(name), target).unwrap();
@@ -314,7 +249,7 @@ async fn tokenizer_ids_outside_the_model_vocabulary_are_refused() {
         .await
         .err()
         .expect("out-of-vocabulary token refused");
-    assert!(error.to_string().contains("token exceeds vocabulary"));
+    assert!(error.to_string().contains("outside the vocabulary"));
 }
 
 #[tokio::test]
