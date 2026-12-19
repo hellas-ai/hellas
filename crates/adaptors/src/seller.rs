@@ -52,6 +52,9 @@ impl Seller {
         client: Option<Dialect>,
     ) -> AdaptorResult<Encoded> {
         let Seller { dialect, quirks } = self;
+        if canonical.audio.is_some() {
+            return Err(refused("chat audio"));
+        }
         if canonical.previous_response_id.is_some() {
             return Err(refused("a stored previous response"));
         }

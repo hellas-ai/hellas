@@ -118,7 +118,7 @@ mod tests {
         let (_, with_system) = render(parse(&["--system", "be brief"])).await.unwrap();
         assert_ne!(job.inputs, with_system.inputs);
         let (plan, inputs) = (job.plan, job.inputs);
-        assert_eq!(plan.step.as_ref().unwrap().stop.max_steps, 3);
+        assert_eq!(plan.step.as_ref().unwrap().max_steps, 3);
         let prompt = presentation
             .encode_chat(
                 &[ChatMessage {

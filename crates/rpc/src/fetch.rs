@@ -526,7 +526,7 @@ use crate::output::{
 use crate::protocol::value::{CanonicalDecodeError, decode_canonical_dag_cbor};
 use crate::{DagCborEncodeError, canonical_dag_cbor};
 
-const EVENT_CODEC: &str = "hellas.fetch.output.event.v6";
+const EVENT_CODEC: &str = "hellas.fetch.output.event.v7";
 const TERMINAL_CODEC: &str = "hellas.fetch.output.terminal.v5";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -536,6 +536,7 @@ pub enum FetchEventPayload {
         delta: String,
         channel: TextChannel,
     },
+    AudioDelta(crate::output::AudioDelta),
     ToolCallStart {
         index: u64,
         id: Option<String>,
@@ -695,6 +696,7 @@ impl TryFrom<&OutputEvent> for FetchEventPayload {
                 delta: delta.clone(),
                 channel: channel.clone(),
             }),
+            OutputEvent::AudioDelta(audio) => Ok(Self::AudioDelta(audio.clone())),
             OutputEvent::ToolCallStart(ToolCallStart { index, id, name }) => {
                 Ok(Self::ToolCallStart {
                     index: (*index)
@@ -756,6 +758,7 @@ impl TryFrom<FetchEventPayload> for OutputEvent {
                 delta,
                 channel,
             }),
+            FetchEventPayload::AudioDelta(audio) => Ok(Self::AudioDelta(audio)),
             FetchEventPayload::ToolCallStart { index, id, name } => {
                 Ok(Self::ToolCallStart(ToolCallStart {
                     index: usize::try_from(index)
@@ -851,8 +854,13 @@ mod payload_tests {
     }
 
     #[test]
-    fn canonical_reasoning_logprobs_and_namespace_round_trip() {
+    fn canonical_events_round_trip() {
         for event in [
+            OutputEvent::AudioDelta(crate::output::AudioDelta {
+                data: JsonBytes(vec![0, 255]),
+                format: crate::output::PCM16_24KHZ.into(),
+                transcript_delta: Some("hi".into()),
+            }),
             OutputEvent::ReasoningItem(crate::output::ReasoningItem::Responses(
                 serde_json::json!({"type":"reasoning","id":"rs_1","encrypted_content":"gAAA","summary":[]}),
             )),
@@ -974,7 +982,7 @@ mod payload_tests {
             channel: TextChannel::Output,
         };
         let actual = hex(&encode_fetch_event_payload(&event).unwrap());
-        let expected = "82781c68656c6c61732e66657463682e6f75747075742e6576656e742e7636a1695465787444656c7461a36564656c746162686965696e64657800676368616e6e656c664f7574707574";
+        let expected = "82781c68656c6c61732e66657463682e6f75747075742e6576656e742e7637a1695465787444656c7461a36564656c746162686965696e64657800676368616e6e656c664f7574707574";
         assert_eq!(actual, expected);
     }
 }

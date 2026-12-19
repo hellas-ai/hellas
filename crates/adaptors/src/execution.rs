@@ -35,6 +35,8 @@ pub struct CanonicalExecution {
     pub model: ModelRef,
     pub input: Input,
     pub instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<AudioOutput>,
     pub sampling: SamplingOptions,
     pub tools: Vec<ToolSpec>,
     pub tool_choice: ToolChoice,
@@ -48,12 +50,27 @@ pub struct CanonicalExecution {
     pub cache_key: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioOutput {
+    pub voice: String,
+    pub format: AudioFormat,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioFormat {
+    Pcm16,
+    Wav,
+}
+
 impl CanonicalExecution {
     pub fn new(model: ModelRef, input: Input) -> Self {
         Self {
             model,
             input,
             instructions: None,
+            audio: None,
             sampling: SamplingOptions::default(),
             tools: Vec::new(),
             tool_choice: ToolChoice::Auto,
@@ -63,6 +80,23 @@ impl CanonicalExecution {
             previous_response_id: None,
             cache_key: None,
         }
+    }
+
+    pub fn requests_audio(&self) -> bool {
+        let has_audio = |message: &Message| {
+            message
+                .content
+                .iter()
+                .any(|part| matches!(part, ContentPart::Audio { .. }))
+        };
+        self.audio.is_some()
+            || match &self.input {
+                Input::Text(_) => false,
+                Input::Messages(messages) => messages.iter().any(has_audio),
+                Input::Items(items) => items
+                    .iter()
+                    .any(|item| matches!(item, InputItem::Message(message) if has_audio(message))),
+            }
     }
 }
 
@@ -123,6 +157,11 @@ pub enum InputItem {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ContentPart {
+    /// Mono PCM from a user message, in the order it appeared alongside text.
+    Audio {
+        sample_rate: u32,
+        samples: Vec<i16>,
+    },
     Text {
         text: String,
         /// The prompt is cached up to and including this part.
@@ -310,6 +349,7 @@ pub struct ExecutionErrorInfo {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum OutputItem {
+    Audio(Audio),
     Text {
         text: String,
         channel: TextChannel,
@@ -326,6 +366,13 @@ pub enum OutputItem {
     Raw(JsonValue),
     /// A provider annotation on the output text, such as a URL citation.
     Annotation(JsonValue),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Audio {
+    pub format: String,
+    pub data: Vec<u8>,
+    pub transcript: String,
 }
 
 #[cfg(test)]

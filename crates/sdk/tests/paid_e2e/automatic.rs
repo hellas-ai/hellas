@@ -19,7 +19,7 @@ use hellas_rpc::pb::work::{
     exchange_setup_response, request_offer_response::Outcome,
 };
 use hellas_rpc::protocol::invocation::compute::{
-    Arg, Bind, Call, Declared, OutputKind, Plan, Step, StepArg, Stop, ValueKind,
+    Arg, Bind, Call, Chunk, Declared, OutputKind, Plan, Step, StepArg, Stop, ValueKind,
 };
 use hellas_rpc::protocol::invocation::{Admission, Limits};
 use hellas_rpc::services::work_setup::{WorkSetup, WorkSetupServer};
@@ -1064,7 +1064,7 @@ async fn compute_and_settle_inner(
     // 8a: a step bound over A's policy is refused; nothing is uploaded,
     // compiled or credited.
     let mut over = counter_plan();
-    over.step.as_mut().unwrap().stop.max_steps = 65;
+    over.step.as_mut().unwrap().max_steps = 65;
     let (job, source) = compute_job(&increment(k ^ 1), over).await;
     assert!(
         session
@@ -1280,11 +1280,12 @@ fn counter_plan() -> Plan {
                 StepArg::Arg(Arg::U64(1)),
             ],
             bind: vec![value()],
-            emit: "value".into(),
-            stop: Stop {
+            stop: Some(Stop {
+                slot: "value".into(),
                 any_of: vec![5],
-                max_steps: 64,
-            },
+            }),
+            chunks: vec![Chunk::tokens("value")],
+            max_steps: 64,
         }),
         outputs: vec![Declared {
             slot: "value".into(),

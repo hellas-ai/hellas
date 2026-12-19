@@ -24,11 +24,21 @@ impl AdmissionFacts {
         self.fetch
     }
 
-    fn for_admission(admission: &Admission, limits: Limits) -> Result<Self, CanonicalDecodeError> {
+    fn for_admission(
+        admission: &Admission,
+        limits: Limits,
+        prepared: Option<&PreparedInvocation>,
+    ) -> Result<Self, CanonicalDecodeError> {
         let hard = MAX_INVOCATION_BYTES as u64;
         let (input, frame, spool, events, payload) = match admission {
             Admission::Compute(_) => {
-                let bounds = output::compute_bounds(limits)?;
+                let plan = prepared
+                    .map(|p| compute::Plan::from_canonical_bytes(p.input.parameters.as_bytes()))
+                    .transpose()?;
+                if let Some(plan) = &plan {
+                    plan.validate_bounds(&limits)?;
+                }
+                let bounds = output::compute_bounds(limits, plan.as_ref())?;
                 (
                     hard,
                     bounds.frame,
@@ -157,15 +167,16 @@ impl InvocationPolicy {
         manifest: &ProgramManifest,
     ) -> Result<AdmissionFacts, CanonicalDecodeError> {
         self.validate()?;
-        self.facts(self.candidates_for(manifest))
+        self.facts(self.candidates_for(manifest), None)
     }
     fn facts<'a>(
         &self,
         admissions: impl Iterator<Item = &'a Admission>,
+        prepared: Option<&PreparedInvocation>,
     ) -> Result<AdmissionFacts, CanonicalDecodeError> {
         let mut facts: Option<AdmissionFacts> = None;
         for admission in admissions {
-            let next = AdmissionFacts::for_admission(admission, self.limits)?;
+            let next = AdmissionFacts::for_admission(admission, self.limits, prepared)?;
             if let Some(facts) = &mut facts {
                 facts.union(next)?;
             } else {
@@ -194,15 +205,13 @@ impl InvocationPolicy {
         let mut admitted = Vec::new();
         let mut last = None;
         for admission in self.candidates_for(prepared.manifest()) {
-            let facts = AdmissionFacts::for_admission(admission, self.limits)?;
+            let facts = AdmissionFacts::for_admission(admission, self.limits, None)?;
             let result = if encoded.len() > facts.max_encoded_prepared_input as usize {
                 Err(error("invocation input exceeds its admitted bound"))
             } else {
                 match admission {
-                    Admission::Compute(_) => {
-                        compute::Plan::from_canonical_bytes(prepared.input.parameters.as_bytes())
-                            .and_then(|plan| plan.validate_bounds(&self.limits).map(|_| None))
-                    }
+                    // Compute checks the plan when sizing the admitted transcript.
+                    Admission::Compute(_) => Ok(None),
                     Admission::Fetch {
                         admission: _admission,
                     } => {
@@ -250,7 +259,7 @@ impl InvocationPolicy {
     ) -> Result<AdmissionFacts, CanonicalDecodeError> {
         use super::fetch::FetchSelection;
         let matches = self.matching_inputs(prepared, caller)?;
-        let mut facts = self.facts(matches.iter().map(|(a, _)| *a))?;
+        let mut facts = self.facts(matches.iter().map(|(a, _)| *a), Some(prepared))?;
         if let [(entry, Some(product))] = matches.as_slice() {
             let admission = self
                 .admissions
@@ -280,8 +289,11 @@ impl InvocationPolicy {
         {
             return Err(error("accepted Fetch selection is for a different request"));
         }
-        let mut facts =
-            AdmissionFacts::for_admission(&self.admissions[selection.admission], self.limits)?;
+        let mut facts = AdmissionFacts::for_admission(
+            &self.admissions[selection.admission],
+            self.limits,
+            None,
+        )?;
         facts.fetch = Some(selection);
         Ok(facts)
     }
@@ -341,7 +353,7 @@ impl PreparedInvocation {
         )?;
         let mut accepted = false;
         for admission in matching {
-            let facts = AdmissionFacts::for_admission(admission, policy.limits)?;
+            let facts = AdmissionFacts::for_admission(admission, policy.limits, None)?;
             if facts.check_events(events, &transcript_bytes).is_err() {
                 continue;
             }

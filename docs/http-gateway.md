@@ -65,6 +65,47 @@ hellas gateway --model '/srv/phonon/model@alice,codec=/srv/phonon/codec,voices=/
 
 For MMS English and other speech checkpoints, see [speech](speech.md).
 
+### Audio in native Chat Completions
+
+Only a backend that declares chat audio for the requested model can use this
+interface. The current GGUF text models return HTTP 400 before a job starts.
+
+`POST /v1/chat/completions` follows OpenAI's [audio guide](https://developers.openai.com/api/docs/guides/audio-chat-completions)
+and [Chat Completions reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create/).
+To request speech, send `"modalities": ["text", "audio"]` and
+`"audio": {"voice": "alloy", "format": "pcm16"}`. The voice is a nonempty
+model-specific name. Buffered responses also support `wav`.
+
+A user message can mix text with parts of the form
+`{"type":"input_audio","input_audio":{"format":"wav","data":"<base64>"}}`.
+Each WAV must be mono PCM16 at 8–48 kHz and last at most 30 seconds. The
+8 MiB JSON body limit includes base64. Input audio alone does not request
+speech. Unsupported formats, including MP3, return HTTP 400.
+
+A native step emits one `emitted` token and may publish whole PCM samples
+under one other name with format `audio.pcm_s16le.24000` (mono, signed
+16-bit little-endian, 24 kHz). SSE sends each chunk as
+`choices[0].delta.audio` in artifact order. Decode each `data` field from
+base64 separately and concatenate the bytes. Buffered `choices[0].message.audio`
+contains the complete PCM or one WAV file. Both use a response-local `id`.
+The stateless gateway omits `expires_at` and cannot replay audio by ID.
+`transcript` carries any explicit transcript text. Plain PCM supplies none,
+so it is empty. Assistant text and tool calls keep their own fields.
+
+Compute signs the artifact chunks. The separate signed Fetch event codec
+`hellas.fetch.output.event.v7` adds `AudioDelta` with byte-string `data`,
+`format` and optional `transcript_delta`. The terminal codec stays at v5.
+All Fetch peers must use the new event codec.
+
+At 48,000 PCM bytes per second, the default 4 MiB Compute output policy
+allows at most **87.37 seconds** with one token and one audio chunk per
+step. For example, 64 steps of 65,528 audio bytes plus eight token bytes
+fill the allowance. A chunk is at most 64 KiB. The plan reserves each
+chunk's maximum on every step, even silent ones. Other outputs, a lower
+byte cap or an early stop can reduce the duration. The 16 MiB gateway
+queue still bounds outstanding events. Usage counts tokens. A paid job
+keeps its quoted price and a grant charges one request.
+
 ## Upstreams and HTTP access
 
 `NAME@UPSTREAM` selects a named OpenAI-compatible HTTPS endpoint. Its key file

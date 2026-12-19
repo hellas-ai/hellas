@@ -128,11 +128,12 @@ fn counter() -> Plan {
                 StepArg::Arg(Arg::U64(1)),
             ],
             bind: vec![Bind::Name("value".into())],
-            emit: "value".into(),
-            stop: Stop {
+            stop: Some(Stop {
+                slot: "value".into(),
                 any_of: vec![5],
-                max_steps: 64,
-            },
+            }),
+            chunks: vec![Chunk::tokens("value")],
+            max_steps: 64,
         }),
         outputs: vec![Declared {
             slot: "value".into(),
@@ -227,6 +228,42 @@ impl Device for HostScalarDevice {
     }
 }
 
+fn run_counter(
+    plan: &Plan,
+    emit: impl FnMut(&Chunk, &[u8]) -> Result<()>,
+) -> Result<driver::Completed> {
+    driver::execute(
+        &mut HostScalarDevice::new(),
+        module(),
+        &environment(),
+        &BTreeMap::new(),
+        plan,
+        &limits(),
+        &Assets::new(0, catena_lang::codegen::GpuDialect::Hip),
+        None,
+        &mut BTreeMap::new(),
+        emit,
+    )
+}
+
+#[test]
+fn chunk_length_cannot_exceed_the_slot() {
+    let mut plan = counter();
+    let step = plan.step.as_mut().unwrap();
+    step.args[1] = StepArg::Arg(Arg::U64(9));
+    step.stop = None;
+    step.chunks[0].len = Some("value".into());
+    let err = run_counter(&plan, |_, _| panic!("published an invalid chunk")).unwrap_err();
+    assert!(matches!(
+        err.downcast_ref(),
+        Some(driver::ChunkError::Length {
+            len: 9,
+            size: 8,
+            ..
+        })
+    ));
+}
+
 #[test]
 fn counter_and_first_then_resolve_by_step_index() {
     let mut plan = counter();
@@ -235,34 +272,125 @@ fn counter_and_first_then_resolve_by_step_index() {
         first: Arg::U64(2),
         then: Arg::Counter { base: 2 },
     };
-    step.stop = Stop {
-        any_of: vec![],
-        max_steps: 3,
-    };
+    step.stop = None;
+    step.max_steps = 3;
     let mut observed = vec![];
-    let result = driver::execute(
-        &mut HostScalarDevice::new(),
-        module(),
-        &environment(),
-        &BTreeMap::new(),
-        &plan,
-        &limits(),
-        &Assets::new(0, catena_lang::codegen::GpuDialect::Hip),
-        None,
-        &mut BTreeMap::new(),
-        |v| {
-            observed.push(v);
-            Ok(())
-        },
-    )
+    let result = run_counter(&plan, |chunk, bytes| {
+        assert_eq!(chunk.name, "emitted");
+        observed.push(u64::from_le_bytes(bytes.try_into().unwrap()));
+        Ok(())
+    })
     .unwrap();
     assert_eq!(observed, vec![2, 5, 9]);
     assert_eq!(result.stop, Some(StopReason::MaxSteps));
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn signed_chunks_skip_empty_prefixes_and_finish_the_stop_step() -> Result<()> {
+    use hellas_rpc::{
+        Assurance, JsonBytes,
+        protocol::invocation::{
+            Admission, InvocationInput, InvocationPolicy, InvocationRequest, PreparedInvocation,
+            output::ArtifactPrefix,
+        },
+    };
+    let mut plan = counter();
+    let step = plan.step.as_mut().unwrap();
+    step.args[1] = StepArg::FirstThen {
+        first: Arg::U64(0),
+        then: Arg::U64(1),
+    };
+    step.stop.as_mut().unwrap().any_of = vec![2];
+    step.max_steps = 4;
+    // The counter doubles as a byte count: zero, one, then two.
+    step.chunks.push(Chunk {
+        slot: "value".into(),
+        len: Some("value".into()),
+        name: "data".into(),
+        format: "bytes".into(),
+        max_bytes: 8,
+    });
+
+    let runner = hellas_auth::ProducerSigningKey::generate();
+    let manifest = environment().manifest(EVALUATOR)?;
+    let policy = InvocationPolicy {
+        admissions: vec![Admission::exact(&manifest, &[])?],
+        limits: limits(),
+    };
+    let input = InvocationInput {
+        parameters: JsonBytes(plan.canonical_bytes()?),
+        artifacts: vec![],
+    };
+    let prepared = PreparedInvocation::new(
+        InvocationRequest {
+            execution_environment: manifest.content_id(),
+            input: input.content_id()?,
+            runner_public_key: runner.public_key(),
+            nonce: [1; 32],
+            assurance: Assurance::ProducerSigned,
+            retain: true,
+        },
+        &manifest,
+        input,
+        policy.canonical_bytes()?,
+    )?;
+    let program = super::program::BoundProgram::compile_cancellable(
+        environment(),
+        complete_sources(SOURCE),
+        &prepared,
+        &limits(),
+        &std::env::current_exe()?,
+        &super::Cancellation::default(),
+        GpuDialect::Hip,
+    )?;
+    let mut published = vec![];
+    let (result, events) = driver::execute_signed(
+        &mut HostScalarDevice::new(),
+        &program,
+        &prepared,
+        &limits(),
+        &Assets::new(0, GpuDialect::Hip),
+        &Default::default(),
+        &mut BTreeMap::new(),
+        &runner,
+        |event| {
+            published.push(event);
+            Ok(())
+        },
+    )?;
+    assert_eq!(published, events);
+    let verified =
+        prepared.verify_output(&policy, &runner.public_key(), &runner.public_key(), &events)?;
+    assert_eq!(verified.output, result);
+    assert!(result.is_success());
+    let mut prefix = ArtifactPrefix::default();
+    let chunks = events[..events.len() - 1]
+        .iter()
+        .map(|event| prefix.push(event))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    assert_eq!(
+        chunks
+            .iter()
+            .map(|c| (c.name.as_str(), c.offset))
+            .collect::<Vec<_>>(),
+        [
+            ("emitted", 0),
+            ("emitted", 8),
+            ("data", 0),
+            ("emitted", 16),
+            ("data", 1),
+            ("value", 0)
+        ]
+    );
+    assert_eq!(chunks[2].bytes.as_bytes(), [1]);
+    assert_eq!(chunks[4].bytes.as_bytes(), [2, 0]);
+    Ok(())
+}
+
+#[test]
 fn invalid_plan_never_loads_or_calls_a_device() {
-    for mode in 0..9 {
+    for mode in 0..11 {
         let mut plan = counter();
         let mut limit = limits();
         match mode {
@@ -275,9 +403,18 @@ fn invalid_plan_never_loads_or_calls_a_device() {
                 })
             }
             4 => plan.step.as_mut().unwrap().bind.clear(),
-            5 => plan.step.as_mut().unwrap().stop.max_steps = 65,
+            5 => plan.step.as_mut().unwrap().max_steps = 65,
             6 => limit.max_output_bytes = 519,
             7 => plan.outputs[0].kind = OutputKind::Scalar(ValueKind::U32),
+            8 => plan.step.as_mut().unwrap().chunks.push(Chunk {
+                name: "other".into(),
+                ..Chunk::tokens("unbound")
+            }),
+            9 => plan.step.as_mut().unwrap().chunks.push(Chunk {
+                name: "other".into(),
+                len: Some("unbound".into()),
+                ..Chunk::tokens("value")
+            }),
             _ => {
                 plan.step.as_mut().unwrap().args[1] = StepArg::Arg(Arg::Counter { base: u64::MAX })
             }
@@ -294,7 +431,7 @@ fn invalid_plan_never_loads_or_calls_a_device() {
                 &Assets::new(0, catena_lang::codegen::GpuDialect::Hip),
                 None,
                 &mut BTreeMap::new(),
-                |_| Ok(())
+                |_, _| Ok(())
             )
             .is_err(),
             "mode {mode}"
@@ -386,26 +523,55 @@ fn slot_moves_asset_ownership_and_recurrent_flow_are_checked() {
         .unwrap(),
     };
     assert!(validate::validate(&module, &env, &BTreeMap::new(), &plan, &limits(),).is_err());
+    // A step may read a scalar slot it never rebinds: it is copied.
     let mut plan = counter();
-    plan.calls[0].bind = vec![Bind::Name("initial".into())];
-    plan.step.as_mut().unwrap().args[0] = StepArg::FirstThen {
-        first: Arg::Slot {
-            name: "initial".into(),
-        },
-        then: Arg::Slot {
-            name: "initial".into(),
-        },
+    plan.calls.push(Call {
+        entry: "initialize".into(),
+        args: vec![],
+        bind: vec![Bind::Name("increment".into())],
+    });
+    plan.step.as_mut().unwrap().args[1] = StepArg::Arg(Arg::Slot {
+        name: "increment".into(),
+    });
+    validate::validate(
+        super_module(),
+        &environment(),
+        &BTreeMap::new(),
+        &plan,
+        &limits(),
+    )
+    .unwrap();
+    // Owned memory it does not rebind is gone after the first step.
+    let step = |entry: &str, args: Vec<Arg>| Step {
+        entry: entry.into(),
+        args: args.into_iter().map(StepArg::Arg).collect(),
+        bind: vec![Bind::Name("next".into())],
+        stop: None,
+        chunks: vec![],
+        max_steps: 2,
     };
-    assert!(
-        validate::validate(
-            super_module(),
-            &environment(),
-            &BTreeMap::new(),
-            &plan,
-            &limits(),
+    let mut plan = Plan {
+        calls: vec![Call {
+            entry: "init".into(),
+            args: vec![],
+            bind: vec![Bind::Name("s".into())],
+        }],
+        step: Some(step("take", vec![Arg::Slot { name: "s".into() }])),
+        outputs: vec![],
+    };
+    let error = validate::validate(&module, &environment(), &BTreeMap::new(), &plan, &limits())
+        .unwrap_err();
+    assert_eq!(error.call, 1);
+    // A borrow leaves it in place: the step that rebinds what it takes
+    // and borrows the rest is a fixpoint.
+    plan.step = Some(Step {
+        bind: vec![],
+        ..step(
+            "borrow-take",
+            vec![Arg::Slot { name: "s".into() }, Arg::Zeroed { bytes: 8 }],
         )
-        .is_err()
-    );
+    });
+    validate::validate(&module, &environment(), &BTreeMap::new(), &plan, &limits()).unwrap();
 }
 fn super_module() -> &'static RuntimeModule {
     module()
@@ -506,7 +672,7 @@ fn hip_unseen_program_and_kill_respawn() {
             &Assets::new(0, dialect),
             None,
             &mut BTreeMap::new(),
-            |_| Ok(()),
+            |_, _| Ok(()),
         )
     };
     let add_one = single("increment", vec![Arg::U64(41)]);

@@ -147,6 +147,7 @@ fn message_json(message: &Message, own: bool) -> AdaptorResult<JsonValue> {
                 }})),
                 ContentPart::File { .. } => Err(refused("a file")),
                 ContentPart::Json(part) if own => Ok(forwarded(part)),
+                ContentPart::Audio { .. } => Err(refused("chat audio")),
                 ContentPart::Json(_) => Err(refused("another protocol's content part")),
             })
             .collect::<AdaptorResult<_>>()?,

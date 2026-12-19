@@ -13,6 +13,8 @@ pub struct InvalidPlan {
     pub index: Option<usize>,
     pub expected: String,
     pub actual: String,
+    #[source]
+    source: Option<Box<hellas_rpc::value::CanonicalDecodeError>>,
 }
 
 fn invalid(
@@ -26,6 +28,7 @@ fn invalid(
         index,
         expected: expected.to_string(),
         actual: actual.to_string(),
+        source: None,
     }
 }
 
@@ -48,13 +51,12 @@ pub fn preflight(
     plan: &Plan,
     limits: &Limits,
 ) -> Result<(), InvalidPlan> {
-    plan.validate_bounds(limits).map_err(|error| {
-        invalid(
-            plan.calls.len(),
-            None,
-            "plan within owner resource bounds",
-            error,
-        )
+    plan.validate_bounds(limits).map_err(|error| InvalidPlan {
+        call: plan.calls.len(),
+        index: None,
+        expected: "plan within owner resource bounds".into(),
+        actual: error.to_string(),
+        source: Some(Box::new(error)),
     })?;
     let source_bytes = env
         .sources
@@ -161,8 +163,17 @@ pub(super) fn validate_setup(
                 _ => None,
             })
             .collect();
-        for (index, arg) in step.args.iter().enumerate() {
+        // A step moves only the slots it takes as owned memory; it copies
+        // scalars and borrows references, so those stay for the next step.
+        let parameters = &module
+            .functions
+            .iter()
+            .find(|f| f.source_name == step.entry)
+            .expect("the first step was checked against its entry")
+            .inputs;
+        for (index, (arg, parameter)) in step.args.iter().zip(parameters).enumerate() {
             if let Arg::Slot { name } = arg.at(1)
+                && kind(*parameter) == ValueKind::MemOwn
                 && !rebound.contains(name)
             {
                 return Err(invalid(i, Some(index), "slot rebound by step", name));
@@ -178,7 +189,7 @@ pub(super) fn validate_setup(
             &step.bind,
             &mut slots,
             entries,
-            Some(step.stop.max_steps.saturating_sub(1)),
+            Some(step.max_steps.saturating_sub(1)),
         )?;
         if first != slots {
             return Err(invalid(
@@ -188,11 +199,20 @@ pub(super) fn validate_setup(
                 "slot flow is not a fixpoint",
             ));
         }
-        if !matches!(
-            slots.get(&step.emit).map(|slot| slot.0),
-            Some(ValueKind::U64 | ValueKind::MemOwn)
-        ) {
-            return Err(invalid(i, None, "emit U64 or MemOwn[8]", &step.emit));
+        for chunk in &step.chunks {
+            for name in std::iter::once(&chunk.slot).chain(&chunk.len) {
+                if !matches!(
+                    slots.get(name).map(|slot| slot.0),
+                    Some(ValueKind::U64 | ValueKind::MemOwn)
+                ) {
+                    return Err(invalid(
+                        i,
+                        None,
+                        "chunk or length slot of kind U64 or MemOwn",
+                        name,
+                    ));
+                }
+            }
         }
     }
     for d in &plan.outputs {

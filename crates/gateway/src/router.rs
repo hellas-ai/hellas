@@ -119,7 +119,8 @@ pub async fn with_models(
                     hellas_client::model::ModelKind::Transcription => {
                         crate::audio::router(*max_tokens as usize, execution)?
                     }
-                    hellas_client::model::ModelKind::Speech => unreachable!("validated route"),
+                    hellas_client::model::ModelKind::Speech
+                    | hellas_client::model::ModelKind::AudioChat => unreachable!("validated route"),
                     hellas_client::model::ModelKind::Image => {
                         crate::image::router(model.clone(), execution)?
                     }
