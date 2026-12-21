@@ -119,8 +119,10 @@ pub fn check_events(
             return Err(ProjectionError::Binding);
         }
         validate_id(&transaction.payload).map_err(|e| ProjectionError::Malformed(e.into()))?;
-        let tx = crate::domain::Transaction::decode(event.canonical_transaction.as_slice())
-            .map_err(|e| ProjectionError::Malformed(e.to_string()))?;
+        let tx = crate::domain::Transaction::decode(commonware_codec::Copying(
+            event.canonical_transaction.as_slice(),
+        ))
+        .map_err(|e| ProjectionError::Malformed(e.to_string()))?;
         if tx.encode().as_ref() != event.canonical_transaction
             || crate::proof_verify::transaction_digest(&tx)
                 != digest(&transaction.transaction_digest)?

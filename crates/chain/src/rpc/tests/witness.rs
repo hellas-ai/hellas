@@ -131,7 +131,7 @@ impl LightClient for ObservedClient {
 }
 
 struct Fixture {
-    database: UtxoDatabase<commonware_runtime::tokio::Context>,
+    database: Option<UtxoDatabase<commonware_runtime::tokio::Context>>,
     owners: OwnerIndex,
     chain_indexer: crate::indexer::fixtures::ArchiveSource,
     remote: RemoteLightClient,
@@ -150,6 +150,15 @@ struct Fixture {
 }
 
 impl Fixture {
+    async fn commit_pending(&mut self) {
+        self.database = Some(
+            crate::execution::test_support::commit(
+                self.database.take().unwrap(),
+                self.pending.take().unwrap(),
+            )
+            .await,
+        );
+    }
     async fn stop(self) {
         self.server.abort();
         let _ = self.server.await;
@@ -176,7 +185,7 @@ async fn prepare(
         &ChainVerifier::new(),
         &txs,
         allocations,
-        database.new_batches().await,
+        crate::execution::test_support::fresh_batch(database).await,
     )
     .await
     .unwrap();
@@ -192,7 +201,7 @@ async fn prepare(
         Height::new(height),
         height,
         pending.root(),
-        crate::execution::store::sync_target(&pending),
+        pending.target(),
         txs,
     )
     .with_owner_root(owner_root);
@@ -231,7 +240,7 @@ async fn fixture_with_allocations(
     let trust = hellas_genesis::TrustDocument {
         schema_version: hellas_genesis::TRUST_SCHEMA_VERSION,
         network_id: genesis_doc.network_id.clone(),
-        genesis_sha256: hex::encode(commonware_cryptography::Sha256::hash(&genesis_json)),
+        genesis_sha256: hex::encode(commonware_cryptography::Sha256::hash(&[&genesis_json])),
         epochs: vec![hellas_genesis::TrustEpoch {
             epoch: 0,
             start_height: 0,
@@ -248,7 +257,8 @@ async fn fixture_with_allocations(
     let genesis = HellasBlock::genesis(committee.leaders[0].clone(), root, target, genesis_digest);
     let database = <UtxoDatabase<_> as DatabaseSet<_>>::init(
         runtime.child("database"),
-        utxo_db_config(&runtime, "witness", 1024, 8),
+        utxo_db_config("witness", 1024, 8),
+        None,
     )
     .await;
     let (archive, archive_task) = spawn_archive(
@@ -262,7 +272,7 @@ async fn fixture_with_allocations(
     .unwrap();
     let owners = OwnerIndex::new(crate::domain::TEST_NETWORK, &genesis, allocations.clone());
     let (applied, batch) = prepare(&database, &allocations, &genesis, &committee, vec![]).await;
-    database.finalize(batch).await;
+    let database = crate::execution::test_support::commit(database, batch).await;
     archive
         .publish_proof(applied.clone(), &finality_envelope(&committee, &applied))
         .await
@@ -286,7 +296,7 @@ async fn fixture_with_allocations(
         .await
         .unwrap();
     let local = LocalLightClient::new(
-        database.clone(),
+        database.reader(),
         owners.clone(),
         Mempool::default(),
         archive.archive.clone(),
@@ -319,7 +329,7 @@ async fn fixture_with_allocations(
     .await
     .unwrap();
     Fixture {
-        database,
+        database: Some(database),
         owners,
         chain_indexer: archive,
         remote,
@@ -431,10 +441,7 @@ fn owner_listing_completes_across_five_verified_pages() {
 fn owner_cursor_pages_remain_complete_while_every_page_has_a_new_finalized_root() {
     run_qmdb(|runtime| async move {
         let mut fixture = fixture_with_allocations(runtime, 129).await;
-        fixture
-            .database
-            .finalize(fixture.pending.take().unwrap())
-            .await;
+        fixture.commit_pending().await;
         fixture.owners.apply_finalized(&fixture.archived).unwrap();
         let allocations = vec![(fixture.owner, 100); 129];
         let mut parent = fixture.archived.clone();
@@ -458,14 +465,17 @@ fn owner_cursor_pages_remain_complete_while_every_page_has_a_new_finalized_root(
             if index < 4 {
                 assert!(after.is_some());
                 let (next, batch) = prepare(
-                    &fixture.database,
+                    fixture.database.as_ref().unwrap(),
                     &allocations,
                     &parent,
                     &fixture.committee,
                     vec![],
                 )
                 .await;
-                fixture.database.finalize(batch).await;
+                fixture.database = Some(
+                    crate::execution::test_support::commit(fixture.database.take().unwrap(), batch)
+                        .await,
+                );
                 fixture
                     .chain_indexer
                     .publish_proof(next.clone(), &finality_envelope(&fixture.committee, &next))
@@ -498,7 +508,18 @@ fn latest_archived_and_applied_roots_can_differ() {
         assert_eq!(applied.payload, fixture.applied.digest());
         assert!(archived.height > applied.height);
         assert_ne!(archived.state_root, applied.state_root);
-        assert_eq!(applied.state_root, fixture.database.read().await.root());
+        assert_eq!(
+            applied.state_root,
+            fixture
+                .database
+                .as_ref()
+                .unwrap()
+                .reader()
+                .read()
+                .await
+                .unwrap()
+                .root()
+        );
         fixture.stop().await;
     });
 }
@@ -521,10 +542,7 @@ fn current_proofs_bind_inclusion_absence_and_requested_root() {
         assert_eq!(request.object_ids.len(), 2);
         assert!(request.payload.is_none());
         let _ = fixture.remote.get_object_proofs(request).await.unwrap();
-        fixture
-            .database
-            .finalize(fixture.pending.take().unwrap())
-            .await;
+        fixture.commit_pending().await;
         fixture.operations.lock().unwrap().corrupt = 1;
         assert!(
             fixture.remote.get_objects(keys.clone()).await.is_err(),
@@ -572,10 +590,7 @@ fn certified_finalized_block_cannot_roll_back_below_a_verified_height() {
         let keys = vec![coin_key(fixture.old_coin)];
         let first = fixture.remote.get_objects(keys).await.unwrap().unwrap();
         assert_eq!(first.block.payload, fixture.applied.digest());
-        fixture
-            .database
-            .finalize(fixture.pending.take().unwrap())
-            .await;
+        fixture.commit_pending().await;
         let newer = fixture
             .remote
             .get_finalized_block(FinalizedBlockQuery::Latest)
@@ -609,10 +624,7 @@ fn old_current_proof_cannot_authenticate_a_new_root() {
                 .unwrap(),
             key
         ));
-        fixture
-            .database
-            .finalize(fixture.pending.take().unwrap())
-            .await;
+        fixture.commit_pending().await;
         fixture.operations.lock().unwrap().corrupt = 4;
         assert!(
             fixture
@@ -661,10 +673,7 @@ fn owner_page_and_coin_proofs_share_one_root_and_reject_omission() {
             );
         }
         fixture.operations.lock().unwrap().corrupt = 0;
-        fixture
-            .database
-            .finalize(fixture.pending.take().unwrap())
-            .await;
+        fixture.commit_pending().await;
         let second = fixture
             .remote
             .get_holdings(owner, None)
@@ -696,10 +705,7 @@ fn owner_page_and_coin_proofs_share_one_root_and_reject_omission() {
 fn self_delegated_coin_is_listed_once_for_owner_and_delegate() {
     run_qmdb(|runtime| async move {
         let mut fixture = fixture(runtime).await;
-        fixture
-            .database
-            .finalize(fixture.pending.take().unwrap())
-            .await;
+        fixture.commit_pending().await;
         fixture.owners.apply_finalized(&fixture.archived).unwrap();
         let (reshape, ids) = crate::execution::test_support::reshape(
             41,
@@ -707,14 +713,16 @@ fn self_delegated_coin_is_listed_once_for_owner_and_delegate() {
             &[(fixture.owner, Some(fixture.owner), 100)],
         );
         let (block, batch) = prepare(
-            &fixture.database,
+            fixture.database.as_ref().unwrap(),
             &[(fixture.owner, 100)],
             &fixture.archived,
             &fixture.committee,
             vec![reshape],
         )
         .await;
-        fixture.database.finalize(batch).await;
+        fixture.database = Some(
+            crate::execution::test_support::commit(fixture.database.take().unwrap(), batch).await,
+        );
         fixture
             .chain_indexer
             .publish_proof(

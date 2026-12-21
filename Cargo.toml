@@ -46,20 +46,20 @@ base64 = "0.23"
 bytes = "1"
 catena-lang = { git = "https://github.com/hellas-ai/catena-lang.git", branch = "master", default-features = false }
 catena-models = { git = "https://github.com/hellas-ai/catena-models.git", rev = "e0c18290c7635f708c6e6dc4ec9cef8696a2d5f5" }
-cc = "1"
 ciborium = "0.2"
-commonware-actor = { git = "https://github.com/hellas-ai/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8" }
-commonware-broadcast = { git = "https://github.com/hellas-ai/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8" }
-commonware-codec = { git = "https://github.com/hellas-ai/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8", default-features = false }
-commonware-consensus = { git = "https://github.com/hellas-ai/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8" }
-commonware-cryptography = { git = "https://github.com/hellas-ai/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8", default-features = false }
-commonware-glue = { git = "https://github.com/hellas-ai/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8" }
-commonware-p2p = { git = "https://github.com/hellas-ai/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8" }
-commonware-parallel = { git = "https://github.com/hellas-ai/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8", default-features = false }
-commonware-resolver = { git = "https://github.com/hellas-ai/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8" }
-commonware-runtime = { git = "https://github.com/hellas-ai/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8" }
-commonware-storage = { git = "https://github.com/hellas-ai/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8", default-features = false }
-commonware-utils = { git = "https://github.com/hellas-ai/commonware-monorepo", rev = "ed2a38713813061a823e42944339117fc505c8e8", default-features = false }
+commonware-actor = { git = "https://github.com/commonwarexyz/monorepo", rev = "1fea563894efbab6669d1fb4e7d472ae707662e6" }
+commonware-broadcast = { git = "https://github.com/commonwarexyz/monorepo", rev = "1fea563894efbab6669d1fb4e7d472ae707662e6" }
+commonware-codec = { git = "https://github.com/commonwarexyz/monorepo", rev = "1fea563894efbab6669d1fb4e7d472ae707662e6", default-features = false }
+commonware-consensus = { git = "https://github.com/commonwarexyz/monorepo", rev = "1fea563894efbab6669d1fb4e7d472ae707662e6" }
+commonware-cryptography = { git = "https://github.com/commonwarexyz/monorepo", rev = "1fea563894efbab6669d1fb4e7d472ae707662e6", default-features = false }
+commonware-glue = { git = "https://github.com/commonwarexyz/monorepo", rev = "1fea563894efbab6669d1fb4e7d472ae707662e6" }
+commonware-p2p = { git = "https://github.com/commonwarexyz/monorepo", rev = "1fea563894efbab6669d1fb4e7d472ae707662e6" }
+commonware-parallel = { git = "https://github.com/commonwarexyz/monorepo", rev = "1fea563894efbab6669d1fb4e7d472ae707662e6", default-features = false }
+commonware-resolver = { git = "https://github.com/commonwarexyz/monorepo", rev = "1fea563894efbab6669d1fb4e7d472ae707662e6" }
+commonware-runtime = { git = "https://github.com/commonwarexyz/monorepo", rev = "1fea563894efbab6669d1fb4e7d472ae707662e6" }
+commonware-storage = { git = "https://github.com/commonwarexyz/monorepo", rev = "1fea563894efbab6669d1fb4e7d472ae707662e6", default-features = false }
+commonware-stream = { git = "https://github.com/commonwarexyz/monorepo", rev = "1fea563894efbab6669d1fb4e7d472ae707662e6" }
+commonware-utils = { git = "https://github.com/commonwarexyz/monorepo", rev = "1fea563894efbab6669d1fb4e7d472ae707662e6", default-features = false }
 dirs = "7"
 ed25519-dalek = { version = "3.0.0", default-features = false }
 futures = "0.3"
@@ -105,7 +105,6 @@ opentelemetry-prometheus = "0.33"
 opentelemetry_sdk = "0.33"
 p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 prometheus = { version = "0.14", default-features = false }
-prometheus-client = "0.26"
 rand = "0.10"
 rand_core = "0.10"
 reqwest = { version = "0.13", default-features = false, features = [

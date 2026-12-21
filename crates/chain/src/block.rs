@@ -1,7 +1,8 @@
 //! The canonical block codec and validation used by the shared execution application.
 
 use crate::domain::{MAX_TXS_PER_BLOCK, PublicKey, Transaction};
-use bytes::{Buf, BufMut};
+use bytes::BufMut;
+use commonware_codec::Buf;
 use commonware_codec::{
     Encode, EncodeSize, Error as CodecError, Read, ReadExt, ReadRangeExt, Write,
 };
@@ -29,8 +30,6 @@ pub(crate) enum ValidationError {
     ParentMismatch { parsed: Digest, expected: Digest },
     #[error("height mismatch: parsed={parsed} expected={expected}")]
     HeightMismatch { parsed: Height, expected: Height },
-    #[error("timestamp {timestamp} exceeds local upper bound {latest}")]
-    TimestampTooFarAhead { timestamp: u64, latest: u64 },
     #[error("timestamp before parent: timestamp={timestamp} parent_timestamp={parent_timestamp}")]
     TimestampRegression {
         timestamp: u64,
@@ -121,12 +120,14 @@ impl HellasBlock {
         &self.txs
     }
 
-    /// The proposer-side check inside `StatefulApplication::verify`. A
-    /// follower never runs it: it ingests blocks that already carry a
-    /// finalization certificate, checked by `ConsensusVerifier`, so the
-    /// context/height/timestamp agreement is already settled by the
-    /// quorum that signed them. Validators check the upper bound against
-    /// their local clock before signing.
+    /// A local voting delay must stay out of Stateful's cache of permanent verdicts.
+    #[cfg(any(feature = "validator", all(test, feature = "full-node")))]
+    pub(crate) fn vote_delay_ms(&self, now_ms: u64) -> u64 {
+        self.timestamp
+            .saturating_sub(now_ms)
+            .saturating_sub(hellas_kernel::MAX_BLOCK_TIME_LEAD_MS)
+    }
+
     #[cfg(feature = "full-node")]
     pub(crate) fn validate(
         &self,
@@ -134,7 +135,6 @@ impl HellasBlock {
         expected_height: Height,
         expected_parent: Digest,
         parent_timestamp: u64,
-        now_ms: u64,
     ) -> Result<(), ValidationError> {
         if &self.context != expected_context {
             return Err(ValidationError::ContextMismatch);
@@ -157,13 +157,6 @@ impl HellasBlock {
                 parent_timestamp,
             });
         }
-        let latest = now_ms.saturating_add(hellas_kernel::MAX_BLOCK_TIME_LEAD_MS);
-        if self.timestamp > latest {
-            return Err(ValidationError::TimestampTooFarAhead {
-                timestamp: self.timestamp,
-                latest,
-            });
-        }
         Ok(())
     }
 }
@@ -178,7 +171,7 @@ impl Digestible for HellasBlock {
     type Digest = Digest;
 
     fn digest(&self) -> Self::Digest {
-        Sha256::hash(&self.encode())
+        Sha256::hash(&[&self.encode()])
     }
 }
 
@@ -272,13 +265,13 @@ mod tests {
 
     fn block(timestamp: u64) -> HellasBlock {
         let context = context();
-        let sync_target = UtxoSyncTarget::new(
-            Digest::EMPTY,
-            non_empty_range!(
+        let sync_target = UtxoSyncTarget {
+            root: Digest::EMPTY,
+            range: non_empty_range!(
                 Location::<mmr::Family>::new(0),
                 Location::<mmr::Family>::new(1)
             ),
-        );
+        };
         HellasBlock::new(
             context,
             Digest::EMPTY,
@@ -294,26 +287,15 @@ mod tests {
     fn validate_bounds_timestamp_by_parent_and_local_lead() {
         let context = context();
         let validate = |timestamp, parent_timestamp| {
-            block(timestamp).validate(
-                &context,
-                Height::new(1),
-                Digest::EMPTY,
-                parent_timestamp,
-                10_000,
-            )
+            block(timestamp).validate(&context, Height::new(1), Digest::EMPTY, parent_timestamp)
         };
 
         assert_eq!(validate(10_000, 10_000), Ok(()));
         assert_eq!(validate(15_000, 10_000), Ok(()));
-        for timestamp in [15_001, u64::MAX] {
-            assert_eq!(
-                validate(timestamp, 10_000),
-                Err(ValidationError::TimestampTooFarAhead {
-                    timestamp,
-                    latest: 15_000
-                })
-            );
-        }
+        assert_eq!(block(15_000).vote_delay_ms(10_000), 0);
+        assert_eq!(block(15_001).vote_delay_ms(10_000), 1);
+        assert_eq!(block(15_001).vote_delay_ms(10_001), 0);
+        assert_eq!(block(u64::MAX).vote_delay_ms(10_000), u64::MAX - 15_000);
         assert_eq!(
             validate(9_999, 10_000),
             Err(ValidationError::TimestampRegression {

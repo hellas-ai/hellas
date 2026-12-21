@@ -7,7 +7,7 @@ use crate::{
     rpc::LocalLightClient,
 };
 #[cfg(feature = "indexer-api")]
-use crate::{domain::SettlementKey, execution::store::UtxoDatabase};
+use crate::{domain::SettlementKey, execution::store::UtxoReader};
 use commonware_codec::{DecodeExt as _, Encode as _};
 use commonware_consensus::CertifiableBlock as _;
 use commonware_cryptography::Digestible as _;
@@ -311,10 +311,7 @@ impl ChainView {
 pub(super) enum Trust {
     Genesis(Arc<ConsensusVerifier>),
     #[cfg(feature = "indexer-api")]
-    Schedule(
-        crate::indexer::trusted_epochs::TrustedEpochs,
-        Arc<crate::proof_verify::ProofVerifier>,
-    ),
+    Schedule(crate::indexer::trusted_epochs::TrustedEpochs),
 }
 impl Trust {
     fn verify(
@@ -343,7 +340,8 @@ impl Trust {
                     .map_err(invalid)?;
             }
             #[cfg(feature = "indexer-api")]
-            Self::Schedule(_, verifier) => {
+            Self::Schedule(schedule) => {
+                let verifier = schedule.proof();
                 verifier
                     .verify(
                         verifier.bundle(incoming.clone()),
@@ -359,17 +357,18 @@ impl Trust {
 }
 impl commonware_cryptography::certificate::Provider for Trust {
     type Scope = commonware_consensus::types::Epoch;
-    type Scheme = crate::domain::Scheme;
+    type Verifier = crate::consensus::Verifier;
+    fn certificate_codec_config_unbounded(&self) {}
     fn scoped(
         &self,
         epoch: Self::Scope,
-    ) -> Option<commonware_cryptography::certificate::Scoped<Self::Scheme>> {
+    ) -> Option<commonware_cryptography::certificate::Scoped<Self::Verifier>> {
         match self {
             Self::Genesis(v) => (epoch.get() == 0).then(|| {
-                commonware_cryptography::certificate::Scoped::scheme(Arc::new(v.scheme().clone()))
+                commonware_cryptography::certificate::Scoped::full(Arc::new(v.scheme().clone()))
             }),
             #[cfg(feature = "indexer-api")]
-            Self::Schedule(schedule, _) => schedule.scoped(epoch),
+            Self::Schedule(schedule) => schedule.scoped(epoch),
         }
     }
 }
@@ -386,7 +385,7 @@ impl commonware_consensus::types::Epocher for Trust {
                 self.last(commonware_consensus::types::Epoch::zero())?,
             )),
             #[cfg(feature = "indexer-api")]
-            Self::Schedule(s, _) => s.containing(height),
+            Self::Schedule(s) => s.containing(height),
         }
     }
     fn first(
@@ -396,7 +395,7 @@ impl commonware_consensus::types::Epocher for Trust {
         match self {
             Self::Genesis(_) => (epoch.get() == 0).then(commonware_consensus::types::Height::zero),
             #[cfg(feature = "indexer-api")]
-            Self::Schedule(s, _) => s.first(epoch),
+            Self::Schedule(s) => s.first(epoch),
         }
     }
     fn last(
@@ -408,7 +407,7 @@ impl commonware_consensus::types::Epocher for Trust {
                 (epoch.get() == 0).then(|| commonware_consensus::types::Height::new(u64::MAX))
             }
             #[cfg(feature = "indexer-api")]
-            Self::Schedule(s, _) => s.last(epoch),
+            Self::Schedule(s) => s.last(epoch),
         }
     }
 }
@@ -442,8 +441,9 @@ pub(crate) struct Core {
     genesis_payload: Digest,
     indexer: ChainIndexer,
     client: LocalLightClient,
+    snapshots: crate::execution::pipeline::Snapshots,
     #[cfg(feature = "indexer-api")]
-    database: UtxoDatabase<runtime::Context>,
+    database: UtxoReader<runtime::Context>,
     input: input::FinalizedInput,
     #[cfg(feature = "indexer-api")]
     publication: Option<crate::edge_index::Publication>,
@@ -462,15 +462,16 @@ impl Core {
         context: runtime::Context,
         config: &Config,
         indexing: Indexing,
+        lock: std::fs::File,
         network: &replication::Network,
         stopped: &CancellationToken,
     ) -> Result<Arc<Self>, Error> {
-        use commonware_consensus::marshal::{resolver::handler, standard::Standard};
+        use commonware_consensus::simplex::marshal::{resolver::handler, standard::Standard};
         use commonware_glue::stateful::SyncPlan;
         use commonware_resolver::opaque;
         use commonware_utils::NZUsize;
+        #[cfg(feature = "indexer-api")]
         let storage_dir = indexing.storage(&config.chain);
-        let lock = crate::execution::pipeline::lock(&storage_dir).map_err(storage)?;
         let info = config.info()?;
         let chain_config = ArchiveConfig::default();
         let leader = config
@@ -478,8 +479,10 @@ impl Core {
             .validators
             .iter()
             .map(|v| {
-                PublicKey::decode(hex::decode(&v.public_key).map_err(invalid)?.as_slice())
-                    .map_err(invalid)
+                PublicKey::decode(bytes::Bytes::from(
+                    hex::decode(&v.public_key).map_err(invalid)?,
+                ))
+                .map_err(invalid)
             })
             .collect::<Result<std::collections::BTreeSet<_>, _>>()?
             .into_iter()
@@ -504,31 +507,38 @@ impl Core {
             return Err(Error::Config("genesis payload differs from its pin".into()));
         }
         let owner = application.owner_index();
-        let mut plan = SyncPlan::<_, crate::domain::Scheme, Standard<HellasBlock>>::init(
-            &context.child("startup"),
+        let mut plan = SyncPlan::<_, crate::consensus::Verifier, Standard<HellasBlock>>::init(
+            context.child("startup"),
             "chain",
+            (),
         )
         .await;
         // Historical indexes need every object transition. Ordinary full nodes
         // may bootstrap their authenticated live state at a certified floor.
         if matches!(indexing, Indexing::Off)
-            && plan.should_state_sync(true)
+            && plan.should_sync(true)
             && let Some(head) = network.fetch(FinalizedBlockQuery::Latest).await?
         {
             let proof = crate::finality_proof::FinalityProof::decode(&head.snapshot.finalization)
                 .map_err(invalid)?;
-            plan = plan.with_floor(proof.certificate);
+            plan = plan.set_floor(proof.certificate).await;
         }
         crate::execution::pipeline::verify_floor(&plan, &network.trust)?;
-        let startup = plan.sync_height();
+        let startup = plan.completed();
         #[cfg(feature = "indexer-api")]
         let archive_head = matches!(indexing, Indexing::On { .. })
             .then(crate::indexer::archive_head::ArchiveHead::default);
-        let (actor, indexer, processed) = crate::indexer::init(
+        let (actor, indexer, floor) = crate::indexer::init(
             context.child("archive"),
             "chain",
             &chain_config,
-            plan.marshal_start(genesis.clone()),
+            plan.marshal_start(
+                commonware_cryptography::Digested::compute(
+                    genesis.clone(),
+                    &commonware_parallel::Sequential,
+                )
+                .await,
+            ),
             network.trust.clone(),
             network.trust.clone(),
             #[cfg(feature = "indexer-api")]
@@ -539,9 +549,10 @@ impl Core {
         let publication = match indexing {
             Indexing::Off => None,
             Indexing::On { partition } => {
-                let Trust::Schedule(_, verifier) = &network.trust else {
+                let Trust::Schedule(schedule) = &network.trust else {
                     return Err(invalid("index requires a trust schedule"));
                 };
+                let verifier = schedule.proof();
                 let scope = crate::edge_index::query::cursor_scope(
                     &config.genesis().network_id,
                     &config.chain.trust().genesis_sha256,
@@ -579,13 +590,16 @@ impl Core {
             #[cfg(feature = "indexer-api")]
             index: publication.clone(),
         });
+        let processed = floor.processed().map(|position| position.height());
+        let (publisher, snapshots) =
+            commonware_glue::stateful::db::Publisher::new(&context.child("snapshots"));
         let (execution, mailbox) = crate::execution::pipeline::init(
             context.child("execution"),
             application,
             &chain_config,
-            indexer.marshal.clone(),
+            (indexer.marshal.clone(), floor),
             plan,
-            network.clone(),
+            (network.clone(), publisher),
             config.archive_blocks,
         );
         let (receiver, handler) = handler::init(context.child("marshal_handler"), NZUsize!(256));
@@ -597,7 +611,7 @@ impl Core {
             },
             handler,
             NZUsize!(256),
-            std::time::Duration::from_millis(500),
+            commonware_utils::NZDuration!(std::time::Duration::from_millis(500)),
         );
         #[cfg(feature = "indexer-api")]
         let recovery_target = publication
@@ -714,7 +728,7 @@ impl Core {
                     .get_block(commonware_consensus::types::Height::new(restored))
                     .await
                 {
-                    Some(block) => block,
+                    Some(block) => block.inner().clone(),
                     None => {
                         tasks.stop(&context).await;
                         return Err(storage("recovered index checkpoint is absent from archive"));
@@ -763,6 +777,7 @@ impl Core {
             genesis_payload: genesis.digest(),
             indexer,
             client,
+            snapshots,
             #[cfg(feature = "indexer-api")]
             database,
             input,

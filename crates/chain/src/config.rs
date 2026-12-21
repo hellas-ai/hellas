@@ -9,7 +9,7 @@ use commonware_codec::{Decode, DecodeExt, Encode};
 use commonware_cryptography::bls12381::primitives::sharing::ModeVersion;
 use commonware_cryptography::{Signer, ed25519};
 use commonware_p2p::Address as P2pAddress;
-use commonware_runtime::{BufferPooler, buffer::paged::CacheRef};
+use commonware_runtime::buffer::paged::CacheRef;
 use commonware_utils::ordered::{Map, Set};
 use hellas_kernel::NetworkId;
 use serde::{Deserialize, Serialize};
@@ -67,7 +67,6 @@ pub struct Config {
     pub activity_timeout: u64,
     pub skip_timeout: Duration,
     pub fetch_timeout: Duration,
-    pub fetch_concurrent: usize,
     pub broadcast_cache_per_peer: usize,
     pub max_repair: usize,
 }
@@ -86,7 +85,6 @@ impl Default for Config {
             activity_timeout: 10,
             skip_timeout: Duration::from_secs(5),
             fetch_timeout: Duration::from_secs(5),
-            fetch_concurrent: 3,
             broadcast_cache_per_peer: 128,
             max_repair: 16,
         }
@@ -94,11 +92,11 @@ impl Default for Config {
 }
 
 impl Config {
-    pub fn page_cache(self, pooler: &impl BufferPooler) -> CacheRef {
+    pub fn page_cache(self) -> CacheRef {
         let page_cache_count =
             NonZeroUsize::new(self.page_cache_count).unwrap_or(NonZeroUsize::MIN);
         let page_cache_size = NonZeroU16::new(self.page_cache_size).unwrap_or(NonZeroU16::MIN);
-        CacheRef::from_pooler(pooler, page_cache_size, page_cache_count)
+        CacheRef::new(page_cache_size, page_cache_count)
     }
 }
 
@@ -168,12 +166,12 @@ impl ValidatorConfig {
 
     pub fn decode_private_key(&self) -> Result<ed25519::PrivateKey, ConfigError> {
         let bytes = hex::decode(&self.private_key)?;
-        Ok(ed25519::PrivateKey::decode(bytes.as_slice())?)
+        Ok(ed25519::PrivateKey::decode(bytes::Bytes::from(bytes))?)
     }
 
     pub fn decode_threshold_share(&self) -> Result<ThresholdShare, ConfigError> {
         let bytes = hex::decode(&self.threshold_share)?;
-        Ok(ThresholdShare::decode(bytes.as_slice())?)
+        Ok(ThresholdShare::decode(bytes::Bytes::from(bytes))?)
     }
 
     pub fn decode_threshold_polynomial(
@@ -184,7 +182,7 @@ impl ValidatorConfig {
         let total = u32::try_from(genesis.validators.len()).unwrap_or(u32::MAX);
         let max_participants = NonZeroU32::new(total).unwrap_or(NonZeroU32::MIN);
         Ok(ThresholdPolynomial::decode_cfg(
-            bytes.as_slice(),
+            bytes::Bytes::from(bytes),
             &(max_participants, ModeVersion::v0()),
         )?)
     }
@@ -201,7 +199,7 @@ impl ValidatorConfig {
             .iter()
             .map(|validator| -> Result<PublicKey, ConfigError> {
                 let bytes = hex::decode(&validator.public_key)?;
-                let key: PublicKey = PublicKey::decode(bytes.as_slice())?;
+                let key: PublicKey = PublicKey::decode(bytes::Bytes::from(bytes))?;
                 Ok(key)
             })
             .collect::<Result<Vec<_>, ConfigError>>()?;
@@ -224,7 +222,7 @@ impl ValidatorConfig {
             .iter()
             .map(|p| -> Result<(PublicKey, P2pAddress), ConfigError> {
                 let bytes = hex::decode(&p.public_key)?;
-                let key: PublicKey = PublicKey::decode(bytes.as_slice())?;
+                let key: PublicKey = PublicKey::decode(bytes::Bytes::from(bytes))?;
                 let addr: SocketAddr = p.address.parse()?;
                 Ok((key, P2pAddress::Symmetric(addr)))
             })

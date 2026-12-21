@@ -4,8 +4,8 @@ use crate::execution::{
     ChainVerifier,
     store::{UtxoDatabase, utxo_db_config},
     test_support::{
-        index_block, index_genesis, kernel_fixture, kernel_fixture_at, owner_key, owner_signer,
-        run_qmdb,
+        commit, fresh_batch, index_block, index_genesis, kernel_fixture, kernel_fixture_at,
+        owner_key, owner_signer, run_qmdb,
     },
 };
 use crate::owner_index::{ApplyOutcome, OwnerIndex};
@@ -24,17 +24,20 @@ fn context(height: u64) -> KernelContext {
 }
 
 async fn database(context: tokio::Context, partition: &str) -> UtxoDatabase<tokio::Context> {
-    let config = utxo_db_config(&context, partition, 1024, 8);
-    <UtxoDatabase<_> as DatabaseSet<_>>::init(context, config).await
+    let config = utxo_db_config(partition, 1024, 8);
+    <UtxoDatabase<_> as DatabaseSet<_>>::init(context, config, None).await
 }
 
 async fn apply_and_finalize(
-    database: &UtxoDatabase<tokio::Context>,
+    database: UtxoDatabase<tokio::Context>,
     context: KernelContext,
     txs: &[Transaction],
     genesis_allocations: &[(SettlementKey, u64)],
-) -> commonware_cryptography::sha256::Digest {
-    let batches = database.new_batches().await;
+) -> (
+    UtxoDatabase<tokio::Context>,
+    commonware_cryptography::sha256::Digest,
+) {
+    let batches = fresh_batch(&database).await;
     let batches = execute_all(
         context,
         &ChainVerifier::new(),
@@ -46,8 +49,7 @@ async fn apply_and_finalize(
     .expect("block executes");
     let merkleized = batches.merkleize().await.expect("block merkleizes");
     let root = merkleized.root();
-    database.finalize(merkleized).await;
-    root
+    (commit(database, merkleized).await, root)
 }
 
 async fn read_objects(
@@ -57,7 +59,8 @@ async fn read_objects(
     BTreeMap<ObjectId, Coin>,
     BTreeMap<ObjectId, hellas_kernel::Edge>,
 ) {
-    let reader = database.read().await;
+    let handle = database.reader();
+    let reader = handle.read().await.unwrap();
     let mut coins = BTreeMap::new();
     let mut edges = BTreeMap::new();
     for id in ids {
@@ -125,8 +128,8 @@ fn qmdb_genesis_open_mutual_close_lands_payouts_and_consumes_edge() {
     run_qmdb(|runtime| async move {
         let database = database(runtime, "mutual_close").await;
         let fixture = kernel_fixture(10).expect("kernel fixture");
-        apply_and_finalize(
-            &database,
+        let (database, _) = apply_and_finalize(
+            database,
             context(1),
             &[Transaction::Kernel(fixture.open.clone())],
             &fixture.allocations,
@@ -136,16 +139,18 @@ fn qmdb_genesis_open_mutual_close_lands_payouts_and_consumes_edge() {
         let edge_id = edge_object_id(fixture.edge);
         assert!(matches!(
             database
+                .reader()
                 .read()
                 .await
+                .unwrap()
                 .get(&edge_id)
                 .await
                 .expect("edge read"),
             Some(Object::Edge(_))
         ));
 
-        apply_and_finalize(
-            &database,
+        let (database, _) = apply_and_finalize(
+            database,
             context(2),
             &[Transaction::Kernel(fixture.mutual_close.clone())],
             &fixture.allocations,
@@ -153,8 +158,10 @@ fn qmdb_genesis_open_mutual_close_lands_payouts_and_consumes_edge() {
         .await;
         assert_eq!(
             database
+                .reader()
                 .read()
                 .await
+                .unwrap()
                 .get(&edge_id)
                 .await
                 .expect("edge read"),
@@ -163,8 +170,10 @@ fn qmdb_genesis_open_mutual_close_lands_payouts_and_consumes_edge() {
         for (id, payout) in fixture.payout_ids().iter().zip(&fixture.outputs) {
             assert_eq!(
                 database
+                    .reader()
                     .read()
                     .await
+                    .unwrap()
                     .get(&coin_object_id(*id))
                     .await
                     .expect("payout read"),
@@ -236,7 +245,8 @@ fn owner_index_matches_qmdb_across_reshape_and_channel_blocks() {
             Transaction::Kernel(mutual.open.clone()),
             Transaction::Kernel(timeout.open.clone()),
         ];
-        let first_root = apply_and_finalize(&database, context(1), &first_txs, &allocations).await;
+        let (database, first_root) =
+            apply_and_finalize(database, context(1), &first_txs, &allocations).await;
         let first_block = index_block(&genesis, first_root, first_txs);
         assert_eq!(
             index.apply_finalized(&first_block),
@@ -245,8 +255,8 @@ fn owner_index_matches_qmdb_across_reshape_and_channel_blocks() {
         assert_index_matches_qmdb(&database, &index, &known_ids, &known_edge_owners).await;
 
         let second_txs = vec![Transaction::Kernel(mutual.mutual_close.clone())];
-        let second_root =
-            apply_and_finalize(&database, context(2), &second_txs, &allocations).await;
+        let (database, second_root) =
+            apply_and_finalize(database, context(2), &second_txs, &allocations).await;
         let second_block = index_block(&first_block, second_root, second_txs);
         assert_eq!(
             index.apply_finalized(&second_block),
@@ -255,7 +265,8 @@ fn owner_index_matches_qmdb_across_reshape_and_channel_blocks() {
         assert_index_matches_qmdb(&database, &index, &known_ids, &known_edge_owners).await;
 
         let third_txs = Vec::new();
-        let third_root = apply_and_finalize(&database, context(3), &third_txs, &allocations).await;
+        let (database, third_root) =
+            apply_and_finalize(database, context(3), &third_txs, &allocations).await;
         let third_block = index_block(&second_block, third_root, third_txs);
         assert_eq!(
             index.apply_finalized(&third_block),
@@ -264,8 +275,8 @@ fn owner_index_matches_qmdb_across_reshape_and_channel_blocks() {
         assert_index_matches_qmdb(&database, &index, &known_ids, &known_edge_owners).await;
 
         let fourth_txs = vec![Transaction::Kernel(timeout.timeout_close.clone())];
-        let fourth_root =
-            apply_and_finalize(&database, context(4), &fourth_txs, &allocations).await;
+        let (database, fourth_root) =
+            apply_and_finalize(database, context(4), &fourth_txs, &allocations).await;
         let fourth_block = index_block(&third_block, fourth_root, fourth_txs);
         assert_eq!(
             index.apply_finalized(&fourth_block),
@@ -280,16 +291,17 @@ fn qmdb_timeout_close_succeeds_after_height_advance() {
     run_qmdb(|runtime| async move {
         let database = database(runtime, "timeout_close").await;
         let fixture = kernel_fixture(3).expect("kernel fixture");
-        apply_and_finalize(
-            &database,
+        let (database, _) = apply_and_finalize(
+            database,
             context(1),
             &[Transaction::Kernel(fixture.open.clone())],
             &fixture.allocations,
         )
         .await;
-        apply_and_finalize(&database, context(2), &[], &fixture.allocations).await;
-        apply_and_finalize(
-            &database,
+        let (database, _) =
+            apply_and_finalize(database, context(2), &[], &fixture.allocations).await;
+        let (database, _) = apply_and_finalize(
+            database,
             context(3),
             &[Transaction::Kernel(fixture.timeout_close.clone())],
             &fixture.allocations,
@@ -298,8 +310,10 @@ fn qmdb_timeout_close_succeeds_after_height_advance() {
 
         assert_eq!(
             database
+                .reader()
                 .read()
                 .await
+                .unwrap()
                 .get(&edge_object_id(fixture.edge))
                 .await
                 .expect("edge read"),
@@ -308,8 +322,10 @@ fn qmdb_timeout_close_succeeds_after_height_advance() {
         for id in fixture.payout_ids().iter() {
             assert!(matches!(
                 database
+                    .reader()
                     .read()
                     .await
+                    .unwrap()
                     .get(&coin_object_id(*id))
                     .await
                     .expect("payout read"),
@@ -326,8 +342,10 @@ fn identical_kernel_block_has_identical_qmdb_root() {
         let second = database(runtime.child("determinism_b"), "determinism_b").await;
         let fixture = kernel_fixture(10).expect("kernel fixture");
         let txs = [Transaction::Kernel(fixture.open.clone())];
-        let first_root = apply_and_finalize(&first, context(1), &txs, &fixture.allocations).await;
-        let second_root = apply_and_finalize(&second, context(1), &txs, &fixture.allocations).await;
+        let (_, first_root) =
+            apply_and_finalize(first, context(1), &txs, &fixture.allocations).await;
+        let (_, second_root) =
+            apply_and_finalize(second, context(1), &txs, &fixture.allocations).await;
         assert_eq!(first_root, second_root);
     });
 }
@@ -338,7 +356,7 @@ fn kernel_error_taxonomy_distinguishes_transient_drop_and_fatal() {
         let fixture = kernel_fixture(10).expect("kernel fixture");
 
         let missing_database = database(runtime.child("missing"), "missing_taxonomy").await;
-        let missing_batches = missing_database.new_batches().await;
+        let missing_batches = fresh_batch(&missing_database).await;
         let (_, included, retained) = execute_proposal(
             context(1),
             &ChainVerifier::new(),
@@ -354,7 +372,7 @@ fn kernel_error_taxonomy_distinguishes_transient_drop_and_fatal() {
         assert_eq!(retained.len(), 1);
 
         let bad_auth_database = database(runtime.child("bad_auth"), "bad_auth_taxonomy").await;
-        let bad_auth_batches = bad_auth_database.new_batches().await;
+        let bad_auth_batches = fresh_batch(&bad_auth_database).await;
         let (_, included, retained) = execute_proposal(
             context(1),
             &ChainVerifier::new(),
@@ -372,7 +390,7 @@ fn kernel_error_taxonomy_distinguishes_transient_drop_and_fatal() {
         assert!(retained.is_empty());
 
         let contract_database = database(runtime.child("contract"), "contract_taxonomy").await;
-        let contract_batches = contract_database.new_batches().await;
+        let contract_batches = fresh_batch(&contract_database).await;
         let contract_batches = execute_all(
             context(1),
             &ChainVerifier::new(),
@@ -426,7 +444,7 @@ fn response_with_removed_edge_is_dropped_from_proposals() {
             &[],
             MAX_TXS_PER_BLOCK,
             usize::MAX,
-            database.new_batches().await,
+            fresh_batch(&database).await,
         )
         .await
         .expect("a removed response edge is a non-fatal drop");
@@ -450,7 +468,7 @@ fn basic_opens_are_bounded_by_the_lifetime_cap() {
     };
     run_qmdb(|runtime| async move {
         let database = database(runtime, "basic_lifetime_cap").await;
-        let batches = database.new_batches().await;
+        let batches = fresh_batch(&database).await;
         let basic_open = |timeout: u64| {
             let terms = KernelTerms::basic(
                 ProtocolCode::new(1),
@@ -512,18 +530,20 @@ fn bilateral_channel_settles_from_authenticated_database_state() {
         let database = database(runtime, "bilateral_paid_channel").await;
         let channel = crate::domain::test_channel::TestChannel::new(0);
         let allocations = &channel.allocations;
-        apply_and_finalize(&database, context(1), &[channel.open()], allocations).await;
+        let (database, _) =
+            apply_and_finalize(database, context(1), &[channel.open()], allocations).await;
         let movement = |a| Transaction::Kernel(Tx::move_action(a));
-        apply_and_finalize(
-            &database,
+        let (database, _) = apply_and_finalize(
+            database,
             context(2),
             &[movement(channel.movement(ChannelAction::Expire))],
             allocations,
         )
         .await;
         let slot = channel_record_slot(crate::domain::TEST_NETWORK, channel.edge);
+        let handle = database.reader();
         let read = || async {
-            let reader = database.read().await;
+            let reader = handle.read().await.unwrap();
             let Some(Object::RegistryChunk(chunk)) =
                 reader.get(&registry_chunk_object_id(slot)).await.unwrap()
             else {
@@ -536,11 +556,12 @@ fn bilateral_channel_settles_from_authenticated_database_state() {
             movement(channel.response(opened.start_id, Side::A, 7)),
             movement(channel.response(opened.start_id, Side::B, 12)),
         ];
-        apply_and_finalize(&database, context(3), &turns, allocations).await;
+        let (database, _) = apply_and_finalize(database, context(3), &turns, allocations).await;
         let record = read().await.unwrap();
         assert_eq!(record.lanes, [12, 7]);
         assert_eq!(record.spoke, [true, true]);
-        let reader = database.read().await;
+        let handle = database.reader();
+        let reader = handle.read().await.unwrap();
         let Some(Object::Edge(edge)) = reader.get(&edge_object_id(channel.edge)).await.unwrap()
         else {
             panic!("live edge")
@@ -577,15 +598,16 @@ fn bilateral_channel_settles_from_authenticated_database_state() {
             },
             outputs.clone(),
         );
-        apply_and_finalize(
-            &database,
+        let (database, _) = apply_and_finalize(
+            database,
             context(height.get()),
             &[Transaction::Kernel(close)],
             allocations,
         )
         .await;
         assert_eq!(read().await, None);
-        let reader = database.read().await;
+        let handle = database.reader();
+        let reader = handle.read().await.unwrap();
         assert_eq!(
             reader.get(&edge_object_id(channel.edge)).await.unwrap(),
             None
@@ -650,7 +672,7 @@ fn open_edge_id_collision_with_coin_is_wrong_kind_drop_and_preserves_state() {
     run_qmdb(|runtime| async move {
         let database = database(runtime, "open_coin_collision").await;
         let fixture = kernel_fixture(10).expect("kernel fixture");
-        let batches = database.new_batches().await;
+        let batches = fresh_batch(&database).await;
         let batches = execute_all(
             context(1),
             &ChainVerifier::new(),
@@ -718,7 +740,7 @@ fn open_edge_id_collision_with_edge_is_edge_exists_drop_and_preserves_state() {
     run_qmdb(|runtime| async move {
         let database = database(runtime, "open_edge_collision").await;
         let fixture = kernel_fixture(10).expect("kernel fixture");
-        let batches = database.new_batches().await;
+        let batches = fresh_batch(&database).await;
         let batches = execute_all(
             context(1),
             &ChainVerifier::new(),
@@ -804,7 +826,7 @@ fn registry_chunk_slots_load_from_the_authenticated_database() {
             0,
         );
 
-        let batches = database.new_batches().await;
+        let batches = fresh_batch(&database).await;
         let batches = batches.write(
             registry_chunk_object_id(stored),
             Some(Object::RegistryChunk(chunk)),
@@ -881,7 +903,7 @@ fn registry_writes_and_deletes_replay_into_the_block_batch() {
         );
 
         // `removed` is durable before the block; `created` is not.
-        let batches = database.new_batches().await;
+        let batches = fresh_batch(&database).await;
         let batches = batches.write(
             registry_chunk_object_id(removed),
             Some(Object::RegistryChunk(chunk)),
@@ -904,9 +926,10 @@ fn registry_writes_and_deletes_replay_into_the_block_batch() {
             assert_eq!(error, None);
         }
         let merkleized = batches.merkleize().await.expect("block merkleizes");
-        database.finalize(merkleized).await;
+        let database = commit(database, merkleized).await;
 
-        let reader = database.read().await;
+        let handle = database.reader();
+        let reader = handle.read().await.unwrap();
         assert_eq!(
             reader
                 .get(&registry_chunk_object_id(created))
@@ -952,7 +975,7 @@ fn registry_replay_refuses_a_working_set_that_disagrees_with_the_diff() {
             hellas_kernel::RegistryMutation::write(id, chunk),
         ));
         let (batches, error) =
-            replay_kernel_registry(database.new_batches().await, &absent, &write);
+            replay_kernel_registry(fresh_batch(&database).await, &absent, &write);
         assert_eq!(error, expected);
 
         // A delete the working set did not perform.
@@ -965,8 +988,9 @@ fn registry_replay_refuses_a_working_set_that_disagrees_with_the_diff() {
 
         // Neither refusal wrote the slot.
         let merkleized = batches.merkleize().await.expect("block merkleizes");
-        database.finalize(merkleized).await;
-        let reader = database.read().await;
+        let database = commit(database, merkleized).await;
+        let handle = database.reader();
+        let reader = handle.read().await.unwrap();
         assert_eq!(
             reader
                 .get(&registry_chunk_object_id(id))
@@ -1021,7 +1045,7 @@ fn proposal_byte_budget_stops_admission_and_retains_the_tail() {
         let open = Transaction::Kernel(fixture.open.clone());
         let close = Transaction::Kernel(fixture.mutual_close.clone());
         let budget = open.encode_size();
-        let batches = database.new_batches().await;
+        let batches = fresh_batch(&database).await;
         let (batches, included, retained) = execute_proposal(
             context(1),
             &ChainVerifier::new(),
@@ -1055,8 +1079,8 @@ fn proposal_byte_budget_stops_admission_and_retains_the_tail() {
 #[test]
 fn owner_commitments_are_speculative_replayable_and_match_native_reconstruction() {
     run_qmdb(|runtime| async move {
-        let first = database(runtime.child("owner_first"), "owner-first").await;
-        let replay = database(runtime.child("owner_replay"), "owner-replay").await;
+        let mut first = database(runtime.child("owner_first"), "owner-first").await;
+        let mut replay = database(runtime.child("owner_replay"), "owner-replay").await;
         let party_a = owner_signer(25);
         let party_b = owner_signer(26);
         let allocations = vec![(owner_key(25), 40), (owner_key(26), 60)];
@@ -1114,7 +1138,7 @@ fn owner_commitments_are_speculative_replayable_and_match_native_reconstruction(
         let owners = OwnerIndex::new(crate::domain::TEST_NETWORK, &genesis, allocations.clone());
         let mut parent = genesis;
         for (height, tx) in [(1, open), (2, close)] {
-            let before = super::super::owner_tree::root(&first.new_batches().await)
+            let before = super::super::owner_tree::root(&fresh_batch(&first).await)
                 .await
                 .unwrap();
             let batches = execute_all(
@@ -1122,27 +1146,27 @@ fn owner_commitments_are_speculative_replayable_and_match_native_reconstruction(
                 &ChainVerifier::new(),
                 &[Transaction::Kernel(tx.clone())],
                 &allocations,
-                first.new_batches().await,
+                fresh_batch(&first).await,
             )
             .await
             .unwrap();
             let expected = super::super::owner_tree::root(&batches).await.unwrap();
             // A competing/discarded speculative branch must not mutate the committed root.
             assert_eq!(
-                super::super::owner_tree::root(&first.new_batches().await)
+                super::super::owner_tree::root(&fresh_batch(&first).await)
                     .await
                     .unwrap(),
                 before
             );
             let merkleized = batches.merkleize().await.unwrap();
             let state_root = merkleized.root();
-            first.finalize(merkleized).await;
+            first = commit(first, merkleized).await;
             let replay_batches = execute_all(
                 context(height),
                 &ChainVerifier::new(),
                 &[Transaction::Kernel(tx.clone())],
                 &allocations,
-                replay.new_batches().await,
+                fresh_batch(&replay).await,
             )
             .await
             .unwrap();
@@ -1154,7 +1178,7 @@ fn owner_commitments_are_speculative_replayable_and_match_native_reconstruction(
             );
             let replay_merkleized = replay_batches.merkleize().await.unwrap();
             assert_eq!(replay_merkleized.root(), state_root);
-            replay.finalize(replay_merkleized).await;
+            replay = commit(replay, replay_merkleized).await;
             let block = index_block(&parent, state_root, vec![Transaction::Kernel(tx)])
                 .with_owner_root(expected);
             owners.apply_finalized(&block).unwrap();

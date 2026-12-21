@@ -171,7 +171,8 @@ pub struct DevnetConfig<'a> {
 /// One validator's own state: its database, its kernel's output, its
 /// owner index, its finalized-block indexer, and its mempool.
 struct Validator {
-    database: UtxoDatabase<Runtime>,
+    database: crate::execution::store::UtxoReader<Runtime>,
+    snapshots: tokio::sync::watch::Sender<Option<crate::execution::pipeline::Snapshot>>,
     index: OwnerIndex,
     indexer: crate::indexer::fixtures::ArchiveSource,
     mempool: Mempool,
@@ -228,13 +229,15 @@ struct Sealer {
 
 /// One validator's state a seal executes against and publishes to.
 struct SealTarget {
-    database: UtxoDatabase<Runtime>,
+    database: crate::execution::store::UtxoReader<Runtime>,
+    snapshots: tokio::sync::watch::Sender<Option<crate::execution::pipeline::Snapshot>>,
     index: OwnerIndex,
     indexer: crate::indexer::fixtures::ArchiveSource,
     mempool: Mempool,
 }
 
 struct Tip {
+    writers: Vec<UtxoDatabase<Runtime>>,
     head: HellasBlock,
     height: u64,
     /// Every transaction already in finalized history, by digest.
@@ -356,14 +359,20 @@ impl Devnet {
             }
 
             let mut validators = Vec::new();
+            let mut writers = Vec::new();
             let mut rpc = tokio::task::JoinSet::new();
             let mut activity = Vec::new();
             for (ordinal, label) in VALIDATOR_LABELS.iter().enumerate() {
                 let partition = format!("{name}_{ordinal}");
                 let context = runtime.child(label);
-                let config = utxo_db_config(&context, &partition, 1024, 8);
+                let config = utxo_db_config(&partition, 1024, 8);
                 let database =
-                    <UtxoDatabase<_> as DatabaseSet<_>>::init(context.child("db"), config).await;
+                    <UtxoDatabase<_> as DatabaseSet<_>>::init(context.child("db"), config, None)
+                        .await;
+                let (snapshots, latest) = tokio::sync::watch::channel(None);
+                let reader = database.reader();
+                writers.push(database);
+                let database = reader;
                 let (indexer, task) = spawn_archive(
                     context.child("indexer"),
                     &partition,
@@ -419,7 +428,7 @@ impl Devnet {
                     indexer.archive.clone(),
                     events.clone(),
                     endpoint,
-                    database.clone(),
+                    move || latest.borrow().clone(),
                     fixture.verifier.clone(),
                     context.child("chain_sync"),
                 ));
@@ -440,6 +449,7 @@ impl Devnet {
                 rpc.spawn(serve_light_client(listener, service));
 
                 validators.push(Validator {
+                    snapshots,
                     database,
                     index,
                     indexer,
@@ -457,6 +467,7 @@ impl Devnet {
                 validators: validators
                     .iter()
                     .map(|validator| SealTarget {
+                        snapshots: validator.snapshots.clone(),
                         database: validator.database.clone(),
                         index: validator.index.clone(),
                         indexer: validator.indexer.clone(),
@@ -468,6 +479,7 @@ impl Devnet {
                 activity,
                 full_nodes: Vec::new(),
                 tip: Arc::new(tokio::sync::Mutex::new(Tip {
+                    writers,
                     head: genesis.clone(),
                     height: 0,
                     included: BTreeSet::new(),
@@ -551,7 +563,7 @@ impl Devnet {
         let trust = crate::genesis::TrustDocument {
             schema_version: crate::genesis::TRUST_SCHEMA_VERSION,
             network_id: self.consensus_info.network_id.clone(),
-            genesis_sha256: hex::encode(Sha256::hash(&genesis_json)),
+            genesis_sha256: hex::encode(Sha256::hash(&[&genesis_json])),
             epochs: vec![crate::genesis::TrustEpoch {
                 epoch: 0,
                 start_height: 0,
@@ -629,7 +641,7 @@ impl Devnet {
         let genesis_json = serde_json::to_string(&self.document).unwrap();
         let mut trust = ChainProfile::known(Chain::Devnet).trust().clone();
         trust.network_id = self.document.network_id.clone();
-        trust.genesis_sha256 = hex::encode(Sha256::hash(genesis_json.as_bytes()));
+        trust.genesis_sha256 = hex::encode(Sha256::hash(&[genesis_json.as_bytes()]));
         trust.epochs[0].threshold_identity = hex::encode(&self.consensus_info.threshold_identity);
         ChainProfile::custom(CustomChainFile {
             trust,
@@ -790,9 +802,9 @@ impl Devnet {
         for validator in &self.validators {
             for transaction in validator.mempool.test_transactions().await {
                 let digest =
-                    <commonware_cryptography::Sha256 as commonware_cryptography::Hasher>::hash(
+                    <commonware_cryptography::Sha256 as commonware_cryptography::Hasher>::hash(&[
                         &commonware_codec::Encode::encode(&transaction),
-                    );
+                    ]);
                 if !tip.included.contains(&digest) {
                     return true;
                 }
@@ -841,7 +853,7 @@ impl Devnet {
         let mut ids = candidates.into_iter().collect::<BTreeSet<_>>();
         ids.extend(projected.iter().map(|(id, _)| *id));
 
-        let reader = self.validators[node].database.read().await;
+        let reader = self.validators[node].database.read().await.unwrap();
         assert_eq!(
             reader.root(),
             projected_root,
@@ -936,9 +948,9 @@ impl Sealer {
         for validator in self.validators.iter().filter(|_| include_mempool) {
             for transaction in validator.mempool.test_transactions().await {
                 let digest =
-                    <commonware_cryptography::Sha256 as commonware_cryptography::Hasher>::hash(
+                    <commonware_cryptography::Sha256 as commonware_cryptography::Hasher>::hash(&[
                         &commonware_codec::Encode::encode(&transaction),
-                    );
+                    ]);
                 if tip.included.contains(&digest) || !proposed.insert(digest) {
                     continue;
                 }
@@ -963,7 +975,9 @@ impl Sealer {
                 let fresh = fresh.clone();
                 let allocations = self.allocations.clone();
                 tokio::spawn(async move {
-                    let batches = database.new_batches().await;
+                    let batches = UtxoDatabase::<Runtime>::new_batches(&database)
+                        .await
+                        .unwrap();
                     let batches = execute_all(
                         KernelContext::with_fees(
                             TEST_NETWORK,
@@ -994,7 +1008,7 @@ impl Sealer {
                 assert_eq!(owners, expected);
             }
             owner_root = Some(owners);
-            let validator_target = crate::execution::store::sync_target(&merkleized);
+            let validator_target = merkleized.target();
             if let Some(expected) = &target {
                 assert_eq!(&validator_target, expected);
             }
@@ -1029,7 +1043,12 @@ impl Sealer {
         .with_owner_root(owner_root.unwrap());
         let certificate = finalization(&self.fixture, &block);
         // Marshal publishes certification before Stateful commits execution.
-        for (validator, executed) in self.validators.iter().zip(executed) {
+        for ((validator, executed), writer) in self
+            .validators
+            .iter()
+            .zip(executed)
+            .zip(std::mem::take(&mut tip.writers))
+        {
             validator
                 .indexer
                 .publish_proof(
@@ -1042,7 +1061,10 @@ impl Sealer {
                 )
                 .await
                 .expect("a certified block is ingested");
-            validator.database.finalize(executed).await;
+            let (writer, snapshot, barrier) = writer.apply(executed).await.finalize().await;
+            assert!(barrier.durable().await);
+            validator.snapshots.send_replace(Some(snapshot));
+            tip.writers.push(writer);
             assert_eq!(
                 validator.index.apply_finalized(&block),
                 Ok(ApplyOutcome::Applied),

@@ -9,20 +9,33 @@ use crate::{
     light_client::{FinalizedBlock, FinalizedBlockQuery, LatestBlock, QueryError},
 };
 #[cfg(any(test, feature = "full-node"))]
-use crate::{config::Config, consensus::Finalization, domain::Scheme};
+use crate::{config::Config, consensus::Finalization};
 use commonware_codec::Encode;
+use commonware_cryptography::certificate::Verifier as CertificateVerifier;
+
+// Both roles use the same threshold certificate format. Only validators carry a roster.
+pub trait ChainVerifier:
+    commonware_consensus::simplex::scheme::CertificateVerifier<Digest>
+    + CertificateVerifier<
+        Certificate = <crate::consensus::Verifier as CertificateVerifier>::Certificate,
+    >
+{
+}
+impl ChainVerifier for crate::consensus::Verifier {}
+#[cfg(feature = "validator")]
+impl ChainVerifier for crate::domain::Scheme {}
 use commonware_consensus::{
-    Block as _, CertifiableBlock, Heightable, marshal::Identifier as MarshalIdentifier,
+    Block as _, CertifiableBlock, Heightable, simplex::marshal::Identifier as MarshalIdentifier,
     types::Height,
 };
 #[cfg(any(test, feature = "full-node"))]
 use commonware_consensus::{
-    marshal::{self, Start, core::Actor as MarshalActor, standard::Standard},
+    simplex::marshal::{self, Start, core::Actor as MarshalActor, standard::Standard},
     types::ViewDelta,
 };
 use commonware_cryptography::{Digestible, sha256::Digest};
 #[cfg(any(test, feature = "full-node"))]
-use commonware_runtime::{BufferPooler, Clock, Metrics, Spawner, Storage};
+use commonware_runtime::{Clock, Metrics, Spawner, Storage};
 #[cfg(any(test, feature = "full-node"))]
 use commonware_utils::NZU64;
 #[cfg(any(test, feature = "full-node"))]
@@ -44,10 +57,12 @@ pub(crate) type ArchiveActor<E, P, H> = MarshalActor<
     E,
     Standard<HellasBlock>,
     P,
-    Archive<E, Finalization>,
-    Archive<E, HellasBlock>,
+    Archive<E, Finalization<<P as commonware_cryptography::certificate::Provider>::Verifier>>,
+    Archive<E, Arc<HellasBlock>>,
     H,
     commonware_parallel::Sequential,
+    commonware_utils::acknowledgement::Exact,
+    crate::domain::PublicKey,
 >;
 
 /// All roles open exactly these stores with the same codec and partition names.
@@ -56,21 +71,25 @@ pub(crate) async fn init<E, P, H>(
     context: E,
     partition_prefix: &str,
     config: &Config,
-    start: Start<Scheme, Digest, HellasBlock>,
+    start: Start<P::Verifier, Digest, commonware_cryptography::Digested<HellasBlock>>,
     provider: P,
     epocher: H,
     #[cfg(feature = "indexer-api")] archive_head: Option<archive_head::ArchiveHead>,
-) -> (ArchiveActor<E, P, H>, ChainIndexer, Option<Height>)
+) -> (
+    ArchiveActor<E, P, H>,
+    ChainIndexer<P::Verifier>,
+    marshal::core::Floor,
+)
 where
-    E: BufferPooler + Clock + Metrics + Spawner + Storage + CryptoRng,
+    E: Clock + Metrics + Spawner + Storage + CryptoRng,
     P: commonware_cryptography::certificate::Provider<
             Scope = commonware_consensus::types::Epoch,
-            Scheme = Scheme,
+            Verifier: ChainVerifier,
         >,
     H: commonware_consensus::types::Epocher,
 {
     let floor = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let certificates = retention::open::<_, Finalization>(
+    let certificates = retention::open::<_, Finalization<P::Verifier>>(
         context.child("finalizations_by_height"),
         format!("{partition_prefix}-certificates"),
         config,
@@ -80,7 +99,7 @@ where
         archive_head.clone(),
     )
     .await;
-    let blocks = retention::open::<_, HellasBlock>(
+    let blocks = retention::open::<_, Arc<HellasBlock>>(
         context.child("finalized_blocks"),
         format!("{partition_prefix}-blocks"),
         config,
@@ -94,7 +113,7 @@ where
     // behind. A missing tip block can be repaired after a crash.
     #[cfg(feature = "indexer-api")]
     if let Some(head) = &archive_head {
-        use commonware_consensus::marshal::store::{Blocks as _, Certificates as _};
+        use commonware_consensus::simplex::marshal::store::{Blocks as _, Certificates as _};
         if let Some(height) = certificates.last_index() {
             let cert = certificates
                 .get(commonware_storage::archive::Identifier::Index(height.get()))
@@ -112,7 +131,7 @@ where
             }
         }
     }
-    let (actor, marshal, processed) = MarshalActor::init(
+    let (actor, marshal, progress) = MarshalActor::init(
         context.child("marshal"),
         certificates,
         blocks,
@@ -122,9 +141,9 @@ where
             start,
             partition_prefix: partition_prefix.to_owned(),
             mailbox_size: NonZeroUsize::new(config.mailbox_size).unwrap_or(NonZeroUsize::MIN),
-            view_retention_timeout: ViewDelta::new(config.activity_timeout),
+            view_retention: ViewDelta::new(config.activity_timeout),
             prunable_items_per_section: NZU64!(256),
-            page_cache: config.page_cache(&context),
+            page_cache: config.page_cache(),
             replay_buffer: NonZeroUsize::new(config.replay_buffer).unwrap_or(NonZeroUsize::MIN),
             key_write_buffer: NonZeroUsize::new(config.write_buffer).unwrap_or(NonZeroUsize::MIN),
             value_write_buffer: NonZeroUsize::new(config.write_buffer).unwrap_or(NonZeroUsize::MIN),
@@ -137,36 +156,43 @@ where
     .await;
     let mut indexer = ChainIndexer::new(marshal);
     indexer.storage_floor = floor;
-    (actor, indexer, processed)
+    (actor, indexer, progress)
 }
 
 #[derive(Clone)]
-pub struct ChainIndexer {
-    pub(crate) marshal: MarshalMailbox,
+pub struct ChainIndexer<S: CertificateVerifier = crate::consensus::Verifier> {
+    pub(crate) marshal: MarshalMailbox<S>,
     #[cfg(feature = "full-node")]
     retained_from: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(any(test, feature = "full-node"))]
     storage_floor: Arc<std::sync::atomic::AtomicU64>,
 }
 
-impl ChainIndexer {
+impl<S: ChainVerifier> ChainIndexer<S> {
     /// Store a proof already verified against the node's provisioned authority.
     /// Retain the certificate too: a downloaded ancestor is not necessarily
     /// within one public proof's bounds of the subscribed head.
-    #[cfg(feature = "full-node")]
+    #[cfg(any(test, feature = "test-support", feature = "full-node"))]
     pub(crate) async fn accept_verified_proof(
         &self,
         block: HellasBlock,
         proof: crate::finality_proof::FinalityProof,
     ) -> Result<(), QueryError> {
-        use commonware_consensus::{Reporter as _, simplex::types::Activity};
+        use commonware_consensus::simplex::types::CertificateActivity;
         // Store the certified terminal before its ancestors. Once the certificate
         // is registered, every subsequently exposed ancestor has local evidence.
         let mut blocks = std::iter::once(block).chain(proof.descendants).rev();
         let terminal = blocks.next().expect("proof includes its target block");
         if !self
             .marshal
-            .verified(terminal.context().round, terminal)
+            .verified(
+                terminal.context().round,
+                commonware_cryptography::Digested::compute(
+                    terminal,
+                    &commonware_parallel::Sequential,
+                )
+                .await,
+            )
             .await
         {
             return Err(QueryError::ChannelClosed);
@@ -174,7 +200,10 @@ impl ChainIndexer {
         if !self
             .marshal
             .clone()
-            .report(Activity::Finalization(proof.certificate))
+            .report_certificate(CertificateActivity::Finalization(Finalization {
+                proposal: proof.certificate.proposal,
+                certificate: proof.certificate.certificate,
+            }))
             .accepted()
         {
             return Err(QueryError::ChannelClosed);
@@ -182,7 +211,14 @@ impl ChainIndexer {
         for candidate in blocks {
             if !self
                 .marshal
-                .verified(candidate.context().round, candidate)
+                .verified(
+                    candidate.context().round,
+                    commonware_cryptography::Digested::compute(
+                        candidate,
+                        &commonware_parallel::Sequential,
+                    )
+                    .await,
+                )
                 .await
             {
                 return Err(QueryError::ChannelClosed);
@@ -190,7 +226,8 @@ impl ChainIndexer {
         }
         Ok(())
     }
-
+}
+impl<S: CertificateVerifier> ChainIndexer<S> {
     #[cfg(feature = "full-node")]
     pub(crate) fn retain_from(&self, public_floor: u64, recovery_floor: u64) {
         self.retained_from
@@ -200,7 +237,7 @@ impl ChainIndexer {
         self.marshal.prune(Height::new(recovery_floor));
     }
 
-    pub fn new(marshal: MarshalMailbox) -> Self {
+    pub fn new(marshal: MarshalMailbox<S>) -> Self {
         Self {
             marshal,
             #[cfg(feature = "full-node")]
@@ -278,8 +315,9 @@ impl ChainIndexer {
                 "finalized block digest did not match index".to_string(),
             ));
         }
-        let finalization = self.finality_proof(&block).await?;
-        Ok(Some(finalized_block(&block, finalization)))
+        let block = block.inner();
+        let finalization = self.finality_proof(block).await?;
+        Ok(Some(finalized_block(block, finalization)))
     }
 
     pub(crate) async fn finality_proof(&self, block: &HellasBlock) -> Result<Vec<u8>, QueryError> {
@@ -330,8 +368,8 @@ impl ChainIndexer {
                     height: height.get(),
                 });
             }
-            descendants.push(child.clone());
-            candidate = child;
+            candidate = child.inner().clone();
+            descendants.push(candidate.clone());
         }
     }
 }

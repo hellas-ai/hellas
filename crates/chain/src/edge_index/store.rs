@@ -203,7 +203,9 @@ impl IndexStore {
     /// No rows become query-visible until this whole transaction commits.
     pub fn publish_intent(&self) -> Result<()> {
         let intent = self.intent()?.ok_or("missing replay intent")?;
-        let block = crate::HellasBlock::decode(intent.proof.canonical_block.as_slice())?;
+        let block = crate::HellasBlock::decode(commonware_codec::Copying(
+            intent.proof.canonical_block.as_slice(),
+        ))?;
         let height = intent.proof.height;
         let write = self.db.begin_write()?;
         {
@@ -286,8 +288,9 @@ impl IndexStore {
                             &block
                         } else {
                             let proof = read_proof(&write.open_table(PROOFS)?, edge.opened.height)?;
-                            opening_block =
-                                crate::HellasBlock::decode(proof.canonical_block.as_slice())?;
+                            opening_block = crate::HellasBlock::decode(commonware_codec::Copying(
+                                proof.canonical_block.as_slice(),
+                            ))?;
                             &opening_block
                         };
                         let Transaction::Kernel(Tx::Open { terms, .. }) =
@@ -378,7 +381,9 @@ impl ReadSnapshot {
             let proof = self.proof(reference.height)?;
             *cached = Some((
                 reference.height,
-                crate::HellasBlock::decode(proof.canonical_block.as_slice())?,
+                crate::HellasBlock::decode(commonware_codec::Copying(
+                    proof.canonical_block.as_slice(),
+                ))?,
             ));
         }
         transaction_at(&cached.as_ref().expect("block loaded above").1, reference)
@@ -390,7 +395,9 @@ impl ReadSnapshot {
         self.tx
             .open_table(OBJECTS)?
             .get(id)?
-            .map(|value| Object::decode(value.value()).map_err(Into::into))
+            .map(|value| {
+                Object::decode(commonware_codec::Copying(value.value())).map_err(Into::into)
+            })
             .transpose()
     }
     /// Indexed prefix seek with a bounded visit budget; callers additionally enforce time.

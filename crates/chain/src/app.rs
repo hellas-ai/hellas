@@ -2,12 +2,14 @@ pub use crate::block::HellasBlock;
 
 #[cfg(feature = "full-node")]
 use crate::domain::Transaction;
-use crate::domain::{Activity, PublicKey, Scheme, SettlementKey};
+use crate::domain::{Activity, PublicKey, SettlementKey};
 #[cfg(feature = "full-node")]
 use crate::domain::{KERNEL_FEES, MAX_BLOCK_TX_BYTES, MAX_TXS_PER_BLOCK};
 #[cfg(feature = "full-node")]
 use crate::execution::store::UtxoDatabase;
 use crate::execution::store::empty_state;
+#[cfg(feature = "indexer-api")]
+use crate::execution::store::public_changes;
 #[cfg(feature = "full-node")]
 use crate::execution::{ChainVerifier, execute_proposal};
 use crate::light_client::{ConsensusActivity, ProposalInfo};
@@ -16,10 +18,8 @@ use commonware_actor::Feedback;
 use commonware_codec::Encode;
 #[cfg(feature = "full-node")]
 use commonware_codec::EncodeSize;
-#[cfg(feature = "indexer-api")]
-use commonware_consensus::Block as _;
 #[cfg(feature = "full-node")]
-use commonware_consensus::simplex::types::Context;
+use commonware_consensus::simplex::{marshal::ancestry::Ancestry, types::Context};
 #[cfg(feature = "full-node")]
 use commonware_consensus::{CertifiableBlock, Heightable, types::Height};
 use commonware_consensus::{
@@ -35,22 +35,20 @@ use commonware_cryptography::sha256::Digest;
 use commonware_cryptography::sha256::Sha256;
 #[cfg(feature = "full-node")]
 use commonware_glue::stateful::{
-    Application as StatefulApplication, Proposed,
+    Application as StatefulApplication, ExecutionError as StatefulError, Finality, Input, Proposed,
     db::{DatabaseSet, Merkleized as _, Unmerkleized as _},
 };
 use commonware_runtime::Spawner;
 #[cfg(feature = "full-node")]
-use commonware_runtime::telemetry::metrics::Registered;
+use commonware_runtime::telemetry::metrics::raw::Gauge;
 use commonware_storage::Context as StorageContext;
 #[cfg(feature = "full-node")]
 use commonware_utils::SystemTimeExt;
 #[cfg(feature = "full-node")]
-use futures::{Stream, StreamExt};
+use futures::StreamExt;
 use hellas_kernel::NetworkId;
 #[cfg(feature = "validator")]
 use hellas_rpc::SubmitTxOutcome;
-#[cfg(feature = "full-node")]
-use prometheus_client::metrics::{counter::Counter, gauge::Gauge};
 #[cfg(feature = "full-node")]
 use rand::Rng;
 #[cfg(feature = "full-node")]
@@ -63,8 +61,9 @@ use tokio::sync::broadcast;
 #[cfg(feature = "full-node")]
 use tracing::{error, info, warn};
 
-type MarshalVariant = commonware_consensus::marshal::standard::Standard<HellasBlock>;
-pub type MarshalMailbox = commonware_consensus::marshal::core::Mailbox<Scheme, MarshalVariant>;
+type MarshalVariant = commonware_consensus::simplex::marshal::standard::Standard<HellasBlock>;
+pub type MarshalMailbox<S = crate::consensus::Verifier> =
+    commonware_consensus::simplex::marshal::core::Mailbox<S, MarshalVariant, PublicKey>;
 
 #[derive(Clone, Copy)]
 pub struct ApplicationConfig {
@@ -131,7 +130,7 @@ pub(crate) struct MempoolEntry {
 impl MempoolEntry {
     #[cfg(feature = "validator")]
     pub(crate) fn new(transaction: Transaction) -> Self {
-        let digest = Sha256::hash(&transaction.encode());
+        let digest = Sha256::hash(&[&transaction.encode()]);
         Self {
             digest,
             transaction,
@@ -259,26 +258,28 @@ impl Mempool {
     }
 }
 
+pub type Application = ApplicationFor<crate::consensus::Verifier>;
+
 #[derive(Clone)]
-pub struct Application {
+pub struct ApplicationFor<S: commonware_cryptography::certificate::Verifier> {
+    #[cfg(not(feature = "full-node"))]
+    marker: std::marker::PhantomData<S>,
     #[cfg(feature = "full-node")]
     network: NetworkId,
     genesis: HellasBlock,
     /// Allocations used when proposing or executing the first block.
     #[cfg(feature = "full-node")]
     genesis_allocations: Arc<Vec<(SettlementKey, u64)>>,
-    #[cfg(feature = "full-node")]
-    timestamp_ahead: Registered<Counter>,
     owner_index: OwnerIndex,
     #[cfg(feature = "full-node")]
     verifier: Arc<ChainVerifier>,
     #[cfg(feature = "full-node")]
     pub(crate) mempool: Option<Mempool>,
     #[cfg(feature = "full-node")]
-    pub(crate) publication: Option<crate::execution::pipeline::Publication>,
+    pub(crate) publication: Option<crate::execution::pipeline::Publication<S>>,
 }
 
-impl Application {
+impl<S: commonware_cryptography::certificate::Verifier> ApplicationFor<S> {
     #[cfg(feature = "full-node")]
     #[cfg(feature = "validator")]
     pub(crate) fn mempool(&mut self) -> Mempool {
@@ -311,12 +312,6 @@ impl Application {
             "Height of the locally committed execution checkpoint",
             Gauge::default(),
         );
-        #[cfg(feature = "full-node")]
-        let timestamp_ahead = context.register(
-            "blocks_rejected_timestamp_ahead",
-            "Proposals refused for a timestamp beyond the validator clock lead",
-            Counter::default(),
-        );
         let (state_root, sync_target) = empty_state(
             context,
             partition_prefix,
@@ -329,13 +324,13 @@ impl Application {
         #[cfg(feature = "full-node")]
         let owner_index = owner_index.with_executed_height(executed_height);
         Self {
+            #[cfg(not(feature = "full-node"))]
+            marker: std::marker::PhantomData,
             #[cfg(feature = "full-node")]
             network,
             genesis,
             #[cfg(feature = "full-node")]
             genesis_allocations: Arc::new(genesis_allocations),
-            #[cfg(feature = "full-node")]
-            timestamp_ahead,
             owner_index,
             #[cfg(feature = "full-node")]
             verifier: Arc::new(ChainVerifier::new()),
@@ -365,15 +360,17 @@ fn kernel_context(
 // actor: the actor's poll frames grow with these futures, and debug builds
 // copy them per await.
 #[cfg(feature = "full-node")]
-impl<E> StatefulApplication<E> for Application
+impl<E, S: crate::indexer::ChainVerifier> StatefulApplication<E> for ApplicationFor<S>
 where
     E: Rng + Spawner + StorageContext + Send + Sync + 'static,
 {
-    type SigningScheme = Scheme;
+    type Verifier = S;
     type Context = Context<Digest, PublicKey>;
     type Block = HellasBlock;
     type Databases = UtxoDatabase<E>;
-    type InputProvider = Option<Mempool>;
+    type Provider = ();
+    type Input = ();
+    type Captured = ();
 
     fn sync_targets(block: &Self::Block) -> <Self::Databases as DatabaseSet<E>>::SyncTargets {
         block.sync_target()
@@ -386,15 +383,19 @@ where
     async fn propose(
         &mut self,
         context: (E, Self::Context),
-        ancestry: impl Stream<Item = Arc<Self::Block>> + Send,
+        mut ancestry: impl Ancestry<Self::Block>,
         batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
-        input: &mut Self::InputProvider,
-    ) -> Option<Proposed<Self, E>> {
+        _input: Input<Self::Input, Self::Provider>,
+    ) -> Result<Option<Proposed<Self, E>>, StatefulError> {
         Box::pin(async move {
             let (runtime, consensus_context) = context;
-            let mut ancestry = Box::pin(ancestry);
-            let parent = ancestry.next().await?;
-            let snapshot = input.as_ref()?.snapshot().await;
+            let Some(parent) = ancestry.next().await else {
+                return Ok(None);
+            };
+            let Some(pool) = &self.mempool else {
+                return Ok(None);
+            };
+            let snapshot = pool.snapshot().await;
             // A proposed block is not a commitment. Keep resident transactions
             // until finality, but do not execute them twice in one ancestry.
             let finalized_height = self.owner_index.cursor().height;
@@ -402,7 +403,8 @@ where
             let mut ancestor_transactions = BTreeSet::new();
             let mut ancestor = Some(parent.clone());
             if !snapshot.is_empty() {
-                while let Some(block) = ancestor {
+                while let Some(digested) = ancestor {
+                    let block = digested.inner();
                     if block.height().get() <= finalized_height {
                         break;
                     }
@@ -410,7 +412,7 @@ where
                         block
                             .txs()
                             .iter()
-                            .map(|tx| Sha256::hash(&tx.encode()))
+                            .map(|tx| Sha256::hash(&[&tx.encode()]))
                             .filter(|digest| resident_digests.contains(digest)),
                     );
                     if ancestor_transactions.len() == resident_digests.len() {
@@ -437,8 +439,11 @@ where
             }
             let block_height = Height::new(parent.height().get() + 1);
             let block_parent = parent.digest();
-            let timestamp = runtime.current().epoch_millis().max(parent.timestamp());
-            let (batches, txs, _retained) = match execute_proposal(
+            let timestamp = runtime
+                .current()
+                .epoch_millis()
+                .max(parent.inner().timestamp());
+            let (batches, txs, _retained) = execute_proposal(
                 kernel_context(self.network, block_height, block_parent),
                 self.verifier.as_ref(),
                 candidates,
@@ -447,16 +452,11 @@ where
                 MAX_BLOCK_TX_BYTES,
                 batches,
             )
-            .await
-            {
-                Ok(result) => result,
-                Err(err) => {
-                    error!(?err, "proposal execution failed");
-                    return None;
-                }
-            };
-            let owner_root = crate::execution::owner_tree::root(&batches).await.ok()?;
-            let merkleized = batches.merkleize().await.expect("UTXO merkleize failed");
+            .await?;
+            let owner_root = crate::execution::owner_tree::root(&batches)
+                .await
+                .map_err(crate::execution::ExecutionError::from)?;
+            let merkleized = batches.merkleize().await?;
 
             let block = HellasBlock::new(
                 consensus_context,
@@ -464,119 +464,91 @@ where
                 block_height,
                 timestamp,
                 merkleized.root(),
-                crate::execution::store::sync_target(&merkleized),
+                merkleized.target(),
                 txs,
             )
             .with_owner_root(owner_root);
-            Some(Proposed { block, merkleized })
+            Ok(Some(Proposed { block, merkleized }))
         })
         .await
     }
 
-    async fn verify(
+    async fn process(
         &mut self,
-        context: (E, Self::Context),
-        ancestry: impl Stream<Item = Arc<Self::Block>> + Send,
+        (_, consensus_context): (E, Self::Context),
+        mut ancestry: impl Ancestry<Self::Block>,
         batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
-    ) -> Option<<Self::Databases as DatabaseSet<E>>::Merkleized> {
-        Box::pin(async move {
-            let (runtime, consensus_context) = context;
-            let mut ancestry = Box::pin(ancestry);
-            let block = ancestry.next().await?;
-            let parent = ancestry.next().await?;
-            if let Err(err) = block.validate(
+        finality: Finality,
+    ) -> Result<Option<<Self::Databases as DatabaseSet<E>>::Merkleized>, StatefulError> {
+        let Some(block) = ancestry.next().await else {
+            return Ok(None);
+        };
+        if finality == Finality::Candidate {
+            let Some(parent) = ancestry.next().await else {
+                return Ok(None);
+            };
+            if let Err(err) = block.inner().validate(
                 &consensus_context,
-                Height::new(parent.height().get() + 1),
+                parent.height().next(),
                 parent.digest(),
-                parent.timestamp(),
-                runtime.current().epoch_millis(),
+                parent.inner().timestamp(),
             ) {
-                if matches!(
-                    err,
-                    crate::block::ValidationError::TimestampTooFarAhead { .. }
-                ) {
-                    self.timestamp_ahead.inc();
-                }
                 warn!(%err, payload = ?block.digest(), "block validation failed");
-                return None;
+                return Ok(None);
             }
-
-            crate::execution::finalized::execute(
-                &block,
-                self.network,
-                &self.genesis_allocations,
-                self.verifier.as_ref(),
-                batches,
-            )
-            .await
-            .map_err(|error| warn!(%error, payload = ?block.digest(), "block execution failed"))
-            .ok()
-        })
-        .await
+        }
+        let executed = crate::execution::finalized::execute(
+            block.inner(),
+            self.network,
+            &self.genesis_allocations,
+            self.verifier.as_ref(),
+            batches,
+        )
+        .await?;
+        Ok(Some(executed))
     }
 
-    async fn apply(
+    async fn capture(
         &mut self,
         _context: (E, Self::Context),
-        block: &Self::Block,
-        batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
-    ) -> <Self::Databases as DatabaseSet<E>>::Merkleized {
-        Box::pin(async move {
-            #[cfg(feature = "indexer-api")]
-            if let Some(publication) = &self.publication
-                && let Some(index) = &publication.index
-            {
-                let (batches, changes) = crate::execution::execute_all_observed(
-                    kernel_context(self.network, block.height(), block.parent()),
-                    self.verifier.as_ref(),
-                    block.txs(),
-                    &self.genesis_allocations,
-                    batches,
-                )
+        _block: &Self::Block,
+        _batches: &<Self::Databases as DatabaseSet<E>>::Merkleized,
+        _readers: <Self::Databases as DatabaseSet<E>>::Readers,
+    ) {
+        #[cfg(feature = "indexer-api")]
+        if let Some(publication) = &self.publication
+            && let Some(index) = &publication.index
+            && let Err(error) = index
+                .prepare(_block, public_changes(&_batches.operations().1))
                 .await
-                .expect("certified block must execute");
-                let executed = crate::execution::finalized::check(block, batches)
-                    .await
-                    .expect("certified block must reproduce its roots");
-                if let Err(error) = index.prepare(block, changes).await {
-                    publication.fail(block, "index intent", error).await;
-                }
-                return executed;
-            }
-            crate::execution::finalized::execute(
-                block,
-                self.network,
-                &self.genesis_allocations,
-                self.verifier.as_ref(),
-                batches,
-            )
-            .await
-            .expect("certified block execution must reproduce its roots")
-        })
-        .await
+        {
+            publication.fail(_block, "index intent", error).await;
+        }
     }
 
     async fn finalized(
         &mut self,
         _context: (E, Self::Context),
         block: &Self::Block,
-        databases: &Self::Databases,
+        (): Self::Captured,
+        databases: <Self::Databases as DatabaseSet<E>>::Readers,
     ) {
         Box::pin(async move {
-            if databases.read().await.root() != block.state_root() {
-                return;
+            {
+                let reader = databases.read().await.expect("execution database open");
+                assert_eq!(reader.root(), block.state_root());
+                assert_eq!(
+                    crate::execution::owner_tree::stored_root(&*reader)
+                        .await
+                        .expect("applied owner root"),
+                    block.owner_root(),
+                    "certified owner root differs from applied state"
+                );
             }
-            assert_eq!(
-                crate::execution::owner_tree::stored_root(&*databases.read().await)
-                    .await
-                    .expect("durable owner root"),
-                block.owner_root(),
-                "certified owner root differs from durable state"
-            );
             // Readers woken by publication must see this block's owner cursor.
             self.owner_index.publish_cursor(block);
             if let Some(publication) = &self.publication {
-                publication.finalized(block, databases).await;
+                publication.finalized(block).await;
             }
             let Some(mempool) = &self.mempool else {
                 return;
@@ -586,16 +558,13 @@ where
                     &block
                         .txs()
                         .iter()
-                        .map(|tx| Sha256::hash(&tx.encode()))
+                        .map(|tx| Sha256::hash(&[&tx.encode()]))
                         .collect(),
                 )
                 .await;
             // Reconcile against committed state, never a speculative proposal.
             // Each candidate gets its own disposable batch so one candidate's
             // effects cannot invalidate another.
-            // Startup/state-sync notifications may trail the database checkpoint.
-            if self.owner_index.cursor().height == block.height().get()
-                && databases.read().await.root() == block.state_root()
             {
                 let mut rejected = BTreeSet::new();
                 let candidates = mempool.snapshot().await;
@@ -633,7 +602,9 @@ where
                         &self.genesis_allocations,
                         MAX_TXS_PER_BLOCK,
                         MAX_BLOCK_TX_BYTES,
-                        databases.new_batches().await,
+                        Self::Databases::new_batches(&databases)
+                            .await
+                            .expect("execution database open"),
                     )
                     .await;
                     // `propose` treats this same error set as a skipped round
@@ -760,12 +731,28 @@ mod tests {
     use super::*;
     use crate::execution::{
         store::{UtxoDatabase, utxo_db_config},
-        test_support::{kernel_fixture, kernel_fixture_at, run_qmdb, validator_key},
+        test_support::{
+            commit, fresh_batch, kernel_fixture, kernel_fixture_at, run_qmdb, validator_key,
+        },
     };
+    use commonware_consensus::simplex::marshal::ancestry::from_iter;
     use commonware_consensus::types::{Epoch, Round, View};
+    use commonware_cryptography::Digested;
     use commonware_cryptography::Signer as _;
     use commonware_runtime::{Supervisor as _, tokio};
-    use futures::stream;
+
+    impl Application {
+        fn with_pool(&self, pool: &Mempool) -> Self {
+            Self {
+                mempool: Some(pool.clone()),
+                ..self.clone()
+            }
+        }
+    }
+
+    fn ancestry<const N: usize>(blocks: [&HellasBlock; N]) -> impl Ancestry<HellasBlock> + use<N> {
+        from_iter(blocks.map(|block| Digested::precomputed(block.clone(), block.digest())))
+    }
 
     fn next_consensus_context(parent: &HellasBlock) -> Context<Digest, PublicKey> {
         let height = parent.height().get() + 1;
@@ -794,13 +781,18 @@ mod tests {
             mempool.test_submit(tx).await;
         }
         let proposed = app
+            .with_pool(&mempool)
             .propose(
                 (runtime.child(label), next_consensus_context(parent)),
-                stream::iter([Arc::new(parent.clone())]),
-                database.new_batches().await,
-                &mut Some(mempool.clone()),
+                ancestry([parent]),
+                fresh_batch(database).await,
+                Input {
+                    upstream: (),
+                    provider: (),
+                },
             )
             .await
+            .unwrap()
             .expect("application proposal");
         (proposed, mempool.test_transactions().await)
     }
@@ -813,13 +805,14 @@ mod tests {
         block: &HellasBlock,
         label: &'static str,
     ) -> bool {
-        app.verify(
+        app.process(
             (runtime.child(label), block.context()),
-            stream::iter([Arc::new(block.clone()), Arc::new(parent.clone())]),
-            database.new_batches().await,
+            ancestry([block, parent]),
+            fresh_batch(database).await,
+            Finality::Candidate,
         )
         .await
-        .is_some()
+        .is_ok_and(|result| result.is_some())
     }
 
     fn candidate_block(parent: &HellasBlock, tx: Transaction) -> HellasBlock {
@@ -877,9 +870,10 @@ mod tests {
                 ApplicationConfig::default(),
             )
             .await;
-            let database = <UtxoDatabase<_> as DatabaseSet<_>>::init(
+            let mut database = <UtxoDatabase<_> as DatabaseSet<_>>::init(
                 runtime.child("database"),
-                utxo_db_config(&runtime, "publication_db", 1024, 8),
+                utxo_db_config("publication_db", 1024, 8),
+                None,
             )
             .await;
             let genesis = app.genesis_block();
@@ -903,7 +897,7 @@ mod tests {
             });
             let (Proposed { block, merkleized }, _) =
                 propose_from(&mut app, &runtime, &database, &genesis, vec![], "proposal").await;
-            database.finalize(merkleized).await;
+            database = commit(database, merkleized).await;
 
             // Inspect the cursor synchronously when publication wakes a reader;
             // checking after finalized() returns would miss the race.
@@ -922,7 +916,8 @@ mod tests {
             app.finalized(
                 (runtime.child("finalized"), block.context()),
                 &block,
-                &database,
+                (),
+                database.reader(),
             )
             .await;
             assert!(runtime.encode().contains("app_executed_height 1"));
@@ -957,9 +952,9 @@ mod tests {
             )
             .await;
             let database_context = runtime.child("database");
-            let config = utxo_db_config(&database_context, "abandoned_proposal_db", 1024, 8);
-            let database =
-                <UtxoDatabase<_> as DatabaseSet<_>>::init(database_context, config).await;
+            let config = utxo_db_config("abandoned_proposal_db", 1024, 8);
+            let mut database =
+                <UtxoDatabase<_> as DatabaseSet<_>>::init(database_context, config, None).await;
             let genesis = app.genesis_block();
             let mempool = app.mempool();
             let transaction = Transaction::Kernel(fixture.open.clone());
@@ -968,13 +963,18 @@ mod tests {
             // signatures without consuming this node's valid pending Open.
             let empty_pool = Mempool::default();
             let empty = app
+                .with_pool(&empty_pool)
                 .propose(
                     (runtime.child("empty"), next_consensus_context(&genesis)),
-                    stream::iter([Arc::new(genesis.clone())]),
-                    database.new_batches().await,
-                    &mut Some(empty_pool.clone()),
+                    ancestry([&genesis]),
+                    fresh_batch(&database).await,
+                    Input {
+                        upstream: (),
+                        provider: (),
+                    },
                 )
                 .await
+                .unwrap()
                 .expect("empty block");
             mempool.test_submit(transaction.clone()).await;
             mempool.test_submit(bad_auth).await;
@@ -982,11 +982,12 @@ mod tests {
                 block: parent,
                 merkleized,
             } = empty;
-            database.finalize(merkleized).await;
+            database = commit(database, merkleized).await;
             app.finalized(
                 (runtime.child("empty_finalized"), parent.context()),
                 &parent,
-                &database,
+                (),
+                database.reader(),
             )
             .await;
             assert_eq!(mempool.test_transactions().await.len(), 1);
@@ -997,13 +998,18 @@ mod tests {
             );
             for label in ["abandoned", "retry"] {
                 let proposed = app
+                    .with_pool(&mempool)
                     .propose(
                         (runtime.child(label), next_consensus_context(&genesis)),
-                        stream::iter([Arc::new(genesis.clone())]),
-                        database.new_batches().await,
-                        &mut Some(mempool.clone()),
+                        ancestry([&genesis]),
+                        fresh_batch(&database).await,
+                        Input {
+                            upstream: (),
+                            provider: (),
+                        },
                     )
                     .await
+                    .unwrap()
                     .expect("proposal");
                 assert_eq!(proposed.block.txs().len(), 1);
                 assert_eq!(proposed.block.txs()[0].encode(), transaction.encode());
@@ -1012,36 +1018,47 @@ mod tests {
                 drop(proposed);
             }
             let proposed = app
+                .with_pool(&mempool)
                 .propose(
                     (
                         runtime.child("to_finalize"),
                         next_consensus_context(&genesis),
                     ),
-                    stream::iter([Arc::new(genesis.clone())]),
-                    database.new_batches().await,
-                    &mut Some(mempool.clone()),
+                    ancestry([&genesis]),
+                    fresh_batch(&database).await,
+                    Input {
+                        upstream: (),
+                        provider: (),
+                    },
                 )
                 .await
+                .unwrap()
                 .expect("proposal to finalize");
             let Proposed { block, merkleized } = proposed;
             // Supply this parent's state without notifying Application yet:
             // descendant selection must skip its tx, but retain it in the pool.
-            database.finalize(merkleized).await;
+            database = commit(database, merkleized).await;
             let descendant = app
+                .with_pool(&mempool)
                 .propose(
                     (runtime.child("descendant"), next_consensus_context(&block)),
-                    stream::iter([Arc::new(block.clone()), Arc::new(genesis)]),
-                    database.new_batches().await,
-                    &mut Some(mempool.clone()),
+                    ancestry([&block, &genesis]),
+                    fresh_batch(&database).await,
+                    Input {
+                        upstream: (),
+                        provider: (),
+                    },
                 )
                 .await
+                .unwrap()
                 .expect("descendant proposal");
             assert!(descendant.block.txs().is_empty());
             assert_eq!(mempool.test_transactions().await.len(), 1);
             app.finalized(
                 (runtime.child("finalized"), block.context()),
                 &block,
-                &database,
+                (),
+                database.reader(),
             )
             .await;
             assert!(mempool.test_transactions().await.is_empty());
@@ -1067,9 +1084,9 @@ mod tests {
             )
             .await;
             let database_context = runtime.child("database");
-            let config = utxo_db_config(&database_context, "orphan_eviction_db", 1024, 8);
-            let database =
-                <UtxoDatabase<_> as DatabaseSet<_>>::init(database_context, config).await;
+            let config = utxo_db_config("orphan_eviction_db", 1024, 8);
+            let mut database =
+                <UtxoDatabase<_> as DatabaseSet<_>>::init(database_context, config, None).await;
             let genesis = app.genesis_block();
             let mempool = app.mempool();
             // Only the two genesis allocations exist; every fixture below
@@ -1106,22 +1123,28 @@ mod tests {
                 ("orphan_propose_7", "orphan_finalized_7"),
             ] {
                 let proposed = app
+                    .with_pool(&empty_pool)
                     .propose(
                         (
                             runtime.child(propose_label),
                             next_consensus_context(&parent),
                         ),
-                        stream::iter([Arc::new(parent.clone())]),
-                        database.new_batches().await,
-                        &mut Some(empty_pool.clone()),
+                        ancestry([&parent]),
+                        fresh_batch(&database).await,
+                        Input {
+                            upstream: (),
+                            provider: (),
+                        },
                     )
                     .await
+                    .unwrap()
                     .expect("empty proposal");
-                database.finalize(proposed.merkleized).await;
+                database = commit(database, proposed.merkleized).await;
                 app.finalized(
                     (runtime.child(finalized_label), proposed.block.context()),
                     &proposed.block,
-                    &database,
+                    (),
+                    database.reader(),
                 )
                 .await;
                 parent = proposed.block;
@@ -1160,9 +1183,10 @@ mod tests {
             )
             .await;
             let database_context = runtime.child("database");
-            let database_config = utxo_db_config(&database_context, "context_boundary_db", 1024, 8);
-            let database =
-                <UtxoDatabase<_> as DatabaseSet<_>>::init(database_context, database_config).await;
+            let database_config = utxo_db_config("context_boundary_db", 1024, 8);
+            let mut database =
+                <UtxoDatabase<_> as DatabaseSet<_>>::init(database_context, database_config, None)
+                    .await;
             let genesis = app.genesis_block();
 
             let (open, remaining) = propose_from(
@@ -1194,7 +1218,7 @@ mod tests {
                 block: open_block,
                 merkleized,
             } = open;
-            database.finalize(merkleized).await;
+            database = commit(database, merkleized).await;
 
             // Height 2 is timeout - 1: mutual close is accepted, while the
             // timeout close is time-healing and remains in the mempool.
@@ -1273,33 +1297,40 @@ mod tests {
                 .test_submit(Transaction::Kernel(fixture.mutual_close.clone()))
                 .await;
             let expired_branch = app
+                .with_pool(&branch_pool)
                 .propose(
                     (
                         runtime.child("expired_branch"),
                         next_consensus_context(&empty_height_two.block),
                     ),
-                    stream::iter([
-                        Arc::new(empty_height_two.block.clone()),
-                        Arc::new(open_block.clone()),
-                    ]),
-                    UtxoDatabase::<tokio::Context>::fork_batches(&empty_height_two.merkleized),
-                    &mut Some(branch_pool.clone()),
+                    ancestry([&empty_height_two.block, &open_block]),
+                    empty_height_two.merkleized.new_batch(),
+                    Input {
+                        upstream: (),
+                        provider: (),
+                    },
                 )
                 .await
+                .unwrap()
                 .expect("expired speculative proposal");
             assert!(expired_branch.block.txs().is_empty());
             assert_eq!(branch_pool.test_transactions().await.len(), 1);
             let retry = app
+                .with_pool(&branch_pool)
                 .propose(
                     (
                         runtime.child("shorter_branch"),
                         next_consensus_context(&open_block),
                     ),
-                    stream::iter([Arc::new(open_block.clone())]),
-                    database.new_batches().await,
-                    &mut Some(branch_pool.clone()),
+                    ancestry([&open_block]),
+                    fresh_batch(&database).await,
+                    Input {
+                        upstream: (),
+                        provider: (),
+                    },
                 )
                 .await
+                .unwrap()
                 .expect("retry on finalized parent");
             assert!(
                 matches!(retry.block.txs(), [Transaction::Kernel(tx)] if tx == &fixture.mutual_close)
@@ -1308,7 +1339,7 @@ mod tests {
                 block: height_two_block,
                 merkleized,
             } = empty_height_two;
-            database.finalize(merkleized).await;
+            database = commit(database, merkleized).await;
 
             // Height 3 is the timeout: mutual close is now ProofExpired and is
             // omitted (pruned at finalization), while timeout close becomes admissible.

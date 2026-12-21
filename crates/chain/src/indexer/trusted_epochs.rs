@@ -1,5 +1,5 @@
 use super::*;
-use crate::ConsensusVerifier;
+use crate::proof_verify::ProofVerifier;
 
 use commonware_consensus::types::{Epoch, EpochInfo, Epocher};
 use commonware_cryptography::certificate::{Provider, Scoped};
@@ -7,60 +7,39 @@ use hellas_genesis::TrustDocument;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum TrustError {
-    #[error("invalid trust schedule: {0}")]
-    Schedule(String),
     #[error(transparent)]
-    Consensus(#[from] crate::consensus::ConsensusVerificationError),
+    Verification(#[from] crate::proof_verify::VerificationError),
+    #[error("native marshal requires consecutive epochs beginning at zero")]
+    Nonconsecutive,
 }
 
 #[derive(Clone)]
-pub(crate) struct TrustedEpochs {
-    trust: Arc<TrustDocument>,
-    verifiers: Arc<Vec<ConsensusVerifier>>,
-}
+pub(crate) struct TrustedEpochs(Arc<ProofVerifier>);
+
 impl TrustedEpochs {
     pub fn with_genesis(trust: TrustDocument, genesis_json: &[u8]) -> Result<Self, TrustError> {
-        crate::proof_verify::ProofVerifier::with_genesis(trust.clone(), genesis_json)
-            .map_err(|error| TrustError::Schedule(error.to_string()))?;
+        let proof = ProofVerifier::with_genesis(trust, genesis_json)?;
         // Marshal's transition logic asks for epoch.next(), so native ingestion requires
         // consecutive round epochs even though an offline verifier can inspect sparse IDs.
-        if trust
+        if proof
+            .trust()
             .epochs
             .iter()
             .enumerate()
             .any(|(position, epoch)| epoch.epoch != position as u64)
         {
-            return Err(TrustError::Schedule(
-                "native marshal requires consecutive epochs beginning at zero".into(),
-            ));
+            return Err(TrustError::Nonconsecutive);
         }
-        let genesis = serde_json::from_slice(genesis_json)
-            .map_err(|e| TrustError::Schedule(e.to_string()))?;
-        let genesis_digest = crate::genesis_digest(&genesis);
-        let verifiers = trust
-            .epochs
-            .iter()
-            .map(|epoch| {
-                ConsensusVerifier::new(
-                    &crate::ConsensusInfo {
-                        network_id: trust.network_id.clone(),
-                        validators: Vec::new(),
-                        threshold_identity: hex::decode(&epoch.threshold_identity)
-                            .expect("validated threshold encoding"),
-                    },
-                    genesis_digest,
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self {
-            trust: Arc::new(trust),
-            verifiers: Arc::new(verifiers),
-        })
+        Ok(Self(Arc::new(proof)))
+    }
+
+    pub fn proof(&self) -> &Arc<ProofVerifier> {
+        &self.0
     }
 }
 impl Epocher for TrustedEpochs {
     fn containing(&self, height: Height) -> Option<EpochInfo> {
-        let selected = self.trust.epoch_at(height.get()).ok()?;
+        let selected = self.0.trust().epoch_at(height.get()).ok()?;
         let epoch = Epoch::new(selected.epoch);
         Some(EpochInfo::new(
             epoch,
@@ -70,13 +49,15 @@ impl Epocher for TrustedEpochs {
         ))
     }
     fn first(&self, epoch: Epoch) -> Option<Height> {
-        self.trust
+        self.0
+            .trust()
             .epochs
             .get(usize::try_from(epoch.get()).ok()?)
             .map(|entry| Height::new(entry.start_height))
     }
     fn last(&self, epoch: Epoch) -> Option<Height> {
-        self.trust
+        self.0
+            .trust()
             .epochs
             .get(usize::try_from(epoch.get()).ok()?)
             .map(|entry| Height::new(entry.end_height.map_or(u64::MAX, |end| end - 1)))
@@ -84,11 +65,12 @@ impl Epocher for TrustedEpochs {
 }
 impl Provider for TrustedEpochs {
     type Scope = Epoch;
-    type Scheme = Scheme;
-    fn scoped(&self, epoch: Epoch) -> Option<Scoped<Scheme>> {
-        self.verifiers
-            .get(usize::try_from(epoch.get()).ok()?)
-            .map(|verifier| Scoped::scheme(Arc::new(verifier.scheme().clone())))
+    type Verifier = crate::consensus::Verifier;
+    fn certificate_codec_config_unbounded(&self) {}
+    fn scoped(&self, epoch: Epoch) -> Option<Scoped<Self::Verifier>> {
+        self.0
+            .verifier_at(usize::try_from(epoch.get()).ok()?)
+            .map(|verifier| Scoped::full(Arc::new(verifier.scheme().clone())))
     }
 }
 
@@ -122,9 +104,9 @@ mod tests {
             let trust = TrustDocument {
                 schema_version: 1,
                 network_id: "test-network".into(),
-                genesis_sha256: hex::encode(Sha256::hash(
+                genesis_sha256: hex::encode(Sha256::hash(&[
                     hellas_genesis::test_support::GENESIS_JSON.as_bytes(),
-                )),
+                ])),
                 epochs: vec![
                     TrustEpoch {
                         epoch: 0,
@@ -141,7 +123,7 @@ mod tests {
                 ],
             };
             let schedule = TrustedEpochs::with_genesis(
-                trust.clone(),
+                trust,
                 hellas_genesis::test_support::GENESIS_JSON.as_bytes(),
             )
             .unwrap();
@@ -164,11 +146,7 @@ mod tests {
                 base.sync_target(),
                 Vec::new(),
             );
-            let verifier = crate::proof_verify::ProofVerifier::with_genesis(
-                trust,
-                hellas_genesis::test_support::GENESIS_JSON.as_bytes(),
-            )
-            .unwrap();
+            let verifier = schedule.proof();
             let check = |block: &HellasBlock, committee| {
                 let bundle = verifier.bundle(super::finalized_block(
                     block,

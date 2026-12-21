@@ -42,19 +42,12 @@ pub(crate) async fn check<E>(
 where
     E: Context + Spawner + Send + Sync + 'static,
 {
-    let owner_root = super::owner_tree::root(&batch)
-        .await
-        .map_err(|error| ExecutionError::Storage(error.to_string()))?;
+    let owner_root = super::owner_tree::root(&batch).await?;
     if owner_root != block.owner_root() {
         return Err(ExecutionError::RootMismatch("owner"));
     }
-    let executed = batch
-        .merkleize()
-        .await
-        .map_err(|error| ExecutionError::Storage(format!("{error:?}")))?;
-    if executed.root() != block.state_root()
-        || crate::execution::store::sync_target(&executed) != block.sync_target()
-    {
+    let executed = batch.merkleize().await?;
+    if executed.root() != block.state_root() || executed.target() != block.sync_target() {
         return Err(ExecutionError::RootMismatch("state"));
     }
     Ok(executed)

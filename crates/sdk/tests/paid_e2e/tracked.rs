@@ -18,7 +18,7 @@ fn paid_public_boundaries_reject_another_chain_before_proposal() {
             a_genesis.allocations[0].balance += 1;
             let a_genesis_json = serde_json::to_string(&a_genesis).unwrap();
             let mut a_trust = b_chain.trust().clone();
-            a_trust.genesis_sha256 = hex::encode(Sha256::hash(a_genesis_json.as_bytes()));
+            a_trust.genesis_sha256 = hex::encode(Sha256::hash(&[a_genesis_json.as_bytes()]));
             let a_profile = hellas_chain::genesis::ChainProfile::custom(
                 hellas_chain::genesis::CustomChainFile {
                     genesis_json: a_genesis_json,

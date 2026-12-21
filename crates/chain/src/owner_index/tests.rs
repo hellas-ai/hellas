@@ -130,7 +130,7 @@ fn conflicting_payload_at_cursor_height_is_rejected() {
         vec![(settlement(1), 100)],
     );
     let first = block(&genesis, Vec::new());
-    let fork = index_block(&genesis, Sha256::hash(b"fork-1"), Vec::new());
+    let fork = index_block(&genesis, Sha256::hash(&[b"fork-1"]), Vec::new());
     assert_ne!(first.digest(), fork.digest());
 
     assert_eq!(indexer.apply_finalized(&first), Ok(ApplyOutcome::Applied));
@@ -154,7 +154,7 @@ fn rejected_block_does_not_mutate_index() {
         vec![(settlement(1), 100)],
     );
     let (good_tx, ids) = payment();
-    let missing = Sha256::hash(b"no such coin");
+    let missing = Sha256::hash(&[b"no such coin"]);
     let (bad_tx, _) = reshape(1, &[missing], &[(settlement(2), None, 1)]);
     let bad_block = block(&genesis, vec![good_tx.clone(), bad_tx]);
 
@@ -483,14 +483,14 @@ fn rejects_parent_mismatch() {
         &genesis,
         vec![(settlement(1), 100)],
     );
-    let bad_parent = Sha256::hash(b"bad-parent");
-    let sync_target = crate::execution::store::UtxoSyncTarget::new(
-        Sha256::hash(b"root-1"),
-        non_empty_range!(
+    let bad_parent = Sha256::hash(&[b"bad-parent"]);
+    let sync_target = crate::execution::store::UtxoSyncTarget {
+        root: Sha256::hash(&[b"root-1"]),
+        range: non_empty_range!(
             Location::<mmr::Family>::new(0),
             Location::<mmr::Family>::new(1)
         ),
-    );
+    };
     let block = HellasBlock::new(
         commonware_consensus::simplex::types::Context {
             round: Round::new(Epoch::zero(), View::new(1)),
@@ -500,7 +500,7 @@ fn rejects_parent_mismatch() {
         bad_parent,
         Height::new(1),
         1,
-        Sha256::hash(b"state-1"),
+        Sha256::hash(&[b"state-1"]),
         sync_target,
         Vec::new(),
     );

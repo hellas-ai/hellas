@@ -242,7 +242,7 @@ fn main() {
     }
 
     platform_hardening::install_fatal_panic_hook();
-    let workers = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let workers = std::thread::available_parallelism().unwrap_or(std::num::NonZeroUsize::MIN);
     commonware_runtime::tokio::Runner::new(
         commonware_runtime::tokio::Config::new().with_worker_threads(workers),
     )

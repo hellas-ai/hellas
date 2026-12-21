@@ -16,14 +16,12 @@ use commonware_consensus::{
 };
 use commonware_glue::stateful::db::DatabaseSet;
 use commonware_glue::stateful::db::{Merkleized as _, Unmerkleized as _};
-use commonware_storage::{mmr::Location, qmdb::sync::Target};
-use commonware_utils::non_empty_range;
 use hellas_private::Durability::Crash;
 use std::time::Duration;
 
 struct Fixture {
     committee: ConsensusFixture,
-    database: UtxoDatabase<runtime::Context>,
+    database: Option<UtxoDatabase<runtime::Context>>,
     head: HellasBlock,
     config: Config,
     allocations: Vec<(SettlementKey, u64)>,
@@ -83,7 +81,7 @@ impl Fixture {
             .trust()
             .clone();
         trust.network_id = genesis.network_id.clone();
-        trust.genesis_sha256 = hex::encode(Sha256::hash(genesis_json.as_bytes()));
+        trust.genesis_sha256 = hex::encode(Sha256::hash(&[genesis_json.as_bytes()]));
         trust.epochs[0].threshold_identity = hex::encode(committee.assembler.identity().encode());
         let profile = hellas_genesis::ChainProfile::custom(hellas_genesis::CustomChainFile {
             trust,
@@ -104,18 +102,24 @@ impl Fixture {
         config.validators.clear();
         let database = <UtxoDatabase<_> as DatabaseSet<_>>::init(
             runtime.child("producer"),
-            utxo_db_config(&runtime, "producer", 4096, 128),
+            utxo_db_config(
+                &format!("producer-{}", hex::encode(crate::genesis_digest(&genesis))),
+                4096,
+                128,
+            ),
+            None,
         )
         .await;
         Self {
             committee,
-            database,
+            database: Some(database),
             head,
             config,
             allocations,
         }
     }
     async fn next(&mut self) -> FinalizedBlock {
+        let database = self.database.take().unwrap();
         let height = self.head.height().get() + 1;
         let batch = crate::execution::execute_all(
             hellas_kernel::Context::with_fees(
@@ -127,7 +131,7 @@ impl Fixture {
             &ChainVerifier::new(),
             &[],
             &self.allocations,
-            self.database.new_batches().await,
+            crate::execution::test_support::fresh_batch(&database).await,
         )
         .await
         .unwrap();
@@ -143,17 +147,11 @@ impl Fixture {
             Height::new(height),
             height,
             executed.root(),
-            Target {
-                root: executed.ops_root(),
-                range: non_empty_range!(
-                    executed.sync_boundary(),
-                    Location::new(executed.bounds().total_size)
-                ),
-            },
+            executed.target(),
             vec![],
         )
         .with_owner_root(owner_root);
-        self.database.finalize(executed).await;
+        self.database = Some(crate::execution::test_support::commit(database, executed).await);
         self.head = block.clone();
         self.certify(block)
     }
@@ -174,7 +172,7 @@ impl Fixture {
 fn recovery_finds_the_first_committed_block_before_its_archive_acknowledgment() {
     use commonware_actor::Feedback;
     use commonware_consensus::{
-        marshal::{Start, Update, resolver::handler},
+        simplex::marshal::{Start, Update, resolver::handler},
         types::FixedEpocher,
     };
     use commonware_utils::NZUsize;
@@ -201,7 +199,13 @@ fn recovery_finds_the_first_committed_block_before_its_archive_acknowledgment() 
             runtime.child("archive"),
             "unacknowledged",
             &ArchiveConfig::default(),
-            Start::Genesis(genesis.clone()),
+            Start::Genesis(
+                commonware_cryptography::Digested::compute(
+                    genesis.clone(),
+                    &commonware_parallel::Sequential,
+                )
+                .await,
+            ),
             trust.clone(),
             FixedEpocher::new(NonZeroU64::new(u64::MAX).unwrap()),
             #[cfg(feature = "indexer-api")]
@@ -223,7 +227,7 @@ fn recovery_finds_the_first_committed_block_before_its_archive_acknowledgment() 
             },
             handler,
             NZUsize!(256),
-            Duration::from_millis(500),
+            commonware_utils::NZDuration!(Duration::from_millis(500)),
         );
         let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
         let task = actor.start_unbuffered(HoldAcknowledgment(send), (receiver, resolver));
@@ -239,16 +243,16 @@ fn recovery_finds_the_first_committed_block_before_its_archive_acknowledgment() 
         assert_eq!(
             archive
                 .marshal
-                .get_processed_height()
+                .get_processed()
                 .await
-                .map_or(0, |h| h.get()),
+                .map_or(0, |h| h.height().get()),
             0
         );
         assert_eq!(owner.cursor().height, 0);
         assert_eq!(
             crate::execution::pipeline::restore(
                 &archive,
-                &fixture.database,
+                &fixture.database.as_ref().unwrap().reader(),
                 &owner,
                 None,
                 &genesis
@@ -424,7 +428,8 @@ fn corrupt_proofs_cannot_raise_readiness_and_certified_root_failure_halts() {
         assert_eq!(node.status().executed_height(), 0);
         apply(&node, first).await.unwrap();
         let second = fixture.next().await;
-        let block = HellasBlock::decode(second.block.as_slice()).unwrap();
+        let block =
+            HellasBlock::decode(commonware_codec::Copying(second.block.as_slice())).unwrap();
         let bad = HellasBlock::new(
             block.context().clone(),
             block.parent(),
@@ -521,6 +526,21 @@ fn pruned_archive_restarts_with_live_owner_state() {
         assert_eq!(node.status().executed_height(), 261);
         node.shutdown().await.unwrap();
     });
+}
+
+#[test]
+fn previous_chain_storage_is_refused_before_recovery() {
+    for marker in [
+        "chain_utxo_grafted_metadata_v4",
+        "chain_genesis_probe_utxo_grafted_metadata_v4",
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let directory = hellas_private::StoreLocation::for_test(home.path());
+        std::fs::create_dir(directory.join(marker)).unwrap();
+        let error = crate::execution::pipeline::lock(&directory).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("fresh network ID"));
+    }
 }
 
 #[test]
@@ -623,11 +643,11 @@ impl hellas_rpc::services::chain_sync::ChainSyncHandler for CorruptSource {
         if let Some(state) = &self.2 {
             if *corrupt {
                 state.requested.notify_one();
-            } else if request.op_count == state.old_count {
-                // Bootstrap must receive a newer live target before any good
-                // operations for the initial target are allowed to complete.
-                // This deliberate busy response forces retry/target advancement;
-                // it does not impose a hang limit on the test.
+            } else if request.op_count != state.old_count {
+                state.advanced.send_replace(true);
+            } else if request.start == 0 {
+                // Hold one range until the live target advances. Commonware reuses
+                // outstanding ranges, so other slots must remain free to progress.
                 let mut advanced = state.advanced.subscribe();
                 let advanced = tokio::select! {
                     _ = advanced.wait_for(|advanced| *advanced) => true,
@@ -639,8 +659,6 @@ impl hellas_rpc::services::chain_sync::ChainSyncHandler for CorruptSource {
                         "state source busy",
                     ));
                 }
-            } else {
-                state.advanced.send_replace(true);
             }
         }
         let mut response =
@@ -650,7 +668,9 @@ impl hellas_rpc::services::chain_sync::ChainSyncHandler for CorruptSource {
             let mut proof = commonware_storage::merkle::Proof::<
                 commonware_storage::mmr::Family,
                 Digest,
-            >::decode_cfg(response.proof.as_slice(), &128)
+            >::decode_cfg(
+                commonware_codec::Copying(response.proof.as_slice()), &128
+            )
             .unwrap();
             if let Some(digest) = proof.digests.first_mut() {
                 *digest = Digest::from([99; 32]);
@@ -1216,18 +1236,19 @@ fn validator_archive_seeds_execution_over_iroh() {
         );
         fixture.config.peers = vec![endpoint.addr()];
         let (activity, _) = tokio::sync::broadcast::channel(4);
+        let block = fixture.next().await;
+        let (_writer, snapshot) = fixture.database.take().unwrap().snapshot().await;
         let serving = tokio::spawn(super::transport::serve_validator_endpoint(
             archive.archive.clone(),
             activity,
             endpoint.clone(),
-            fixture.database.clone(),
+            move || Some(snapshot.clone()),
             fixture.committee.verifier.clone(),
             runtime.child("chain_sync"),
         ));
-        let block = fixture.next().await;
         archive
             .publish_proof(
-                HellasBlock::decode(block.block.as_slice()).unwrap(),
+                HellasBlock::decode(commonware_codec::Copying(block.block.as_slice())).unwrap(),
                 &block.snapshot.finalization,
             )
             .await
@@ -1276,11 +1297,13 @@ fn current_state_root_and_operation_sync_target_survive_node_restart() {
         let mut fixture = Fixture::new(runtime, directory.path()).await;
         let node = FullNode::start(fixture.config.clone()).await.unwrap();
         let finalized = fixture.next().await;
-        let block = HellasBlock::decode(finalized.block.as_slice()).unwrap();
+        let block =
+            HellasBlock::decode(commonware_codec::Copying(finalized.block.as_slice())).unwrap();
         let target = block.sync_target();
         assert_ne!(block.state_root(), target.root);
         {
-            let producer = fixture.database.read().await;
+            let reader = fixture.database.as_ref().unwrap().reader();
+            let producer = reader.read().await.unwrap();
             assert_eq!(block.state_root(), producer.root());
         }
         apply(&node, finalized.clone()).await.unwrap();
@@ -1332,7 +1355,7 @@ fn state_sync_blocks_bad_proofs_and_advances_its_floor_from_the_live_feed() {
         let block = fixture.next().await;
         apply(&seed, block.clone()).await.unwrap();
         let mut endpoints = Vec::new();
-        let old_count = *HellasBlock::decode(block.block.as_slice())
+        let old_count = *HellasBlock::decode(commonware_codec::Copying(block.block.as_slice()))
             .unwrap()
             .sync_target()
             .range
@@ -1366,6 +1389,7 @@ fn state_sync_blocks_bad_proofs_and_advances_its_floor_from_the_live_feed() {
         let block = fixture.next().await;
         apply(&seed, block.clone()).await.unwrap();
         let node = starting.await.unwrap().unwrap();
+        assert!(*requested.advanced.borrow());
         assert_eq!(node.status().executed_height(), 2);
         assert_eq!(
             node.view()
@@ -1416,7 +1440,7 @@ fn state_sync_blocks_bad_proofs_and_advances_its_floor_from_the_live_feed() {
 fn full_node_and_validator_execution_roles_share_the_same_directory() {
     use crate::execution::pipeline;
     use commonware_consensus::{
-        marshal::{resolver::handler, standard::Standard},
+        simplex::marshal::{resolver::handler, standard::Standard},
         types::FixedEpocher,
     };
     use commonware_glue::stateful::SyncPlan;
@@ -1442,7 +1466,7 @@ fn full_node_and_validator_execution_roles_share_the_same_directory() {
             runtime::Runner::new(crate::chain_dir::runtime_config(&config.chain().node())).start(
                 move |context| async move {
                     let settings = ArchiveConfig::default();
-                    let mut app = crate::Application::new(
+                    let mut app = crate::app::ApplicationFor::<domain::Scheme>::new(
                         context.child("app"),
                         domain::network_id(config.genesis()).unwrap(),
                         crate::genesis_digest(config.genesis()),
@@ -1457,18 +1481,26 @@ fn full_node_and_validator_execution_roles_share_the_same_directory() {
                     let owner = app.owner_index();
                     let genesis = app.genesis_block();
                     let plan = SyncPlan::<_, domain::Scheme, Standard<HellasBlock>>::init(
-                        &context.child("startup"),
+                        context.child("startup"),
                         "chain",
+                        (),
                     )
                     .await;
-                    let provider = Trust::Genesis(Arc::new(verifier.clone()));
+                    let provider =
+                        commonware_cryptography::certificate::ConstantProvider::new(signer);
                     pipeline::verify_floor(&plan, &provider).unwrap();
-                    let startup = plan.sync_height();
-                    let (archive, indexer, processed) = crate::indexer::init(
+                    let startup = plan.completed();
+                    let (archive, indexer, floor) = crate::indexer::init(
                         context.child("archive"),
                         "chain",
                         &settings,
-                        plan.marshal_start(genesis.clone()),
+                        plan.marshal_start(
+                            commonware_cryptography::Digested::compute(
+                                genesis.clone(),
+                                &commonware_parallel::Sequential,
+                            )
+                            .await,
+                        ),
                         provider,
                         FixedEpocher::new(NonZeroU64::new(u64::MAX).unwrap()),
                         #[cfg(feature = "indexer-api")]
@@ -1493,13 +1525,16 @@ fn full_node_and_validator_execution_roles_share_the_same_directory() {
                         #[cfg(feature = "indexer-api")]
                         index: None,
                     });
+                    let processed = floor.processed().map(|p| p.height());
+                    let (publisher, _snapshots) =
+                        commonware_glue::stateful::db::Publisher::new(&context.child("snapshots"));
                     let (execution, mailbox) = pipeline::init(
                         context.child("execution"),
                         app,
                         &settings,
-                        indexer.marshal.clone(),
+                        (indexer.marshal.clone(), floor),
                         plan,
-                        network.clone(),
+                        (network.clone(), publisher),
                         None,
                     );
                     let (receiver, handler) =
@@ -1512,7 +1547,7 @@ fn full_node_and_validator_execution_roles_share_the_same_directory() {
                         },
                         handler,
                         NZUsize!(256),
-                        Duration::from_millis(500),
+                        commonware_utils::NZDuration!(Duration::from_millis(500)),
                     );
                     let archive = archive.start_unbuffered(mailbox.clone(), (receiver, resolver));
                     let execution = execution.start();
@@ -1542,7 +1577,10 @@ fn full_node_and_validator_execution_roles_share_the_same_directory() {
                         restored = restore().await.unwrap();
                     }
                     assert_eq!(restored, 1);
-                    assert_eq!(database.read().await.root(), first.snapshot.state_root);
+                    assert_eq!(
+                        database.read().await.unwrap().root(),
+                        first.snapshot.state_root
+                    );
                     let client = LocalLightClient::new(
                         database.clone(),
                         owner.clone(),
@@ -1564,17 +1602,19 @@ fn full_node_and_validator_execution_roles_share_the_same_directory() {
                         },
                         5000
                     );
-                    let block = HellasBlock::decode(next.block.as_slice()).unwrap();
-                    assert!(indexer.marshal.verified(block.context().round, block).await);
-                    indexer.marshal.clone().report(
-                        commonware_consensus::simplex::types::Activity::Finalization(
+                    let block =
+                        HellasBlock::decode(commonware_codec::Copying(next.block.as_slice()))
+                            .unwrap();
+                    indexer
+                        .accept_verified_proof(
+                            block,
                             crate::finality_proof::FinalityProof::decode(
                                 &next.snapshot.finalization,
                             )
-                            .unwrap()
-                            .certificate,
-                        ),
-                    );
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
                     changes
                         .wait_for(|state| {
                             matches!(state, NodeState::Halted { .. })
@@ -1824,7 +1864,7 @@ fn nonindexed_full_node_refuses_an_expiring_threshold_key() {
     let genesis_json = serde_json::to_string(&genesis).unwrap();
     let mut trust = hellas_genesis::test_support::profile().trust().clone();
     trust.network_id = genesis.network_id.clone();
-    trust.genesis_sha256 = hex::encode(Sha256::hash(genesis_json.as_bytes()));
+    trust.genesis_sha256 = hex::encode(Sha256::hash(&[genesis_json.as_bytes()]));
     trust.epochs[0].end_height = Some(2);
     let mut next = trust.epochs[0].clone();
     next.epoch = 1;

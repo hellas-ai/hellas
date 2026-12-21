@@ -31,15 +31,13 @@ pub fn cursor_scope(network_id: &str, genesis_sha256: &str, trust_sha256: &str) 
         trust_sha256: &'a str,
         schema_version: u32,
     }
-    hex::encode(Sha256::hash(
-        &serde_json::to_vec(&Scope {
-            network_id,
-            genesis_sha256,
-            trust_sha256,
-            schema_version: SCHEMA_VERSION,
-        })
-        .expect("fixed string scope serializes"),
-    ))
+    hex::encode(Sha256::hash(&[&serde_json::to_vec(&Scope {
+        network_id,
+        genesis_sha256,
+        trust_sha256,
+        schema_version: SCHEMA_VERSION,
+    })
+    .expect("fixed string scope serializes")]))
 }
 pub(crate) fn decode_cursor(
     raw: &str,

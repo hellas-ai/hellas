@@ -882,12 +882,16 @@ before retrying. Invalid authority records and invalid Work limits return
 
 ## Node durability
 
+The Commonware upgrade changes the genesis payload and execution storage format.
+Custom networks need a fresh network ID and genesis. Keep the old data separate.
+
 `hellas --durability crash <command>` (the default) commits journals, including
 payment and authority journals, using SQLite WAL with `synchronous=NORMAL`.
 Committed work survives a **process crash**. An OS crash or power loss may roll
 back recent commits with **no time bound**. Content publication skips file and
 directory fsync. The setting applies to every command, including serve, gateway,
-transact, fetch and settle.
+transact, fetch and settle. Commonware flushes chain state at its durability
+barriers in both modes.
 
 Use `--durability power` (Nix: `services.hellas.serve.durability = "power"`)
 for WAL with `synchronous=FULL`, macOS `fullfsync=ON`, and flushed content

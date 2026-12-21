@@ -36,7 +36,7 @@ fn fixture_with_epochs(
         Set::try_from(keys.iter().map(|k| k.public_key()).collect::<Vec<_>>()).unwrap();
     let (output, shares) = deal::<ThresholdVariant, _, N3f1>(
         &mut StdRng::seed_from_u64(428),
-        Default::default(),
+        commonware_cryptography::bls12381::primitives::sharing::Mode::NonZeroCounter,
         participants.clone(),
     )
     .unwrap();
@@ -66,13 +66,13 @@ fn fixture_with_epochs(
     let genesis = HellasBlock::genesis(
         keys[0].public_key(),
         Digest::EMPTY,
-        crate::UtxoSyncTarget::new(
-            Digest::EMPTY,
-            non_empty_range!(
+        crate::UtxoSyncTarget {
+            root: Digest::EMPTY,
+            range: non_empty_range!(
                 Location::<mmr::Family>::new(0),
                 Location::<mmr::Family>::new(1)
             ),
-        ),
+        },
         commonware_cryptography::sha256::Digest::from([0; 32]),
     );
     let mut blocks = vec![genesis];
@@ -105,9 +105,12 @@ fn fixture_with_epochs(
         .iter()
         .map(|scheme| Finalize::sign(scheme, proposal.clone()).unwrap())
         .collect::<Vec<_>>();
-    let certificate =
-        NativeFinalization::<Scheme, Digest>::from_finalizes(&assembler, &votes, &Sequential)
-            .unwrap();
+    let certificate = NativeFinalization::<Scheme, Digest>::from_finalizes(
+        &assembler,
+        commonware_utils::non_empty![@&votes],
+        &Sequential,
+    )
+    .unwrap();
     (verifier, blocks, certificate.encode().to_vec(), identity)
 }
 
@@ -138,7 +141,7 @@ fn direct_finality_requires_the_envelope() {
 }
 
 #[test]
-fn descendant_finality_verifies_with_full_and_light_consensus() {
+fn direct_and_descendant_finality_verify_against_the_same_certificate() {
     let (verifier, blocks, certificate, _) = fixture();
     verifier
         .verify_snapshot(
@@ -244,9 +247,9 @@ fn descendant_finality_uses_the_certified_height_trust_and_checks_each_epoch() {
     let mut trust = TrustDocument {
         schema_version: 1,
         network_id: "test-network".into(),
-        genesis_sha256: hex::encode(Sha256::hash(
-            hellas_genesis::test_support::GENESIS_JSON.as_bytes(),
-        )),
+        genesis_sha256: hex::encode(Sha256::hash(&[
+            hellas_genesis::test_support::GENESIS_JSON.as_bytes()
+        ])),
         epochs: vec![
             TrustEpoch {
                 epoch: 0,

@@ -3,17 +3,11 @@ use crate::genesis::{ChainProfile, ChainProfileError, CustomChainFile};
 use hellas_private::StoreLocation;
 use std::{io, path::Path};
 
-/// A Commonware runtime whose storage lives at `location` and flushes as
-/// `location`'s durability requires: `--durability` governs chain stores
-/// like every other store.
+/// Commonware always flushes chain data at its durability barriers, even
+/// when Hellas journals and content use process-crash durability.
 #[cfg(any(feature = "indexer", feature = "validator"))]
 pub fn runtime_config(location: &StoreLocation) -> commonware_runtime::tokio::Config {
-    commonware_runtime::tokio::Config::new()
-        .with_storage_directory(location.as_path())
-        .with_storage_durability(match location.durability() {
-            hellas_private::Durability::Crash => commonware_runtime::Durability::Crash,
-            hellas_private::Durability::Power => commonware_runtime::Durability::Power,
-        })
+    commonware_runtime::tokio::Config::new().with_storage_directory(location.as_path())
 }
 
 /// The one chain-owned directory under a process home.
@@ -25,7 +19,6 @@ pub struct ChainDir {
 }
 
 impl ChainDir {
-    /// Chain stores inherit `home`'s durability.
     pub fn open(home: &StoreLocation, profile: &ChainProfile) -> io::Result<Self> {
         let directory = Self::prepare(home, profile)?;
         directory.persist()?;

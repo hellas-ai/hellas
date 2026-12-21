@@ -593,7 +593,7 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
             b_genesis.allocations[0].balance += 1;
             let b_genesis_json = serde_json::to_string(&b_genesis).unwrap();
             let mut b_trust = a_chain.trust().clone();
-            b_trust.genesis_sha256 = hex::encode(Sha256::hash(b_genesis_json.as_bytes()));
+            b_trust.genesis_sha256 = hex::encode(Sha256::hash(&[b_genesis_json.as_bytes()]));
             let b_profile = hellas_chain::genesis::ChainProfile::custom(
                 hellas_chain::genesis::CustomChainFile {
                     genesis_json: b_genesis_json,
@@ -1005,7 +1005,7 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
             let wrong_genesis_json = serde_json::to_string(&wrong_genesis).unwrap();
             let mut trust = wrong_network.config.chain.trust().clone();
             trust.network_id = "wrong-network".into();
-            trust.genesis_sha256 = hex::encode(Sha256::hash(wrong_genesis_json.as_bytes()));
+            trust.genesis_sha256 = hex::encode(Sha256::hash(&[wrong_genesis_json.as_bytes()]));
             let wrong_profile = hellas_chain::genesis::ChainProfile::custom(
                 hellas_chain::genesis::CustomChainFile {
                     trust,
@@ -1651,7 +1651,7 @@ fn write_cli_home(
     let trust = serde_json::json!({
         "schema_version": 1,
         "network_id": case.devnet.network().as_str(),
-        "genesis_sha256": hex::encode(Sha256::hash(&genesis)),
+        "genesis_sha256": hex::encode(Sha256::hash(&[&genesis])),
         "epochs": [{"epoch":0,"start_height":0,"end_height":null,
                     "threshold_identity":hex::encode(&case.devnet.consensus_info().threshold_identity)}],
     });

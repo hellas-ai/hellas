@@ -1,11 +1,5 @@
 //! Runtime-independent proof verification for untrusted read responses.
 //!
-//! Any client that reads from an indexer it does not trust needs this: it
-//! turns a response plus its embedded evidence into something checked against
-//! consensus. Named for the capability, not for the explorer that happens to
-//! be its first consumer -- a browser, a relay and a CLI all verify the same
-//! way.
-//!
 //! A trust document must be authenticated independently of the indexer. An embedded bundle
 //! proves consensus finality, not that its observation timestamp or latest-block claim is fresh.
 use crate::domain::{Digest, Object, ObjectId};
@@ -19,11 +13,8 @@ use commonware_cryptography::{Hasher as _, Sha256};
 use commonware_storage::{
     mmr,
     qmdb::{
-        any::{
-            ordered::{Operation, Update},
-            value::FixedEncoding,
-        },
-        current::ordered::{ExclusionProof, fixed::KeyValueProof},
+        current::ordered::proof::constant::{ExclusionProof, KeyValueProof},
+        value::FixedEncoding,
     },
 };
 use hellas_genesis::TrustDocument;
@@ -70,7 +61,6 @@ pub enum VerificationError {
 
 type CurrentInclusion = KeyValueProof<mmr::Family, ObjectId, Digest, 32>;
 type CurrentExclusion = ExclusionProof<mmr::Family, ObjectId, FixedEncoding<Object>, Digest, 32>;
-type CurrentOperation = Operation<mmr::Family, ObjectId, FixedEncoding<Object>>;
 
 pub struct ProofVerifier {
     trust: TrustDocument,
@@ -79,6 +69,16 @@ pub struct ProofVerifier {
 }
 
 impl ProofVerifier {
+    #[cfg(feature = "indexer-api")]
+    pub(crate) fn trust(&self) -> &TrustDocument {
+        &self.trust
+    }
+
+    #[cfg(feature = "indexer-api")]
+    pub(crate) fn verifier_at(&self, position: usize) -> Option<&ConsensusVerifier> {
+        self.verifiers.get(position)
+    }
+
     /// Both inputs must be authenticated deployment inputs, never accepted from a query peer.
     /// The digest covers the exact JSON bytes, including whitespace and trailing newlines.
     pub fn with_genesis(
@@ -90,7 +90,7 @@ impl ProofVerifier {
             serde_json::from_slice(genesis_json).map_err(|_| VerificationError::Genesis)?;
         if genesis.validate().is_err()
             || genesis.network_id != trust.network_id
-            || trust.genesis_sha256 != hex::encode(Sha256::hash(genesis_json))
+            || trust.genesis_sha256 != hex::encode(Sha256::hash(&[genesis_json]))
         {
             return Err(VerificationError::Genesis);
         }
@@ -109,9 +109,9 @@ impl ProofVerifier {
         canonical_digest: [u8; 32],
     ) -> Result<Self, VerificationError> {
         trust.validate()?;
-        let trust_sha256 = hex::encode(Sha256::hash(
-            &serde_json::to_vec(&trust).expect("trust serializes"),
-        ));
+        let trust_sha256 = hex::encode(Sha256::hash(&[
+            &serde_json::to_vec(&trust).expect("trust serializes")
+        ]));
         let verifiers = trust
             .epochs
             .iter()
@@ -327,39 +327,19 @@ impl ProofVerifier {
             }
             match entry.object {
                 Some(value) => {
-                    let object = Object::decode(value.as_slice())
+                    let object =
+                        Object::decode(value).map_err(|_| VerificationError::InvalidProof)?;
+                    let proof = CurrentInclusion::decode_cfg(entry.proof, &(128, ()))
                         .map_err(|_| VerificationError::InvalidProof)?;
-                    let proof = CurrentInclusion::decode_cfg(entry.proof.as_slice(), &(128, ()))
-                        .map_err(|_| VerificationError::InvalidProof)?;
-                    let operation = CurrentOperation::Update(Update {
-                        key,
-                        value: object,
-                        next_key: proof.next_key,
-                    });
-                    if !proof.proof.verify::<Sha256, _>(operation, &root) {
+                    if !proof.verify::<Sha256, FixedEncoding<Object>>(key, object, &root) {
                         return Err(VerificationError::InvalidProof);
                     }
                     objects.insert(key, object);
                 }
                 None => {
-                    let proof =
-                        CurrentExclusion::decode_cfg(entry.proof.as_slice(), &(128, (), ()))
-                            .map_err(|_| VerificationError::InvalidProof)?;
-                    let (op_proof, operation) = match proof {
-                        ExclusionProof::KeyValue(op_proof, data) => {
-                            if data.key == key
-                                || !current_span_contains(&data.key, &data.next_key, &key)
-                            {
-                                return Err(VerificationError::InvalidProof);
-                            }
-                            (op_proof, CurrentOperation::Update(data))
-                        }
-                        ExclusionProof::Commit(op_proof, value) => {
-                            let loc = op_proof.loc;
-                            (op_proof, CurrentOperation::CommitFloor(value, loc))
-                        }
-                    };
-                    if !op_proof.verify::<Sha256, _>(operation, &root) {
+                    let proof = CurrentExclusion::decode_cfg(entry.proof, &(128, (), ()))
+                        .map_err(|_| VerificationError::InvalidProof)?;
+                    if !proof.verify::<Sha256>(&key, &root) {
                         return Err(VerificationError::InvalidProof);
                     }
                 }
@@ -400,18 +380,8 @@ impl ProofVerifier {
     }
 }
 
-// Matches Commonware's ordered circular span rule; the proof below still
-// authenticates both adjacent active keys and their activity bit.
-fn current_span_contains(start: &ObjectId, end: &ObjectId, key: &ObjectId) -> bool {
-    if start >= end {
-        key >= start || key < end
-    } else {
-        key >= start && key < end
-    }
-}
-
 pub fn transaction_digest(tx: &crate::domain::Transaction) -> Digest {
-    Sha256::hash(&tx.encode())
+    Sha256::hash(&[&tx.encode()])
 }
 
 fn parse_digest(value: &str) -> Result<Digest, VerificationError> {
@@ -550,7 +520,7 @@ pub(crate) mod tests {
         let mut genesis: hellas_genesis::Genesis = hellas_genesis::test_support::genesis();
         genesis.validators[0].label = "disposable-demo".into();
         let document = serde_json::to_vec(&genesis).unwrap();
-        trust.genesis_sha256 = hex::encode(Sha256::hash(&document));
+        trust.genesis_sha256 = hex::encode(Sha256::hash(&[&document]));
         assert!(ProofVerifier::with_genesis(trust.clone(), &document).is_ok());
         assert!(matches!(
             ProofVerifier::with_genesis(
@@ -567,7 +537,7 @@ pub(crate) mod tests {
         ));
         genesis.network_id = "untrusted-network".into();
         let document = serde_json::to_vec(&genesis).unwrap();
-        trust.genesis_sha256 = hex::encode(Sha256::hash(&document));
+        trust.genesis_sha256 = hex::encode(Sha256::hash(&[&document]));
         assert!(matches!(
             ProofVerifier::with_genesis(trust, &document),
             Err(VerificationError::Genesis)
@@ -581,7 +551,7 @@ pub(crate) mod tests {
         genesis.validators[0].label = "different-generation".into();
         let document = serde_json::to_vec(&genesis).unwrap();
         let mut trust = source.trust.clone();
-        trust.genesis_sha256 = hex::encode(Sha256::hash(&document));
+        trust.genesis_sha256 = hex::encode(Sha256::hash(&[&document]));
         let target = ProofVerifier::with_genesis(trust, &document).unwrap();
         bundle.trust_sha256 = target.trust_sha256().into();
         assert!(
@@ -642,7 +612,7 @@ pub(crate) mod tests {
             Set::try_from(keys.iter().map(|key| key.public_key()).collect::<Vec<_>>()).unwrap();
         let (output, shares) = deal::<ThresholdVariant, _, N3f1>(
             &mut StdRng::seed_from_u64(42),
-            Default::default(),
+            commonware_cryptography::bls12381::primitives::sharing::Mode::NonZeroCounter,
             participants.clone(),
         )
         .unwrap();
@@ -673,9 +643,9 @@ pub(crate) mod tests {
         let trust = TrustDocument {
             schema_version: 1,
             network_id: "test-network".into(),
-            genesis_sha256: hex::encode(Sha256::hash(
+            genesis_sha256: hex::encode(Sha256::hash(&[
                 hellas_genesis::test_support::GENESIS_JSON.as_bytes(),
-            )),
+            ])),
             epochs: vec![TrustEpoch {
                 epoch: 0,
                 start_height: 0,
@@ -698,13 +668,13 @@ pub(crate) mod tests {
             Height::new(height),
             1000,
             Digest::from([5; 32]),
-            crate::UtxoSyncTarget::new(
-                Digest::from([5; 32]),
-                non_empty_range!(
+            crate::UtxoSyncTarget {
+                root: Digest::from([5; 32]),
+                range: non_empty_range!(
                     Location::<mmr::Family>::new(0),
                     Location::<mmr::Family>::new(1)
                 ),
-            ),
+            },
             vec![crate::domain::Transaction::Kernel(
                 hellas_kernel::test_support::valid_open_tx().unwrap(),
             )],
@@ -717,8 +687,12 @@ pub(crate) mod tests {
             .iter()
             .map(|scheme| Finalize::sign(scheme, proposal.clone()).unwrap())
             .collect::<Vec<_>>();
-        let certificate =
-            NativeFinalization::from_finalizes(&assembler, &votes, &Sequential).unwrap();
+        let certificate = NativeFinalization::from_finalizes(
+            &assembler,
+            commonware_utils::non_empty![@&votes],
+            &Sequential,
+        )
+        .unwrap();
         let bundle = ProofBundle {
             schema_version: 1,
             network_id: "test-network".into(),

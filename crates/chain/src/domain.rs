@@ -134,7 +134,10 @@ impl Write for SettlementKey {
 impl Read for SettlementKey {
     type Cfg = ();
 
-    fn read_cfg(buf: &mut impl bytes::Buf, _cfg: &Self::Cfg) -> Result<Self, CodecError> {
+    fn read_cfg(
+        buf: &mut impl commonware_codec::Buf,
+        _cfg: &Self::Cfg,
+    ) -> Result<Self, CodecError> {
         Ok(Self::from_bytes(<[u8; Self::LENGTH]>::read(buf)?))
     }
 }
@@ -213,7 +216,10 @@ impl<T: EncodeSize, const N: usize> EncodeSize for Bounded<T, N> {
 impl<const N: usize> Read for Bounded<u8, N> {
     type Cfg = (RangeCfg<usize>, ());
 
-    fn read_cfg(buf: &mut impl bytes::Buf, (range, _cfg): &Self::Cfg) -> Result<Self, CodecError> {
+    fn read_cfg(
+        buf: &mut impl commonware_codec::Buf,
+        (range, _cfg): &Self::Cfg,
+    ) -> Result<Self, CodecError> {
         let len = usize::read_cfg(buf, range)?;
         if len > N {
             return Err(CodecError::InvalidLength(len));
@@ -276,7 +282,7 @@ pub fn genesis_object_id(validator_index: u16) -> ObjectId {
     let mut buf = BytesMut::new();
     buf.extend_from_slice(b"hellas-genesis");
     validator_index.write(&mut buf);
-    Sha256::hash(&buf)
+    Sha256::hash(&[&buf])
 }
 
 /// Returns the chain object id for a kernel coin id.
@@ -547,7 +553,10 @@ impl Write for Object {
 impl Read for Object {
     type Cfg = ();
 
-    fn read_cfg(buf: &mut impl bytes::Buf, _cfg: &Self::Cfg) -> Result<Self, CodecError> {
+    fn read_cfg(
+        buf: &mut impl commonware_codec::Buf,
+        _cfg: &Self::Cfg,
+    ) -> Result<Self, CodecError> {
         let tag = u8::read(buf)?;
         let payload = <[u8; Self::PAYLOAD_SIZE]>::read(buf)?;
         match tag {
@@ -738,7 +747,10 @@ impl Write for Transaction {
 impl Read for Transaction {
     type Cfg = ();
 
-    fn read_cfg(buf: &mut impl bytes::Buf, _cfg: &Self::Cfg) -> Result<Self, CodecError> {
+    fn read_cfg(
+        buf: &mut impl commonware_codec::Buf,
+        _cfg: &Self::Cfg,
+    ) -> Result<Self, CodecError> {
         let tag = u8::read(buf)?;
         match tag {
             KERNEL_TAG => {
@@ -881,7 +893,7 @@ mod tests {
         let mut encoded = object.encode().to_vec();
         let last = encoded.len() - 1;
         encoded[last] = 1;
-        assert!(Object::decode(encoded.as_slice()).is_err());
+        assert!(Object::decode(encoded).is_err());
     }
 
     #[test]
@@ -889,7 +901,8 @@ mod tests {
         let key = SettlementKey::from_bytes([0xa5; SettlementKey::LENGTH]);
         assert_eq!(key.encode().as_ref(), key.as_bytes());
         assert_eq!(
-            SettlementKey::decode(key.as_bytes().as_slice()).expect("raw settlement key"),
+            SettlementKey::decode(commonware_codec::Copying(key.as_bytes()))
+                .expect("raw settlement key"),
             key
         );
         let encoded = key.to_string();
@@ -914,7 +927,7 @@ mod tests {
         let tx = Transaction::Kernel(kernel_tx.clone());
         let encoded = tx.encode();
         assert_eq!(encoded[0], 2);
-        let mut body = &encoded[1..];
+        let mut body = encoded.slice(1..);
         assert_eq!(
             usize::read_cfg(&mut body, &RangeCfg::new(0..=KernelTx::MAX_ENCODED_SIZE),)
                 .expect("kernel payload length"),
@@ -976,7 +989,7 @@ mod tests {
         for tag in [0, 1, 3, 0xff] {
             assert!(
                 matches!(
-                    Transaction::decode([tag].as_slice()),
+                    Transaction::decode(commonware_codec::Copying([tag].as_slice())),
                     Err(CodecError::InvalidEnum(found)) if found == tag
                 ),
                 "transaction tag {tag}",
@@ -989,9 +1002,9 @@ mod tests {
         // A caller passing a RangeCfg wider than the type's capacity must
         // still get a decode error, not a corrupt list.
         let oversized: Bounded<u8, 8> = Bounded::new([7; 8], 8).expect("fits");
-        let encoded = oversized.encode();
+        let mut encoded = oversized.encode();
         let decoded =
-            Bounded::<u8, 4>::read_cfg(&mut encoded.as_ref(), &(RangeCfg::new(0..=usize::MAX), ()));
+            Bounded::<u8, 4>::read_cfg(&mut encoded, &(RangeCfg::new(0..=usize::MAX), ()));
         assert!(matches!(decoded, Err(CodecError::InvalidLength(8))));
     }
 }

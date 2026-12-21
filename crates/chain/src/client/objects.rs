@@ -134,10 +134,7 @@ impl TrustedReader {
                 <[u8; 32]>::try_from(entry.object_id.as_slice()).map_err(|_| invalid("key"))?,
             );
             if let Some(bytes) = entry.object {
-                objects.insert(
-                    key,
-                    Object::decode(bytes.as_slice()).map_err(|_| invalid("object"))?,
-                );
+                objects.insert(key, Object::decode(bytes).map_err(|_| invalid("object"))?);
             }
         }
         let snapshot =

@@ -2,7 +2,7 @@ use crate::domain::{
     PublicKey, Scheme, SettlementKey, ThresholdPolynomial, ThresholdShare, ThresholdVariant,
 };
 use crate::{
-    ActivityReporter, Application, ApplicationConfig, ConsensusInfo, LightClientRpcState, UtxoDb,
+    ActivityReporter, ApplicationConfig, ConsensusInfo, LightClientRpcState,
     config::{
         Config, ConfigError, Genesis, GenesisEntry, GenesisValidator, PeerEntry, ValidatorConfig,
         encode_private_key, encode_threshold_polynomial, encode_threshold_share,
@@ -16,28 +16,34 @@ use commonware_broadcast::buffered;
 use commonware_codec::{DecodeExt, Encode};
 use commonware_consensus::{
     Application as ConsensusApplication,
-    marshal::{
+    simplex::marshal::{
         ancestry::Ancestry,
         resolver::p2p as marshal_resolver,
         standard::{Deferred, Standard},
     },
-    simplex::{self, config::ForwardingPolicy, elector::RoundRobin},
+    simplex::{self, ForwardPolicy, elector::RoundRobin},
     types::{Epoch, FixedEpocher, ViewDelta},
 };
 use commonware_cryptography::bls12381::dkg::feldman_desmedt::deal;
+use commonware_cryptography::{Blake3, ChaCha20Poly1305, bls12381::primitives::sharing::Mode};
 use commonware_cryptography::{Digestible as _, Signer, ed25519};
 use commonware_glue::stateful::{
     SyncPlan,
-    db::p2p::standard as qmdb_resolver,
+    db::p2p as qmdb_resolver,
     probe::{Config as ProbeConfig, Probe},
 };
 use commonware_p2p::{AddressableManager, authenticated::lookup};
 use commonware_parallel::Sequential;
+use commonware_runtime::telemetry::metrics::raw::Gauge;
 use commonware_runtime::{Clock, Handle, Metrics, Quota, Runner, Spawner, Supervisor as _, tokio};
 use commonware_storage::mmr;
-use commonware_utils::{N3f1, NZU64, ordered::Set};
-use futures::FutureExt;
-use prometheus_client::metrics::gauge::Gauge;
+use commonware_stream::{
+    Entry as _,
+    cups::{self, Cups},
+    sake::{self, Identity, Sake},
+};
+use commonware_utils::{N3f1, NZU64, SystemTimeExt, ordered::Set};
+use futures::{FutureExt, StreamExt};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use std::io;
 use std::sync::atomic::AtomicI64;
@@ -71,7 +77,7 @@ const RELAY_HEALTHY: Duration = Duration::from_secs(60);
 fn random_private_key() -> ed25519::PrivateKey {
     let mut raw = [0u8; 32];
     rand::rng().fill_bytes(&mut raw);
-    ed25519::PrivateKey::decode(raw.as_slice())
+    ed25519::PrivateKey::decode(commonware_codec::Copying(raw.as_slice()))
         .expect("decoding 32 random bytes as an ed25519 private key should always succeed")
 }
 
@@ -88,11 +94,11 @@ fn deal_threshold_shares(
     let dealt = match seed {
         Some(seed) => {
             let mut rng = StdRng::seed_from_u64(seed ^ 0x4845_4c4c_4153_424c);
-            deal::<ThresholdVariant, _, N3f1>(&mut rng, Default::default(), participants)
+            deal::<ThresholdVariant, _, N3f1>(&mut rng, Mode::NonZeroCounter, participants)
         }
         None => {
             let mut rng: StdRng = rand::make_rng();
-            deal::<ThresholdVariant, _, N3f1>(&mut rng, Default::default(), participants)
+            deal::<ThresholdVariant, _, N3f1>(&mut rng, Mode::NonZeroCounter, participants)
         }
     }
     .map_err(|e| ValidatorError::InvalidSetup(format!("failed to deal threshold shares: {e}")))?;
@@ -593,12 +599,14 @@ mod genesis_allocation_tests {
                 .validators
                 .iter()
                 .map(|validator| {
-                    PublicKey::decode(hex::decode(&validator.public_key).unwrap().as_slice())
-                        .unwrap()
+                    PublicKey::decode(bytes::Bytes::from(
+                        hex::decode(&validator.public_key).unwrap(),
+                    ))
+                    .unwrap()
                 })
                 .min()
                 .unwrap();
-            let app = Application::new(
+            let app = crate::Application::new(
                 runtime.child("shipped_genesis"),
                 crate::domain::network_id(genesis).unwrap(),
                 crate::genesis_digest(genesis),
@@ -642,7 +650,10 @@ mod genesis_allocation_tests {
                 .unwrap();
         let document = std::fs::read(output_dir.join("genesis.json")).unwrap();
         let trust = export_trust(&config, &document).unwrap();
-        assert_eq!(trust.genesis_sha256, hex::encode(Sha256::hash(&document)));
+        assert_eq!(
+            trust.genesis_sha256,
+            hex::encode(Sha256::hash(&[&document]))
+        );
         assert_eq!(trust.epochs[0].threshold_identity.len(), 96);
         assert!(crate::proof_verify::ProofVerifier::with_genesis(trust.clone(), &document).is_ok());
         let public = serde_json::to_string(&trust).unwrap();
@@ -790,12 +801,14 @@ enum ShutdownTrigger {
 // Deferred clones the application into each background proposal and verification.
 #[derive(Clone)]
 struct ConsensusMailbox {
-    mailbox: crate::execution::pipeline::Mailbox,
+    mailbox: crate::execution::pipeline::Mailbox<Scheme>,
     _guard: TaskTrackerToken,
+    timestamp_ahead: commonware_runtime::telemetry::metrics::Counter,
 }
 
 impl ConsensusApplication<tokio::Context> for ConsensusMailbox {
-    type SigningScheme = Scheme;
+    type Verifier = Scheme;
+    type Input = ();
     type Context = crate::domain::Context;
     type Block = crate::HellasBlock;
 
@@ -803,8 +816,9 @@ impl ConsensusApplication<tokio::Context> for ConsensusMailbox {
         &mut self,
         context: (tokio::Context, Self::Context),
         ancestry: impl Ancestry<Self::Block>,
-    ) -> Option<Self::Block> {
-        self.mailbox.propose(context, ancestry).await
+        input: Self::Input,
+    ) -> Option<commonware_cryptography::Digested<Self::Block>> {
+        self.mailbox.propose(context, ancestry, input).await
     }
 
     async fn verify(
@@ -812,6 +826,23 @@ impl ConsensusApplication<tokio::Context> for ConsensusMailbox {
         context: (tokio::Context, Self::Context),
         ancestry: impl Ancestry<Self::Block>,
     ) -> bool {
+        // Deferred notarizes optimistically. Certification waits for the local clock.
+        let Some(block) = ancestry.clone().next().await else {
+            return false;
+        };
+        let clock = &context.0;
+        let mut delay = block.inner().vote_delay_ms(clock.current().epoch_millis());
+        if delay != 0 {
+            self.timestamp_ahead.inc();
+            while delay != 0 {
+                clock
+                    .sleep(Duration::from_millis(
+                        delay.min(hellas_kernel::MAX_BLOCK_TIME_LEAD_MS),
+                    ))
+                    .await;
+                delay = block.inner().vote_delay_ms(clock.current().epoch_millis());
+            }
+        }
         self.mailbox.verify(context, ancestry).await
     }
 }
@@ -886,7 +917,7 @@ pub fn export_trust(
     let trust = hellas_genesis::TrustDocument {
         schema_version: hellas_genesis::TRUST_SCHEMA_VERSION,
         network_id: genesis.network_id,
-        genesis_sha256: hex::encode(Sha256::hash(genesis_json)),
+        genesis_sha256: hex::encode(Sha256::hash(&[genesis_json])),
         epochs: vec![hellas_genesis::TrustEpoch {
             epoch: 0,
             start_height: 0,
@@ -1010,24 +1041,41 @@ fn run(
             info!(%metrics_addr, "prometheus metrics server started");
         }
 
-        // Create lookup-based p2p network
-        let p2p_cfg = lookup::Config::local(private_key, &namespace, listen_addr, MAX_MESSAGE_SIZE);
+        let chain_config = Config::default();
+        let mailbox_size = NonZeroUsize::new(chain_config.mailbox_size).unwrap();
+        let handshake = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
+            Identity::new(me.clone()).with::<Blake3>(private_key, sake::X25519),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        ));
+        let keyed: cups::Entry<sake::Keyed<PublicKey, _>> =
+            handshake.keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1);
+        let committee = NonZeroUsize::new(peer_map.len()).expect("local validator");
+        let mut p2p_cfg = lookup::Config::local(
+            handshake,
+            &namespace,
+            listen_addr,
+            committee,
+            MAX_MESSAGE_SIZE,
+            mailbox_size,
+        );
+        // One static committee. Commonware sizes each queue as retained peers × burst.
+        p2p_cfg.tracked_peer_sets = NonZeroUsize::MIN;
         let (mut network, mut oracle) = lookup::Network::new(context.child("network"), p2p_cfg);
 
-        // Register all validators with the oracle, then allow address refreshes
-        // without introducing a new peer-set epoch.
-        oracle.track(0, peer_map.clone());
-        oracle.overwrite(peer_map);
+        oracle.track(0, keyed.peers(peer_map));
 
         // Register consensus, marshal resolver, and block broadcast channels.
-        let quota = Quota::per_second(NonZeroU32::MAX);
-        let vote = network.register(0, quota, CHANNEL_BACKLOG);
-        let certificate = network.register(1, quota, CHANNEL_BACKLOG);
-        let consensus_resolver = network.register(2, quota, CHANNEL_BACKLOG);
-        let marshal_resolver_network = network.register(3, quota, CHANNEL_BACKLOG);
-        let broadcast_blocks = network.register(4, quota, CHANNEL_BACKLOG);
-        let qmdb_resolver_network = network.register(5, quota, CHANNEL_BACKLOG);
-        let probe_network = network.register(6, quota, CHANNEL_BACKLOG);
+        let burst =
+            NonZeroU32::new((CHANNEL_BACKLOG / committee) as u32).unwrap_or(NonZeroU32::MIN);
+        let quota = Quota::per_second(NonZeroU32::MAX).allow_burst(burst);
+        let vote = network.register(0, quota);
+        let certificate = network.register(1, quota);
+        let consensus_resolver = network.register(2, quota);
+        let marshal_resolver_network = network.register(3, quota);
+        let broadcast_blocks = network.register(4, quota);
+        let qmdb_resolver_network = network.register(5, quota);
+        let probe_network = network.register(6, quota);
 
         // Start networking as soon as every channel is registered. A validator
         // with empty state must ask its peers for a state-sync floor before
@@ -1057,20 +1105,15 @@ fn run(
             }
         });
 
-        let chain_config = Config::default();
         let partition_prefix = "chain".to_owned();
-        let page_cache = chain_config.page_cache(&context);
-        let mailbox_size =
-            NonZeroUsize::new(chain_config.mailbox_size).unwrap_or(NonZeroUsize::MIN);
-        let fetch_concurrent =
-            NonZeroUsize::new(chain_config.fetch_concurrent).unwrap_or(NonZeroUsize::MIN);
+        let page_cache = chain_config.page_cache();
         let genesis_leader = scheme
             .participants()
             .iter()
             .next()
             .cloned()
             .unwrap_or_else(|| me.clone());
-        let mut application = Application::new(
+        let mut application = crate::app::ApplicationFor::<Scheme>::new(
             context.child("app"),
             network_id,
             crate::genesis_digest(&selected_genesis),
@@ -1088,21 +1131,17 @@ fn run(
         let genesis_block = application.genesis_block();
         let stateful_startup_context = context.child("stateful_startup");
         let mut plan = SyncPlan::<_, Scheme, Standard<crate::HellasBlock>>::init(
-            &stateful_startup_context,
+            stateful_startup_context,
             partition_prefix.clone(),
+            (),
         )
         .await;
-        let trust = crate::node::Trust::Genesis(std::sync::Arc::new(
-            crate::ConsensusVerifier::new(&consensus_info, genesis_digest)
-                .expect("provisioned consensus identity"),
-        ));
+        let trust = commonware_cryptography::certificate::ConstantProvider::new(scheme.clone());
         let (probe, probe_mailbox) = Probe::new(ProbeConfig {
             context: context.child("probe"),
-            // Sizing each sample's f + 1 needs the committee, which the
-            // certificate-only genesis trust does not carry.
-            provider: commonware_cryptography::certificate::ConstantProvider::new(scheme.clone()),
+            provider: trust.clone(),
             strategy: Sequential,
-            capacity: mailbox_size,
+            mailbox_size,
             blocker: oracle.clone(),
             minimum_epoch: Epoch::zero(),
             retry_timeout: commonware_utils::NZDuration!(PROBE_RETRY),
@@ -1116,7 +1155,7 @@ fn run(
         // A fresh single-validator node has no other validator to offer
         // a floor. Reachability must not bypass probing a larger committee.
         let has_other_validator = scheme.participants().iter().any(|key| key != &me);
-        if plan.may_state_sync() && has_other_validator {
+        if plan.may_sync() && has_other_validator {
             let floor = ::tokio::select! {
                 floor = probe_mailbox.subscribe() => Some(floor),
                 () = context.sleep(PROBE_WAIT) => None,
@@ -1124,7 +1163,7 @@ fn run(
             match floor {
                 Some(Ok(floor)) => {
                     info!(round = ?floor.round(), "state syncing from a peer-certified floor");
-                    plan = plan.with_floor(floor);
+                    plan = plan.set_floor(floor).await;
                 }
                 Some(Err(_)) => panic!("floor probe stopped"),
                 None => info!("no peer offered a finalization; starting from genesis"),
@@ -1132,15 +1171,21 @@ fn run(
         }
         crate::execution::pipeline::verify_floor(&plan, &trust)
             .expect("provisioned floor certificate");
-        let startup = plan.sync_height();
+        let startup = plan.completed();
         let sync_floor = plan.floor().cloned();
 
         let epocher = FixedEpocher::new(NonZeroU64::new(u64::MAX).unwrap());
-        let (marshal_actor, chain_indexer, processed) = crate::indexer::init(
+        let (marshal_actor, chain_indexer, floor) = crate::indexer::init(
             context.child("archive"),
             &partition_prefix,
             &chain_config,
-            plan.marshal_start(genesis_block.clone()),
+            plan.marshal_start(
+                commonware_cryptography::Digested::compute(
+                    genesis_block.clone(),
+                    &commonware_parallel::Sequential,
+                )
+                .await,
+            ),
             trust,
             epocher.clone(),
             #[cfg(feature = "indexer-api")]
@@ -1160,7 +1205,9 @@ fn run(
         }
 
         let broadcast_config = buffered::Config {
-            public_key: me.clone(),
+            name: me.clone(),
+            blocker: oracle.clone(),
+            strategy: Sequential,
             mailbox_size,
             deque_size: chain_config.broadcast_cache_per_peer,
             priority: false,
@@ -1172,13 +1219,12 @@ fn run(
         let broadcast_handle = broadcast_engine.start(broadcast_blocks);
 
         let resolver_cfg = marshal_resolver::Config {
-            public_key: me.clone(),
+            name: me.clone(),
             peer_provider: oracle.clone(),
             blocker: oracle.clone(),
             mailbox_size,
-            initial: Duration::from_secs(1),
-            timeout: chain_config.fetch_timeout,
-            fetch_retry_timeout: Duration::from_millis(100),
+            fetch_timeout: commonware_utils::NZDuration!(chain_config.fetch_timeout),
+            fetch_retry_delay: Duration::from_millis(100),
             priority_requests: false,
             priority_responses: false,
         };
@@ -1188,22 +1234,25 @@ fn run(
             marshal_resolver_network,
         );
 
+        let processed = floor.processed().map(|position| position.height());
+        let (publisher, snapshots) =
+            commonware_glue::stateful::db::Publisher::new(&context.child("snapshots"));
         let (qmdb_resolver_actor, qmdb_sync_resolver) =
-            qmdb_resolver::Actor::<_, PublicKey, _, _, mmr::Family, UtxoDb<_>>::new(
+            qmdb_resolver::Actor::<_, PublicKey, _, _, mmr::Family, _, _>::new(
                 context.child("qmdb_resolver"),
                 qmdb_resolver::Config {
                     peer_provider: oracle.clone(),
                     blocker: oracle.clone(),
-                    database: None,
+                    operation_codec_config: (),
                     mailbox_size,
                     me: Some(me.clone()),
-                    initial: Duration::from_secs(1),
-                    timeout: chain_config.fetch_timeout,
-                    fetch_retry_timeout: Duration::from_millis(100),
+                    fetch_timeout: commonware_utils::NZDuration!(chain_config.fetch_timeout),
+                    fetch_retry_delay: Duration::from_millis(100),
                     max_serve_ops: NZU64!(64),
                     priority_requests: false,
                     priority_responses: false,
                 },
+                snapshots.clone(),
             );
         let qmdb_resolver_handle = qmdb_resolver_actor.start(qmdb_resolver_network);
 
@@ -1211,9 +1260,9 @@ fn run(
             context.child("stateful"),
             application,
             &chain_config,
-            marshal_mailbox.clone(),
+            (marshal_mailbox.clone(), floor),
             plan,
-            qmdb_sync_resolver.clone(),
+            (qmdb_sync_resolver.clone(), publisher),
             archive_blocks,
         );
 
@@ -1224,6 +1273,11 @@ fn run(
             ConsensusMailbox {
                 mailbox: stateful_mailbox.clone(),
                 _guard: consensus_mailboxes.token(),
+                timestamp_ahead: context.register(
+                    "blocks_delayed_timestamp_ahead",
+                    "Block certifications delayed by a future timestamp",
+                    commonware_runtime::telemetry::metrics::raw::Counter::default(),
+                ),
             },
             marshal_mailbox.clone(),
             epocher,
@@ -1234,8 +1288,8 @@ fn run(
             elector: RoundRobin::<commonware_cryptography::Sha256>::default(),
             blocker: oracle.clone(),
             automaton: deferred.clone(),
-            relay: deferred,
-            reporter: ActivityReporter::new(marshal_mailbox.clone(), activity_tx.clone()),
+            relay: deferred.clone(),
+            reporter: ActivityReporter::new(deferred, activity_tx.clone()),
             strategy: Sequential,
             partition: format!("{partition_prefix}-simplex"),
             mailbox_size,
@@ -1248,14 +1302,19 @@ fn run(
                 .unwrap_or(NonZeroUsize::MIN),
             write_buffer: NonZeroUsize::new(chain_config.write_buffer).unwrap_or(NonZeroUsize::MIN),
             page_cache,
-            leader_timeout: chain_config.leader_timeout,
+            track_historical_votes: false,
+            views_per_section: NZU64!(1024),
+            leader_timeout: commonware_utils::NZDuration!(chain_config.leader_timeout),
             certification_timeout: chain_config.certification_timeout,
-            timeout_retry: chain_config.nullify_retry,
-            activity_timeout: ViewDelta::new(chain_config.activity_timeout),
-            skip_timeout: chain_config.skip_timeout,
-            fetch_timeout: chain_config.fetch_timeout,
-            fetch_concurrent,
-            forwarding: ForwardingPolicy::Disabled,
+            timeout_retry: commonware_utils::NZDuration!(chain_config.nullify_retry),
+            view_retention: ViewDelta::new(chain_config.activity_timeout),
+            skip: simplex::SkipPolicy::Enabled {
+                timeout: chain_config.skip_timeout,
+                budget: simplex::SkipBudget::Participants,
+            },
+            fetch_timeout: commonware_utils::NZDuration!(chain_config.fetch_timeout),
+            fetch_retry_delay: Duration::from_millis(100),
+            forward: ForwardPolicy::Disabled,
         };
         let simplex_engine = simplex::Engine::new(simplex_context, simplex_config);
 
@@ -1282,7 +1341,7 @@ fn run(
                 restored.saturating_sub(retain.get().max(2) - 1),
             );
         }
-        let startup_root = databases.read().await.root();
+        let startup_root = databases.read().await.expect("live database").root();
         // Install signal handlers before consensus can issue its first request.
         let signal_waiter = shutdown_signal().map(ShutdownTrigger::Signal).boxed();
         info!(?startup_root, "application startup barrier passed");
@@ -1315,7 +1374,7 @@ fn run(
             chain_indexer.clone(),
             activity_tx.clone(),
             peer_endpoint.clone(),
-            databases.clone(),
+            move || snapshots.latest(),
             crate::ConsensusVerifier::new(&consensus_info, genesis_digest)
                 .expect("provisioned consensus identity"),
             context.child("chain_sync"),
