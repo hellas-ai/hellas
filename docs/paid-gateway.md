@@ -473,7 +473,9 @@ has resolved or defaulted. An Agreed settlement can close earlier when both
 sides consent to the current contest facts. After finalized inclusion, inspect
 the ordered side payouts and any nonzero penalty remainders.
 
-Paid channel journals written by an earlier release are refused by format, not
-migrated. Settle or close each channel with that release before upgrading, then
-remove the `channels` store the error names (see "Node home format" in
-`docs/nix.md`).
+Settle or close paid channels on the old chain while it is still available.
+`hellas transact --settle --provider ENROLLMENT_ID@NODE_ID` checks only that
+provider on the selected chain. An empty result on the new chain says
+nothing about channels on the old one.
+
+For incompatible journals, see [Node home format](nix.md#node-home-format).
