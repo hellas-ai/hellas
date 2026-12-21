@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "CREATE TRIGGER keep_base_insert\nBEFORE INSERT ON pins\nWHEN new.name = 'base'\nBEGIN SELECT raise(ABORT, 'unchanged pin written'); END;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "a94d1c750c1c7709d16ea898628a7c63b10d063c950f573cc82173bc80ec404e"
+}
