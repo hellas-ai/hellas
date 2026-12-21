@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "CREATE TRIGGER refuse_work_owned\nBEFORE INSERT ON work_owned\nBEGIN SELECT raise(ABORT, 'ownership write refused'); END;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "0467f4dfed49cc4a72c294b8ab8f6515b2dac015f0dd4109aeac1b2ff4b7817e"
+}
