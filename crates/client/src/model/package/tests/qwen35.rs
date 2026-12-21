@@ -132,7 +132,7 @@ async fn dense_recurrent_model_renders_a_two_state_job() {
             Bind::Name("next".into())
         ]
     );
-    assert_eq!(step.stop.any_of, vec![3]);
+    assert_eq!(step.stop.unwrap().any_of, vec![3]);
     let config = catena_models::checkpoint::read_gguf_model_config(file.path()).unwrap();
     assert_eq!(step.args.len(), 5 + weight_specs(&config).unwrap().len());
 }

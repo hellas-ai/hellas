@@ -217,6 +217,7 @@ fn message_items(message: &Message, own: bool, items: &mut Vec<JsonValue>) -> Ad
                     Ok(file)
                 }
                 ContentPart::Json(part) if own => Ok(forwarded(part)),
+                ContentPart::Audio { .. } => Err(refused("chat audio")),
                 ContentPart::Json(_) => Err(refused("another protocol's content part")),
             })
             .collect::<AdaptorResult<Vec<_>>>()?;

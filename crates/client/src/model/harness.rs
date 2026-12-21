@@ -217,11 +217,22 @@ impl<A: Assets> Remote<A> {
                 })
                 .collect::<Result<_>>()?,
             bind: bind(step.bind),
-            emit: step.emit,
-            stop: Stop {
-                any_of: step.stop,
-                max_steps: step.max_steps,
-            },
+            chunks: step
+                .chunks
+                .into_iter()
+                .map(|chunk| Chunk {
+                    slot: chunk.slot,
+                    len: chunk.len,
+                    name: chunk.name,
+                    format: chunk.format,
+                    max_bytes: chunk.max_bytes,
+                })
+                .collect(),
+            stop: step.stop.map(|stop| Stop {
+                slot: stop.slot,
+                any_of: stop.any_of,
+            }),
+            max_steps: step.max_steps,
         })
     }
 }
@@ -314,8 +325,11 @@ mod tests {
                         harness::StepArg::Arg(tensor),
                     ],
                     bind: vec![None, Some("next".into())],
-                    emit: "next".into(),
-                    stop: vec![2],
+                    chunks: vec![harness::Chunk::tokens("next")],
+                    stop: Some(harness::Stop {
+                        slot: "next".into(),
+                        any_of: vec![2],
+                    }),
                     max_steps: 4,
                 }),
                 ..harness::Plan::default()
@@ -351,11 +365,12 @@ mod tests {
                     StepArg::Arg(range),
                 ],
                 bind: vec![Bind::Discard, Bind::Name("next".into())],
-                emit: "next".into(),
-                stop: Stop {
+                chunks: vec![Chunk::tokens("next")],
+                stop: Some(Stop {
+                    slot: "next".into(),
                     any_of: vec![2],
-                    max_steps: 4,
-                },
+                }),
+                max_steps: 4,
             })
         );
         assert_eq!(

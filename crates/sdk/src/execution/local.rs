@@ -41,7 +41,7 @@ pub fn policy(
         limits: Limits {
             max_upload_bytes: MAX_INVOCATION_BYTES as u64,
             max_output_bytes: MAX_INVOCATION_BYTES as u64,
-            max_steps: plan.step.as_ref().map_or(1, |step| step.stop.max_steps),
+            max_steps: plan.step.as_ref().map_or(1, |step| step.max_steps),
             execution_timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
         },
     })

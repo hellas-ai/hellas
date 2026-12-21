@@ -38,6 +38,14 @@ where
         Ok(parsed) => parsed,
         Err(err) => return adaptor_error(&adaptor, surface, err),
     };
+    let canonical = &request.execution.canonical;
+    if canonical.requests_audio() && !backend.supports_chat_audio(&canonical.model.name) {
+        return backend_error(
+            &adaptor,
+            surface,
+            BackendError::rejected("chat audio is not supported by this model"),
+        );
+    }
     let stream = request.raw.value().get("stream") == Some(&JsonValue::Bool(true));
     let backend_stream = match backend.stream(request).await {
         Ok(stream) => stream,
@@ -187,10 +195,12 @@ pub(super) fn adaptor_error<A: WireAdaptor>(
 ) -> Response {
     let status = match error {
         AdaptorError::InvalidJson(_)
+        | AdaptorError::AudioBase64(_)
+        | AdaptorError::AudioInput(_)
         | AdaptorError::InvalidRequest(_)
         | AdaptorError::Unsupported(_) => StatusCode::BAD_REQUEST,
         AdaptorError::InvalidResponse(_) => StatusCode::BAD_GATEWAY,
-        AdaptorError::Render(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        AdaptorError::AudioOutput(_) | AdaptorError::Render(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     error_response(adaptor, status, format!("{surface}: {error}"))
 }

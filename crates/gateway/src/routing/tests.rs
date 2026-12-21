@@ -143,6 +143,28 @@ async fn discovery_lists_models_from_native_and_fetch_routes_once() {
 }
 
 #[test]
+fn audio_chat_package_cannot_advertise_text_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["LFM3-Audio-2B-BF16.gguf", "mmproj-LFM3-Audio-2B-BF16.gguf"] {
+        std::fs::write(dir.path().join(name), []).unwrap();
+    }
+    let (modality, model) = hellas_client::model::ModelKind::named(dir.path()).unwrap();
+    let route = Route {
+        backends: vec!["a".into()],
+        presentation: Presentation::Model {
+            model,
+            package: dir.path().into(),
+            modality,
+            max_tokens: 128,
+        },
+    };
+    let Err(error) = Routing::new(vec![route], Fake::new(), Default::default()) else {
+        panic!("accepted an audio package on a text route")
+    };
+    assert!(error.0.contains("audio chat"));
+}
+
+#[test]
 fn routes_match_exact_keys_and_order_by_load_then_rotating_ties() {
     let work = Fake::new();
     let routing = Routing::new(

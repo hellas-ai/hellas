@@ -69,8 +69,55 @@ pub struct Step {
     pub entry: String,
     pub args: Vec<StepArg>,
     pub bind: Vec<Bind>,
-    pub emit: String,
-    pub stop: Stop,
+    pub stop: Option<Stop>,
+    pub chunks: Vec<Chunk>,
+    pub max_steps: u64,
+}
+
+/// Publish the whole slot or the prefix counted by `len`, in declaration order.
+/// Empty prefixes produce no event. Offsets are independent for each name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Chunk {
+    pub slot: String,
+    pub len: Option<String>,
+    pub name: String,
+    pub format: String,
+    pub max_bytes: u64,
+}
+
+impl Chunk {
+    pub fn tokens(slot: impl Into<String>) -> Self {
+        Self {
+            slot: slot.into(),
+            len: None,
+            name: "emitted".into(),
+            format: OutputKind::Scalar(ValueKind::U64).format().into(),
+            max_bytes: 8,
+        }
+    }
+
+    fn is_control(&self, stop: &Stop) -> bool {
+        self.slot == stop.slot
+            && self.len.is_none()
+            && self.format == OutputKind::Scalar(ValueKind::U64).format()
+            && self.max_bytes == 8
+    }
+}
+
+impl Step {
+    /// Every stop decision must be recoverable from one signed u64 per step.
+    pub fn control(&self) -> Result<Option<(&Stop, &Chunk)>, crate::value::CanonicalDecodeError> {
+        let Some(stop) = &self.stop else {
+            return Ok(None);
+        };
+        let chunk = self
+            .chunks
+            .iter()
+            .find(|c| c.is_control(stop))
+            .ok_or_else(|| super::error("compute stop requires a whole u64le chunk"))?;
+        Ok(Some((stop, chunk)))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,8 +194,8 @@ pub enum Bind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Stop {
+    pub slot: String,
     pub any_of: Vec<u64>,
-    pub max_steps: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,10 +302,6 @@ pub fn validate_output(
     validate_artifacts(&output.artifacts)?;
     let metadata: RunMetadata =
         crate::value::decode_canonical_dag_cbor(output.metadata.as_bytes())?;
-    let expected = plan.outputs.len() + usize::from(plan.step.is_some());
-    if output.artifacts.len() != expected {
-        return Err(error("compute output artifact count mismatch"));
-    }
     for d in &plan.outputs {
         let artifact = output
             .artifacts
@@ -277,57 +320,73 @@ pub fn validate_output(
             return Err(error("declared compute output shape mismatch"));
         }
     }
-    match &plan.step {
-        None if metadata.steps == 0 && metadata.stop.is_none() => Ok(()),
-        Some(step) => {
+    let mut expected = plan.outputs.len();
+    if let Some(step) = &plan.step {
+        if metadata.steps == 0 || metadata.steps > step.max_steps {
+            return Err(error("invalid compute step count"));
+        }
+        for chunk in &step.chunks {
+            // A slot with zero valid bytes on every step has no artifact.
+            if let Some(artifact) = output.artifacts.iter().find(|a| a.name == chunk.name) {
+                let bytes = artifact.bytes.as_bytes().len() as u64;
+                if artifact.format != chunk.format
+                    || bytes == 0
+                    || metadata
+                        .steps
+                        .checked_mul(chunk.max_bytes)
+                        .is_none_or(|max| bytes > max)
+                {
+                    return Err(error("compute chunk shape mismatch"));
+                }
+                expected += 1;
+            }
+        }
+        let matched = if let Some((stop, chunk)) = step.control()? {
             let artifact = output
                 .artifacts
                 .iter()
-                .find(|a| a.name == "emitted")
-                .ok_or_else(|| error("missing emitted output"))?;
-            let bytes = artifact.bytes.as_bytes();
-            if artifact.format != "catena.u64le.v1"
-                || !bytes.len().is_multiple_of(8)
-                || metadata.steps != (bytes.len() / 8) as u64
-                || metadata.steps == 0
-                || metadata.steps > step.stop.max_steps
-            {
+                .find(|a| a.name == chunk.name)
+                .ok_or_else(|| error("missing compute stop artifact"))?;
+            let (values, tail) = artifact.bytes.as_bytes().as_chunks::<8>();
+            if !tail.is_empty() || values.len() as u64 != metadata.steps {
                 return Err(error("invalid compute step count"));
             }
-            let values: Vec<_> = bytes
-                .as_chunks::<8>()
-                .0
+            let (last, earlier) = values
+                .split_last()
+                .ok_or_else(|| error("empty compute stop artifact"))?;
+            if earlier
                 .iter()
-                .map(|b| u64::from_le_bytes(*b))
-                .collect();
-            if values[..values.len() - 1]
-                .iter()
-                .any(|v| step.stop.any_of.contains(v))
+                .any(|v| stop.any_of.contains(&u64::from_le_bytes(*v)))
             {
                 return Err(error("compute continued after stop value"));
             }
-            let last = *values.last().unwrap();
-            let expected = if step.stop.any_of.contains(&last) {
-                StopReason::Matched(last)
-            } else if metadata.steps == step.stop.max_steps {
-                StopReason::MaxSteps
-            } else {
-                return Err(error("compute stopped before its stop rule"));
-            };
-            if metadata.stop != Some(expected) {
-                return Err(error("compute stop reason mismatch"));
-            }
-            Ok(())
+            let last = u64::from_le_bytes(*last);
+            stop.any_of.contains(&last).then_some(last)
+        } else {
+            None
+        };
+        let reason = match matched {
+            Some(value) => StopReason::Matched(value),
+            None if metadata.steps == step.max_steps => StopReason::MaxSteps,
+            None => return Err(error("compute stopped before its stop rule")),
+        };
+        if metadata.stop != Some(reason) {
+            return Err(error("compute stop reason mismatch"));
         }
-        _ => Err(error("unexpected compute step metadata")),
+    } else if metadata.steps != 0 || metadata.stop.is_some() {
+        return Err(error("unexpected compute step metadata"));
     }
+    if output.artifacts.len() != expected {
+        return Err(error("compute output artifact count mismatch"));
+    }
+    Ok(())
 }
 
 pub const ADAPTOR: &str = "compute-0.0.1";
 /// Canonical tag of a compute environment.
 const ENVIRONMENT_DOMAIN: &str = "hellas.compute.environment.v2";
 /// Canonical tag of a compute plan.
-const PLAN_DOMAIN: &str = "hellas.compute.plan.v1";
+const PLAN_DOMAIN: &str = "hellas.compute.plan.v2";
 const MODEL_DOMAIN: &str = "hellas.compute.model.v1";
 
 impl Model {
@@ -482,26 +541,39 @@ impl Plan {
         use super::{MAX_ARTIFACTS, error, label};
         use std::collections::BTreeSet;
         limits.validate()?;
-        if self
-            .outputs
-            .len()
-            .checked_add(usize::from(self.step.is_some()))
-            .is_none_or(|n| n > MAX_ARTIFACTS)
-        {
+        let chunks = self.step.as_ref().map_or(0, |s| s.chunks.len());
+        if self.outputs.len().saturating_add(chunks) > MAX_ARTIFACTS {
             return Err(error("compute declares too many output artifacts"));
         }
-        let steps = self.step.as_ref().map_or(0, |step| step.stop.max_steps);
-        if self.step.is_some() && (steps == 0 || steps > limits.max_steps) {
-            return Err(error("compute step bound exceeds policy"));
-        }
-        let mut output = steps
-            .checked_mul(8)
-            .ok_or_else(|| error("compute output bound overflow"))?;
         let mut names = BTreeSet::new();
+        let mut output = 0u64;
+        if let Some(step) = &self.step {
+            if step.max_steps == 0 || step.max_steps > limits.max_steps {
+                return Err(error("compute step bound exceeds policy"));
+            }
+            step.control()?;
+            for chunk in &step.chunks {
+                label(&chunk.name)?;
+                label(&chunk.format)?;
+                label(&chunk.slot)?;
+                if let Some(len) = &chunk.len {
+                    label(len)?;
+                }
+                if !names.insert(&chunk.name) {
+                    return Err(error("compute output labels must be unique"));
+                }
+                if !(1..=super::output::MAX_CHUNK_BYTES as u64).contains(&chunk.max_bytes) {
+                    return Err(error("invalid compute chunk byte bound"));
+                }
+                output += chunk.max_bytes;
+            }
+            output = output
+                .checked_mul(step.max_steps)
+                .ok_or_else(|| error("compute output bound overflow"))?;
+        }
         for declared in &self.outputs {
             label(&declared.slot)?;
-            if !names.insert(&declared.slot) || (self.step.is_some() && declared.slot == "emitted")
-            {
+            if !names.insert(&declared.slot) {
                 return Err(error("compute output labels must be unique"));
             }
             let bytes = match declared.kind {

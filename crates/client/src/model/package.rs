@@ -2,6 +2,7 @@
 use super::{
     ModelSpec,
     flux::{Flux, ImageRequest},
+    lfm3_audio::Lfm3Audio,
     native,
     qwen3::Qwen3,
     source,
@@ -20,6 +21,7 @@ use std::{path::Path, sync::Arc};
 
 enum Family {
     Qwen3(Arc<Qwen3>),
+    Lfm3Audio(Arc<Lfm3Audio>),
     Whisper(Arc<Whisper>),
     Flux(Arc<Flux>),
     Speech(Arc<Speech>),
@@ -36,6 +38,8 @@ pub struct ModelPackage {
 pub enum ModelKind {
     /// A local or pinned Hub text GGUF.
     Text,
+    /// A streamed audio chat job with text, PCM and control chunks.
+    AudioChat,
     /// A local or pinned Hub d1 GGUF.
     Decision,
     /// A local or pinned Whisper checkpoint.
@@ -64,6 +68,7 @@ pub(super) fn model_name(path: &Path) -> Result<&str> {
 
 #[derive(Clone, Copy)]
 pub enum ModelRequest<'a> {
+    AudioChat(super::AudioChatRequest<'a>),
     Speech {
         text: &'a str,
         voice: &'a str,
@@ -118,6 +123,7 @@ impl ModelPackage {
     /// GGUF metadata used by this package's tokenizer and template.
     pub fn gguf_path(&self) -> Result<&Path> {
         match &self.family {
+            Family::Lfm3Audio(model) => Ok(model.path()),
             Family::Qwen3(model) => Ok(model.path.metadata()),
             _ => bail!("model package is not GGUF"),
         }
@@ -125,6 +131,7 @@ impl ModelPackage {
 
     pub fn gguf_name(&self) -> Result<&str> {
         match &self.family {
+            Family::Lfm3Audio(model) => model_name(model.path()),
             Family::Qwen3(model) => model_name(&model.path.source),
             _ => bail!("model package is not GGUF"),
         }
@@ -139,6 +146,7 @@ impl ModelSpec {
     pub async fn identify(&self) -> Result<hellas_rpc::ContentId> {
         match self.resolve(None).await? {
             source::Resolved::Gguf(gguf) => Ok(super::qwen3::model(gguf.weights)?.content_id()?),
+            source::Resolved::Lfm3Audio(pair) => Ok(pair.model()?.content_id()?),
             source::Resolved::Native(_, native) => Ok(native.model.content_id()?),
         }
     }
@@ -203,6 +211,9 @@ impl ModelPackage {
                 source::Resolved::Native(native::Kind::Whisper, source) => {
                     Family::Whisper(Arc::new(Whisper::open(source.clone(), dialect).await?))
                 }
+                source::Resolved::Lfm3Audio(pair) => {
+                    Family::Lfm3Audio(Arc::new(Lfm3Audio::open(pair.clone(), dialect).await?))
+                }
                 source::Resolved::Gguf(source::Gguf {
                     path,
                     header,
@@ -225,6 +236,7 @@ impl ModelPackage {
         match &self.family {
             Family::Flux(flux) => &flux.native().model,
             Family::Qwen3(model) => &model.environment().model,
+            Family::Lfm3Audio(model) => &model.environment().model,
             Family::Whisper(model) => &model.environment().model,
             Family::Speech(model) => &model.environment().model,
         }
@@ -232,6 +244,7 @@ impl ModelPackage {
     /// The exact programs this package can render for its evaluator.
     pub fn programs(&self) -> Result<Vec<ProgramManifest>> {
         let environment = match &self.family {
+            Family::Lfm3Audio(model) => model.environment(),
             Family::Whisper(model) => model.environment(),
             Family::Speech(model) => model.environment(),
             Family::Qwen3(model) => model.environment(),
@@ -243,7 +256,12 @@ impl ModelPackage {
     /// Provider policy for exact rendered programs and their known setup contracts.
     pub fn compute_admissions(&self) -> Result<Vec<hellas_rpc::protocol::invocation::Admission>> {
         use hellas_rpc::protocol::invocation::Admission;
+        let setup;
         let entries: &[&str] = match &self.family {
+            Family::Lfm3Audio(model) => {
+                setup = model.setup_entries();
+                &setup
+            }
             Family::Whisper(_) => &["whisper.setup"],
             Family::Flux(_) => &["flux.setup-text", "flux.setup-denoise", "flux.setup-vae"],
             Family::Speech(model) => model.setup_entries(),
@@ -259,6 +277,7 @@ impl ModelPackage {
             Family::Whisper(_) => ModelKind::Transcription,
             Family::Speech(_) => ModelKind::Speech,
             Family::Qwen3(model) if model.is_decision() => ModelKind::Decision,
+            Family::Lfm3Audio(_) => ModelKind::AudioChat,
             Family::Qwen3(_) => ModelKind::Text,
             Family::Flux(_) => ModelKind::Image,
         }
@@ -267,11 +286,37 @@ impl ModelPackage {
     pub fn transcription_capacity(&self) -> Option<usize> {
         match &self.family {
             Family::Whisper(model) => Some(model.transcription_capacity()),
-            Family::Qwen3(_) | Family::Flux(_) | Family::Speech(_) => None,
+            Family::Lfm3Audio(_) | Family::Qwen3(_) | Family::Flux(_) | Family::Speech(_) => None,
         }
     }
     pub async fn render_job(&self, request: &ModelRequest<'_>) -> Result<ComputeJob> {
         match (&self.family, request) {
+            (Family::Lfm3Audio(model), ModelRequest::AudioChat(request)) => {
+                let model = model.clone();
+                let super::AudioChatRequest {
+                    messages,
+                    waveform,
+                    tools,
+                    seed,
+                    max_positions,
+                    decode_every,
+                } = *request;
+                let messages = messages.to_vec();
+                let waveform = waveform.map(<[f32]>::to_vec);
+                let tools = tools.to_vec();
+                // Log-mel processing and prompt tokenization are CPU-bound.
+                tokio::task::spawn_blocking(move || {
+                    model.render(super::AudioChatRequest {
+                        messages: &messages,
+                        waveform: waveform.as_deref(),
+                        tools: &tools,
+                        seed,
+                        max_positions,
+                        decode_every,
+                    })
+                })
+                .await?
+            }
             (Family::Speech(model), ModelRequest::Speech { text, voice, speed }) => {
                 let voice = voice.to_string();
                 let model = model.clone();
@@ -341,6 +386,7 @@ impl ModelPackage {
             output.outcome
         );
         match &self.family {
+            Family::Lfm3Audio(_) => bail!("consume the audio chat stream as chunks"),
             Family::Speech(model) => Ok(ModelResponse::Speech(model.decode(output)?)),
             Family::Flux(model) => Ok(ModelResponse::Image(model.decode(output)?)),
             Family::Whisper(model) => Ok(ModelResponse::Transcription(model.decode(output)?)),

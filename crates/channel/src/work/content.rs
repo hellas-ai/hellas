@@ -596,7 +596,7 @@ impl WorkService {
         let host = self.clone();
         // Admission and map insertion outlive a cancelled RPC together; dropping
         // the detached result then runs cleanup for the actual completed scope.
-        let (authorization, manifest, policy, facts, store, scope, fresh, cleanup) =
+        let (authorization, manifest, policy, store, scope, fresh, cleanup) =
             tokio::spawn(async move {
                 endpoint
                     .check_upload_authority(&authorization)
@@ -614,7 +614,11 @@ impl WorkService {
                     &request.prepared_input,
                 )
                 .map_err(status)?;
-                if facts.retention.should_retain() != authorization.retention.should_retain() {
+                // The manifest bounds all plans. Reserve the signed plan's ceiling,
+                // which check_paid_input verifies once the input arrives.
+                if facts.retention.should_retain() != authorization.retention.should_retain()
+                    || authorization.max_transcript_bytes > facts.max_spool_bytes
+                {
                     return Err(status(Error::Denied));
                 }
                 let first_object =
@@ -662,7 +666,6 @@ impl WorkService {
                     authorization,
                     manifest,
                     policy,
-                    facts,
                     store,
                     scope,
                     fresh,
@@ -709,7 +712,7 @@ impl WorkService {
                     endpoint.check_upload_authority(&authorization).map_err(status)?;
                     if !endpoint.store.has_content_scope(id,reservation) {Err(status(Error::Denied))?;}
                     let (_, scope) = endpoint.store.widen_content(id, closure, policy.limits.max_upload_bytes).await.map_err(status)?;
-                    if authorization.retention.should_retain() { endpoint.store.reserve_retained(id, facts.max_spool_bytes).await.map_err(status)?; }
+                    if authorization.retention.should_retain() { endpoint.store.reserve_retained(id, authorization.max_transcript_bytes).await.map_err(status)?; }
                     service.replace_scope(host.bound_content_scope(scope, authorization, Some(connection.clone())))?;
                     widened = true;
                 }

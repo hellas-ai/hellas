@@ -783,7 +783,7 @@ dependencies = [
 [[package]]
 name = "catena-models"
 version = "0.1.0"
-source = "git+https://github.com/hellas-ai/catena-models.git?rev=e0c18290c7635f708c6e6dc4ec9cef8696a2d5f5#e0c18290c7635f708c6e6dc4ec9cef8696a2d5f5"
+source = "git+https://github.com/hellas-ai/catena-models.git?rev=0c86a9ebee96acb85b5c26ac07505abfc5e657fa#0c86a9ebee96acb85b5c26ac07505abfc5e657fa"
 dependencies = [
  "anyhow",
  "axum",
@@ -3017,6 +3017,7 @@ dependencies = [
  "hellas-auth",
  "hellas-fetch",
  "hellas-rpc",
+ "hound",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -3517,7 +3518,6 @@ dependencies = [
  "bytes",
  "commonware-runtime",
  "futures",
- "hellas-adaptors",
  "hellas-auth",
  "hellas-channel",
  "hellas-executor",

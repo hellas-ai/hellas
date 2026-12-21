@@ -23,7 +23,8 @@ pub struct OpenAiChatCompletionsAdaptor;
 pub struct ParsedChatCompletionRequest {
     pub raw: RawRequest,
     pub model: String,
-    pub messages: Vec<JsonValue>,
+    pub messages: Vec<InputItem>,
+    pub audio: Option<crate::AudioOutput>,
     pub tools: Vec<JsonValue>,
     pub tool_choice: Option<JsonValue>,
     pub max_tokens: Option<u32>,
@@ -107,7 +108,7 @@ impl WireAdaptor for OpenAiChatCompletionsAdaptor {
                 ),
             ));
         }
-        let message = output_message_json(&result.output)?;
+        let message = output_message_json(request, &context.response_id, &result.output)?;
         let finish_reason = finish_reason_json(result.stop_reason);
         let mut body = json!({
             "id": context.response_id,
@@ -162,11 +163,28 @@ impl WireAdaptor for OpenAiChatCompletionsAdaptor {
 
     fn render_stream_event(
         &self,
-        _request: &Self::ParsedRequest,
+        request: &Self::ParsedRequest,
         state: &mut Self::StreamState,
         event: OutputEvent,
     ) -> AdaptorResult<Vec<WireStreamEvent>> {
         match event {
+            OutputEvent::AudioDelta(delta) => {
+                let audio = audio::render(
+                    request,
+                    &state.id,
+                    &delta.format,
+                    delta.data.as_bytes(),
+                    delta.transcript_delta.as_deref().unwrap_or_default(),
+                )?;
+                Ok(vec![WireStreamEvent::json(
+                    None,
+                    chat_chunk_json(
+                        state,
+                        vec![json!({"index": 0, "delta": {"audio": audio}, "finish_reason": null})],
+                        None,
+                    ),
+                )])
+            }
             OutputEvent::TextDelta {
                 delta,
                 channel: TextChannel::Output,
@@ -302,15 +320,16 @@ impl ParsedChatCompletionRequest {
         })?;
 
         let model = required_string(object, "model")?;
-        let messages = required_array(object, "messages")?;
-        for message in &messages {
-            validate_message(message)?;
-        }
+        let stream = optional_bool(object, "stream")?;
+        let audio = audio::output(object, stream.unwrap_or(false))?;
+        let messages = required_array(object, "messages")?
+            .into_iter()
+            .map(parse_message)
+            .collect::<AdaptorResult<_>>()?;
 
         let tools = optional_array(object, "tools")?.unwrap_or_default();
         let tool_choice = crate::json::present(object, "tool_choice").cloned();
         let max_tokens = max_tokens(object)?;
-        let stream = optional_bool(object, "stream")?;
         let include_usage = stream_include_usage(object)?;
         let reasoning_effort = crate::json::present(object, "reasoning_effort")
             .map(crate::ReasoningEffort::deserialize)
@@ -329,6 +348,7 @@ impl ParsedChatCompletionRequest {
             raw,
             model,
             messages,
+            audio,
             tools,
             tool_choice,
             max_tokens,
@@ -343,14 +363,9 @@ impl ParsedChatCompletionRequest {
     fn to_execution_request(&self) -> AdaptorResult<ExecutionRequest> {
         let mut canonical = CanonicalExecution::new(
             ModelRef::new(self.model.clone()),
-            Input::Items(
-                self.messages
-                    .iter()
-                    .cloned()
-                    .map(InputItem::Raw)
-                    .collect::<Vec<_>>(),
-            ),
+            Input::Items(self.messages.clone()),
         );
+        canonical.audio = self.audio.clone();
         apply_sampling(&mut canonical, self);
 
         canonical.tools = self
@@ -416,7 +431,7 @@ pub fn message_content(message: &JsonMap<String, JsonValue>) -> AdaptorResult<&J
     content.ok_or_else(|| AdaptorError::invalid_request("chat message requires text content"))
 }
 
-fn validate_message(value: &JsonValue) -> AdaptorResult<()> {
+fn parse_message(value: JsonValue) -> AdaptorResult<InputItem> {
     let object = value
         .as_object()
         .ok_or_else(|| AdaptorError::invalid_request("chat message must be a JSON object"))?;
@@ -433,7 +448,7 @@ fn validate_message(value: &JsonValue) -> AdaptorResult<()> {
     if object.contains_key("name") {
         optional_string(object, "name")?;
     }
-    Ok(())
+    audio::message(value)
 }
 
 fn validate_message_content(value: &JsonValue) -> AdaptorResult<()> {
@@ -508,17 +523,28 @@ fn project_tool_choice(value: &JsonValue) -> ToolChoice {
     }
 }
 
-fn output_message_json(output: &[OutputItem]) -> AdaptorResult<JsonValue> {
+fn output_message_json(
+    request: &ParsedChatCompletionRequest,
+    id: &str,
+    output: &[OutputItem],
+) -> AdaptorResult<JsonValue> {
     if let [OutputItem::Raw(value)] = output
         && value.get("role").and_then(JsonValue::as_str).is_some()
     {
         return Ok(value.clone());
     }
 
+    let mut message = JsonMap::new();
     let mut content = String::new();
     let mut tool_calls = Vec::new();
     for item in output {
         match item {
+            OutputItem::Audio(audio) => {
+                message.insert(
+                    "audio".into(),
+                    audio::render(request, id, &audio.format, &audio.data, &audio.transcript)?,
+                );
+            }
             OutputItem::Text {
                 text,
                 channel: TextChannel::Output,
@@ -546,12 +572,11 @@ fn output_message_json(output: &[OutputItem]) -> AdaptorResult<JsonValue> {
         }
     }
 
-    let mut message = JsonMap::new();
     message.insert(
         "role".to_string(),
         JsonValue::String("assistant".to_string()),
     );
-    if content.is_empty() && !tool_calls.is_empty() {
+    if content.is_empty() && (!tool_calls.is_empty() || message.contains_key("audio")) {
         message.insert("content".to_string(), JsonValue::Null);
     } else {
         message.insert("content".to_string(), JsonValue::String(content));
@@ -741,6 +766,7 @@ pub(crate) fn project_raw_messages(input: Input) -> AdaptorResult<Input> {
     Ok(Input::Items(projected))
 }
 
+mod audio;
 pub(crate) mod seller;
 
 #[cfg(test)]

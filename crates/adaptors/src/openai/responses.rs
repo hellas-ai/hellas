@@ -254,6 +254,9 @@ impl WireAdaptor for OpenAiResponsesAdaptor {
                 state.logprobs.extend(tokens);
                 Ok(Vec::new())
             }
+            OutputEvent::AudioDelta(_) => Err(AdaptorError::invalid_response(
+                "audio requires Chat Completions",
+            )),
             OutputEvent::Adaptor(_) => Err(AdaptorError::unsupported(
                 "OpenAI Responses cannot render another adaptor's signed events",
             )),
@@ -525,7 +528,7 @@ pub(super) fn project_content(value: &JsonValue) -> AdaptorResult<Vec<ContentPar
     }
 }
 
-fn project_content_part(value: &JsonValue) -> AdaptorResult<ContentPart> {
+pub(super) fn project_content_part(value: &JsonValue) -> AdaptorResult<ContentPart> {
     let Some(object) = value.as_object() else {
         return Ok(ContentPart::Json(value.clone()));
     };
@@ -690,6 +693,11 @@ fn output_items_json(
             OutputItem::Logprobs(_) => {}
             OutputItem::StructuredJson(value) => text.push_str(&json_to_output_string(value)),
             OutputItem::Raw(value) => items.push(value.clone()),
+            OutputItem::Audio(_) => {
+                return Err(AdaptorError::invalid_response(
+                    "audio requires Chat Completions",
+                ));
+            }
             OutputItem::Annotation(value) => annotations.push(value.clone()),
         }
     }

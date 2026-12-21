@@ -43,6 +43,11 @@ impl BackendRequest {
 }
 
 pub trait ExecutionBackend {
+    /// Only opt in for a model that can consume and produce chat audio.
+    fn supports_chat_audio(&self, _model: &str) -> bool {
+        false
+    }
+
     fn stream<'a>(&'a self, request: BackendRequest) -> BackendFuture<'a, BackendStream>;
 }
 
@@ -82,6 +87,7 @@ impl BackendStream {
                     delta,
                     channel,
                 } => output.push_text(index, channel, delta),
+                OutputEvent::AudioDelta(delta) => output.push_audio(delta)?,
                 OutputEvent::ToolCallStart(start) => output.start_tool_call(start),
                 OutputEvent::ToolCallArgumentsDelta(delta) => {
                     output.push_tool_arguments(delta.index, delta.delta)
@@ -142,12 +148,39 @@ impl BackendStream {
 
 #[derive(Default)]
 struct CollectedOutput {
+    audio: Option<crate::Audio>,
     text: Vec<CollectedText>,
     tools: Vec<CollectedToolCall>,
     structured: Vec<OutputItem>,
 }
 
 impl CollectedOutput {
+    fn push_audio(&mut self, delta: crate::AudioDelta) -> BackendResult<()> {
+        let audio = self.audio.get_or_insert_with(|| crate::Audio {
+            format: delta.format.clone(),
+            data: Vec::new(),
+            transcript: String::new(),
+        });
+        if audio.format != delta.format {
+            return Err(BackendError::Output(
+                "audio format changed mid-stream".into(),
+            ));
+        }
+        let transcript = delta.transcript_delta.as_deref().unwrap_or_default();
+        let bytes = audio.data.len()
+            + audio.transcript.len()
+            + delta.data.as_bytes().len()
+            + transcript.len();
+        if bytes > hellas_rpc::protocol::invocation::MAX_INVOCATION_BYTES {
+            return Err(BackendError::Output(
+                "audio exceeds the invocation byte limit".into(),
+            ));
+        }
+        audio.data.extend_from_slice(delta.data.as_bytes());
+        audio.transcript.push_str(transcript);
+        Ok(())
+    }
+
     fn push_text(&mut self, index: usize, channel: TextChannel, delta: String) {
         if let Some(text) = self
             .text
@@ -235,6 +268,7 @@ impl CollectedOutput {
             .into_iter()
             .map(|(_, item)| item)
             .collect::<Vec<_>>();
+        output.extend(self.audio.map(OutputItem::Audio));
         output.append(&mut self.structured);
         output
     }
