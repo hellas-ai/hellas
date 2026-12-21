@@ -1,7 +1,7 @@
 //! Keep the configured archive window even when marshal advances its processed floor.
 //! Both roles cap pruning at durable execution. Zero keeps the complete archive.
 use super::*;
-use commonware_consensus::simplex::marshal::store::{Blocks, Certificates};
+use commonware_consensus::simplex::marshal::store::{BlockReader, Blocks, Certificates};
 use commonware_consensus::simplex::types::Finalization as Certificate;
 use commonware_runtime::Handle;
 use commonware_storage::{
@@ -74,8 +74,11 @@ impl<T: Blocks<Block = Arc<HellasBlock>>> Blocks for Retained<T> {
     fn prepare_read_by_digest(
         &self,
         digest: Digest,
-    ) -> Lookup<impl Future<Output = Result<Option<Self::Block>, Self::Error>> + Send + 'static>
-    {
+    ) -> Lookup<
+        impl Future<Output = Result<Option<Self::Block>, <Self::Reader as BlockReader>::Error>>
+        + Send
+        + 'static,
+    > {
         self.inner.prepare_read_by_digest(digest)
     }
     async fn put(mut self, digest: Digest, block: &Self::Block) -> Result<Self, Self::Error> {

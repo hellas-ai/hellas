@@ -77,7 +77,7 @@ impl From<BatchError<Family>> for ExecutionError {
             StatefulError::Stale => Self::Stale,
             StatefulError::Closed => Self::Closed,
             StatefulError::Invalid(reason) => Self::InvalidBatch(reason),
-            StatefulError::Fatal(reason) => Self::Storage(reason),
+            StatefulError::Fatal(reason) => Self::Storage(reason.to_string()),
         }
     }
 }
@@ -97,7 +97,7 @@ impl From<ExecutionError> for StatefulError {
             ExecutionError::Stale => Self::Stale,
             ExecutionError::Closed => Self::Closed,
             ExecutionError::InvalidBatch(reason) => Self::Invalid(reason),
-            error if error.is_fatal_storage() => Self::Fatal(error.to_string()),
+            error if error.is_fatal_storage() => Self::Fatal(Box::new(error)),
             error => Self::Invalid(error.to_string()),
         }
     }
