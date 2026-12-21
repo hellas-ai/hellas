@@ -130,22 +130,19 @@ impl WireAdaptor for OpenAiResponsesAdaptor {
         context: RenderContext,
     ) -> AdaptorResult<WireResponse> {
         let failed = result.error.as_ref();
+        let status = terminal_status(result.stop_reason);
         let mut body = response_json(ResponseJsonParts {
             response_id: &context.response_id,
             created_at: context.created_at,
             model: &request.model,
-            status: if failed.is_some() {
-                "failed"
-            } else {
-                terminal_response_status(result.stop_reason)
-            },
+            status: if failed.is_some() { "failed" } else { status },
             output: output_items_json(
                 &context.message_id,
                 &result.output,
                 if failed.is_some() {
                     "incomplete"
                 } else {
-                    terminal_item_status(result.stop_reason)
+                    status
                 },
             )?,
             usage: result.usage,
@@ -294,14 +291,14 @@ impl WireAdaptor for OpenAiResponsesAdaptor {
                 if let Some(usage) = usage {
                     state.usage = Some(usage);
                 }
-                let item_status = terminal_item_status(stop_reason);
-                let mut events = finish_open_items(state, item_status);
-                let output = completed_output_items(state, item_status);
+                let status = terminal_status(stop_reason);
+                let mut events = finish_open_items(state, status);
+                let output = completed_output_items(state, status);
                 let mut response = response_json(ResponseJsonParts {
                     response_id: &state.response_id,
                     created_at: state.created_at,
                     model: &request.model,
-                    status: terminal_response_status(stop_reason),
+                    status,
                     output,
                     usage: state.usage,
                     metadata: request_metadata(request),
@@ -678,11 +675,13 @@ fn output_items_json(
                 name,
                 namespace,
                 arguments,
+                incomplete,
             } => items.push(function_call_json(
                 id,
                 name,
                 namespace.as_deref(),
                 &json_to_output_string(arguments),
+                *incomplete,
                 status,
             )),
             OutputItem::Reasoning(ReasoningItem::Responses(item)) => items.push(item.clone()),
@@ -1073,16 +1072,12 @@ fn response_tool_call_mut(
 }
 
 fn response_tool_call_item(call: &ResponseToolCallState, status: &str) -> JsonValue {
-    let status = if call.incomplete {
-        "incomplete"
-    } else {
-        status
-    };
     function_call_json(
         &call.id,
         &call.name,
         call.namespace.as_deref(),
         &call.arguments,
+        call.incomplete,
         status,
     )
 }
@@ -1092,8 +1087,10 @@ fn function_call_json(
     name: &str,
     namespace: Option<&str>,
     arguments: &str,
+    incomplete: bool,
     status: &str,
 ) -> JsonValue {
+    let status = if incomplete { "incomplete" } else { status };
     let mut item = json!({
         "id": id,
         "type": "function_call",
@@ -1332,16 +1329,7 @@ fn output_text_json(
     part
 }
 
-fn terminal_item_status(stop_reason: StopReason) -> &'static str {
-    match stop_reason {
-        StopReason::MaxOutputTokens | StopReason::ContentFilter | StopReason::Cancelled => {
-            "incomplete"
-        }
-        StopReason::EndOfText | StopReason::StopSequence | StopReason::ToolCall => "completed",
-    }
-}
-
-fn terminal_response_status(stop_reason: StopReason) -> &'static str {
+fn terminal_status(stop_reason: StopReason) -> &'static str {
     match stop_reason {
         StopReason::MaxOutputTokens | StopReason::ContentFilter | StopReason::Cancelled => {
             "incomplete"
@@ -1681,6 +1669,7 @@ mod tests {
                         commitment: Some("aa".repeat(32)),
                         provider: Some("secp256k1:02".into()),
                         transcript: Some("c2lnbmVk".into()),
+                        transcript_digest: None,
                     }),
                     error: None,
                 },
@@ -1719,6 +1708,7 @@ mod tests {
                         commitment: Some("aa".repeat(32)),
                         provider: Some("secp256k1:02".into()),
                         transcript: Some("c2lnbmVk".into()),
+                        transcript_digest: None,
                     }),
                     error: Some(crate::ExecutionErrorInfo {
                         message: "provider failed".to_string(),
@@ -1757,6 +1747,7 @@ mod tests {
                         name: "lookup".to_string(),
                         arguments: json!({"query": "tea"}),
                         namespace: None,
+                        incomplete: false,
                     }],
                     usage: None,
                     stop_reason: StopReason::ToolCall,

@@ -116,9 +116,10 @@ enum Commands {
         #[command(subcommand)]
         command: commands::upstreams::UpstreamsCommand,
     },
-    /// Become the owner of a fresh node with the invite its `serve` printed.
+    /// Import an access file or claim a fresh node with its invitation.
     Pair {
-        /// The `hellas-invite:...` line, copied from the node's own console.
+        /// Path to an access file or the `hellas-invite:...` line from the node.
+        #[arg(value_name = "FILE_OR_INVITE")]
         invite: String,
         /// Name for the paired node in this home.
         #[arg(long, default_value = "default")]

@@ -163,7 +163,9 @@ impl From<&NodeStoreError> for WorkRefused {
                 TemplateError::PathMethod => C::PathMethod,
                 TemplateError::Tls => C::Tls,
                 TemplateError::Headers => C::Headers,
-                TemplateError::GenerationCap => C::GenerationCap,
+                TemplateError::GenerationCap | TemplateError::GenerationOutOfBounds { .. } => {
+                    C::GenerationCap
+                }
                 TemplateError::StreamUsage => C::StreamUsage,
                 TemplateError::ResponseCap => C::ResponseCap,
                 TemplateError::Overlap | TemplateError::Profile | TemplateError::Malformed => {

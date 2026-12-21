@@ -4,6 +4,7 @@ use hellas_auth::Digest;
 use hellas_auth::authority::{GrantId, UnixMillis};
 
 mod cache;
+mod cancel;
 mod configuration;
 mod delivery;
 mod expiry;

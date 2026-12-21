@@ -87,7 +87,10 @@ impl BackendStream {
                     output.push_tool_arguments(delta.index, delta.delta)
                 }
                 OutputEvent::ToolCallEnd(end) => {
-                    output.finish_tool_call(end.index, end.arguments, end.namespace)
+                    let tool = output.tool_mut(end.index);
+                    tool.arguments = Some(end.arguments);
+                    tool.namespace = end.namespace;
+                    tool.incomplete = end.incomplete;
                 }
                 OutputEvent::StructuredOutputDelta(delta) => output.push_structured(delta),
                 OutputEvent::ProviderItem(crate::ProviderItem::Done(item)) => {
@@ -165,33 +168,17 @@ impl CollectedOutput {
     }
 
     fn start_tool_call(&mut self, start: ToolCallStart) {
-        if let Some(tool) = self.tools.iter_mut().find(|tool| tool.index == start.index) {
-            tool.id = start.id;
-            tool.name = start.name;
-            tool.arguments_delta.clear();
-            tool.arguments = None;
-            tool.namespace = None;
-        } else {
-            self.tools.push(CollectedToolCall {
-                index: start.index,
-                id: start.id,
-                name: start.name,
-                arguments_delta: String::new(),
-                arguments: None,
-                namespace: None,
-            });
-        }
+        *self.tool_mut(start.index) = CollectedToolCall {
+            index: start.index,
+            id: start.id,
+            name: start.name,
+            ..Default::default()
+        };
     }
 
     fn push_tool_arguments(&mut self, index: usize, delta: String) {
         let tool = self.tool_mut(index);
         tool.arguments_delta.push_str(&delta);
-    }
-
-    fn finish_tool_call(&mut self, index: usize, arguments: JsonValue, namespace: Option<String>) {
-        let tool = self.tool_mut(index);
-        tool.arguments = Some(arguments);
-        tool.namespace = namespace;
     }
 
     fn push_structured(&mut self, delta: StructuredDelta) {
@@ -226,6 +213,7 @@ impl CollectedOutput {
                     id: tool.id.unwrap_or_default(),
                     name: tool.name,
                     namespace: tool.namespace,
+                    incomplete: tool.incomplete,
                     arguments,
                 },
             ));
@@ -245,11 +233,7 @@ impl CollectedOutput {
         } else {
             self.tools.push(CollectedToolCall {
                 index,
-                id: None,
-                name: String::new(),
-                arguments_delta: String::new(),
-                arguments: None,
-                namespace: None,
+                ..Default::default()
             });
             self.tools.last_mut().expect("inserted tool call")
         }
@@ -262,6 +246,7 @@ struct CollectedText {
     text: String,
 }
 
+#[derive(Default)]
 struct CollectedToolCall {
     index: usize,
     id: Option<String>,
@@ -269,6 +254,7 @@ struct CollectedToolCall {
     arguments_delta: String,
     arguments: Option<JsonValue>,
     namespace: Option<String>,
+    incomplete: bool,
 }
 
 #[cfg(test)]
@@ -333,6 +319,7 @@ mod tests {
                 commitment: Some("call".to_string()),
                 provider: Some("secp256k1:02".to_string()),
                 transcript: None,
+                transcript_digest: None,
             }),
         );
 
@@ -346,6 +333,7 @@ mod tests {
                 commitment: Some("signed".to_string()),
                 provider: Some("secp256k1:02".to_string()),
                 transcript: Some("dHJhbnNjcmlwdA==".to_string()),
+                transcript_digest: None,
             })
         );
         assert_eq!(
@@ -359,6 +347,7 @@ mod tests {
                     id: "call_1".to_string(),
                     name: "lookup".to_string(),
                     namespace: None,
+                    incomplete: false,
                     arguments: json!({"query": "tea"}),
                 },
             ]

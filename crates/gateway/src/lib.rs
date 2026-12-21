@@ -193,7 +193,8 @@ pub trait WorkExecutionBackend: Send + Sync {
     fn backends(&self) -> Vec<BackendInfo>;
     /// The provider's acceptance, authenticated prefixes, the signed
     /// transcript, then durable completion. After proposal the backend owns
-    /// collection and funding obligations across disconnects.
+    /// collection and funding obligations across disconnects, unless it
+    /// cancels the work with its provider.
     fn fetch(
         &self,
         backend: &str,
@@ -277,6 +278,7 @@ fn request_error(error: hellas_adaptors::openai::RequestError) -> Response {
 /// A refusal or failure on `path`, in the error shape of the wire format
 /// served there: Anthropic's on its Messages path, OpenAI's elsewhere.
 fn path_error(path: &str, status: StatusCode, message: impl Into<String>) -> Response {
+    log_error(status);
     let render = if path == state::ANTHROPIC_PATH {
         hellas_adaptors::anthropic::render_error
     } else {
@@ -284,6 +286,17 @@ fn path_error(path: &str, status: StatusCode, message: impl Into<String>) -> Res
     };
     dispatch::wire_response(render(status.as_u16(), message.into()))
         .unwrap_or_else(|_| status.into_response())
+}
+
+/// Paths and error details can include caller or seller data. Keep them
+/// out of the operator log even when the client receives a detailed error.
+fn log_error(status: StatusCode) {
+    let code = status.as_u16();
+    if status.is_server_error() {
+        warn!(target: "hellas_request", status = code, "gateway request failed");
+    } else {
+        info!(target: "hellas_request", status = code, "gateway refused request");
+    }
 }
 
 /// Wrap an event stream as an SSE response. The stream IS the producer —
@@ -341,6 +354,8 @@ fn payment_header(mut response: Response, error: &BackendError) -> Response {
     response
 }
 
+#[cfg(test)]
+mod log_tests;
 #[cfg(test)]
 mod test_support;
 

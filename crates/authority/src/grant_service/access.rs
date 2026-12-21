@@ -228,4 +228,10 @@ impl GrantWork {
     pub fn stream(&self, request: StreamResultRequest) -> PaidResultStream {
         self.service.stream(self.access.clone(), request)
     }
+    pub async fn cancel(
+        &self,
+        request: &hellas_rpc::pb::work::CancelWorkRequest,
+    ) -> hellas_rpc::pb::work::CancelWorkResponse {
+        self.service.cancel(&self.access, request).await
+    }
 }

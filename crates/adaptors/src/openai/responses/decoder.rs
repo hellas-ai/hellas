@@ -851,8 +851,9 @@ mod tests {
                 .unwrap();
             let mut state = adaptor.initial_state(&request, RenderContext::new("r1", "m1", 0));
             adaptor.render_stream_start(&request, &mut state).unwrap();
+            let projected = project_events(&events).unwrap();
             let mut sent = Vec::new();
-            for event in project_events(&events).unwrap() {
+            for event in projected.iter().cloned() {
                 for rendered in adaptor
                     .render_stream_event(&request, &mut state, event)
                     .unwrap()
@@ -867,7 +868,20 @@ mod tests {
                 .find(|event| event["type"] == "response.output_item.done")
                 .unwrap();
             let terminal = &sent.last().unwrap()["response"]["output"][0];
-            for item in [&done["item"], terminal] {
+            let outputs = projected.into_iter();
+            let stream = crate::BackendStream::new(
+                futures_util::stream::iter(outputs.map(|event| Ok(event.into()))),
+                None,
+            );
+            let result = futures_executor::block_on(stream.collect()).unwrap();
+            let response = adaptor
+                .render_response(&request, result, RenderContext::new("r1", "m1", 0))
+                .unwrap();
+            let crate::WireBody::Json(body) = response.body else {
+                panic!("expected JSON")
+            };
+            assert_eq!(body["status"], "completed");
+            for item in [&done["item"], terminal, &body["output"][0]] {
                 assert_eq!(item["namespace"], "collaboration");
                 assert_eq!(item["arguments"], "{}");
                 assert_eq!(item["status"], status);

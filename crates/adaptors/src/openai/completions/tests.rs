@@ -66,6 +66,7 @@ fn render_response_uses_completion_shape() {
             commitment: Some("aa".repeat(32)),
             provider: Some("secp256k1:02".into()),
             transcript: Some("c2lnbmVk".into()),
+            transcript_digest: None,
         }),
         error: None,
     };

@@ -132,6 +132,7 @@ fn render_response_accepts_raw_assistant_message() {
             commitment: Some("aa".repeat(32)),
             provider: Some("secp256k1:02".into()),
             transcript: Some("c2lnbmVk".into()),
+            transcript_digest: None,
         }),
         error: None,
     };
@@ -374,4 +375,36 @@ fn logprobs_are_requested_and_rendered() {
 
     let maximal = json!({"model": "m", "messages": [], "reasoning_effort": "maximal"});
     assert!(adaptor().parse(raw(maximal)).is_err());
+}
+
+#[test]
+fn seller_requires_done_after_finish() {
+    use crate::seller::StreamDecoder;
+
+    let finish = b"data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n";
+    let usage = b"data: {\"choices\":[],\"usage\":{\"total_tokens\":2}}\n\n";
+    let mut cut = seller::Decoder::default();
+    cut.push(finish).unwrap();
+    cut.push(usage).unwrap();
+    assert!(cut.finish().is_err());
+
+    let mut complete = seller::Decoder::default();
+    complete.push(finish).unwrap();
+    complete.push(usage).unwrap();
+    complete.push(b"data: [DO").unwrap();
+    complete.push(b"NE]\n\n").unwrap();
+    assert!(matches!(
+        complete.finish().unwrap().as_slice(),
+        [OutputEvent::Finished {
+            usage: Some(Usage {
+                total_tokens: Some(2),
+                ..
+            }),
+            ..
+        }]
+    ));
+
+    let mut early = seller::Decoder::default();
+    early.push(b"data: [DONE]\n\n").unwrap();
+    assert!(early.push(finish).is_err());
 }

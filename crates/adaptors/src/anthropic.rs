@@ -667,8 +667,17 @@ fn validate_output_config(value: &JsonValue) -> AdaptorResult<()> {
     Ok(())
 }
 
-/// Clearing thinking from earlier turns changes nothing here: history never
-/// carries thinking blocks. Any other edit would rewrite the prompt.
+/// Re-encoding loses context edits. Only the original Messages body can
+/// delegate selective clearing of historical thinking to the seller.
+pub fn clears_history(raw: &RawRequest, canonical: &CanonicalExecution) -> bool {
+    raw.value()
+        .pointer("/context_management/edits")
+        .and_then(JsonValue::as_array)
+        .is_some_and(|edits| edits.iter().any(|edit| edit["keep"] != "all"))
+        && matches!(&canonical.input, Input::Items(items)
+            if items.iter().any(|item| matches!(item, InputItem::Reasoning(_))))
+}
+
 fn validate_context_management(value: &JsonValue) -> AdaptorResult<()> {
     let object = value.as_object().ok_or_else(|| {
         AdaptorError::invalid_request("`context_management` must be a JSON object")
@@ -689,6 +698,7 @@ fn validate_context_management(value: &JsonValue) -> AdaptorResult<()> {
 
 fn output_blocks_json(output: &[OutputItem]) -> Vec<JsonValue> {
     let mut text = String::new();
+    let mut reasoning = String::new();
     let mut blocks = Vec::new();
     // Signed thinking blocks hold the reasoning text and open the message.
     let thinking: Vec<JsonValue> = output
@@ -704,9 +714,15 @@ fn output_blocks_json(output: &[OutputItem]) -> Vec<JsonValue> {
                 channel: TextChannel::Reasoning,
                 ..
             } if !thinking.is_empty() => {}
+            // Unsigned reasoning becomes a thinking block, as it does when
+            // streamed, rather than running into the answer text.
             OutputItem::Text {
                 text: part,
-                channel: TextChannel::Output | TextChannel::Reasoning,
+                channel: TextChannel::Reasoning,
+            } => reasoning.push_str(part),
+            OutputItem::Text {
+                text: part,
+                channel: TextChannel::Output,
             } => text.push_str(part),
             OutputItem::StructuredJson(value) => text.push_str(&json_to_wire_string(value)),
             OutputItem::ToolCall {
@@ -728,10 +744,12 @@ fn output_blocks_json(output: &[OutputItem]) -> Vec<JsonValue> {
             OutputItem::Annotation(_) | OutputItem::Reasoning(_) | OutputItem::Logprobs(_) => {}
         }
     }
-    if !text.is_empty() || blocks.is_empty() && thinking.is_empty() {
+    if !text.is_empty() || blocks.is_empty() && thinking.is_empty() && reasoning.is_empty() {
         blocks.insert(0, json!({"type": "text", "text": text}));
     }
-    thinking.into_iter().chain(blocks).collect()
+    let unsigned =
+        (!reasoning.is_empty()).then(|| json!({"type": "thinking", "thinking": reasoning}));
+    thinking.into_iter().chain(unsigned).chain(blocks).collect()
 }
 
 /// A signed thinking block ends the thinking streamed so far with its

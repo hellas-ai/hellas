@@ -1034,6 +1034,39 @@ async fn accept_get(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream
     socket
 }
 
+/// A stopped Fetch job drops its provider stream (the executor breaks out of
+/// its event loop on cancellation and drops the projection). That drop is the
+/// abort: the upstream, still holding the body of an event stream, sees its
+/// connection close and can stop work it no longer has a reader for.
+#[tokio::test]
+async fn dropping_the_response_stream_aborts_the_upstream_request() {
+    let (listener, provider, request) = plaintext_origin().await;
+    let upstream = tokio::spawn(async move {
+        let mut socket = accept_get(&listener).await;
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                  transfer-encoding: chunked\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        // A reader that went away reads as the end of the request stream.
+        let mut byte = [0_u8; 1];
+        socket.read(&mut byte).await
+    });
+    let response = provider.run(prepared(&request)).await.unwrap();
+    assert_eq!(response.head.http.as_ref().unwrap().status, 200);
+    assert!(!upstream.is_finished());
+    drop(response);
+    let read = tokio::select! {
+        read = upstream => read.unwrap(),
+        () = context().sleep(Duration::from_secs(5)) => {
+            panic!("the upstream request outlived its dropped stream")
+        }
+    };
+    assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+}
+
 #[tokio::test]
 async fn a_refused_plaintext_connection_reports_the_socket_error() {
     let (listener, provider, mut request) = plaintext_origin().await;

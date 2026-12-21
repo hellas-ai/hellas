@@ -160,6 +160,11 @@ pub enum TemplateError {
     AudioOutput,
     #[error("invalid generation bound")]
     GenerationCap,
+    #[error(
+        "invalid generation bound: the request asks for {requested} output tokens; \
+         the operation allows 1 to {allowed}"
+    )]
+    GenerationOutOfBounds { requested: u64, allowed: u64 },
     #[error("invalid streaming usage request")]
     StreamUsage,
     #[error("request body exceeds the operation's byte limit")]
@@ -1111,7 +1116,17 @@ mod tests {
             ),
             (
                 r#"{"model":"m","max_tokens":65}"#,
-                TemplateError::GenerationCap,
+                TemplateError::GenerationOutOfBounds {
+                    requested: 65,
+                    allowed: 64,
+                },
+            ),
+            (
+                r#"{"model":"m","max_tokens":0}"#,
+                TemplateError::GenerationOutOfBounds {
+                    requested: 0,
+                    allowed: 64,
+                },
             ),
             (
                 r#"{"model":"m","max_tokens":4,"n":2}"#,
@@ -1137,6 +1152,16 @@ mod tests {
             );
             assert_eq!(terms.select(&signed), Err(expected), "{body}");
         }
+        // A client told only "invalid" cannot tell which number to change.
+        assert_eq!(
+            TemplateError::GenerationOutOfBounds {
+                requested: 16384,
+                allowed: 4096
+            }
+            .to_string(),
+            "invalid generation bound: the request asks for 16384 output tokens; \
+             the operation allows 1 to 4096"
+        );
     }
 
     #[cfg(feature = "compression")]

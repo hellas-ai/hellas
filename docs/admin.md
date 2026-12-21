@@ -256,7 +256,11 @@ example, `["a","b","c"]` permits `b,a`, `c` and `a, b, c`, and the request is
 signed with `a,b`, `c` and `a,b,c`. A `one_of` list of combinations is refused.
 A gateway translating a Messages client to another protocol accepts only the
 pinned `anthropic-version` from the client and sends the destination
-operation's own headers; it refuses any beta header it would have to translate. Every request must state its output cap (`max_output_tokens`
+operation's own headers. It leaves the client's `anthropic-beta` tokens and
+query (Claude Code's `claude-code-20250219` and `?beta=true`) behind: both
+belong to the client's protocol, and the translation still refuses any body
+field the destination cannot express. An `openai-beta` header it would have to
+translate is refused. Every request must state its output cap (`max_output_tokens`
 for Responses; `max_tokens`, or an equal `max_completion_tokens`, for Chat and
 Messages), at most the profile's, and `n` may only be 1. A streamed Chat request
 must ask for usage. Missing or excessive caps are refused before reservation;
@@ -531,12 +535,10 @@ hellas transcribe --model hf://unsloth/whisper-tiny@34457cb234c8624f23ac71600077
   --backend hellas/catena-b6ce4019110e-hip-gfx1151
 ```
 
-Every job command (`transcribe`, `text`, `image`, `run`, `fetch` and
-`transact --job DIR`) takes `--access FILE`, as does `gateway`. The file is
-checked against this home's principal and device, and the provider's offer
-signature is verified. A single-policy offer selects its resource
-automatically; an offer with several policies also takes `--resource ID`. The
-provider address comes from the verified signed offer. An explicit
+Job commands take `--access FILE`. Hellas checks the file against this home's
+principal and device and verifies the provider's signature. For an offer with
+several policies, specify `--resource ID`. Otherwise Hellas selects the only
+resource. The provider address comes from the signed offer. An explicit
 `--provider ENROLLMENT_ID@NODE_ID` must match it. Job commands use the
 [requester's Apple policy](paid-gateway.md#buy) to verify Apple providers.
 Use `--assurance apple-app-attest` to require a Secure Enclave provider.

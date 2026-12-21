@@ -73,7 +73,10 @@ async fn signed_model_and_settings_limits_reject_before_client_signing_and_provi
         (br#"{"model":"fixture"}"#, TemplateError::GenerationCap),
         (
             br#"{"model":"fixture","max_tokens":9}"#,
-            TemplateError::GenerationCap,
+            TemplateError::GenerationOutOfBounds {
+                requested: 9,
+                allowed: 8,
+            },
         ),
         (
             br#"{"model":"fixture","max_tokens":8,"n":2}"#,

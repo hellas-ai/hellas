@@ -34,6 +34,8 @@ struct Https {
     root_der: String,
     calls: Arc<AtomicUsize>,
     finish: Arc<Semaphore>,
+    /// Notified when a caller closes a streamed request held before its rest.
+    aborted: Arc<tokio::sync::Notify>,
     task: tokio::task::JoinHandle<()>,
 }
 impl Drop for Https {
@@ -52,10 +54,16 @@ impl Https {
         );
         let calls = Arc::new(AtomicUsize::new(0));
         let finish = Arc::new(Semaphore::new(0));
-        let (count, release) = (calls.clone(), finish.clone());
+        let aborted = Arc::new(tokio::sync::Notify::new());
+        let (count, release, abort) = (calls.clone(), finish.clone(), aborted.clone());
         let task = tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
-                let (acceptor, count, release) = (acceptor.clone(), count.clone(), release.clone());
+                let (acceptor, count, release, abort) = (
+                    acceptor.clone(),
+                    count.clone(),
+                    release.clone(),
+                    abort.clone(),
+                );
                 tokio::spawn(async move {
                     let address = socket.local_addr();
                     let mut socket = match acceptor.accept(socket).await {
@@ -114,7 +122,17 @@ impl Https {
                         let split = bytes.find("\n\n").unwrap() + 2;
                         socket.write_all(&bytes.as_bytes()[..split]).await.unwrap();
                         socket.flush().await.unwrap();
-                        release.acquire().await.unwrap().forget();
+                        // The caller sends nothing more: a read ends only
+                        // when it closes the request.
+                        let mut byte = [0_u8; 1];
+                        tokio::select! {
+                            permit = release.acquire() => permit.unwrap().forget(),
+                            read = socket.read(&mut byte) => {
+                                assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+                                abort.notify_one();
+                                return;
+                            }
+                        }
                         socket.write_all(&bytes.as_bytes()[split..]).await.unwrap();
                     } else {
                         socket.write_all(bytes.as_bytes()).await.unwrap();
@@ -128,6 +146,7 @@ impl Https {
             root_der,
             calls,
             finish,
+            aborted,
             task,
         }
     }

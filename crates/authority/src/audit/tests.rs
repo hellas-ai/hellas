@@ -184,6 +184,19 @@ async fn checked_services_audit_reads_and_final_refusals_without_request_content
     let event = events.last("work.accept", "denied");
     assert_eq!(event["verified"], "false");
     assert_eq!(event["reason"], GrantRefusalCode::Malformed.as_str_name());
+    // A cancellation names its decision too; with no job on the caller's
+    // channel, there is nothing the caller owns to cancel.
+    work.cancel(&CancelWorkRequest {
+        route: Some(WorkRoute::grant(authorization.channel_id.0)),
+        work_id: vec![9; 32],
+    })
+    .await;
+    let event = events.last("work.cancel", "denied");
+    assert_eq!(event["verified"], "true");
+    assert_eq!(
+        event["reason"],
+        GrantRefusalCode::Unauthorized.as_str_name()
+    );
     let recorded = format!("{:?}", events.0.lock().unwrap());
     for forbidden in [
         "sensitive-resource-canary",

@@ -68,6 +68,7 @@ fn render_response_accepts_raw_blocks() {
             commitment: Some("aa".repeat(32)),
             provider: Some("secp256k1:02".into()),
             transcript: Some("c2lnbmVk".into()),
+            transcript_digest: None,
         }),
         error: None,
     };
@@ -117,6 +118,43 @@ fn parse_project_render_uses_projected_request() {
     };
     assert_eq!(body["model"], request.model);
     assert_eq!(body["content"][0]["text"], "done");
+}
+
+#[test]
+fn unsigned_reasoning_renders_as_a_thinking_block() {
+    let request = sample_request();
+    let response = adaptor()
+        .render_response(
+            &request,
+            ExecutionResult {
+                output: vec![
+                    OutputItem::Text {
+                        text: "The user wants OK.".to_string(),
+                        channel: TextChannel::Reasoning,
+                    },
+                    OutputItem::Text {
+                        text: "OK".to_string(),
+                        channel: TextChannel::Output,
+                    },
+                ],
+                usage: None,
+                stop_reason: StopReason::EndOfText,
+                provenance: None,
+                error: None,
+            },
+            RenderContext::new("msg-test", "msg-test", 0),
+        )
+        .unwrap();
+    let WireBody::Json(body) = response.body else {
+        panic!("expected json body");
+    };
+    assert_eq!(
+        body["content"],
+        json!([
+            {"type": "thinking", "thinking": "The user wants OK."},
+            {"type": "text", "text": "OK"},
+        ])
+    );
 }
 
 #[test]
@@ -343,6 +381,7 @@ fn tools_and_tool_history_reach_canonical_execution() {
                     name: "bash".into(),
                     arguments: json!({"command": "ls"}),
                     namespace: None,
+                    incomplete: false,
                 }],
                 usage: None,
                 stop_reason: StopReason::ToolCall,

@@ -5,7 +5,7 @@ use crate::seller::{
 };
 use crate::{
     AdaptorError, AdaptorResult, CanonicalExecution, ContentPart, Input, InputItem, Message,
-    OutputEvent, StopReason, TextChannel, ToolChoice, ToolKind, Usage,
+    OutputEvent, ReasoningItem, StopReason, TextChannel, ToolChoice, ToolKind, Usage,
 };
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
@@ -30,6 +30,10 @@ pub(crate) fn encode(
         Input::Messages(input) => input.iter().cloned().map(InputItem::Message).collect(),
         Input::Items(items) => items.clone(),
     };
+    // Replayed reasoning goes back as the `reasoning_content` of the assistant
+    // turn it preceded, the field the seller streamed it in.
+    let mut reasoning_text = String::new();
+    let unattached = || refused("reasoning without an assistant turn");
     for item in &items {
         match item {
             InputItem::Message(message) => messages.push(message_json(message, own)?),
@@ -53,10 +57,28 @@ pub(crate) fn encode(
                 "role": "tool", "tool_call_id": call_id,
                 "content": plain_text(output, "tool result")?,
             })),
-            InputItem::Reasoning(_) => return Err(refused("a reasoning item")),
+            InputItem::Reasoning(item) => {
+                reasoning_text.push_str(&replayed_reasoning(item)?);
+                continue;
+            }
             InputItem::Raw(message) if own => messages.push(forwarded(message)),
             InputItem::Raw(_) => return Err(refused("another protocol's input item")),
         }
+        if !reasoning_text.is_empty() {
+            let turn = messages
+                .last_mut()
+                .filter(|m| m["role"] == "assistant")
+                .ok_or_else(unattached)?;
+            if let JsonValue::String(text) = &mut turn["reasoning_content"] {
+                text.push_str(&reasoning_text);
+                reasoning_text.clear();
+            } else {
+                turn["reasoning_content"] = JsonValue::String(std::mem::take(&mut reasoning_text));
+            }
+        }
+    }
+    if !reasoning_text.is_empty() {
+        return Err(unattached());
     }
     let tools = canonical
         .tools
@@ -99,7 +121,7 @@ pub(crate) fn encode(
             ("messages", Some(JsonValue::Array(messages))),
             (
                 "tools",
-                (!tools.is_empty()).then(|| JsonValue::Array(tools)),
+                (!tools.is_empty()).then_some(JsonValue::Array(tools)),
             ),
             ("tool_choice", choice),
             ("response_format", format),
@@ -130,7 +152,15 @@ pub(crate) fn encode(
 }
 
 fn message_json(message: &Message, own: bool) -> AdaptorResult<JsonValue> {
-    let mut value = json!({"role": message.role});
+    // `system` is the instruction role every Chat seller takes: OpenAI reads
+    // it as `developer` on models that have that role, while chat templates
+    // that know no `developer` (DS4.1's) refuse the request. A request that
+    // arrived as Chat keeps the role its client chose.
+    let role = match message.role.as_str() {
+        "developer" if !own => "system",
+        role => role,
+    };
+    let mut value = json!({"role": role});
     value["content"] = match message.content.as_slice() {
         [] => JsonValue::Null,
         [ContentPart::Text { text, .. }] => json!(text),
@@ -164,19 +194,55 @@ fn message_json(message: &Message, own: bool) -> AdaptorResult<JsonValue> {
     Ok(value)
 }
 
+/// The readable text of a replayed reasoning item: a Responses item's
+/// reasoning text, else its summary, or a Messages `thinking` block's text.
+/// Sealed reasoning (`encrypted_content`, `redacted_thinking`) with no text
+/// is refused: only its own protocol can read it, and dropping it would
+/// change what the model sees.
+fn replayed_reasoning(item: &ReasoningItem) -> AdaptorResult<String> {
+    let texts = |parts: &JsonValue| -> String {
+        parts
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|part| part["text"].as_str())
+            .collect()
+    };
+    let (text, sealed) = match item {
+        ReasoningItem::Responses(item) => {
+            let text = match texts(&item["content"]) {
+                text if text.is_empty() => texts(&item["summary"]),
+                text => text,
+            };
+            (
+                text,
+                item.get("encrypted_content").is_some_and(|v| !v.is_null()),
+            )
+        }
+        ReasoningItem::Messages(block) => (
+            block["thinking"].as_str().unwrap_or("").to_string(),
+            block["type"] == "redacted_thinking",
+        ),
+    };
+    if text.is_empty() && sealed {
+        return Err(refused("sealed reasoning"));
+    }
+    Ok(text)
+}
+
 fn tool_call_json(id: &str, name: &str, arguments: &JsonValue) -> JsonValue {
     json!({"id": id, "type": "function", "function": {
         "name": name, "arguments": arguments_text(arguments),
     }})
 }
 
-/// Decodes a Chat Completions stream. The terminal needs a finish reason; the
-/// usage chunk the request asks for follows it.
+/// Chat streams end with a finish reason, optional usage, then `[DONE]`.
 #[derive(Default)]
 pub(crate) struct Decoder {
     sse: crate::SseDecoder,
     calls: ToolCalls,
     stop: Option<StopReason>,
+    done: bool,
     usage: Option<Usage>,
 }
 
@@ -184,7 +250,13 @@ impl Decoder {
     fn frames(&mut self, frames: Vec<crate::WireStreamEvent>) -> AdaptorResult<Vec<OutputEvent>> {
         let mut events = Vec::new();
         for (_, chunk) in sse_json(frames)? {
-            let Some(chunk) = chunk else { continue };
+            let Some(chunk) = chunk else {
+                self.done = true;
+                continue;
+            };
+            if self.done {
+                return Err(AdaptorError::invalid_response("Chat data after [DONE]"));
+            }
             if let Some(error) = chunk.get("error") {
                 return Err(AdaptorError::invalid_response(format!(
                     "seller error: {}",
@@ -249,6 +321,11 @@ impl StreamDecoder for Decoder {
         let stop_reason = self
             .stop
             .ok_or_else(|| AdaptorError::invalid_response("Chat stream ended without a finish"))?;
+        if !self.done {
+            return Err(AdaptorError::invalid_response(
+                "Chat stream ended without [DONE]",
+            ));
+        }
         events.push(OutputEvent::Finished {
             stop_reason,
             usage: self.usage,

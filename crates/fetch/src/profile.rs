@@ -253,7 +253,10 @@ impl Profile {
                 .ok_or(TemplateError::GenerationCap)?
         };
         if cap == 0 || cap > max {
-            return Err(TemplateError::GenerationCap);
+            return Err(TemplateError::GenerationOutOfBounds {
+                requested: cap,
+                allowed: max,
+            });
         }
         if let Some(stream) = request.get("stream") {
             let stream = stream.as_bool().ok_or(TemplateError::StreamUsage)?;

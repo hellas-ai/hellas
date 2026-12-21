@@ -6,8 +6,9 @@ use hellas_authority::grant_service::{GrantService, GrantWork};
 use hellas_rpc::call::{WithTrailer, with_trailer as wt};
 use hellas_rpc::pb::work::{
     AcceptWorkRequest, AcceptWorkResponse, AdmitCertificateRequest, AdmitCertificateResponse,
-    ExchangeSetupRequest, ExchangeSetupResponse, FundingKind, GetStandingRequest,
-    GetStandingResponse, StreamResultRequest, WorkRefusalCode, WorkRefused, WorkRoute,
+    CancelWorkRequest, CancelWorkResponse, ExchangeSetupRequest, ExchangeSetupResponse,
+    FundingKind, GetStandingRequest, GetStandingResponse, StreamResultRequest, WorkRefusalCode,
+    WorkRefused, WorkRoute,
 };
 use hellas_rpc::services::work::WorkHandler;
 use hellas_rpc::services::work_setup::WorkSetupHandler;
@@ -158,6 +159,14 @@ impl WorkHandler for UnmountedWork {
         ))
     }
 
+    async fn cancel_work(
+        &self,
+        _request: CancelWorkRequest,
+        _context: TransportContext,
+    ) -> Result<impl Into<WithTrailer<CancelWorkResponse>> + Send, WireStatus> {
+        Ok(CancelWorkResponse::refused(not_ready()))
+    }
+
     async fn admit_certificate(
         &self,
         _request: AdmitCertificateRequest,
@@ -227,6 +236,17 @@ impl WorkHandler for ConnectionWork {
             Handler::Grants(service) => wt(service.admit_certificate(request, context)).await,
             Handler::Payment(service) => wt(service.admit_certificate(request, context)).await,
             Handler::Unavailable => wt(UnmountedWork.admit_certificate(request, context)).await,
+        }
+    }
+    async fn cancel_work(
+        &self,
+        request: CancelWorkRequest,
+        context: TransportContext,
+    ) -> Result<impl Into<WithTrailer<CancelWorkResponse>> + Send, WireStatus> {
+        match self.handler(&context, request.route.as_ref()).await? {
+            Handler::Grants(service) => wt(service.cancel_work(request, context)).await,
+            Handler::Payment(service) => wt(service.cancel_work(request, context)).await,
+            Handler::Unavailable => wt(UnmountedWork.cancel_work(request, context)).await,
         }
     }
     async fn stream_result(

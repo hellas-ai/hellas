@@ -2886,6 +2886,24 @@ impl WorkHandler for WorkService {
         Ok(self.result_stream(request, context))
     }
 
+    /// Paid work is not cancelled: its payment requires the complete
+    /// durable terminal result.
+    async fn cancel_work(
+        &self,
+        _request: hellas_rpc::pb::work::CancelWorkRequest,
+        _context: TransportContext,
+    ) -> Result<
+        impl Into<hellas_rpc::call::WithTrailer<hellas_rpc::pb::work::CancelWorkResponse>> + Send,
+        WireStatus,
+    > {
+        use hellas_rpc::pb::work::CancelWorkResponse;
+        Ok(CancelWorkResponse::refused(WorkRefused {
+            code: WorkRefusalCode::Invalid as i32,
+            reason: "CancelWork requires grant funding".into(),
+            grant: None,
+        }))
+    }
+
     async fn admit_certificate(
         &self,
         request: AdmitCertificateRequest,

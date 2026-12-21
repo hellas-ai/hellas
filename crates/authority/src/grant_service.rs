@@ -45,6 +45,7 @@ use {
 };
 mod access;
 mod cache;
+mod cancel;
 pub(crate) mod delivery;
 pub(crate) use access::Access;
 pub use access::{GrantWork, WORK_EXECUTE, allowance_resource};
@@ -1307,6 +1308,16 @@ impl hellas_rpc::services::work::WorkHandler for GrantWork {
                     .and_then(|grant| GrantRefusalCode::try_from(grant.code).ok())
                     .is_some_and(|code| *refusal == refused(code))
             }))
+    }
+    async fn cancel_work(
+        &self,
+        request: hellas_rpc::pb::work::CancelWorkRequest,
+        _context: TransportContext,
+    ) -> Result<
+        impl Into<hellas_rpc::call::WithTrailer<hellas_rpc::pb::work::CancelWorkResponse>> + Send,
+        WireStatus,
+    > {
+        Ok(self.cancel(&request).await)
     }
     async fn admit_certificate(
         &self,

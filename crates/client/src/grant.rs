@@ -53,10 +53,11 @@ use hellas_rpc::{ContentRef, protocol::content::encode_reference};
 use hellas_rpc::{
     OutputEventEnvelope, ProviderEnrollmentBundle,
     pb::work::{
-        AcceptWorkRequest, AcceptWorkResponse, GetStandingRequest, GetStandingResponse,
-        GrantRefusalCode, GrantTerminalMetadata, GrantTerminalState, StreamResultRequest,
-        WorkRefusalCode, WorkRefused, WorkRoute, WorkStreamEvent, accept_work_response,
-        get_standing_response, work_stream_event,
+        AcceptWorkRequest, AcceptWorkResponse, CancelWorkRequest, CancelWorkResponse,
+        GetStandingRequest, GetStandingResponse, GrantRefusalCode, GrantTerminalMetadata,
+        GrantTerminalState, StreamResultRequest, WorkRefusalCode, WorkRefused, WorkRoute,
+        WorkStreamEvent, accept_work_response, cancel_work_response, get_standing_response,
+        work_stream_event,
     },
 };
 use hellas_store::content::{LocalStore, Scope};
@@ -162,6 +163,11 @@ pub enum GrantClientError {
     StaleNonce { first: u64, second: u64 },
     #[error("the acceptance deadline has not passed; lost request bodies cannot be retried yet")]
     RecoveryTooEarly,
+    /// The caller stopped before the terminal and the provider confirmed the
+    /// cancellation, or that the job had already ended. Its usage settles as
+    /// the provider's terminal says.
+    #[error("accepted grant work was cancelled by its caller")]
+    Cancelled,
 }
 #[derive(Debug, thiserror::Error)]
 pub enum GrantProtocolError {
@@ -173,6 +179,8 @@ pub enum GrantProtocolError {
     AcceptanceIdentity,
     #[error("missing acceptance outcome")]
     AcceptanceOutcome,
+    #[error("missing cancellation outcome")]
+    CancelOutcome,
     #[error("input requires stronger assurance than the provider supplies")]
     Assurance,
     #[error("result frame exceeds signed bound")]
@@ -758,6 +766,17 @@ impl Link {
             Self::Local(s, _, _, _) => Ok(s.accept(&request).await),
         }
     }
+    async fn cancel(&self, request: CancelWorkRequest) -> Result<CancelWorkResponse> {
+        match self {
+            Self::Remote(t, _) => hellas_rpc::services::work::WorkClientImpl::new(
+                IrohTransport::new(t.connection().clone()),
+            )
+            .cancel_work(request)
+            .await
+            .map_err(GrantClientError::from),
+            Self::Local(s, _, _, _) => Ok(s.cancel(&request).await),
+        }
+    }
     async fn stream(
         &self,
         request: StreamResultRequest,
@@ -1279,6 +1298,7 @@ impl GrantSession {
             channel: self.store.channel().id,
             target: self.target.clone(),
             context: self.options.context.clone(),
+            control_timeout: self.options.control_timeout,
         })
     }
 
@@ -1571,6 +1591,8 @@ pub struct GrantDelivery {
     target: GrantTarget,
     facts: hellas_rpc::protocol::invocation::AdmissionFacts,
     context: Arc<commonware_runtime::tokio::Context>,
+    /// Bounds the cancellation exchange, like every control call.
+    control_timeout: Duration,
 }
 pub struct GrantCollected {
     facts: hellas_rpc::protocol::invocation::AdmissionFacts,
@@ -1579,12 +1601,74 @@ pub struct GrantCollected {
     input: PreparedInvocation,
     result: GrantWorkResult,
 }
+/// Resolves when the caller stops wanting a result.
+pub type Stop = futures::future::Shared<futures::future::BoxFuture<'static, ()>>;
+
+/// A verified delivery wins. On disconnect the seller can close the stream
+/// before its cancellation reply arrives, so wait for that bounded reply.
+async fn collect_or_cancel<T>(
+    delivery: impl Future<Output = Result<T>>,
+    stop: Option<&Stop>,
+    cancel: impl Future<Output = bool>,
+) -> Result<T> {
+    let Some(stop) = stop else {
+        return delivery.await;
+    };
+    tokio::pin!(delivery, cancel);
+    tokio::select! {
+        biased;
+        () = stop.clone() => {}
+        result = &mut delivery => return result,
+    }
+    tokio::select! {
+        biased;
+        result = &mut delivery => {
+            if result.is_err() && cancel.await { return Err(GrantClientError::Cancelled); }
+            result
+        }
+        confirmed = &mut cancel => {
+            if confirmed { return Err(GrantClientError::Cancelled); }
+            delivery.await
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn disconnect_preserves_verified_delivery_and_waits_for_confirmation_on_error() {
+    use futures::FutureExt;
+    use std::future::{pending, ready};
+    let stop = ready(()).boxed().shared();
+    let error = || ready(Err::<(), _>(GrantClientError::Closed));
+    let result = collect_or_cancel(error(), Some(&stop), ready(true)).await;
+    assert!(matches!(result, Err(GrantClientError::Cancelled)));
+    let result = collect_or_cancel(error(), Some(&stop), ready(false)).await;
+    assert!(matches!(result, Err(GrantClientError::Closed)));
+    collect_or_cancel(ready(Ok(())), Some(&stop), pending())
+        .await
+        .unwrap();
+}
+
 impl GrantDelivery {
     pub async fn collect(
         self,
         progress: Option<PaidProgress>,
         accepted: Option<crate::work::Accepted>,
         observe: Option<crate::work::VerifiedExecution>,
+    ) -> Result<GrantCollected> {
+        self.collect_with_cancel(progress, accepted, observe, None)
+            .await
+    }
+
+    /// Collect the terminal result until the job deadline. If the caller
+    /// requests cancellation, keep collecting until the provider confirms
+    /// cancellation or delivery finishes, whichever comes first.
+    pub async fn collect_with_cancel(
+        self,
+        progress: Option<PaidProgress>,
+        accepted: Option<crate::work::Accepted>,
+        observe: Option<crate::work::VerifiedExecution>,
+        cancel: Option<&Stop>,
     ) -> Result<GrantCollected> {
         let Self {
             policy,
@@ -1597,6 +1681,7 @@ impl GrantDelivery {
             target,
             facts,
             context,
+            control_timeout,
         } = self;
         let delivery = StreamResultRequest {
             route: Some(WorkRoute::grant(channel.0)),
@@ -1604,14 +1689,14 @@ impl GrantDelivery {
             client_signature: Vec::new(),
         };
         let producer = PublicKey::Secp256k1(grant_producer(&target.provider)?.to_bytes());
+        if let Some(accepted) = &accepted {
+            accepted(hellas_rpc::provenance::ExecutionProvenance {
+                commitment_id: *id.as_bytes(),
+                provider: producer,
+            });
+        }
         let delivered = async {
             let mut stream = link.stream(delivery).await?;
-            if let Some(accepted) = &accepted {
-                accepted(hellas_rpc::provenance::ExecutionProvenance {
-                    commitment_id: *id.as_bytes(),
-                    provider: producer,
-                });
-            }
             let mut verifier = StreamVerifier::new(
                 input.request.clone(),
                 producer,
@@ -1710,13 +1795,41 @@ impl GrantDelivery {
             }
             Err(GrantProtocolError::MissingResult.into())
         };
-        let (signed, events, output) = tokio::select! {
-            delivered = delivered => delivered?,
-            () = context.sleep_until(finish_by) => {
-                return Err(GrantClientError::Timeout {
-                    operation: "Work/StreamResult",
-                });
+        // A pending cancellation must not stall delivery or extend its deadline.
+        let cancellation = async {
+            let request = CancelWorkRequest {
+                route: Some(WorkRoute::grant(channel.0)),
+                work_id: id.as_bytes().to_vec(),
+            };
+            let cancelled = control_call(
+                &context,
+                "Work/CancelWork",
+                context.current() + control_timeout,
+                link.cancel(request),
+            )
+            .await
+            .and_then(|response| response)
+            .and_then(|response| match response.outcome {
+                Some(
+                    cancel_work_response::Outcome::Cancelled(_)
+                    | cancel_work_response::Outcome::Ended(_),
+                ) => Ok(()),
+                Some(cancel_work_response::Outcome::Refused(refusal)) => {
+                    Err(refusal_error(&refusal, None)?)
+                }
+                None => Err(GrantProtocolError::CancelOutcome.into()),
+            });
+            if let Err(error) = &cancelled {
+                tracing::warn!(work = %id, %error, "provider did not confirm cancellation");
             }
+            cancelled.is_ok()
+        };
+        let (signed, events, output) = tokio::select! {
+            biased;
+            result = collect_or_cancel(delivered, cancel, cancellation) => result?,
+            () = context.sleep_until(finish_by) => return Err(GrantClientError::Timeout {
+                operation: "Work/StreamResult",
+            }),
         };
         Ok(GrantCollected {
             facts,

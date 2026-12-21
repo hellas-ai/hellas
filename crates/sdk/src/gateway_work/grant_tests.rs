@@ -50,8 +50,16 @@ struct FixtureBuilder {
     transport_key: u8,
     max_in_flight: usize,
     hold_first: bool,
+    stop_on_cancel: bool,
 }
 impl FixtureBuilder {
+    /// The backend holds its result until `backend.finish` is released, and a
+    /// cancelled execution stops instead of completing.
+    fn stopping_on_cancel(mut self) -> Self {
+        self.completion = Completion::Notified(Arc::new(tokio::sync::Notify::new()));
+        self.stop_on_cancel = true;
+        self
+    }
     /// The backend holds its first output until `backend.first` is released.
     fn hold_first(mut self) -> Self {
         self.hold_first = true;
@@ -127,6 +135,7 @@ impl FixtureBuilder {
                 .then(|| Completion::Permits(Arc::new(Semaphore::new(0)))),
             reply: Reply::events(events),
             inspect: self.inspect,
+            stop_on_cancel: self.stop_on_cancel,
             ..Backend::default()
         };
         let host = crate::test_support::Host::builder()
@@ -220,6 +229,7 @@ impl Fixture {
             transport_key: 5,
             max_in_flight: 32,
             hold_first: false,
+            stop_on_cancel: false,
         }
     }
     async fn command(&self, command: WorkControlCommand) -> WorkControlReply {
@@ -445,9 +455,21 @@ async fn resource_repair_precedes_client_signing() {
     fixture.shutdown().await;
 }
 
+/// A consumer that goes before the terminal no longer wants the result: the
+/// gateway asks the provider to cancel the job, the provider's execution
+/// stops, and the request's slot is free again while that execution is
+/// still winding down, not when a terminal nobody will read arrives. The job
+/// ends Failed, charged as a cancelled job is, and the backend stays up.
 #[tokio::test]
-async fn disconnected_consumers_do_not_abandon_accepted_work() {
-    let fixture = Fixture::builder().hold_completion().build().await;
+async fn a_disconnected_consumer_cancels_its_accepted_work() {
+    // The cancelled job is charged its reservation; the budget leaves room
+    // for the next request.
+    let fixture = Fixture::builder()
+        .stopping_on_cancel()
+        .max_in_flight(1)
+        .with_budget(100)
+        .build()
+        .await;
     let mut stream = fixture
         .gateway
         .fetch(
@@ -460,8 +482,6 @@ async fn disconnected_consumers_do_not_abandon_accepted_work() {
         stream.next().await.unwrap().unwrap(),
         WorkEvent::Accepted(_)
     ));
-    // Admission includes durable writes. Wait for the producer's progress before
-    // testing its delivery; the finish gate remains closed throughout this check.
     let first = tokio::select! {
         event = stream.next() => event,
         _ = fixture.host.backend.started.notified() => {
@@ -476,16 +496,50 @@ async fn disconnected_consumers_do_not_abandon_accepted_work() {
             HttpResponseEvent::Head { .. }
         )))
     ));
-    assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.gateway.backends()[0].in_flight, 1);
     drop(stream);
+    // The provider's execution is cancelled, and the slot frees while that
+    // execution has not yet returned: its finish gate is still closed.
+    let cancelled = async {
+        fixture.host.backend.cancelled.notified().await;
+        while fixture.gateway.backends()[0].in_flight != 0 {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        () = cancelled => {}
+        () = commonware_runtime::Clock::sleep(
+            &hellas_channel::test_support::context(),
+            Duration::from_secs(10),
+        ) => panic!("the dropped request was not cancelled, or kept its slot"),
+    }
     fixture.host.backend.finish.release();
-    let queued = crate::test_support::request_job(&fixture.gateway.jobs);
-    fixture.gateway.drain().await.unwrap();
-    assert_eq!(fixture.host.backend.slots.available_permits(), 2);
-    assert_err!(
-        fixture.gateway.fetch("test", queued, fixture.request(None)),
-        WorkGatewayError::PreProposal(error) if matches!(*error, WorkGatewayError::Busy(_))
+    let channel = fixture.session().await.store().channel().id;
+    let terminal = async {
+        loop {
+            let state = fixture.host.world.snapshot().await;
+            if let Some(terminal) = state
+                .channel(channel)
+                .unwrap()
+                .job_book()
+                .terminals()
+                .next()
+            {
+                break terminal.outcome.outcome;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    assert_eq!(
+        terminal.await,
+        hellas_authority::work_store::grant::GrantOutcome::Failed
     );
+    assert!(!fixture.gateway.backends()[0].down);
+    // The next request runs on the same backend and session.
+    fixture.host.backend.finish.release();
+    fixture.result(None).await.unwrap();
+    assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 2);
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -493,6 +547,11 @@ async fn requests_above_the_resource_cap_do_not_execute() {
     let fixture = Fixture::builder().build().await;
     assert_err!(fixture.result(Some(7)).await, WorkGatewayError::PreProposal(error) if matches!(*error, WorkGatewayError::Rejected(_)));
     assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 0);
+    // The buyer refuses it before proposing: the backend stays up and the
+    // next request runs on the same session.
+    assert!(!fixture.gateway.backends()[0].down);
+    fixture.result(None).await.unwrap();
+    assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 1);
     fixture.shutdown().await;
 }
 

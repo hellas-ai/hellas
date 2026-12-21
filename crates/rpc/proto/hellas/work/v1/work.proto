@@ -28,8 +28,16 @@ service Work {
 
   // Authenticated live output. Delivery credit is durably reserved before
   // the first signed prefix leaves. Payment still requires the complete
-  // durable terminal result; a disconnect does not cancel accepted work.
+  // durable terminal result; a disconnect does not cancel accepted work,
+  // only CancelWork does.
   rpc StreamResult(StreamResultRequest) returns (stream WorkStreamEvent);
+
+  // Ends accepted work its owner no longer wants. Only the owner of the
+  // job's channel may cancel it, proved as for StreamResult. The provider
+  // cancels the execution, and the job ends with whatever terminal it
+  // records; usage is charged as that terminal says, never refunded.
+  // Cancelling a job that has already ended changes nothing.
+  rpc CancelWork(CancelWorkRequest) returns (CancelWorkResponse);
 
   // One payment. The client sends the certificate it has already signed
   // and the private binding saying which job's result it pays for; the
@@ -226,6 +234,26 @@ message StreamResultRequest {
 }
 
 
+message CancelWorkRequest {
+  WorkRoute route = 1;
+  // The accepted job's `work_id`, exactly 32 bytes, as in StreamResult.
+  // Grant work only: the authenticated session actor must own the channel.
+  bytes work_id = 2;
+}
+
+message CancelWorkResponse {
+  oneof outcome {
+    // The job was queued or running and its execution is now cancelled.
+    WorkCancelled cancelled = 1;
+    // The job had already ended; nothing changed.
+    WorkEnded ended = 2;
+    WorkRefused refused = 3;
+  }
+}
+
+message WorkCancelled {}
+
+message WorkEnded {}
 
 message AdmitCertificateRequest {
   WorkRoute route = 5;

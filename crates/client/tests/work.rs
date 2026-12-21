@@ -434,6 +434,16 @@ async fn model_job_restart_inner(provider_held: bool) {
         > {
             self.service.stream_result(request, context).await
         }
+        async fn cancel_work(
+            &self,
+            request: hellas_rpc::pb::work::CancelWorkRequest,
+            context: hellas_wire::TransportContext,
+        ) -> Result<
+            impl Into<hellas_rpc::call::WithTrailer<hellas_rpc::pb::work::CancelWorkResponse>> + Send,
+            hellas_wire::WireStatus,
+        > {
+            self.service.cancel_work(request, context).await
+        }
         async fn admit_certificate(
             &self,
             request: hellas_rpc::pb::work::AdmitCertificateRequest,

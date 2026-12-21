@@ -331,11 +331,45 @@ recently written first. Each exchange captures at most 64 MiB of request and
 response bytes; a longer response is still delivered, and its archive is left
 incomplete.
 
-Before proposal, disconnect or `CancelJob` prevents execution. After a remote
-proposal, cancellation stops delivery while collection and settlement remain
-owned by the daemon. Shutdown drains these obligations. Fetch payloads held
+Before proposal, disconnect or `CancelJob` prevents execution. After a grant
+job is accepted, either one cancels it: the gateway sends the seller
+`Work/CancelWork`, the seller stops the execution and closes its upstream
+request, and the job's slot is released once the seller confirms. The job
+ends with the terminal the seller records and is charged as that terminal
+says, usually its reservation; a job that had already ended is left as it
+was. If the seller does not confirm, the gateway keeps collecting the job to
+its terminal. A paid job is not cancelled: its collection and settlement
+remain owned by the daemon, and cancellation only stops delivery. Shutdown
+drains these obligations. Fetch payloads held
 only in memory cannot be reconstructed after restart; retained signatures and
 payment evidence still support recovery without replaying the request.
+
+A grant or paid seller that names wire formats serves every text API through
+one translated route: the gateway encodes the request in the seller's own
+protocol when it differs from the client's. A query belongs to the client's
+protocol, such as Claude Code's `/v1/messages?beta=true`: it reaches only a
+seller of that protocol and a translated request goes without it. So do a
+Messages client's `anthropic-beta` tokens (Claude Code sends
+`claude-code-20250219,...`): translated, they stay behind, and a body field
+the seller's protocol cannot express is still refused. Responses
+`developer` instructions reach a Chat seller as `system`, the role every Chat
+implementation takes; a Chat client's own role is sent as written. A streamed
+request (`"stream": true`) gets its 200 and SSE headers as soon as the seller's
+successful event-stream head arrives, not at the first token, so a long prompt
+does not trip a client's header timeout. A failure after that head ends the
+stream with an error event in the client's protocol. A request that is not
+streamed, and an untranslated HTTP route, still wait for the first body byte,
+so a refusal before it keeps its HTTP status.
+
+A completed job's signed transcript ends its response as evidence. A
+translated or adapted response puts it in the final chunk's or body's `hellas`
+object: `transcript` holds the base64 canonical bytes while they fit 8 KiB
+(`MAX_INLINE_TRANSCRIPT_BYTES`), and a larger transcript is replaced by
+`transcript_digest`, the lowercase hex SHA-256 of those bytes. An untranslated
+HTTP route applies the same rule to its `x-hellas-transcript` and
+`x-hellas-transcript-digest` trailers. A digest does not deliver the
+transcript: it verifies a copy obtained out of band, and the gateway neither
+retains nor serves one.
 
 Upstream HTTP status and allowed end-to-end headers reach the caller. Cookies,
 hop-by-hop headers and gateway credentials are removed. Responses obey the
@@ -364,5 +398,9 @@ The metrics endpoint is unauthenticated and binds to loopback by default.
 `hellas routes` reads current backend health and jobs from `Watch`. Trace
 attributes name configured backends and models; they exclude payloads,
 credentials and raw session identifiers.
+
+The gateway logs the HTTP status of refusals (4xx) at `info` and server
+errors (5xx) at `warn` on the `hellas_request` target. These events omit
+request paths and error details.
 
 Speech uses the same gateway routes and backends: see [hosted and MMS speech](speech.md).
