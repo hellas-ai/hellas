@@ -1116,92 +1116,38 @@ pub async fn fetch(args: FetchArgs, context: &Context) -> super::CliResult<()> {
 fn quoted_fetch_job(
     policy: &hellas_rpc::protocol::invocation::InvocationPolicy,
     contract: &hellas_rpc::FetchContract,
-    mut request: hellas_fetch::http::HttpFetchRequest,
+    request: hellas_fetch::http::HttpFetchRequest,
     product: &FetchProductArgs,
     default_cap: bool,
     price: u64,
     assurance: Assurance,
 ) -> super::CliResult<Job> {
-    let candidates = policy.admissions.iter().filter_map(|a| match a {
-        hellas_rpc::protocol::invocation::Admission::Fetch { admission }
-            if &admission.contract == contract =>
-        {
-            Some(admission)
-        }
-        _ => None,
-    });
-    let matching: Vec<_> = candidates
-        .filter(|admission| {
-            admission.route.check_destination(&request).is_ok()
-                && match &admission.resource {
-                    Some(binding) => {
-                        !product.generic
-                            && product
-                                .fetch_resource
-                                .is_none_or(|id| id == binding.resource)
-                            && binding.terms.route(&request).is_ok()
-                    }
-                    None => product.fetch_resource.is_none(),
-                }
-        })
-        .collect();
-    let admission = match matching.as_slice() {
-        [only] => *only,
-        [] => bail!("no matching Fetch product for this request"),
-        many => {
-            let mut choices = std::collections::BTreeSet::new();
-            for candidate in many {
-                choices.insert(match &candidate.resource {
-                    Some(binding) => format!("--fetch-resource {}", binding.resource),
-                    None => "--generic".to_owned(),
-                });
-            }
-            if choices.len() == 1 {
-                bail!("several admissions match the same Fetch product");
-            }
-            bail!(
-                "several Fetch products match this request; choose {}",
-                choices.into_iter().collect::<Vec<_>>().join(" or ")
-            );
-        }
+    use hellas_client::fetch::{FetchProduct, FetchSelectError, ResponseCap};
+    let product = match (product.fetch_resource, product.generic) {
+        (Some(resource), _) => FetchProduct::Resource(resource),
+        (None, true) => FetchProduct::Generic,
+        (None, false) => FetchProduct::Any,
     };
-    let (service, method) = match &admission.route {
-        hellas_rpc::protocol::invocation::fetch::FetchRoutePolicy::OpenFetch { .. } => {
-            ("http".into(), "request".into())
-        }
-        hellas_rpc::protocol::invocation::fetch::FetchRoutePolicy::SealedRoute {
-            service,
-            method,
-        } => (service.clone(), method.clone()),
-    };
-    let product = if let Some(binding) = &admission.resource {
-        let (operation, terms) = binding.terms.route(&request)?;
-        if default_cap {
-            request.max_response_bytes = terms.max_response_bytes;
-        }
-        binding.terms.prepare(&mut request)?;
-        hellas_rpc::fetch::FetchTarget::Resource {
-            resource: binding.resource,
-            operation,
-        }
+    let cap = if default_cap {
+        ResponseCap::Product
     } else {
-        if default_cap {
-            request.max_response_bytes = admission
-                .limits
-                .http_response_cap(policy.limits.max_output_bytes);
-        }
-        hellas_rpc::fetch::FetchTarget::Generic
+        ResponseCap::Given
     };
-    Job::fetch(
-        product,
-        price,
-        contract.clone(),
-        service,
-        method,
-        serde_json::to_vec(&request)?,
-        assurance,
-    )
-    .map_err(Into::into)
+    hellas_client::fetch::fetch_job(policy, contract, request, product, cap, price, assurance)
+        .map_err(|error| match error {
+            FetchSelectError::Ambiguous(choices) => anyhow::anyhow!(
+                "several Fetch products match this request; choose {}",
+                choices
+                    .iter()
+                    .map(|choice| match choice {
+                        FetchProduct::Resource(resource) => format!("--fetch-resource {resource}"),
+                        _ => "--generic".to_owned(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" or ")
+            ),
+            error => error.into(),
+        })
 }
 impl FetchArgs {
     /// The named HTTPS contract; checked before any provider is contacted.

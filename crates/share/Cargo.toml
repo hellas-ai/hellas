@@ -15,7 +15,7 @@ hellas-authority.workspace = true
 hellas-channel.workspace = true
 hellas-providers.workspace = true
 hellas-rpc = { workspace = true, features = ["fetch", "work"] }
-hellas-sdk.workspace = true
+hellas-sdk = { workspace = true, features = ["gateway"] }
 hellas-wire.workspace = true
 serde.workspace = true
 

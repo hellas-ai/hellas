@@ -18,7 +18,6 @@ mod admission;
 mod connection;
 use connection::ConnectionWork;
 pub use connection::WorkConnection;
-pub(crate) use connection::connect_work;
 
 /// Hosts select available fundings before serving. Each connection then proves
 /// and retains exactly one funding mode before ordinary Work RPC is exposed.

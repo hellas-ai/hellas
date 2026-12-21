@@ -1,18 +1,22 @@
 //! Connection-bound authentication shared by both Work fundings.
-use crate::node_control::profile::ClientProfile;
+use super::{ClientProfile, handshake};
+use crate::{ClientError, ClientResult};
 use commonware_runtime::Clock as _;
-use hellas_client::{ClientError, ClientResult};
-use hellas_wire::{ServiceMarker, iroh::IrohTransport};
+use hellas_wire::{
+    ServiceMarker, StreamTransport as _, TransportContext, WireCode, WireStatus,
+    iroh::IrohTransport,
+};
 use iroh::{Endpoint, EndpointAddr, EndpointId, TransportAddr};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-pub(crate) struct WorkLink {
-    pub(crate) endpoint: Endpoint,
+pub struct WorkLink {
+    pub endpoint: Endpoint,
     provider: EndpointAddr,
-    pub(crate) trust: hellas_client::ProviderTrustAnchor,
-    pub(crate) producer: std::sync::Mutex<Option<hellas_auth::PublicKey>>,
+    pub trust: crate::ProviderTrustAnchor,
+    pub producer: std::sync::Mutex<Option<hellas_auth::PublicKey>>,
     // Open is authenticated once per exact connection and ALPN. Serialize dials
     // so concurrent callers cannot reuse a connection before its proof passes.
     setup_connection: tokio::sync::Mutex<Option<Session>>,
@@ -35,11 +39,11 @@ impl Drop for PendingConnection {
 }
 
 impl WorkLink {
-    pub(crate) fn new(
+    pub fn new(
         provider: EndpointId,
         addresses: Vec<SocketAddr>,
         endpoint: Endpoint,
-        trust: hellas_client::ProviderTrustAnchor,
+        trust: crate::ProviderTrustAnchor,
         context: Arc<commonware_runtime::tokio::Context>,
     ) -> Self {
         Self {
@@ -57,7 +61,7 @@ impl WorkLink {
         }
     }
 
-    pub(crate) fn with_application(
+    pub fn with_application(
         mut self,
         application: Arc<ClientProfile>,
         signer: Arc<hellas_auth::ProducerSigningKey>,
@@ -66,7 +70,7 @@ impl WorkLink {
         self
     }
 
-    pub(crate) fn require_producer(&self, key: hellas_auth::PublicKey) -> ClientResult<()> {
+    pub fn require_producer(&self, key: hellas_auth::PublicKey) -> ClientResult<()> {
         let mut expected = self
             .producer
             .lock()
@@ -80,7 +84,7 @@ impl WorkLink {
         Ok(())
     }
 
-    pub(crate) async fn setup(&self) -> ClientResult<IrohTransport> {
+    pub async fn setup(&self) -> ClientResult<IrohTransport> {
         self.connect(
             hellas_rpc::services::work_setup::WorkSetup::ALPN.as_bytes(),
             None,
@@ -90,7 +94,7 @@ impl WorkLink {
     }
 
     /// A Work connection of a payment link, whose sessions do not expire.
-    pub(crate) async fn work(&self) -> ClientResult<IrohTransport> {
+    pub async fn work(&self) -> ClientResult<IrohTransport> {
         self.connect(hellas_rpc::services::work::Work::ALPN.as_bytes(), None)
             .await
             .map(|(transport, _)| transport)
@@ -99,7 +103,7 @@ impl WorkLink {
     /// A Work connection whose grant session lasts at least `need` from now,
     /// if a fresh one can; otherwise a fresh connection. Returns when its
     /// session expires.
-    pub(crate) async fn work_for(
+    pub async fn work_for(
         &self,
         need: Duration,
     ) -> ClientResult<(IrohTransport, Option<SystemTime>)> {
@@ -147,12 +151,10 @@ impl WorkLink {
         let authenticated: ClientResult<Option<SystemTime>> = async {
             let trust = &self.trust;
             let producer = if alpn == hellas_rpc::services::work::Work::ALPN.as_bytes() {
-                hellas_client::confidential_open::<hellas_rpc::services::work::Open>(
-                    &transport, trust,
-                )
-                .await?
+                crate::confidential_open::<hellas_rpc::services::work::Open>(&transport, trust)
+                    .await?
             } else {
-                hellas_client::confidential_open::<hellas_rpc::services::work_setup::Open>(
+                crate::confidential_open::<hellas_rpc::services::work_setup::Open>(
                     &transport, trust,
                 )
                 .await?
@@ -161,7 +163,7 @@ impl WorkLink {
             if alpn != hellas_rpc::services::work::Work::ALPN.as_bytes() {
                 return Ok(None);
             }
-            let lifetime = crate::work_router::connect_work(
+            let lifetime = connect_work(
                 &transport,
                 self.application
                     .as_ref()
@@ -179,4 +181,87 @@ impl WorkLink {
         pending.0 = None;
         Ok((transport, expires))
     }
+}
+
+/// How long the Work funding handshake may take.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const HANDSHAKE_EXPIRED: &str = "The Work handshake timed out.";
+/// The first byte of a Work connection names its funding.
+pub const PAYMENT: u8 = hellas_rpc::pb::work::FundingKind::Payment as u8;
+pub const GRANT: u8 = hellas_rpc::pb::work::FundingKind::Grant as u8;
+
+/// Name this connection's funding. A grant authenticates the application
+/// credential bound to `identity`; a payment is acknowledged by the provider.
+/// Returns the grant session's lifetime.
+pub async fn connect_work(
+    transport: &IrohTransport,
+    application: Option<(&ClientProfile, &hellas_auth::ProducerSigningKey)>,
+    context: &commonware_runtime::tokio::Context,
+) -> Result<Option<Duration>, WireStatus> {
+    let handshake = async {
+        let (mut send, mut recv) = transport
+            .connection()
+            .open_bi()
+            .await
+            .map_err(|_| denied())?;
+        if let Some((application, identity)) = application {
+            send.write_all(&[GRANT]).await.map_err(|_| denied())?;
+            send.write_all(&application.authorization.0)
+                .await
+                .map_err(|_| denied())?;
+            handshake::connect(
+                application.authority,
+                binding(&transport.context(), application.authorization)?,
+                &application.credential,
+                hellas_authority::node::SessionKey::Node(identity),
+                &mut recv,
+                &mut send,
+                handshake::Framing::Substream,
+            )
+            .await
+            .map(|(lifetime, _)| Some(lifetime))
+        } else {
+            send.write_all(&[PAYMENT]).await.map_err(|_| denied())?;
+            send.shutdown().await.map_err(|_| denied())?;
+            if recv.read_u8().await.map_err(|_| denied())? != PAYMENT {
+                return Err(denied());
+            }
+            eof(&mut recv).await.map(|()| None)
+        }
+    };
+    handshake::bounded(
+        handshake,
+        context.sleep(HANDSHAKE_TIMEOUT),
+        HANDSHAKE_EXPIRED,
+    )
+    .await
+    .map_err(|s| handshake::iroh_failure(transport.connection(), s, HANDSHAKE_EXPIRED))
+}
+
+/// The application authentication binds the Work transport and the grant.
+pub fn binding(
+    context: &TransportContext,
+    authorization: hellas_auth::authority::GrantId,
+) -> Result<hellas_auth::Digest, WireStatus> {
+    let transport = hellas_rpc::authentication::session_binding(
+        context,
+        hellas_rpc::services::work::Work::ALPN.as_bytes(),
+    )
+    .map_err(|_| denied())?;
+    Ok(hellas_auth::hash_tuple(
+        "hellas.work.application.v1",
+        &[transport.as_bytes(), &authorization.0],
+    ))
+}
+pub async fn eof(recv: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<(), WireStatus> {
+    if recv.read(&mut [0]).await.map_err(|_| denied())? != 0 {
+        return Err(denied());
+    }
+    Ok(())
+}
+pub fn denied() -> WireStatus {
+    WireStatus::new(
+        WireCode::PermissionDenied,
+        "Work connection authentication failed",
+    )
 }

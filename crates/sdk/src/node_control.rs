@@ -28,14 +28,14 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
-use crate::application_handshake as handshake;
+use hellas_client::grant::handshake;
 pub mod admin;
 mod admission;
 pub mod bootstrap;
 mod content;
 mod daemon;
 pub use admission::RemoteControlAdmission;
-pub mod profile;
+pub use hellas_client::grant::profile;
 const MAX_CONNECTIONS: usize = 16;
 const MAX_COMMAND_BYTES: usize = 64 * 1024;
 const HANDSHAKE_EXPIRED: &str = "The node control handshake timed out.";

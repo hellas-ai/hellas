@@ -15,20 +15,10 @@ use {
 };
 mod connections;
 mod stale_nonce;
+pub(crate) use stale_nonce::expired_resend;
 
 /// What a test answers in the provider's place, given the proposal.
-pub(crate) type AcceptHook = Arc<
-    dyn Fn(
-            GrantJobAuthorizationV1,
-        ) -> futures::future::BoxFuture<'static, Option<AcceptWorkResponse>>
-        + Send
-        + Sync,
->;
-tokio::task_local! {
-    /// Sees each proposal before it reaches the provider; a response it
-    /// returns stands in for the provider's.
-    pub(crate) static ACCEPT_HOOK: AcceptHook;
-}
+pub(crate) use hellas_client::grant::test_hook::{ACCEPT_HOOK, AcceptHook};
 
 pub use hellas_channel::test_support::principal;
 pub fn provider_enrollment(seed: u8) -> ProviderEnrollmentBundle {
@@ -319,7 +309,7 @@ async fn lost_acceptance_waits_for_the_acceptance_deadline_without_replaying_inp
             crate::execution::ExecutionAttempt::open_existing(&path, &tracking_input, terms)
                 .unwrap();
         let signature = session
-            .store
+            .store_mut()
             .propose(&offer, a, &input, &principal(1).1, UnixMillis(live), None)
             .await
             .unwrap();
@@ -682,6 +672,6 @@ pub(crate) async fn delayed_open_keeps_response_arrival_clock(
     let f = Fixture::new().await;
     let _hook = arm(&f.options().journal_root);
     let mut session = f.session().await;
-    assert!(session.now().0 >= session.standing_now.0 + 500);
+    assert!(session.now().0 >= session.standing_now().0 + 500);
     session.shutdown().await.unwrap();
 }
