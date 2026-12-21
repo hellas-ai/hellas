@@ -131,7 +131,7 @@ fn request(body: serde_json::Value) -> axum::extract::Request {
         .unwrap()
 }
 fn body() -> serde_json::Value {
-    serde_json::json!({"model":"klein","prompt":"a red fox","size":"16x16","seed":42,"steps":1})
+    serde_json::json!({"model":"klein","prompt":"a red fox","size":"512x512","seed":42,"steps":4})
 }
 
 #[tokio::test]
@@ -164,8 +164,8 @@ async fn image_route_returns_png_and_signed_evidence_from_one_job() {
         .decode(json["data"][0]["b64_json"].as_str().unwrap())
         .unwrap();
     assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
-    assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 16);
-    assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 16);
+    assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 512);
+    assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 512);
     assert_eq!(
         base64::engine::general_purpose::STANDARD
             .decode(json["hellas"]["transcript"].as_str().unwrap())

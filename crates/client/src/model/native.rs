@@ -4,7 +4,7 @@ use super::{
     ModelFiles, ModelSpec, flux,
     source::{File, StoredModel},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use catena_models::{omnivoice, phonon};
 use hellas_rpc::{
     ContentRef,
@@ -134,7 +134,6 @@ pub(super) struct Snapshot {
     expected: Option<Arc<Model>>,
     weights: BTreeMap<String, File>,
     indexed_names: BTreeMap<String, BTreeSet<String>>,
-    voices: BTreeMap<String, String>,
 }
 
 pub(super) fn relative(name: &str) -> Result<()> {
@@ -228,7 +227,6 @@ impl Snapshot {
             },
             weights: BTreeMap::new(),
             indexed_names: BTreeMap::new(),
-            voices: BTreeMap::new(),
         };
         let fixed: &[&str] = match kind {
             Kind::Mms => &super::speech::CHECKPOINT,
@@ -242,9 +240,6 @@ impl Snapshot {
         }
         match kind {
             Kind::Flux => {
-                if origin.has("variants.json")? {
-                    result.add(&origin, "", "variants.json")?;
-                }
                 result.shards(&origin, flux::TEXT_INDEX)?;
                 let transformer = if origin.has(flux::TRANSFORMER_INDEX)? {
                     flux::TRANSFORMER_INDEX
@@ -266,12 +261,10 @@ impl Snapshot {
                 let listing = std::fs::read_to_string(
                     result.dir.path().join("voices").join(phonon::VOICE_CATALOG),
                 )?;
-                for (name, key) in super::speech::phonon::catalog(&listing)? {
-                    let asset = format!("voices/{key}");
-                    if !result.weights.contains_key(&asset) {
+                for key in super::speech::phonon::catalog(&listing)?.into_values() {
+                    if !result.weights.contains_key(&format!("voices/{key}")) {
                         catalog.add(&mut result, "voices/", &key)?;
                     }
-                    result.voices.insert(name, asset);
                 }
             }
             _ => {}
@@ -316,7 +309,6 @@ impl Snapshot {
             model,
             dir: self.dir,
             files,
-            voices: self.voices,
             voice_files,
         })
     }
@@ -366,7 +358,6 @@ pub(crate) struct Native {
     pub model: Model,
     dir: tempfile::TempDir,
     files: BTreeMap<String, Tensors>,
-    voices: BTreeMap<String, String>,
     voice_files: BTreeMap<String, (File, ContentRef)>,
 }
 impl Native {
@@ -397,45 +388,28 @@ impl Native {
         }
         Ok((environment, content))
     }
-    pub fn voice(&self, name: &str) -> Result<Tensor> {
-        let key = self
-            .voices
-            .get(name)
-            .with_context(|| format!("unknown Phonon voice {name:?}"))?;
-        let (weight, object) = self
-            .voice_files
-            .get(key)
-            .context("missing catalog voice file")?;
-        if let File::Local(path) = weight {
-            ensure!(
-                hellas_store::content::file_content(path)? == *object,
-                "catalog voice changed: {key}"
-            );
-        }
-        weight
-            .tensors(key, *object)?
-            .remove("speaker_wavs")
-            .context("voice has no speaker_wavs")
-    }
     pub fn tensor(&self, file: &str, tensor: &str) -> Result<&Tensor> {
         self.files
             .get(file)
             .and_then(|ts| ts.get(tensor))
             .with_context(|| format!("missing tensor {tensor} in {file}"))
     }
-    pub fn tensor_in(&self, prefix: &str, tensor: &str) -> Result<&Tensor> {
-        let mut hits = self
-            .files
-            .iter()
-            .filter(|(file, _)| file.starts_with(prefix))
-            .filter_map(|(_, ts)| ts.get(tensor));
-        let value = hits
-            .next()
-            .with_context(|| format!("missing {prefix} tensor {tensor}"))?;
-        if hits.next().is_some() {
-            bail!("duplicate {prefix} tensor {tensor}");
+    /// A tensor of a catalog voice file, read when a request names it.
+    pub fn voice_tensor(&self, file: &str, tensor: &str) -> Result<Tensor> {
+        let (weight, object) = self
+            .voice_files
+            .get(file)
+            .with_context(|| format!("missing catalog voice file {file}"))?;
+        if let File::Local(path) = weight {
+            ensure!(
+                hellas_store::content::file_content(path)? == *object,
+                "catalog voice changed: {file}"
+            );
         }
-        Ok(value)
+        weight
+            .tensors(file, *object)?
+            .remove(tensor)
+            .with_context(|| format!("missing tensor {tensor} in {file}"))
     }
     #[cfg(any(test, feature = "test-support"))]
     pub fn fixture(dir: &Path, files: BTreeMap<String, (ContentRef, Tensors)>) -> Self {
@@ -478,7 +452,6 @@ impl Native {
             model: Model::new(assets).unwrap(),
             dir: root,
             files,
-            voices: Default::default(),
             voice_files: Default::default(),
         }
     }

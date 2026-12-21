@@ -5,6 +5,8 @@ pub mod decision;
 pub mod flux;
 pub mod gguf;
 #[cfg(feature = "models")]
+mod harness;
+#[cfg(feature = "models")]
 mod native;
 #[cfg(feature = "models")]
 mod package;

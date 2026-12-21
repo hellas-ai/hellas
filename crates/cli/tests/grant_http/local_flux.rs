@@ -1,4 +1,6 @@
-//! Manual HIP comparison with catena-models' Flux2 Klein reference PNG.
+//! Manual HIP comparison with catena-models' Flux2 Klein reference PNG, made by
+//! `flux2-klein --prompt "a small red fox" --seed 42 --width 512 --height 512
+//! --steps 4 --output $HELLAS_TEST_FLUX_REFERENCE_DIR/flux2-klein.png`.
 use super::*;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs HIP, HELLAS_TEST_FLUX_MODEL and HELLAS_TEST_FLUX_REFERENCE_DIR"]
@@ -31,7 +33,7 @@ async fn local_gateway_flux_matches_reference_image_without_a_chain() {
     let png = base64::engine::general_purpose::STANDARD
         .decode(value["data"][0]["b64_json"].as_str().unwrap())
         .unwrap();
-    let expected_png = std::fs::read(reference.join("noise.png")).unwrap();
+    let expected_png = std::fs::read(reference.join("flux2-klein.png")).unwrap();
     std::fs::write(reference.join("hellas.png"), &png).unwrap();
     assert_eq!(
         hellas_rpc::ContentRef::for_bytes(&png),

@@ -783,13 +783,14 @@ dependencies = [
 [[package]]
 name = "catena-models"
 version = "0.1.0"
-source = "git+https://github.com/hellas-ai/catena-models.git?rev=11712ddef97252a67b3bf85c058ee93de1e9a1a8#11712ddef97252a67b3bf85c058ee93de1e9a1a8"
+source = "git+https://github.com/hellas-ai/catena-models.git?rev=e0c18290c7635f708c6e6dc4ec9cef8696a2d5f5#e0c18290c7635f708c6e6dc4ec9cef8696a2d5f5"
 dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
  "catena-lang",
  "clap",
+ "hexpr",
  "hf-hub",
  "hound",
  "http-body",
@@ -809,6 +810,7 @@ dependencies = [
  "safetensors",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
  "tokenizers",
  "tokio",
  "tokio-stream",
