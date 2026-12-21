@@ -14,7 +14,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use commonware_runtime::{Clock as _, Runner as _, Supervisor as _, tokio};
+use commonware_runtime::{Clock as _, Supervisor as _, tokio};
 use serde::Deserialize;
 use std::{net::SocketAddr, sync::Arc};
 
@@ -28,37 +28,33 @@ pub struct OriginOptions {
     pub archive_blocks: Option<std::num::NonZeroU64>,
 }
 
-pub fn run(options: OriginOptions) -> OriginResult<()> {
+pub async fn run(options: OriginOptions, context: &tokio::Context) -> OriginResult<()> {
     if !options.listen.ip().is_loopback() {
         return Err("private indexer api must bind to loopback".into());
     }
-    let runtime =
-        crate::chain_dir::runtime_config(&options.chain.indexer()).with_tcp_nodelay(Some(true));
-    tokio::Runner::new(runtime).start(move |context| async move {
-        let node = crate::node::FullNode::start_indexed(
-            crate::node::Config::for_indexed_profile(
-                options.chain,
-                options.peers,
-                options.archive_blocks,
-            )?,
-            options.partition_prefix,
-        )
-        .await?;
-        let state = OriginState::new(node.clone(), context.child("indexer_api"))?;
-        #[cfg(feature = "otel")]
-        status::register_metrics(
-            opentelemetry::global::meter("hellas.indexer"),
-            state.node.clone(),
-        );
-        let app = router(state);
-        let listener = ::tokio::net::TcpListener::bind(options.listen).await?;
-        let result = ::tokio::select! {
-            result = axum::serve(listener, app) => result.map_err(Into::into),
-            error = node.wait_stopped() => Err(error.into()),
-        };
-        node.shutdown().await?;
-        result
-    })
+    let node = crate::node::FullNode::start_indexed(
+        crate::node::Config::for_indexed_profile(
+            options.chain,
+            options.peers,
+            options.archive_blocks,
+        )?,
+        options.partition_prefix,
+    )
+    .await?;
+    let state = OriginState::new(node.clone(), context.child("indexer_api"))?;
+    #[cfg(feature = "otel")]
+    status::register_metrics(
+        opentelemetry::global::meter("hellas.indexer"),
+        state.node.clone(),
+    );
+    let app = router(state);
+    let listener = ::tokio::net::TcpListener::bind(options.listen).await?;
+    let result = ::tokio::select! {
+        result = axum::serve(listener, app) => result.map_err(Into::into),
+        error = node.wait_stopped() => Err(error.into()),
+    };
+    node.shutdown().await?;
+    result
 }
 
 #[derive(Clone)]

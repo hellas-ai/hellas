@@ -445,7 +445,7 @@ pub async fn run(
         ChainCommand::Open(args) => run_open(args, profile).await,
         ChainCommand::Close(args) => run_close(args, profile, context).await,
         #[cfg(feature = "indexer")]
-        ChainCommand::Indexer { command } => run_indexer(command, profile, _home).await,
+        ChainCommand::Indexer { command } => run_indexer(command, profile, _home, context).await,
         #[cfg(feature = "validator")]
         ChainCommand::Validator { command } => run_validator(command, profile, _home).await,
     }
@@ -1002,6 +1002,7 @@ async fn run_indexer(
     command: IndexerCommand,
     profile: &ChainProfile,
     home: &hellas_private::StoreLocation,
+    context: &commonware_runtime::tokio::Context,
 ) -> CliResult {
     match command {
         IndexerCommand::Serve {
@@ -1017,16 +1018,17 @@ async fn run_indexer(
                 profile.clone().with_validators(rpc)?
             };
             let chain = hellas_chain::chain_dir::ChainDir::open(home, &selected)?;
-            tokio::task::spawn_blocking(move || {
-                hellas_chain::indexer_api::run(hellas_chain::indexer_api::OriginOptions {
+            hellas_chain::indexer_api::run(
+                hellas_chain::indexer_api::OriginOptions {
                     chain,
                     peers,
                     partition_prefix,
                     listen,
                     archive_blocks: chain_archive_blocks,
-                })
-            })
-            .await?
+                },
+                context,
+            )
+            .await
             .map_err(anyhow::Error::from_boxed)?;
         }
     }
