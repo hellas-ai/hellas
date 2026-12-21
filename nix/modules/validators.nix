@@ -277,7 +277,7 @@ let
             "power"
           ];
           default = "power";
-          description = "Passed as --durability. Power flushes consensus and execution storage to the device, so a host crash or power loss cannot roll back a vote this validator already sent. Crash survives only process crashes.";
+          description = "Passed as --durability for Hellas journals and content. Commonware flushes consensus and execution storage at durability barriers in both modes.";
         };
         home = mkOption {
           type = types.nullOr (types.strMatching "/.*");

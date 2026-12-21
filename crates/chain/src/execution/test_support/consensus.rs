@@ -52,9 +52,12 @@ pub(crate) fn consensus_fixture_in(
         .collect::<Vec<_>>();
     let participants = Set::try_from(leaders.clone()).expect("unique participants");
     let mut rng = StdRng::seed_from_u64(seed);
-    let (output, shares) =
-        deal::<ThresholdVariant, _, N3f1>(&mut rng, Default::default(), participants.clone())
-            .expect("threshold deal");
+    let (output, shares) = deal::<ThresholdVariant, _, N3f1>(
+        &mut rng,
+        commonware_cryptography::bls12381::primitives::sharing::Mode::NonZeroCounter,
+        participants.clone(),
+    )
+    .expect("threshold deal");
     let polynomial = output.public().clone();
     let schemes = private_keys
         .iter()
@@ -90,7 +93,16 @@ pub(crate) fn finalization(fixture: &ConsensusFixture, block: &HellasBlock) -> F
         .iter()
         .map(|scheme| Finalize::sign(scheme, proposal.clone()).expect("finalize vote"))
         .collect::<Vec<_>>();
-    Finalization::from_finalizes(&fixture.assembler, &votes, &Sequential).expect("finalization")
+    let signed = commonware_consensus::simplex::types::Finalization::from_finalizes(
+        &fixture.assembler,
+        commonware_utils::non_empty![@&votes],
+        &Sequential,
+    )
+    .expect("finalization");
+    Finalization {
+        proposal: signed.proposal,
+        certificate: signed.certificate,
+    }
 }
 
 /// The single wire envelope (`finality_proof`) around [`finalization`].

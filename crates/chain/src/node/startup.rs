@@ -2,7 +2,7 @@
 //! persisted backlog even while the live replication feed is stopped.
 use super::*;
 use commonware_actor::Feedback;
-use commonware_consensus::{Heightable as _, Reporter, marshal::Update};
+use commonware_consensus::{Heightable as _, Reporter, simplex::marshal::Update};
 
 type UpdateBlock = Update<HellasBlock>;
 

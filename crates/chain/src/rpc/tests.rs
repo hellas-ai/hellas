@@ -1,4 +1,5 @@
 use super::*;
+use crate::execution::store::UtxoDatabase;
 use crate::{
     config::Config,
     domain::{KERNEL_FEES, ObjectKey, Transaction, genesis_object_id},
@@ -25,7 +26,7 @@ mod witness;
 
 struct ResponseFixture {
     client: LocalLightClient,
-    database: UtxoDatabase<commonware_runtime::tokio::Context>,
+    database: Option<UtxoDatabase<commonware_runtime::tokio::Context>>,
     owner_index: OwnerIndex,
     chain_indexer: crate::indexer::fixtures::ArchiveSource,
     allocations: Vec<(SettlementKey, u64)>,
@@ -91,20 +92,23 @@ async fn response_fixture_at(
     let channels: Vec<_> = (0..contest_count).map(TestChannel::new).collect();
     let allocations: Vec<_> = channels.iter().flat_map(|c| c.allocations).collect();
     let network = crate::domain::TEST_NETWORK;
-    let config = utxo_db_config(&runtime, partition, 1024, 8);
-    let database =
-        <UtxoDatabase<_> as DatabaseSet<_>>::init(runtime.child("response_database"), config).await;
+    let config = utxo_db_config(partition, 1024, 8);
+    let mut database = Some(
+        <UtxoDatabase<_> as DatabaseSet<_>>::init(runtime.child("response_database"), config, None)
+            .await,
+    );
     let genesis = index_genesis();
     let opens: Vec<_> = channels.iter().map(TestChannel::open).collect();
-    let floor_root = apply(&database, &allocations, 1, &opens).await;
+    let floor_root = apply(&mut database, &allocations, 1, &opens).await;
     let floor = index_block(&genesis, floor_root, opens);
     let actions: Vec<_> = channels
         .iter()
         .map(|c| Transaction::Kernel(Tx::move_action(c.movement(ChannelAction::Expire))))
         .collect();
-    let root = apply(&database, &allocations, 2, &actions).await;
+    let root = apply(&mut database, &allocations, 2, &actions).await;
     let contest = index_block(&floor, root, actions);
-    let reader = database.read().await;
+    let db = database.as_ref().unwrap().reader();
+    let reader = db.read().await.unwrap();
     let mut valid_responses = Vec::new();
     let mut first = None;
     for ch in &channels {
@@ -122,7 +126,7 @@ async fn response_fixture_at(
     drop(reader);
     let mut finalized = vec![floor, contest.clone()];
     for h in 3..=tip_height.unwrap_or(2) {
-        let root = apply(&database, &allocations, h, &[]).await;
+        let root = apply(&mut database, &allocations, h, &[]).await;
         let block = index_block(finalized.last().unwrap(), root, vec![]);
         finalized.push(block);
     }
@@ -157,7 +161,7 @@ async fn response_fixture_at(
         );
     }
     let client = LocalLightClient::new(
-        database.clone(),
+        database.as_ref().unwrap().reader(),
         owner_index.clone(),
         Mempool::default(),
         chain_indexer.archive.clone(),
@@ -460,7 +464,8 @@ fn round3_certificate_only_response_is_rejected_and_one_slot_per_finalized_conte
 #[test]
 fn resident_invalidated_by_finality_is_dropped_before_full() {
     run_qmdb(|runtime| async move {
-        let fixture = response_fixture_with_contests(runtime, "response_finality_sweep", 2).await;
+        let mut fixture =
+            response_fixture_with_contests(runtime, "response_finality_sweep", 2).await;
         assert_eq!(
             fixture
                 .client
@@ -474,7 +479,13 @@ fn resident_invalidated_by_finality_is_dropped_before_full() {
         // block finalizes, the old resident is no longer valid because
         // the contest record is answered.
         let transactions = vec![response_transaction(&fixture.cases.valid)];
-        let root = apply(&fixture.database, &fixture.allocations, 3, &transactions).await;
+        let root = apply(
+            &mut fixture.database,
+            &fixture.allocations,
+            3,
+            &transactions,
+        )
+        .await;
         let answered = index_block(&fixture.contest, root, transactions);
         let consensus = consensus_fixture(95);
         fixture
@@ -551,7 +562,7 @@ fn invalid_incoming_response_does_not_sweep_residents() {
 #[test]
 fn full_response_mempool_reuses_slot_invalidated_by_finality() {
     run_qmdb(|runtime| async move {
-        let fixture = response_fixture_with_contests(
+        let mut fixture = response_fixture_with_contests(
             runtime,
             "response_full_finality_sweep",
             CHANNEL_MEMPOOL_CAPACITY + 1,
@@ -598,7 +609,13 @@ fn full_response_mempool_reuses_slot_invalidated_by_finality() {
 
         let invalidated = fixture.valid_responses[0].clone();
         let transactions = vec![response_transaction(&invalidated)];
-        let root = apply(&fixture.database, &fixture.allocations, 3, &transactions).await;
+        let root = apply(
+            &mut fixture.database,
+            &fixture.allocations,
+            3,
+            &transactions,
+        )
+        .await;
         let answered = index_block(&fixture.contest, root, transactions);
         let consensus = consensus_fixture(95);
         fixture
@@ -695,12 +712,13 @@ fn work_channel_snapshot_reads_every_object_at_one_finalized_block() {
 }
 
 async fn apply(
-    database: &UtxoDatabase<commonware_runtime::tokio::Context>,
+    database: &mut Option<UtxoDatabase<commonware_runtime::tokio::Context>>,
     allocations: &[(SettlementKey, u64)],
     height: u64,
     transactions: &[Transaction],
 ) -> Digest {
-    let batches = database.new_batches().await;
+    let writer = database.take().unwrap();
+    let batches = crate::execution::test_support::fresh_batch(&writer).await;
     let batches = execute_all(
         KernelContext::with_fees(
             crate::domain::TEST_NETWORK,
@@ -717,7 +735,7 @@ async fn apply(
     .expect("block executes");
     let merkleized = batches.merkleize().await.expect("state merkleizes");
     let root = merkleized.root();
-    database.finalize(merkleized).await;
+    *database = Some(crate::execution::test_support::commit(writer, merkleized).await);
     root
 }
 
@@ -792,19 +810,20 @@ fn every_judged_response_is_one_validation_sample() {
 fn finalized_reads_inside_the_commit_before_publish_window_use_the_committed_block() {
     run_qmdb(|runtime| async move {
         let indexer_context = runtime.child("publication_indexer");
-        let config = utxo_db_config(&runtime, "publication_rpc", 1024, 8);
-        let database = <UtxoDatabase<_> as DatabaseSet<_>>::init(runtime, config).await;
+        let config = utxo_db_config("publication_rpc", 1024, 8);
+        let mut database =
+            Some(<UtxoDatabase<_> as DatabaseSet<_>>::init(runtime, config, None).await);
         let owner = owner_key(41);
         let allocations = vec![(owner, 100)];
         let genesis = index_genesis();
-        let root = apply(&database, &allocations, 1, &[]).await;
+        let root = apply(&mut database, &allocations, 1, &[]).await;
         let floor = index_block(&genesis, root, vec![]);
         let (chain_indexer, _handle) =
             finalized_payload_indexer(indexer_context, genesis.clone(), floor.clone()).await;
         let index = OwnerIndex::new(crate::domain::TEST_NETWORK, &genesis, allocations.clone());
         index.apply_finalized(&floor).unwrap();
         let local = LocalLightClient::new(
-            database.clone(),
+            database.as_ref().unwrap().reader(),
             index.clone(),
             Mempool::default(),
             chain_indexer.archive.clone(),
@@ -821,7 +840,13 @@ fn finalized_reads_inside_the_commit_before_publish_window_use_the_committed_blo
         );
         // Commit the real database but deliberately stop before App::finalized's
         // cursor publication. All reads below run inside that exact window.
-        let root = apply(&database, &allocations, 2, std::slice::from_ref(&reshape)).await;
+        let root = apply(
+            &mut database,
+            &allocations,
+            2,
+            std::slice::from_ref(&reshape),
+        )
+        .await;
         let next = index_block(&floor, root, vec![reshape]);
         chain_indexer
             .publish_proof(
@@ -867,7 +892,7 @@ fn finalized_reads_inside_the_commit_before_publish_window_use_the_committed_blo
         // than served at a block it was not read at.
         let (spend, _) =
             crate::execution::test_support::reshape(41, &[ids[0]], &[(owner, None, 100)]);
-        apply(&database, &allocations, 3, &[spend]).await;
+        apply(&mut database, &allocations, 3, &[spend]).await;
         for result in [
             local.get_holdings(owner, None).await.map(|_| ()),
             local.work_channel_snapshot(query).await.map(|_| ()),

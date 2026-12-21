@@ -43,6 +43,27 @@ where
     tokio::Runner::new(config).start(|context| Box::pin(test(context)))
 }
 
+#[cfg(all(test, feature = "full-node"))]
+pub(crate) async fn fresh_batch(
+    db: &super::store::UtxoDatabase<tokio::Context>,
+) -> super::finalized::Batch<tokio::Context> {
+    use commonware_glue::stateful::db::DatabaseSet as _;
+    super::store::UtxoDatabase::<tokio::Context>::new_batches(&db.reader())
+        .await
+        .unwrap()
+}
+
+#[cfg(all(test, feature = "full-node"))]
+pub(crate) async fn commit(
+    database: super::store::UtxoDatabase<tokio::Context>,
+    batch: crate::execution::finalized::Executed<tokio::Context>,
+) -> super::store::UtxoDatabase<tokio::Context> {
+    use commonware_glue::stateful::db::DatabaseSet as _;
+    let (database, _, barrier) = database.apply(batch).await.finalize().await;
+    assert!(barrier.durable().await);
+    database
+}
+
 pub(crate) fn validator_key(seed: u64) -> PrivateKey {
     ed25519::PrivateKey::from_seed(seed)
 }
@@ -59,13 +80,13 @@ pub(crate) fn owner_key(seed: u8) -> SettlementKey {
 }
 
 pub(crate) fn index_genesis() -> HellasBlock {
-    let sync_target = UtxoSyncTarget::new(
-        commonware_cryptography::sha256::Digest::EMPTY,
-        non_empty_range!(
+    let sync_target = UtxoSyncTarget {
+        root: commonware_cryptography::sha256::Digest::EMPTY,
+        range: non_empty_range!(
             Location::<mmr::Family>::new(0),
             Location::<mmr::Family>::new(1)
         ),
-    );
+    };
     HellasBlock::genesis(
         validator_key(0).public_key(),
         commonware_cryptography::sha256::Digest::EMPTY,
@@ -92,13 +113,13 @@ pub(crate) fn index_block_at(
     timestamp: u64,
 ) -> HellasBlock {
     let height = parent.height().get() + 1;
-    let sync_target = UtxoSyncTarget::new(
-        state_root,
-        non_empty_range!(
+    let sync_target = UtxoSyncTarget {
+        root: state_root,
+        range: non_empty_range!(
             Location::<mmr::Family>::new(0),
             Location::<mmr::Family>::new(1)
         ),
-    );
+    };
     HellasBlock::new(
         Context {
             round: Round::new(Epoch::zero(), View::new(height)),

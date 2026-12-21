@@ -110,7 +110,9 @@ mod tests {
         execution::{
             ChainVerifier, execute_all,
             store::{UtxoDatabase, utxo_db_config},
-            test_support::{consensus_fixture, finality_envelope, index_genesis, run_qmdb},
+            test_support::{
+                commit, consensus_fixture, finality_envelope, fresh_batch, index_genesis, run_qmdb,
+            },
         },
         indexer::fixtures::spawn_archive,
         light_client::ConsensusInfo,
@@ -140,7 +142,7 @@ mod tests {
     /// One node: a database, the kernel over it, an owner index, an
     /// indexer of finalized blocks, and a mempool.
     struct Chain {
-        database: UtxoDatabase<commonware_runtime::tokio::Context>,
+        database: Option<UtxoDatabase<commonware_runtime::tokio::Context>>,
         index: OwnerIndex,
         indexer: crate::indexer::fixtures::ArchiveSource,
         mempool: Mempool,
@@ -158,8 +160,8 @@ mod tests {
     impl Chain {
         async fn start(runtime: commonware_runtime::tokio::Context, name: &str) -> Self {
             let indexer_context = runtime.child("chain_indexer");
-            let config = utxo_db_config(&runtime, name, 1024, 8);
-            let database = <UtxoDatabase<_> as DatabaseSet<_>>::init(runtime, config).await;
+            let config = utxo_db_config(name, 1024, 8);
+            let database = <UtxoDatabase<_> as DatabaseSet<_>>::init(runtime, config, None).await;
             let allocations = test_channel::allocations().to_vec();
             let genesis = index_genesis();
             let fixture = consensus_fixture(97);
@@ -181,7 +183,7 @@ mod tests {
             .expect("chain indexer");
             let index = OwnerIndex::new(TEST_NETWORK, &genesis, allocations.clone());
             Self {
-                database,
+                database: Some(database),
                 index,
                 indexer,
                 mempool: Mempool::default(),
@@ -201,7 +203,7 @@ mod tests {
 
         fn light_client(&self) -> LocalLightClient {
             LocalLightClient::new(
-                self.database.clone(),
+                self.database.as_ref().unwrap().reader(),
                 self.index.clone(),
                 self.mempool.clone(),
                 self.indexer.archive.clone(),
@@ -222,7 +224,8 @@ mod tests {
             self.sealed = pending.len();
             self.height += 1;
 
-            let batches = self.database.new_batches().await;
+            let database = self.database.take().unwrap();
+            let batches = fresh_batch(&database).await;
             let batches = execute_all(
                 KernelContext::with_fees(
                     TEST_NETWORK,
@@ -249,14 +252,14 @@ mod tests {
                 Height::new(self.height),
                 self.height * 1_000,
                 root,
-                crate::execution::store::sync_target(&merkleized),
+                merkleized.target(),
                 fresh,
             );
             self.indexer
                 .publish_proof(block.clone(), &finality_envelope(&self.fixture, &block))
                 .await
                 .expect("finalized ingest");
-            self.database.finalize(merkleized).await;
+            self.database = Some(commit(database, merkleized).await);
             assert_eq!(
                 self.index.apply_finalized(&block),
                 Ok(ApplyOutcome::Applied)

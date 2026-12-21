@@ -1,7 +1,8 @@
 use super::store::Result;
 use super::*;
 use crate::execution::{
-    ChainVerifier, execute_all_observed,
+    ChainVerifier,
+    store::public_changes,
     store::{UtxoDatabase, utxo_db_config},
 };
 use crate::owner_proof::OWNER_PAGE_LIMIT;
@@ -36,7 +37,7 @@ use hellas_kernel::{
 };
 
 pub(crate) struct Harness {
-    pub(crate) producer: UtxoDatabase<tokio::Context>,
+    producer: Option<UtxoDatabase<tokio::Context>>,
     pub(crate) node: crate::node::FullNode,
     pub(crate) index: EdgeIndex,
     pub(crate) head: HellasBlock,
@@ -149,7 +150,7 @@ impl Harness {
         let trust = TrustDocument {
             schema_version: 1,
             network_id: EDGE_TEST_NETWORK_ID.into(),
-            genesis_sha256: hex::encode(Sha256::hash(&genesis_json)),
+            genesis_sha256: hex::encode(Sha256::hash(&[&genesis_json])),
             epochs: vec![TrustEpoch {
                 epoch: 0,
                 start_height: 0,
@@ -193,11 +194,12 @@ impl Harness {
         let index = node.publication().unwrap().index;
         let producer = <UtxoDatabase<_> as DatabaseSet<_>>::init(
             runtime.child("producer"),
-            utxo_db_config(&runtime, "edge-producer", 1024, 8),
+            utxo_db_config(&format!("{name}-producer"), 1024, 8),
+            None,
         )
         .await;
         Self {
-            producer,
+            producer: Some(producer),
             node,
             index,
             head,
@@ -210,6 +212,11 @@ impl Harness {
             genesis_json,
             trust,
         }
+    }
+    async fn commit(&mut self, batch: crate::execution::finalized::Executed<tokio::Context>) {
+        self.producer = Some(
+            crate::execution::test_support::commit(self.producer.take().unwrap(), batch).await,
+        );
     }
     async fn candidate(
         &self,
@@ -231,13 +238,13 @@ impl Harness {
             &ChainVerifier::new(),
             &txs,
             &self.allocations,
-            self.producer.new_batches().await,
+            crate::execution::test_support::fresh_batch(self.producer.as_ref().unwrap()).await,
         )
         .await
         .unwrap();
         let owner_root = crate::execution::owner_tree::root(&batch).await.unwrap();
         let merkleized = batch.merkleize().await.unwrap();
-        let target = crate::execution::store::sync_target(&merkleized);
+        let target = merkleized.target();
         let block = HellasBlock::new(
             Context {
                 round: Round::new(Epoch::zero(), View::new(height)),
@@ -279,8 +286,12 @@ impl Harness {
         let incoming = FinalizedBlock {
             snapshot: crate::LatestBlock {
                 height: proof.height,
-                payload: Digest::decode(hex::decode(&proof.payload)?.as_slice())?,
-                state_root: Digest::decode(hex::decode(&proof.state_root)?.as_slice())?,
+                payload: Digest::decode(commonware_codec::Copying(
+                    hex::decode(&proof.payload)?.as_slice(),
+                ))?,
+                state_root: Digest::decode(commonware_codec::Copying(
+                    hex::decode(&proof.state_root)?.as_slice(),
+                ))?,
                 finalization: proof.finalization,
             },
             block: block.encode().to_vec(),
@@ -329,7 +340,7 @@ impl Harness {
 
     pub(crate) async fn append(&mut self, txs: Vec<Transaction>) -> ProofBundle {
         let (block, proof, merkleized) = self.candidate(txs).await;
-        self.producer.finalize(merkleized).await;
+        self.commit(merkleized).await;
         self.apply(&block, proof.clone()).await.unwrap();
         self.head = block;
         proof
@@ -389,7 +400,8 @@ impl Harness {
                 let bytes =
                     Base64::decode_vec(data["items"][0]["canonical_transaction"].as_str().unwrap())
                         .unwrap();
-                let Transaction::Kernel(tx) = Transaction::decode(bytes.as_slice()).unwrap();
+                let Transaction::Kernel(tx) =
+                    Transaction::decode(commonware_codec::Copying(bytes.as_slice())).unwrap();
                 let id = match tx {
                     Tx::Open { funding, terms, .. } => Tx::edge_id_of(&funding, &terms),
                     Tx::Close { input, .. } => input,
@@ -579,7 +591,10 @@ fn native_edge_index_real_chain_pins_root_checks_and_restart() {
         let (_, root_bad, _) = h.candidate(Vec::new()).await;
         let mut bad = root_bad.clone();
         bad.state_root = "00".repeat(32);
-        let block = HellasBlock::decode(root_bad.canonical_block.as_slice()).unwrap();
+        let block = HellasBlock::decode(commonware_codec::Copying(
+            root_bad.canonical_block.as_slice(),
+        ))
+        .unwrap();
         assert!(h.apply(&block, bad).await.is_err());
         // A certificate for another block cannot authorize this input.
         assert!(h.apply(&block, opened.clone()).await.is_err());
@@ -752,20 +767,7 @@ fn native_edge_index_real_chain_pins_root_checks_and_restart() {
         )];
         let (block, proof, merkleized) = h.candidate(transactions.clone()).await;
         let tx_digest = hex::encode(crate::proof_verify::transaction_digest(&transactions[0]));
-        let (_, changes) = execute_all_observed(
-            hellas_kernel::Context::with_fees(
-                h.network,
-                BlockHeight::new(proof.height),
-                hellas_kernel::BlockHash::from_bytes(h.head.digest().0),
-                domain::KERNEL_FEES,
-            ),
-            &ChainVerifier::new(),
-            &transactions,
-            &h.allocations,
-            h.producer.new_batches().await,
-        )
-        .await
-        .unwrap();
+        let changes = public_changes(&merkleized.operations().1);
         assert!(!changes.is_empty());
 
         // Persist the next intent without executing it. Real node startup must
@@ -820,7 +822,7 @@ fn native_edge_index_real_chain_pins_root_checks_and_restart() {
         h.index.store.prepare(proof.clone(), changes).unwrap();
         let pending = h.directory.path().join("pending-index.redb");
         std::fs::copy(h.index_path(), &pending).unwrap();
-        h.producer.finalize(merkleized).await;
+        h.commit(merkleized).await;
         h.apply(&block, proof.clone()).await.unwrap();
         h.head = block;
         h = h
@@ -1209,22 +1211,8 @@ fn indexed_owner_proof_spans_the_database_publication_boundary() {
             identity.trust_sha256.clone(),
         )
         .unwrap();
-        let (block, proof, _) = h.candidate(Vec::new()).await;
-        let (batch, changes) = execute_all_observed(
-            hellas_kernel::Context::with_fees(
-                h.network,
-                BlockHeight::new(proof.height),
-                hellas_kernel::BlockHash::from_bytes(h.head.digest().0),
-                domain::KERNEL_FEES,
-            ),
-            &ChainVerifier::new(),
-            block.txs(),
-            &h.allocations,
-            h.producer.new_batches().await,
-        )
-        .await
-        .unwrap();
-        let batch = batch.merkleize().await.unwrap();
+        let (block, proof, batch) = h.candidate(Vec::new()).await;
+        let changes = public_changes(&batch.operations().1);
         assert_ne!(previous.state_root, proof.state_root);
         assert_eq!(hex::encode(batch.root()), proof.state_root);
         publication
@@ -1232,23 +1220,18 @@ fn indexed_owner_proof_spans_the_database_publication_boundary() {
             .store
             .prepare(proof.clone(), changes)
             .unwrap();
+        let reader = h.producer.as_ref().unwrap().reader();
         let before = publication
-            .owner_proof(&h.producer, owner, 0, OWNER_PAGE_LIMIT, None)
+            .owner_proof(&reader, owner, 0, OWNER_PAGE_LIMIT, None)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(before.block().bundle().payload, previous.payload);
 
         // Stop exactly after the QMDB commit, before publishing EdgeIndex.
-        h.producer.finalize(batch).await;
+        h.commit(batch).await;
         let during = publication
-            .owner_proof(
-                &h.producer,
-                owner,
-                0,
-                OWNER_PAGE_LIMIT,
-                Some(&proof.payload),
-            )
+            .owner_proof(&reader, owner, 0, OWNER_PAGE_LIMIT, Some(&proof.payload))
             .await
             .unwrap()
             .unwrap();
@@ -1262,13 +1245,7 @@ fn indexed_owner_proof_spans_the_database_publication_boundary() {
         );
         assert!(
             publication
-                .owner_proof(
-                    &h.producer,
-                    owner,
-                    0,
-                    OWNER_PAGE_LIMIT,
-                    Some(&previous.payload)
-                )
+                .owner_proof(&reader, owner, 0, OWNER_PAGE_LIMIT, Some(&previous.payload))
                 .await
                 .unwrap()
                 .is_none()
@@ -1284,7 +1261,7 @@ fn indexed_owner_proof_spans_the_database_publication_boundary() {
             .unwrap();
         assert!(
             publication
-                .owner_proof(&h.producer, owner, 0, OWNER_PAGE_LIMIT, None)
+                .owner_proof(&reader, owner, 0, OWNER_PAGE_LIMIT, None)
                 .await
                 .is_err()
         );
@@ -1297,7 +1274,7 @@ fn indexed_owner_proof_spans_the_database_publication_boundary() {
             .unwrap();
         assert!(
             publication
-                .owner_proof(&h.producer, owner, 0, OWNER_PAGE_LIMIT, None)
+                .owner_proof(&reader, owner, 0, OWNER_PAGE_LIMIT, None)
                 .await
                 .is_err()
         );
@@ -1306,9 +1283,9 @@ fn indexed_owner_proof_spans_the_database_publication_boundary() {
             .store
             .prepare(proof.clone(), Vec::new())
             .unwrap();
-        publication.finalized(&block, &h.producer).await.unwrap();
+        publication.finalized(&block).unwrap();
         let after = publication
-            .owner_proof(&h.producer, owner, 0, OWNER_PAGE_LIMIT, None)
+            .owner_proof(&reader, owner, 0, OWNER_PAGE_LIMIT, None)
             .await
             .unwrap()
             .unwrap();
@@ -1346,9 +1323,9 @@ fn indexed_restart_replays_published_unacknowledged_checkpoint_before_backlog() 
         // `run_qmdb` bounds a hang for the whole fixture.
         while archive
             .marshal
-            .get_processed_height()
+            .get_processed()
             .await
-            .map_or(0, |height| height.get())
+            .map_or(0, |height| height.height().get())
             < 1
         {
             ::tokio::task::yield_now().await;

@@ -124,7 +124,7 @@ fn a_full_node_recovers_when_its_chain_sync_source_returns_after_an_outage() {
             validator.indexer.archive.clone(),
             devnet.sealer.activity[0].clone(),
             validator.sync_endpoint.clone(),
-            validator.database.clone(),
+            validator.snapshots.subscribe(),
             devnet.sealer.fixture.verifier.clone(),
         );
         let context = devnet.context().child("chain_sync");
@@ -136,7 +136,12 @@ fn a_full_node_recovers_when_its_chain_sync_source_returns_after_an_outage() {
         devnet.rpc.spawn(async move {
             context.sleep_until(returned).await;
             crate::node::transport::serve_validator_endpoint(
-                indexer, events, endpoint, database, verifier, context,
+                indexer,
+                events,
+                endpoint,
+                move || database.borrow().clone(),
+                verifier,
+                context,
             )
             .await;
         });

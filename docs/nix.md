@@ -257,18 +257,16 @@ its tests and fails at the end, so one build reports every failure.
 ## Node home format
 
 This release reads grant journals in format 8 and paid channel journals in
-format 7, under `hellas.node.identity.v2`. It does not migrate earlier stores.
-A node that finds one refuses to start and names the store directory, the
-format it found and the format it reads. To upgrade:
+format 7, under `hellas.node.identity.v2`. A network reset alone does not
+require deleting journals.
 
-1. With the earlier release, settle or close every paid channel and let
-   outstanding grant work finish.
-2. Stop the node and remove each store the error names:
-   `<home>/provider/authority`, `<home>/chains/<digest>/provider/channels`,
-   `<home>/chains/<digest>/client/channels/<provider>` and
-   `<home>/grants/p256-<key>/channels/<channel>`.
-3. Start the new release, bootstrap the authority again and reissue policies
-   and grants.
+If Hellas reports an incompatible journal format, use the earlier release
+to settle or close paid channels and finish outstanding grant work before
+stopping the node. Keep a backup of the old home.
+
+- For a channel journal, move aside only the store named in the error.
+- For `provider/authority`, bootstrap a fresh home and reissue policies and
+  grants. An initialized home refuses to start without its authority journal.
 
 ## Docker
 

@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, btree_map::Entry};
 
 use crate::domain::{Object, ObjectId, SettlementKey, Transaction};
 use crate::{
-    execution::store::{UtxoDatabase, UtxoDb},
+    execution::store::{UtxoDb, UtxoReader},
     indexer::ChainIndexer,
     light_client::{
         ConsensusInfo, FinalizedBlock, FinalizedBlockQuery, LatestBlock, LightClient,
@@ -49,13 +49,13 @@ use hellas_rpc::observe::{LEVEL, TARGET, Timing};
 
 /// In-process [`LightClient`] backed by the local application handle.
 #[derive(Clone)]
-pub struct LocalLightClient {
-    databases: UtxoDatabase<commonware_runtime::tokio::Context>,
+pub struct LocalLightClient<S: crate::indexer::ChainVerifier = crate::consensus::Verifier> {
+    databases: UtxoReader<commonware_runtime::tokio::Context>,
     owner_index: OwnerIndex,
     ingress: TransactionIngress,
     #[cfg(feature = "full-node")]
     readiness: Option<std::sync::Arc<crate::node::Readiness>>,
-    chain_indexer: ChainIndexer,
+    chain_indexer: ChainIndexer<S>,
     consensus_info: ConsensusInfo,
     /// A full node's network, which also holds its runtime alive for reads.
     #[cfg(feature = "full-node")]
@@ -74,7 +74,7 @@ enum TransactionIngress {
     },
 }
 
-impl LocalLightClient {
+impl<S: crate::indexer::ChainVerifier> LocalLightClient<S> {
     #[cfg(feature = "indexer-api")]
     pub(crate) fn executed_cursor(&self) -> OwnerCursor {
         self.owner_index.cursor()
@@ -82,10 +82,10 @@ impl LocalLightClient {
 
     #[cfg(feature = "validator")]
     pub fn new(
-        databases: UtxoDatabase<commonware_runtime::tokio::Context>,
+        databases: UtxoReader<commonware_runtime::tokio::Context>,
         owner_index: OwnerIndex,
         mempool: Mempool,
-        chain_indexer: ChainIndexer,
+        chain_indexer: ChainIndexer<S>,
         consensus_info: ConsensusInfo,
     ) -> Self {
         Self {
@@ -103,9 +103,9 @@ impl LocalLightClient {
 
     #[cfg(feature = "full-node")]
     pub(crate) fn full_node(
-        databases: UtxoDatabase<commonware_runtime::tokio::Context>,
+        databases: UtxoReader<commonware_runtime::tokio::Context>,
         owner_index: OwnerIndex,
-        chain_indexer: ChainIndexer,
+        chain_indexer: ChainIndexer<S>,
         consensus_info: ConsensusInfo,
         validators: Vec<String>,
         runtime: std::sync::Arc<crate::node::RuntimeGuard>,
@@ -141,7 +141,7 @@ impl LocalLightClient {
         )
     ))]
     pub(crate) async fn committed_root_for_test(&self) -> Digest {
-        self.databases.read().await.root()
+        self.databases.read().await.expect("live database").root()
     }
 
     fn require_ready(&self) -> Result<(), QueryError> {
@@ -188,7 +188,11 @@ impl LocalLightClient {
         // Hold one finalized reader across authentication, the resident sweep,
         // and insertion. An unauthenticated newcomer is checked before taking
         // the mempool lock, so it cannot make the node reverify residents.
-        let reader = self.databases.read().await;
+        let reader = self
+            .databases
+            .read()
+            .await
+            .map_err(|_| QueryError::ChannelClosed)?;
         let state_root = reader.root();
         let cursor = self.owner_index.cursor();
         if cursor.height == 0 {
@@ -386,9 +390,9 @@ impl KernelBatch for ResponseAdmissionBatch {
 /// commits nothing else until that returns. Under the read guard the state is
 /// therefore the published cursor's block or the next finalized block.
 async fn coherent_reader<'a>(
-    databases: &'a UtxoDatabase<commonware_runtime::tokio::Context>,
+    databases: &'a UtxoReader<commonware_runtime::tokio::Context>,
     owner_index: &OwnerIndex,
-    chain_indexer: &ChainIndexer,
+    chain_indexer: &ChainIndexer<impl crate::indexer::ChainVerifier>,
 ) -> Result<
     (
         commonware_glue::stateful::db::ReadGuard<'a, UtxoDb<commonware_runtime::tokio::Context>>,
@@ -396,7 +400,10 @@ async fn coherent_reader<'a>(
     ),
     QueryError,
 > {
-    let reader = databases.read().await;
+    let reader = databases
+        .read()
+        .await
+        .map_err(|_| QueryError::ChannelClosed)?;
     let cursor = owner_index.cursor();
     if reader.root() == cursor.state_root {
         return Ok((reader, cursor));
@@ -428,15 +435,15 @@ struct Lookup<'a> {
     reader:
         commonware_glue::stateful::db::ReadGuard<'a, UtxoDb<commonware_runtime::tokio::Context>>,
     cursor: OwnerCursor,
-    objects: Vec<(ObjectId, Option<Object>)>,
+    keys: std::collections::BTreeSet<ObjectId>,
     page: Option<crate::owner_proof::OwnerPageProof>,
 }
 
 /// `Ok(None)` means there is no applied finalized state to answer from yet.
 async fn lookup<'a>(
-    databases: &'a UtxoDatabase<commonware_runtime::tokio::Context>,
+    databases: &'a UtxoReader<commonware_runtime::tokio::Context>,
     owner_index: &OwnerIndex,
-    chain_indexer: &ChainIndexer,
+    chain_indexer: &ChainIndexer<impl crate::indexer::ChainVerifier>,
     mut keys: std::collections::BTreeSet<ObjectId>,
     owner: Option<(SettlementKey, Option<[u8; 32]>)>,
     wanted: Option<Digest>,
@@ -479,27 +486,31 @@ async fn lookup<'a>(
             "owner page and object keys exceed 32".into(),
         ));
     }
-    let mut objects = Vec::with_capacity(keys.len());
-    for key in keys {
-        let object = reader
-            .get(&key)
-            .await
-            .map_err(|error| QueryError::StateUnavailable(format!("object read: {error:?}")))?;
-        objects.push((key, object));
-    }
     Ok(Some(Lookup {
         reader,
         cursor,
-        objects,
+        keys,
         page,
     }))
 }
 
 impl Lookup<'_> {
+    async fn objects(&self) -> Result<Vec<(ObjectId, Option<Object>)>, QueryError> {
+        let mut objects = Vec::with_capacity(self.keys.len());
+        for key in &self.keys {
+            let object =
+                self.reader.get(key).await.map_err(|error| {
+                    QueryError::StateUnavailable(format!("object read: {error:?}"))
+                })?;
+            objects.push((*key, object));
+        }
+        Ok(objects)
+    }
+
     /// The block the lookup was read at, and that block's timestamp.
     async fn snapshot(
         &self,
-        chain_indexer: &ChainIndexer,
+        chain_indexer: &ChainIndexer<impl crate::indexer::ChainVerifier>,
     ) -> Result<(LatestBlock, u64), QueryError> {
         let finalized = chain_indexer
             .get_finalized_block(FinalizedBlockQuery::Payload(self.cursor.payload))
@@ -523,9 +534,9 @@ impl Lookup<'_> {
 /// This node's own read: it executed the state, so the snapshot is verified
 /// without a proof.
 async fn read_objects(
-    databases: &UtxoDatabase<commonware_runtime::tokio::Context>,
+    databases: &UtxoReader<commonware_runtime::tokio::Context>,
     owner_index: &OwnerIndex,
-    chain_indexer: &ChainIndexer,
+    chain_indexer: &ChainIndexer<impl crate::indexer::ChainVerifier>,
     network: NetworkId,
     keys: std::collections::BTreeSet<ObjectId>,
     owner: Option<(SettlementKey, Option<ObjectId>)>,
@@ -541,7 +552,8 @@ async fn read_objects(
         block,
         certified_at_ms,
         found
-            .objects
+            .objects()
+            .await?
             .into_iter()
             .filter_map(|(key, object)| object.map(|object| (key, object)))
             .collect(),
@@ -573,9 +585,9 @@ async fn read_objects(
 /// live, and a coin read at any other state is a premise about a state
 /// the decision is not being made at.
 async fn work_channel_snapshot_at(
-    databases: &UtxoDatabase<commonware_runtime::tokio::Context>,
+    databases: &UtxoReader<commonware_runtime::tokio::Context>,
     owner_index: &OwnerIndex,
-    chain_indexer: &ChainIndexer,
+    chain_indexer: &ChainIndexer<impl crate::indexer::ChainVerifier>,
     network: NetworkId,
     query: WorkChannelQuery,
 ) -> Result<Option<Verified<WorkChannelSnapshot>>, QueryError> {
@@ -593,7 +605,7 @@ async fn work_channel_snapshot_at(
     Ok(Some(Verified::new(snapshot)))
 }
 
-impl FinalizedWorkView for LocalLightClient {
+impl<S: crate::indexer::ChainVerifier> FinalizedWorkView for LocalLightClient<S> {
     async fn work_channel_snapshot(
         &self,
         query: WorkChannelQuery,
@@ -620,7 +632,7 @@ impl FinalizedWorkView for LocalLightClient {
     }
 }
 
-impl LocalLightClient {
+impl<S: crate::indexer::ChainVerifier> LocalLightClient<S> {
     fn network(&self) -> Result<NetworkId, QueryError> {
         NetworkId::new(&self.consensus_info.network_id)
             .ok_or_else(|| QueryError::Remote("invalid chain network".into()))
@@ -663,7 +675,7 @@ impl LocalLightClient {
     }
 }
 
-impl LightClient for LocalLightClient {
+impl<S: crate::indexer::ChainVerifier> LightClient for LocalLightClient<S> {
     async fn get_object_proofs(
         &self,
         request: hellas_rpc::pb::chain::GetObjectProofsRequest,
@@ -679,28 +691,21 @@ impl LightClient for LocalLightClient {
             .ok_or_else(|| {
                 QueryError::StateUnavailable("applied finalized block is unavailable".into())
             })?;
-        let mut proofs = Vec::with_capacity(found.objects.len());
-        for (key, object) in found.objects {
-            let proof = if object.is_some() {
-                found
-                    .reader
-                    .key_value_proof(key)
-                    .await
-                    .map_err(|error| {
-                        QueryError::StateUnavailable(format!("inclusion proof: {error:?}"))
-                    })?
-                    .encode()
-                    .to_vec()
-            } else {
-                found
-                    .reader
-                    .exclusion_proof(&key)
-                    .await
-                    .map_err(|error| {
+        let mut proofs = Vec::with_capacity(found.keys.len());
+        for key in found.keys {
+            let (proof, object) = match found.reader.key_value_proof(&key).await {
+                Ok((proof, value)) => (proof.encode().to_vec(), Some(value)),
+                Err(commonware_storage::qmdb::Error::KeyNotFound) => {
+                    let proof = found.reader.exclusion_proof(&key).await.map_err(|error| {
                         QueryError::StateUnavailable(format!("exclusion proof: {error:?}"))
-                    })?
-                    .encode()
-                    .to_vec()
+                    })?;
+                    (proof.encode().to_vec(), None)
+                }
+                Err(error) => {
+                    return Err(QueryError::StateUnavailable(format!(
+                        "inclusion proof: {error:?}"
+                    )));
+                }
             };
             proofs.push(hellas_rpc::pb::chain::ObjectProof {
                 object_id: key.to_vec(),
@@ -729,7 +734,8 @@ impl LightClient for LocalLightClient {
         Ok(hellas_rpc::pb::chain::GetObjectsResponse {
             snapshot: Some(crate::server::latest_block_to_proto(snapshot)),
             objects: found
-                .objects
+                .objects()
+                .await?
                 .into_iter()
                 .map(|(key, object)| hellas_rpc::pb::chain::ObjectEntry {
                     object_id: key.to_vec(),
@@ -842,7 +848,7 @@ impl LightClient for LocalLightClient {
         let Some(block) = self.chain_indexer.get_finalized_block(selected).await? else {
             return Ok(None);
         };
-        let target = crate::HellasBlock::decode(block.block.as_slice())
+        let target = crate::HellasBlock::decode(commonware_codec::Copying(block.block.as_slice()))
             .map_err(|error| QueryError::StateUnavailable(format!("applied block: {error:?}")))?
             .sync_target();
         let bounds = reader.bounds();

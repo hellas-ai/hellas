@@ -59,7 +59,8 @@ impl FinalityProof {
         let mut descendants = Vec::with_capacity(count);
         for _ in 0..count {
             let bytes = take_bytes(&mut reader)?;
-            let block = HellasBlock::decode(bytes).map_err(|_| Error::InvalidFinalization)?;
+            let block = HellasBlock::decode(commonware_codec::Copying(bytes))
+                .map_err(|_| Error::InvalidFinalization)?;
             if block.encode().as_ref() != bytes {
                 return Err(Error::InvalidFinalization);
             }
@@ -98,13 +99,8 @@ impl FinalityProof {
     /// The target block must be checked too when the proof is a direct certificate.
     pub fn verify_terminal_context(&self, terminal: &HellasBlock) -> Result<(), Error> {
         let context = terminal.context();
-        #[cfg(any(feature = "indexer", feature = "validator"))]
         let matches = context.round == self.certificate.proposal.round
             && context.parent.0 == self.certificate.proposal.parent;
-        #[cfg(not(any(feature = "indexer", feature = "validator")))]
-        let matches = context.round.epoch().get() == self.certificate.proposal.round.epoch
-            && context.round.view().get() == self.certificate.proposal.round.view
-            && context.parent.0.get() == self.certificate.proposal.parent;
         if !matches {
             return Err(Error::InvalidFinalization);
         }
@@ -118,14 +114,7 @@ impl FinalityProof {
     }
 
     pub fn certificate_epoch(&self) -> u64 {
-        #[cfg(any(feature = "indexer", feature = "validator"))]
-        {
-            self.certificate.proposal.round.epoch().get()
-        }
-        #[cfg(not(any(feature = "indexer", feature = "validator")))]
-        {
-            self.certificate.proposal.round.epoch
-        }
+        self.certificate.proposal.round.epoch().get()
     }
 }
 

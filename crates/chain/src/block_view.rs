@@ -98,14 +98,14 @@ impl FinalizedBlockView {
     /// reading the snapshot. What is established here is the binding
     /// between a verified snapshot and these bytes.
     pub fn decode(finalized: &FinalizedBlock) -> Result<Self, BlockViewError> {
-        let actual = Sha256::hash(&finalized.block);
+        let actual = Sha256::hash(&[&finalized.block]);
         if actual != finalized.snapshot.payload {
             return Err(BlockViewError::PayloadMismatch {
                 expected: finalized.snapshot.payload,
                 actual,
             });
         }
-        let block = HellasBlock::decode(finalized.block.as_slice())
+        let block = HellasBlock::decode(commonware_codec::Copying(finalized.block.as_slice()))
             .map_err(|_| BlockViewError::Malformed)?;
         // The digest is over the block's own re-encoding, so a body
         // that decodes but re-encodes differently would pass the hash
@@ -202,9 +202,9 @@ mod tests {
         let block = index_genesis().with_owner_root([7; 32]);
         let bytes = block.encode();
         assert!(bytes.starts_with(b"HLS3"));
-        let decoded = HellasBlock::decode(bytes.as_ref()).unwrap();
+        let decoded = HellasBlock::decode(bytes.clone()).unwrap();
         assert_eq!(decoded.owner_root(), [7; 32]);
-        assert!(HellasBlock::decode(&bytes[4..]).is_err());
+        assert!(HellasBlock::decode(commonware_codec::Copying(&bytes[4..])).is_err());
     }
 
     fn finalized(block: &HellasBlock, state_root: Digest) -> FinalizedBlock {
@@ -277,7 +277,7 @@ mod tests {
         // Bytes that are not a block at all.
         let mut garbage = good.clone();
         garbage.block = vec![0xff; 8];
-        garbage.snapshot.payload = Sha256::hash(&garbage.block);
+        garbage.snapshot.payload = Sha256::hash(&[&garbage.block]);
         assert_eq!(
             FinalizedBlockView::decode(&garbage).err(),
             Some(BlockViewError::Malformed),

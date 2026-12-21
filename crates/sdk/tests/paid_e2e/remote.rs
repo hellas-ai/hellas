@@ -821,7 +821,9 @@ pub(super) async fn proofs(runtime: commonware_runtime::tokio::Context) {
         .await
         .unwrap()
         .unwrap();
-    let block = hellas_chain::HellasBlock::decode(latest.block.as_slice()).unwrap();
+    let block =
+        hellas_chain::HellasBlock::decode(commonware_codec::Copying(latest.block.as_slice()))
+            .unwrap();
     assert!(
         *block.sync_target().range.start() > 0,
         "exercise a real nonzero inactivity floor"

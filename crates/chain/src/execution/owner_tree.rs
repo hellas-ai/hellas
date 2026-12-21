@@ -112,8 +112,7 @@ impl<E: StorageContext + Spawner + Send + Sync + 'static> OwnerTreeStore for Bat
             .as_ref()
             .expect("batch present")
             .get(&key)
-            .await
-            .map_err(|error| OwnerProofError::Storage(format!("{error:?}")))?
+            .await?
         {
             None => Ok(None),
             Some(Object::OwnerData(bytes)) => Ok(Some(bytes)),
@@ -168,7 +167,7 @@ where
 {
     let old = match batch.get(&id).await {
         Ok(old) => old,
-        Err(error) => return Err((batch, ExecutionError::Storage(format!("{error:?}"))).into()),
+        Err(error) => return Err((batch, error.into()).into()),
     };
     if matches!(old, Some(Object::OwnerData(_))) || matches!(value, Some(Object::OwnerData(_))) {
         return Err((
@@ -180,20 +179,12 @@ where
     let mut store = BatchStore { batch: Some(batch) };
     for (owner, _, _) in ownership(old) {
         if let Err(error) = update_holding(&mut store, owner, id, None).await {
-            return Err((
-                store.batch.take().unwrap(),
-                ExecutionError::Storage(error.to_string()),
-            )
-                .into());
+            return Err((store.batch.take().unwrap(), error.into()).into());
         }
     }
     for (owner, kind, balance) in ownership(value) {
         if let Err(error) = update_holding(&mut store, owner, id, Some((kind, balance))).await {
-            return Err((
-                store.batch.take().unwrap(),
-                ExecutionError::Storage(error.to_string()),
-            )
-                .into());
+            return Err((store.batch.take().unwrap(), error.into()).into());
         }
     }
     Ok(store.batch.take().unwrap().write(id, value))
@@ -209,12 +200,7 @@ where
             &self,
             key: ObjectId,
         ) -> Result<Option<[u8; OWNER_NODE_BYTES]>, OwnerProofError> {
-            match self
-                .0
-                .get(&key)
-                .await
-                .map_err(|error| OwnerProofError::Storage(format!("{error:?}")))?
-            {
+            match self.0.get(&key).await? {
                 None => Ok(None),
                 Some(Object::OwnerData(bytes)) => Ok(Some(bytes)),
                 _ => Err(OwnerProofError::Invalid),
@@ -248,12 +234,12 @@ mod tests {
     #[test]
     fn stored_adapter_proves_committed_metadata() {
         run_qmdb(|runtime| async move {
-            let config = utxo_db_config(&runtime, "stored-owner-adapter", 1024, 8);
-            let database = <UtxoDatabase<_> as DatabaseSet<_>>::init(runtime, config).await;
+            let config = utxo_db_config("stored-owner-adapter", 1024, 8);
+            let database = <UtxoDatabase<_> as DatabaseSet<_>>::init(runtime, config, None).await;
             let owner = SettlementKey::from_bytes([1; 33]);
             let id = Digest::from([7; 32]);
             let batch = match write_owned(
-                database.new_batches().await,
+                crate::execution::test_support::fresh_batch(&database).await,
                 id,
                 Some(Object::Coin(Coin::owned(owner, 321))),
             )
@@ -264,9 +250,12 @@ mod tests {
                 Err((_, error)) => panic!("write owner fixture: {error:?}"),
             };
             let expected_root = root(&batch).await.unwrap();
-            database.finalize(batch.merkleize().await.unwrap()).await;
+            let database =
+                crate::execution::test_support::commit(database, batch.merkleize().await.unwrap())
+                    .await;
 
-            let guard = database.read().await;
+            let reader = database.reader();
+            let guard = reader.read().await.unwrap();
             assert_eq!(stored_root(&guard).await.unwrap(), expected_root);
             let page = prove_stored_owner_page(&guard, owner, 0, OWNER_PAGE_LIMIT)
                 .await

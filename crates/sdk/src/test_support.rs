@@ -33,7 +33,7 @@ pub(crate) fn chain_dir_with_genesis(
     let genesis_json = serde_json::to_string(genesis).unwrap();
     let mut trust = known.trust().clone();
     trust.network_id = genesis.network_id.clone();
-    trust.genesis_sha256 = hex::encode(Sha256::hash(genesis_json.as_bytes()));
+    trust.genesis_sha256 = hex::encode(Sha256::hash(&[genesis_json.as_bytes()]));
     let profile = ChainProfile::custom(CustomChainFile {
         trust,
         validators: vec!["ws://unused.invalid".into()],

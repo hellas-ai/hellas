@@ -1,7 +1,6 @@
 use super::replication::{MAX_PEERS, Network, TIMEOUT as RPC_TIMEOUT, peer};
 use super::*;
-#[cfg(feature = "validator")]
-use crate::execution::store::UtxoDatabase;
+use crate::execution::pipeline::Snapshot;
 use commonware_runtime::Runner as _;
 use futures_util::StreamExt as _;
 use hellas_rpc::call::ResponseStream;
@@ -49,6 +48,9 @@ impl FullNode {
     }
     async fn start_inner(config: Config, indexing: Indexing) -> Result<Self, Error> {
         config.info()?;
+        // Fail fast before Commonware waits for the storage directory lock.
+        let lock =
+            crate::execution::pipeline::lock(&indexing.storage(&config.chain)).map_err(storage)?;
         let (started, ready) = oneshot::channel();
         let stopped = CancellationToken::new();
         let starting = stopped.clone().drop_guard();
@@ -75,7 +77,7 @@ impl FullNode {
                             #[cfg(feature = "indexer-api")]
                             Indexing::On { .. } => {
                                 let profile: &hellas_genesis::ChainProfile = &config.chain;
-                                Trust::Schedule(crate::indexer::trusted_epochs::TrustedEpochs::with_genesis(profile.trust().clone(), profile.genesis_json().as_bytes()).map_err(invalid)?, Arc::new(crate::proof_verify::ProofVerifier::for_profile(profile).map_err(invalid)?))
+                                Trust::Schedule(crate::indexer::trusted_epochs::TrustedEpochs::with_genesis(profile.trust().clone(), profile.genesis_json().as_bytes()).map_err(invalid)?)
                             }
                         };
                         let network = Network::new(endpoint.clone(), trust, context.child("network"));
@@ -87,7 +89,7 @@ impl FullNode {
                         }
                         let discovery = network.clone();
                         serving.spawn(async move { discovery.discover_periodically().await });
-                        let core = Core::open(context.child("node"), &config, indexing, &network, &stopped).await?;
+                        let core = Core::open(context.child("node"), &config, indexing, lock, &network, &stopped).await?;
                         Ok::<_, Error>((core, network))
                     };
                     let result = opened.await;
@@ -244,14 +246,19 @@ impl FullNode {
 }
 
 #[derive(Clone)]
-struct SyncService {
-    indexer: ChainIndexer,
+struct SyncService<S: crate::indexer::ChainVerifier = crate::consensus::Verifier> {
+    snapshots: Arc<dyn Fn() -> Option<Snapshot> + Send + Sync>,
+    indexer: ChainIndexer<S>,
     progress: watch::Receiver<NodeState>,
     network: Network,
 }
 impl SyncService {
     fn new(core: &Core, network: Network) -> Self {
         Self {
+            snapshots: {
+                let snapshots = core.snapshots.clone();
+                Arc::new(move || snapshots.latest())
+            },
             indexer: core.indexer.clone(),
             progress: core.readiness.state.subscribe(),
             network,
@@ -259,7 +266,7 @@ impl SyncService {
     }
 }
 #[allow(refining_impl_trait)]
-impl ChainSyncHandler for SyncService {
+impl<S: crate::indexer::ChainVerifier> ChainSyncHandler for SyncService<S> {
     async fn get_latest_block(
         &self,
         _: pb::GetLatestBlockRequest,
@@ -288,7 +295,7 @@ impl ChainSyncHandler for SyncService {
         &self,
         request: pb::GetOperationsRequest,
     ) -> Result<pb::GetOperationsResponse, WireStatus> {
-        self.network.operations(request).await
+        replication::operations((self.snapshots)(), request).await
     }
     async fn subscribe_finalized(
         &self,
@@ -350,7 +357,7 @@ impl ChainSyncHandler for FullNode {
         &self,
         request: pb::GetOperationsRequest,
     ) -> Result<pb::GetOperationsResponse, WireStatus> {
-        self.0.network.operations(request).await
+        replication::operations(self.0.core.snapshots.latest(), request).await
     }
     async fn subscribe_finalized(
         &self,
@@ -446,7 +453,7 @@ pub(super) async fn dispatch<S>(
     }
 }
 
-async fn serve(service: SyncService, network: Network) {
+async fn serve(service: SyncService<impl crate::indexer::ChainVerifier>, network: Network) {
     let mut handshakes = hellas_wire::admission::Handshakes::default();
     let mut connections = tokio::task::JoinSet::new();
     loop {
@@ -504,10 +511,10 @@ pub(crate) async fn bind_validator_endpoint(
 
 #[cfg(feature = "validator")]
 pub(crate) async fn serve_validator_endpoint(
-    indexer: ChainIndexer,
+    indexer: ChainIndexer<impl crate::indexer::ChainVerifier>,
     activity: tokio::sync::broadcast::Sender<crate::ConsensusActivity>,
     endpoint: iroh::Endpoint,
-    database: UtxoDatabase<runtime::Context>,
+    snapshots: impl Fn() -> Option<Snapshot> + Send + Sync + 'static,
     verifier: ConsensusVerifier,
     context: runtime::Context,
 ) {
@@ -516,9 +523,9 @@ pub(crate) async fn serve_validator_endpoint(
         Trust::Genesis(Arc::new(verifier)),
         context,
     );
-    commonware_glue::stateful::db::AttachableResolver::attach_database(&network, database).await;
     let (progress, receiver) = watch::channel(NodeState::Ready { height: 0 });
     let service = SyncService {
+        snapshots: Arc::new(snapshots),
         indexer,
         progress: receiver,
         network: network.clone(),

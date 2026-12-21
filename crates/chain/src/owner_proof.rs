@@ -157,9 +157,9 @@ impl OwnerPathProof {
         let leaf = value
             .leaf
             .map(|leaf| match leaf.value.ok_or(OwnerProofError::Invalid)? {
-                Value::Summary(commitment) => {
-                    Ok(OwnerLeaf::Summary(OwnerCommitment::from_proto(commitment)?))
-                }
+                Value::Summary(commitment) => Ok::<_, OwnerProofError>(OwnerLeaf::Summary(
+                    OwnerCommitment::from_proto(commitment)?,
+                )),
                 Value::Holding(holding) => Ok(OwnerLeaf::Holding {
                     kind: holding
                         .kind
@@ -262,6 +262,9 @@ pub fn validate_holding(
 
 #[derive(Debug, thiserror::Error)]
 pub enum OwnerProofError {
+    #[cfg(feature = "full-node")]
+    #[error(transparent)]
+    Batch(#[from] commonware_glue::stateful::db::qmdb::BatchError<commonware_storage::mmr::Family>),
     #[error("owner tree storage failed: {0}")]
     Storage(String),
     #[error("invalid owner tree node or proof")]
@@ -286,7 +289,7 @@ pub trait OwnerTreeStore {
 }
 
 fn hash(bytes: &[u8]) -> Key {
-    Sha256::hash(bytes).into()
+    Sha256::hash(&[bytes]).into()
 }
 fn owner_key(owner: &SettlementKey) -> Key {
     hash(owner.as_ref())
@@ -305,7 +308,7 @@ fn node_key(scope: Key, key: Key, depth: usize) -> Digest {
     bytes.extend_from_slice(&scope);
     bytes.extend_from_slice(&(depth as u16).to_be_bytes());
     bytes.extend_from_slice(&prefix);
-    Sha256::hash(&bytes)
+    Sha256::hash(&[&bytes])
 }
 fn bit(key: Key, depth: usize) -> bool {
     key[depth / 8] & (1 << (7 - depth % 8)) != 0
@@ -880,7 +883,7 @@ mod tests {
             let owner = SettlementKey::from_bytes([3; 33]);
             let mut tree = MemoryOwnerTree::default();
             for index in 0_u64..64 {
-                let id = Sha256::hash(&index.to_be_bytes());
+                let id = Sha256::hash(&[&index.to_be_bytes()]);
                 update_holding(&mut tree, owner, id, Some((0, index)))
                     .await
                     .unwrap();

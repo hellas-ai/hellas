@@ -41,25 +41,7 @@ impl ArchiveSource {
                 records.insert(ResolverKey::Block(candidate.digest()), candidate.encode());
             }
         }
-        for candidate in std::iter::once(block).chain(proof.descendants) {
-            if !self
-                .archive
-                .marshal
-                .verified(candidate.context().round, candidate)
-                .await
-            {
-                return Err("source archive closed".into());
-            }
-        }
-        if !self
-            .archive
-            .marshal
-            .clone()
-            .report(Activity::Finalization(proof.certificate))
-            .accepted()
-        {
-            return Err("source archive closed".into());
-        }
+        self.archive.accept_verified_proof(block, proof).await?;
         if self
             .archive
             .marshal
@@ -82,7 +64,7 @@ pub async fn spawn_archive<E>(
     genesis_block: HellasBlock,
 ) -> Result<(ArchiveSource, Handle<()>), Box<dyn std::error::Error + Send + Sync>>
 where
-    E: BufferPooler + Clock + Metrics + Spawner + Storage + CryptoRng,
+    E: Clock + Metrics + Spawner + Storage + CryptoRng,
 {
     let provider = ConstantProvider::new(verifier.scheme().clone());
     let epocher = FixedEpocher::new(NonZeroU64::new(u64::MAX).unwrap());
@@ -108,7 +90,7 @@ pub async fn spawn_trusted_archive<E>(
     genesis_block: HellasBlock,
 ) -> Result<(ArchiveSource, Handle<()>), Box<dyn std::error::Error + Send + Sync>>
 where
-    E: BufferPooler + Clock + Metrics + Spawner + Storage + CryptoRng,
+    E: Clock + Metrics + Spawner + Storage + CryptoRng,
 {
     let schedule = TrustedEpochs::with_genesis(trust, genesis_json)?;
     let (indexer, handle) = spawn_archive_with_provider(
@@ -132,10 +114,10 @@ async fn spawn_archive_with_provider<E, P, H>(
     epocher: H,
 ) -> Result<(ArchiveSource, Handle<()>), Box<dyn std::error::Error + Send + Sync>>
 where
-    E: BufferPooler + Clock + Metrics + Spawner + Storage + CryptoRng,
+    E: Clock + Metrics + Spawner + Storage + CryptoRng,
     P: commonware_cryptography::certificate::Provider<
             Scope = commonware_consensus::types::Epoch,
-            Scheme = Scheme,
+            Verifier = crate::consensus::Verifier,
         >,
     H: commonware_consensus::types::Epocher,
 {
@@ -143,7 +125,13 @@ where
         context.child("archive"),
         partition_prefix,
         &config,
-        Start::Genesis(genesis_block),
+        Start::Genesis(
+            commonware_cryptography::Digested::compute(
+                genesis_block,
+                &commonware_parallel::Sequential,
+            )
+            .await,
+        ),
         provider,
         epocher,
         #[cfg(feature = "indexer-api")]
@@ -158,7 +146,7 @@ where
         source.clone(),
         handler,
         mailbox_size,
-        std::time::Duration::from_secs(1),
+        commonware_utils::NZDuration!(std::time::Duration::from_secs(1)),
     );
     let handle = actor.start_unbuffered(ArchiveOnlySink, (resolver_rx, resolver));
     Ok((
@@ -199,11 +187,10 @@ impl commonware_resolver::opaque::Fetcher for FixtureSource {
 
 use commonware_consensus::{
     Reporter,
-    marshal::{
+    simplex::marshal::{
         Update,
         resolver::handler::{self, Key as ResolverKey},
     },
-    simplex::types::Activity,
     types::FixedEpocher,
 };
 use commonware_cryptography::certificate::ConstantProvider;

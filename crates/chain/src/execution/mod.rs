@@ -22,8 +22,5 @@ pub use kernel::{ExecutionError, execute_proposal};
 #[cfg(feature = "full-node")]
 pub use verifier::ChainVerifier;
 
-#[cfg(feature = "indexer-api")]
-pub(crate) use kernel::execute_all_observed;
-
 #[cfg(feature = "full-node")]
 pub(crate) mod pipeline;

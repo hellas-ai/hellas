@@ -102,7 +102,7 @@ let
     multiple-versions = "allow"
 
     [sources]
-    allow-git = ["https://github.com/hellas-ai/commonware-monorepo", "https://github.com/hellas-ai/catena-lang", "https://github.com/hellas-ai/catena-models"]
+    allow-git = ["https://github.com/commonwarexyz/monorepo", "https://github.com/hellas-ai/catena-lang", "https://github.com/hellas-ai/catena-models"]
   '';
   denyCommand = "cargo deny --config ${denyConfig} check";
 

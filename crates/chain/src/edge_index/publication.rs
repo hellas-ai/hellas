@@ -3,7 +3,7 @@ use super::{EdgeIndex, store::Result};
 use crate::{
     ChainIndexer, FinalizedBlockQuery, HellasBlock,
     domain::{Digest, Object, SettlementKey},
-    execution::store::{UtxoDatabase, UtxoDb},
+    execution::store::{UtxoDb, UtxoReader},
     proof_verify::{ProofQuery, ProofVerifier, VerifiedAddress},
 };
 use commonware_codec::DecodeExt as _;
@@ -45,10 +45,10 @@ impl Publication {
     /// archive block, not a height inferred from the index's own metadata.
     pub(crate) async fn recover<E: Context + Spawner + Send + Sync + 'static>(
         &self,
-        database: &UtxoDatabase<E>,
+        database: &UtxoReader<E>,
         checkpoint: &HellasBlock,
     ) -> Result<()> {
-        let reader = database.read().await;
+        let reader = database.read().await?;
         if reader.root() != checkpoint.state_root() {
             return Err("index recovery checkpoint differs from executed state".into());
         }
@@ -64,7 +64,9 @@ impl Publication {
                 intent.proof.clone(),
                 ProofQuery::Block(FinalizedBlockQuery::Height(intent.proof.height)),
             )?;
-            let block = HellasBlock::decode(intent.proof.canonical_block.as_slice())?;
+            let block = HellasBlock::decode(commonware_codec::Copying(
+                intent.proof.canonical_block.as_slice(),
+            ))?;
             if verified.view().payload() == checkpoint.digest() {
                 self.index.store.publish_intent()?;
             } else if checkpoint.height().get().checked_add(1) == Some(block.height().get())
@@ -129,15 +131,7 @@ impl Publication {
         self.index.store.prepare(verified.bundle().clone(), changes)
     }
 
-    pub(crate) async fn finalized<E: Context + Spawner + Send + Sync + 'static>(
-        &self,
-        block: &HellasBlock,
-        database: &UtxoDatabase<E>,
-    ) -> Result<()> {
-        let reader = database.read().await;
-        if reader.root() != block.state_root() {
-            return Err("index publication differs from executed state".into());
-        }
+    pub(crate) fn finalized(&self, block: &HellasBlock) -> Result<()> {
         if let Some(latest) = self.index.store.latest()?
             && latest.height >= block.height().get()
         {
@@ -163,13 +157,13 @@ impl Publication {
 
     pub(crate) async fn owner_proof<E: Context + Spawner + Send + Sync + 'static>(
         &self,
-        database: &UtxoDatabase<E>,
+        database: &UtxoReader<E>,
         owner: SettlementKey,
         offset: u64,
         limit: u32,
         payload: Option<&str>,
     ) -> Result<Option<VerifiedAddress>> {
-        let reader = database.read().await;
+        let reader = database.read().await?;
         let Some(proof) = self.index.store.proof_for_state_root(reader.root())? else {
             return Ok(None);
         };

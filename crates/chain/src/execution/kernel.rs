@@ -3,11 +3,16 @@ use crate::domain::{
     Coin, MAX_EDGE_LIFETIME_BLOCKS, Object, ObjectId, ObjectKind, SettlementKey, Transaction,
     coin_object_id, edge_object_id, genesis_object_id, registry_chunk_object_id,
 };
+use crate::owner_proof::OwnerProofError;
 use commonware_codec::{Encode, EncodeSize};
 use commonware_cryptography::{Hasher as _, Sha256};
-use commonware_glue::stateful::db::DatabaseSet;
+use commonware_glue::stateful::{
+    ExecutionError as StatefulError,
+    db::{DatabaseSet, qmdb::BatchError},
+};
 use commonware_runtime::Spawner;
 use commonware_storage::Context as StorageContext;
+use commonware_storage::mmr::Family;
 use hellas_kernel::InvalidProofReason;
 use hellas_kernel::{
     ApplyError, CloseKind, Coin as KernelCoin, CoinId, Context as KernelContext, EdgeId, Event,
@@ -31,6 +36,12 @@ pub enum ExecutionError {
     },
     #[error("executed {0} root differs from the certified block")]
     RootMismatch(&'static str),
+    #[error("execution branch discarded")]
+    Stale,
+    #[error("database closed")]
+    Closed,
+    #[error("invalid batch: {0}")]
+    InvalidBatch(String),
     #[error("storage error: {0}")]
     Storage(String),
     #[error("kernel host/store contract failure: {error:?}")]
@@ -60,8 +71,36 @@ impl ExecutionError {
     }
 }
 
-fn storage_err<E: core::fmt::Debug>(err: E) -> ExecutionError {
-    ExecutionError::Storage(format!("{err:?}"))
+impl From<BatchError<Family>> for ExecutionError {
+    fn from(error: BatchError<Family>) -> Self {
+        match StatefulError::from(error) {
+            StatefulError::Stale => Self::Stale,
+            StatefulError::Closed => Self::Closed,
+            StatefulError::Invalid(reason) => Self::InvalidBatch(reason),
+            StatefulError::Fatal(reason) => Self::Storage(reason.to_string()),
+        }
+    }
+}
+
+impl From<OwnerProofError> for ExecutionError {
+    fn from(error: OwnerProofError) -> Self {
+        match error {
+            OwnerProofError::Batch(error) => error.into(),
+            error => Self::Storage(error.to_string()),
+        }
+    }
+}
+
+impl From<ExecutionError> for StatefulError {
+    fn from(error: ExecutionError) -> Self {
+        match error {
+            ExecutionError::Stale => Self::Stale,
+            ExecutionError::Closed => Self::Closed,
+            ExecutionError::InvalidBatch(reason) => Self::Invalid(reason),
+            error if error.is_fatal_storage() => Self::Fatal(Box::new(error)),
+            error => Self::Invalid(error.to_string()),
+        }
+    }
 }
 
 pub async fn execute_all<E>(
@@ -74,7 +113,7 @@ pub async fn execute_all<E>(
 where
     E: StorageContext + Spawner + Send + Sync + 'static,
 {
-    let mut batches = maybe_seed_genesis(context, genesis_allocations, batches, None).await?;
+    let mut batches = maybe_seed_genesis(context, genesis_allocations, batches).await?;
     for tx in txs {
         let next = apply_transaction(batches, context, verifier, tx)
             .await
@@ -96,7 +135,7 @@ pub async fn execute_proposal<E>(
 where
     E: StorageContext + Spawner + Send + Sync + 'static,
 {
-    let mut batches = maybe_seed_genesis(context, genesis_allocations, batches, None).await?;
+    let mut batches = maybe_seed_genesis(context, genesis_allocations, batches).await?;
     let mut included = Vec::new();
     let mut retained = Vec::new();
     let mut included_bytes = 0_usize;
@@ -125,13 +164,20 @@ where
                 batches = next;
                 retained.push(tx);
             }
-            Err((next, err)) if err.is_fatal_storage() => {
-                let _ = next;
+            Err((_, err))
+                if err.is_fatal_storage()
+                    || matches!(
+                        err,
+                        ExecutionError::Stale
+                            | ExecutionError::Closed
+                            | ExecutionError::InvalidBatch(_)
+                    ) =>
+            {
                 return Err(err);
             }
             Err((next, err)) => {
                 warn!(
-                    txid = %Sha256::hash(&tx.encode()),
+                    txid = %Sha256::hash(&[&tx.encode()]),
                     error = ?err,
                     "dropping rejected transaction from proposal"
                 );
@@ -177,7 +223,6 @@ async fn maybe_seed_genesis<E>(
     context: KernelContext,
     genesis_allocations: &[(SettlementKey, u64)],
     mut batches: Batch<E>,
-    mut changes: Option<&mut Vec<(ObjectId, Option<Object>)>>,
 ) -> Result<Batch<E>, ExecutionError>
 where
     E: StorageContext + Spawner + Send + Sync + 'static,
@@ -190,9 +235,6 @@ where
         batches = super::owner_tree::write_owned(batches, id, Some(Object::Coin(coin)))
             .await
             .map_err(|failure| failure.1)?;
-        if let Some(changes) = changes.as_deref_mut() {
-            changes.push((id, Some(Object::Coin(coin))));
-        }
     }
     Ok(batches)
 }
@@ -220,7 +262,7 @@ where
     E: StorageContext + Spawner + Send + Sync + 'static,
 {
     let object_id = coin_object_id(id);
-    let coin = match batches.get(&object_id).await.map_err(storage_err)? {
+    let coin = match batches.get(&object_id).await? {
         Some(Object::Coin(coin)) => Some(KernelCoin::from(coin)),
         Some(object) => {
             return Err(ExecutionError::WrongObjectKind {
@@ -244,7 +286,7 @@ where
     E: StorageContext + Spawner + Send + Sync + 'static,
 {
     let object_id = edge_object_id(id);
-    let edge = match batches.get(&object_id).await.map_err(storage_err)? {
+    let edge = match batches.get(&object_id).await? {
         Some(Object::Edge(edge)) => Some(edge),
         Some(object) => {
             return Err(ExecutionError::WrongObjectKind {
@@ -273,7 +315,7 @@ where
     E: StorageContext + Spawner + Send + Sync + 'static,
 {
     let object_id = registry_chunk_object_id(id);
-    let chunk = match batches.get(&object_id).await.map_err(storage_err)? {
+    let chunk = match batches.get(&object_id).await? {
         Some(Object::RegistryChunk(chunk)) => Some(chunk),
         Some(object) => {
             return Err(ExecutionError::WrongObjectKind {
@@ -601,19 +643,6 @@ async fn apply_kernel_transaction<E>(
 where
     E: StorageContext + Spawner + Send + Sync + 'static,
 {
-    apply_kernel_transaction_observed(batches, context, verifier, tx, None).await
-}
-
-async fn apply_kernel_transaction_observed<E>(
-    batches: Batch<E>,
-    context: KernelContext,
-    verifier: &ChainVerifier,
-    tx: &KernelTx,
-    changes: Option<&mut Vec<(ObjectId, Option<Object>)>>,
-) -> Result<Batch<E>, Box<(Batch<E>, ExecutionError)>>
-where
-    E: StorageContext + Spawner + Send + Sync + 'static,
-{
     if let Err(err) = check_open(context, tx) {
         return Err((batches, err).into());
     }
@@ -643,79 +672,8 @@ where
     let (batches, replay_error) = replay_kernel_registry(batches, &working, outcome.registry());
     match replay_error {
         Some(error) => Err((batches, error).into()),
-        None => {
-            if let Some(changes) = changes {
-                if let Some(event) = outcome.public_event() {
-                    match event.kind() {
-                        EventKind::EdgeOpened { inputs, output } => {
-                            changes.extend(inputs.iter().map(|id| (coin_object_id(*id), None)));
-                            changes.push((
-                                edge_object_id(*output),
-                                working.edge(*output).map(Object::Edge),
-                            ));
-                        }
-                        EventKind::EdgeClosed { input, outputs } => {
-                            changes.push((edge_object_id(*input), None));
-                            changes.extend(outputs.iter().map(|id| {
-                                (
-                                    coin_object_id(*id),
-                                    working.coin(*id).map(|coin| Object::Coin(Coin::from(coin))),
-                                )
-                            }));
-                        }
-                        EventKind::CoinsReshaped { inputs, outputs } => {
-                            changes.extend(inputs.iter().map(|id| (coin_object_id(*id), None)));
-                            changes.extend(outputs.iter().map(|id| {
-                                (
-                                    coin_object_id(*id),
-                                    working.coin(*id).map(|coin| Object::Coin(Coin::from(coin))),
-                                )
-                            }));
-                        }
-                    }
-                }
-                changes.extend(outcome.registry().into_iter().map(|mutation| {
-                    (
-                        registry_chunk_object_id(mutation.id()),
-                        mutation.chunk().map(Object::RegistryChunk),
-                    )
-                }));
-            }
-            Ok(batches)
-        }
+        None => Ok(batches),
     }
-}
-
-/// Finalized replay with the authoritative kernel object and registry diffs.
-/// Owner metadata remains in the QMDB batch and therefore participates in its root;
-/// the public object projection stores only spendable/edge/registry objects.
-#[cfg(feature = "indexer-api")]
-pub(crate) async fn execute_all_observed<E>(
-    context: KernelContext,
-    verifier: &ChainVerifier,
-    txs: &[Transaction],
-    genesis_allocations: &[(SettlementKey, u64)],
-    batches: Batch<E>,
-) -> Result<(Batch<E>, Vec<(ObjectId, Option<Object>)>), ExecutionError>
-where
-    E: StorageContext + Spawner + Send + Sync + 'static,
-{
-    let mut changes = Vec::new();
-    let mut batches =
-        maybe_seed_genesis(context, genesis_allocations, batches, Some(&mut changes)).await?;
-    for tx in txs {
-        let Transaction::Kernel(kernel) = tx;
-        batches = apply_kernel_transaction_observed(
-            batches,
-            context,
-            verifier,
-            kernel,
-            Some(&mut changes),
-        )
-        .await
-        .map_err(|failure| failure.1)?;
-    }
-    Ok((batches, changes))
 }
 
 #[cfg(test)]

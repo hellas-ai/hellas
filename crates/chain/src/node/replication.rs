@@ -1,12 +1,15 @@
 //! ChainSync is a transport adapter for Commonware's resolver and marshal feed.
 use super::*;
-use crate::execution::store::UtxoDatabase;
+use crate::execution::pipeline::Snapshot;
 use bytes::Bytes;
 use commonware_codec::Decode;
-use commonware_consensus::marshal::resolver::handler;
+use commonware_consensus::simplex::marshal::resolver::handler;
 use commonware_resolver::opaque;
-use commonware_storage::{mmr, qmdb::sync::resolver as state};
-use commonware_utils::channel::oneshot;
+use commonware_storage::{
+    mmr,
+    qmdb::sync::{self as state, Request, Response, Source},
+};
+use commonware_utils::channel::{mpsc, oneshot};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use hellas_rpc::{
     pb::{chain as pb, swarm},
@@ -80,7 +83,6 @@ pub(crate) struct Network {
     clients: Arc<StdMutex<BTreeMap<iroh::EndpointId, Arc<tokio::sync::OnceCell<Client>>>>>,
     pub trust: Trust,
     pub(super) sources: Arc<Sources>,
-    database: Arc<std::sync::OnceLock<UtxoDatabase<runtime::Context>>>,
     /// Clones leave the node thread inside read handles, so the context is
     /// held where its last drop cannot happen inside an async task.
     pub(super) runtime: Arc<RuntimeGuard>,
@@ -107,7 +109,6 @@ impl Network {
             sources: Arc::default(),
             hints: Default::default(),
             clients: Default::default(),
-            database: Default::default(),
             runtime: Arc::new(RuntimeGuard(Some(context))),
         }
     }
@@ -414,11 +415,11 @@ fn retry_delay(attempt: u32) -> Duration {
     Duration::from_millis(cap / 2 + rand::random::<u64>() % (cap / 2 + 1))
 }
 #[derive(Clone)]
-pub(super) struct ArchiveFetcher {
+pub(super) struct ArchiveFetcher<S: crate::indexer::ChainVerifier> {
     pub network: Network,
-    pub archive: ChainIndexer,
+    pub archive: ChainIndexer<S>,
 }
-impl opaque::Fetcher for ArchiveFetcher {
+impl<S: crate::indexer::ChainVerifier> opaque::Fetcher for ArchiveFetcher<S> {
     type Key = handler::Key<Digest>;
     type Value = Bytes;
     async fn fetch(&self, key: Self::Key) -> Option<Bytes> {
@@ -434,7 +435,8 @@ impl opaque::Fetcher for ArchiveFetcher {
                 return None;
             }
         };
-        let decoded = HellasBlock::decode(block.block.as_slice()).ok()?;
+        let decoded =
+            HellasBlock::decode(commonware_codec::Copying(block.block.as_slice())).ok()?;
         let proof =
             crate::finality_proof::FinalityProof::decode(&block.snapshot.finalization).ok()?;
         match key {
@@ -461,32 +463,74 @@ type Operation = commonware_storage::qmdb::any::ordered::fixed::Operation<
     Digest,
     crate::domain::Object,
 >;
-impl commonware_glue::stateful::db::AttachableResolver<crate::UtxoDb<runtime::Context>>
-    for Network
-{
-    async fn attach_database(&self, db: UtxoDatabase<runtime::Context>) {
-        let _ = self.database.set(db);
-    }
-}
-impl state::Resolver for Network {
+impl Source for Network {
     type Family = mmr::Family;
     type Digest = Digest;
     type Op = Operation;
     type Error = Error;
-    async fn get_operations(
+
+    async fn serve(&self, request: Request<mmr::Family>) -> state::source::Result<Self> {
+        let (tx, mut rx) = mpsc::channel(1);
+        let network = self.clone();
+        tokio::spawn(async move { network.fetch_operations(request, tx).await });
+        let (response, verdict) = rx
+            .recv()
+            .await
+            .ok_or_else(|| storage("state fetch stopped"))?;
+        Ok((response, Some(state::Feedback::new(verdict, rx))))
+    }
+}
+
+fn decode_operations(
+    response: pb::GetOperationsResponse,
+    request: Request<mmr::Family>,
+) -> Result<state::ResponseOf<Network>, Error> {
+    if response.operations.is_empty()
+        || response.operations.len() > request.max_ops().get().min(64) as usize
+        || response.pinned_nodes.len() > 64
+    {
+        return Err(invalid("invalid state response size"));
+    }
+    let proof = mmr::Proof::decode_cfg(Bytes::from(response.proof), &128).map_err(invalid)?;
+    let mut operations = response
+        .operations
+        .into_iter()
+        .map(|v| Operation::decode(Bytes::from(v)).map_err(invalid));
+    match request {
+        Request::Boundary { .. } => Ok(Response::Boundary {
+            proof,
+            op: operations.next().expect("one boundary operation")?,
+            pinned_nodes: response
+                .pinned_nodes
+                .into_iter()
+                .map(|v| Digest::decode(Bytes::from(v)).map_err(invalid))
+                .collect::<Result<_, _>>()?,
+        }),
+        Request::Operations { .. } if response.pinned_nodes.is_empty() => {
+            Ok(Response::Operations {
+                proof,
+                operations: operations.collect::<Result<_, _>>()?,
+            })
+        }
+        _ => Err(invalid("unexpected pinned nodes")),
+    }
+}
+
+impl Network {
+    async fn fetch_operations(
         &self,
-        count: mmr::Location,
-        start: mmr::Location,
-        max: NonZeroU64,
-        pins: bool,
-        cancel: oneshot::Receiver<()>,
-    ) -> Result<state::FetchResult<mmr::Family, Operation, Digest>, Error> {
-        let fetch = async {
-            let mut attempt = 0u32;
-            loop {
-                let mut pending = FuturesUnordered::new();
-                for id in self.candidates().into_iter().take(8) {
-                    pending.push(async move {
+        request: Request<mmr::Family>,
+        tx: mpsc::Sender<(state::ResponseOf<Self>, oneshot::Sender<bool>)>,
+    ) {
+        let count = request.size();
+        let start = request.start();
+        let max = request.max_ops();
+        let pins = matches!(request, Request::Boundary { .. });
+        let mut attempt = 0u32;
+        loop {
+            let mut pending = FuturesUnordered::new();
+            for id in self.candidates().into_iter().take(8) {
+                pending.push(async move {
                         let mut permit = self
                             .manager()
                             .acquire_method::<GetOperations>(
@@ -519,124 +563,90 @@ impl state::Resolver for Network {
                             }
                         }
                     });
-                }
-                while let Some(response) = pending.next().await {
-                    let Some((id, response, mut permit)) = response else {
-                        continue;
-                    };
-                    let decode = || {
-                        if response.operations.len() > 64 || response.pinned_nodes.len() > 64 {
-                            return Err(invalid("oversized state proof"));
-                        }
-                        let proof = commonware_storage::merkle::Proof::decode_cfg(
-                            response.proof.as_slice(),
-                            &128,
-                        )
-                        .map_err(invalid)?;
-                        let operations = response
-                            .operations
-                            .iter()
-                            .map(|v| Operation::decode(v.as_slice()).map_err(invalid))
-                            .collect::<Result<_, _>>()?;
-                        let pinned_nodes = if pins {
-                            Some(
-                                response
-                                    .pinned_nodes
-                                    .iter()
-                                    .map(|v| Digest::decode(v.as_slice()).map_err(invalid))
-                                    .collect::<Result<_, _>>()?,
-                            )
-                        } else {
-                            None
-                        };
-                        Ok::<_, Error>((proof, operations, pinned_nodes))
-                    };
-                    let (proof, operations, pinned_nodes) = match decode() {
-                        Ok(v) => v,
-                        Err(error) => {
-                            permit.finish_err(error.to_string());
-                            self.block(id);
-                            continue;
-                        }
-                    };
-                    let (callback, outcome) = oneshot::channel();
-                    let manager = self.manager();
-                    let clients = self.clients.clone();
-                    tokio::spawn(async move {
-                        match outcome.await {
-                            Ok(true) => permit.finish_ok(),
-                            Ok(false) => {
-                                permit.finish_err("invalid state proof");
-                                let _ = manager.block_peer(peer(id), Duration::from_secs(300));
-                                clients.lock().unwrap().remove(&id);
-                            }
-                            Err(_) => {}
-                        }
-                    });
-                    return Ok(state::FetchResult::with_callback(
-                        proof,
-                        operations,
-                        pinned_nodes,
-                        callback,
-                    ));
-                }
-                // QMDB treats resolver errors as fatal. An unavailable peer set
-                // is transient, so retry here until the engine cancels this range.
-                attempt = attempt.saturating_add(1);
-                self.runtime.context().sleep(retry_delay(attempt)).await;
             }
-        };
-        tokio::select! { result = fetch => result, _ = cancel => Err(storage("state request cancelled")) }
+            while let Some(response) = tokio::select! {
+                _ = tx.closed() => return,
+                response = pending.next() => response,
+            } {
+                let Some((id, response, mut permit)) = response else {
+                    continue;
+                };
+                let decoded = match decode_operations(response, request) {
+                    Ok(v) => v,
+                    Err(error) => {
+                        permit.finish_err(error.to_string());
+                        self.block(id);
+                        continue;
+                    }
+                };
+                let (callback, outcome) = oneshot::channel();
+                if tx.send((decoded, callback)).await.is_err() {
+                    return;
+                }
+                match outcome.await {
+                    Ok(true) => {
+                        permit.finish_ok();
+                        return;
+                    }
+                    Ok(false) => {
+                        permit.finish_err("invalid state proof");
+                        self.block(id);
+                    }
+                    Err(_) => return,
+                }
+            }
+            attempt = attempt.saturating_add(1);
+            tokio::select! {
+                _ = tx.closed() => return,
+                () = self.runtime.context().sleep(retry_delay(attempt)) => {},
+            }
+        }
     }
 }
-impl Network {
-    pub async fn operations(
-        &self,
-        request: pb::GetOperationsRequest,
-    ) -> Result<pb::GetOperationsResponse, hellas_wire::WireStatus> {
-        let Some(max) = NonZeroU64::new(request.max_ops).filter(|v| v.get() <= 64) else {
-            return Err(hellas_wire::WireStatus::new(
-                hellas_wire::WireCode::InvalidArgument,
-                "operation count must be 1..=64",
-            ));
-        };
-        let count = mmr::Location::new(request.op_count);
-        let start = mmr::Location::new(request.start);
-        if !count.is_valid() || !start.is_valid_index() || start >= count {
-            return Err(hellas_wire::WireStatus::new(
-                hellas_wire::WireCode::InvalidArgument,
-                "invalid operation range",
-            ));
-        }
-        let db = self.database.get().ok_or_else(|| {
-            hellas_wire::WireStatus::new(hellas_wire::WireCode::Unavailable, "state is catching up")
-        })?;
-        let (_cancel, cancelled) = oneshot::channel();
-        let result = state::Resolver::get_operations(
-            db,
-            count,
-            start,
-            max,
-            request.include_pinned_nodes,
-            cancelled,
-        )
-        .await
-        .map_err(|e| {
-            hellas_wire::WireStatus::new(hellas_wire::WireCode::Unavailable, e.to_string())
-        })?;
-        Ok(pb::GetOperationsResponse {
-            proof: result.proof.encode().to_vec(),
-            operations: result
-                .operations
-                .iter()
-                .map(|v| v.encode().to_vec())
-                .collect(),
-            pinned_nodes: result
-                .pinned_nodes
-                .unwrap_or_default()
-                .iter()
-                .map(|v| v.encode().to_vec())
-                .collect(),
-        })
+
+pub(super) async fn operations(
+    snapshot: Option<Snapshot>,
+    request: pb::GetOperationsRequest,
+) -> Result<pb::GetOperationsResponse, hellas_wire::WireStatus> {
+    let Some(max) = NonZeroU64::new(request.max_ops).filter(|v| v.get() <= 64) else {
+        return Err(hellas_wire::WireStatus::new(
+            hellas_wire::WireCode::InvalidArgument,
+            "operation count must be 1..=64",
+        ));
+    };
+    let count = mmr::Location::new(request.op_count);
+    let start = mmr::Location::new(request.start);
+    if !count.is_valid() || !start.is_valid_index() || start >= count {
+        return Err(hellas_wire::WireStatus::new(
+            hellas_wire::WireCode::InvalidArgument,
+            "invalid operation range",
+        ));
     }
+    let snapshot = snapshot.ok_or_else(|| {
+        hellas_wire::WireStatus::new(hellas_wire::WireCode::Unavailable, "state is catching up")
+    })?;
+    let request = if request.include_pinned_nodes {
+        Request::Boundary { size: count, start }
+    } else {
+        Request::Operations {
+            size: count,
+            start,
+            max_ops: max,
+        }
+    };
+    let (response, _) = snapshot.serve(request).await.map_err(|e| {
+        hellas_wire::WireStatus::new(hellas_wire::WireCode::Unavailable, e.to_string())
+    })?;
+    let proof = response.proof().encode().to_vec();
+    let (operations, pinned_nodes) = match response {
+        Response::Boundary {
+            op, pinned_nodes, ..
+        } => (vec![op], pinned_nodes),
+        Response::Operations { operations, .. } => (operations, Vec::new()),
+    };
+    Ok(pb::GetOperationsResponse {
+        proof,
+        operations: operations.iter().map(|v| v.encode().to_vec()).collect(),
+        pinned_nodes: pinned_nodes.iter().map(|v| v.encode().to_vec()).collect(),
+    })
 }

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "network_id": "hellas-devnet-6",
-  "genesis_sha256": "7cc03b191856b839d16d5573d6b3564bed079079b84945629ce4c3275a474be1",
+  "network_id": "hellas-devnet-7",
+  "genesis_sha256": "b91e17b97f1ae645d6569434a4f39a052709a2d1b40a7fd597e5e367964f7c9e",
   "epochs": [
     {
       "epoch": 0,

@@ -29,7 +29,7 @@ fn a_registered_id_cannot_rebind_pins_but_can_change_routes() {
     let changed_json = serde_json::to_string(&changed_genesis).unwrap();
     let mut changed_trust = known.trust().clone();
     use commonware_cryptography::{Hasher as _, Sha256};
-    changed_trust.genesis_sha256 = hex::encode(Sha256::hash(changed_json.as_bytes()));
+    changed_trust.genesis_sha256 = hex::encode(Sha256::hash(&[changed_json.as_bytes()]));
     let error = ChainProfile::custom(CustomChainFile {
         trust: changed_trust,
         validators: vec!["ws://127.0.0.1:9080".into()],
@@ -53,7 +53,7 @@ fn paid_client_accepts_scheduled_keys_without_a_static_threshold() {
     let mut trust = known.trust().clone();
     trust.network_id = "custom-rotating-1".into();
     use commonware_cryptography::{Hasher as _, Sha256};
-    trust.genesis_sha256 = hex::encode(Sha256::hash(genesis_json.as_bytes()));
+    trust.genesis_sha256 = hex::encode(Sha256::hash(&[genesis_json.as_bytes()]));
     trust.epochs[0].end_height = Some(2);
     let mut next = trust.epochs[0].clone();
     next.epoch = 1;
