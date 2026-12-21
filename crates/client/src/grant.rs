@@ -913,11 +913,13 @@ impl GrantSession {
     pub fn store(&self) -> &GrantClientStore {
         &self.store
     }
+    #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn store_mut(&mut self) -> &mut GrantClientStore {
         &mut self.store
     }
     /// The provider's time at its last standing.
+    #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn standing_now(&self) -> UnixMillis {
         self.standing_now
@@ -1443,13 +1445,18 @@ impl GrantSession {
                     return Err(GrantProtocolError::NonceHeadroom.into());
                 }
                 self.store.advance_nonce(first, self.now()).await?;
+                // Preserve the recorded refusal if the retry window closed during persistence.
+                let now = self.now();
+                if now > a.acceptance_deadline_ms {
+                    return Err(GrantClientError::AdmissionExpired);
+                }
                 a.proposal_nonce = self.store.next_nonce()?;
                 match self
                     .send_proposal(
                         &a,
                         (input, &prepared, content, hints),
                         &link,
-                        self.now(),
+                        now,
                         proposed,
                         tracker,
                         Some(refused),

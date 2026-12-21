@@ -2,9 +2,8 @@
 //!
 //! [`AccessClient`] opens the access bundle addressed to this device's
 //! principal and node key, pins the provider it names, and runs Fetch jobs
-//! under the grant's signed terms. It keeps no attempt files: a proposal left
-//! unresolved by a crash is recovered from the channel journal before the
-//! next job, never proposed twice.
+//! under the grant's signed terms. Each fetch resolves any pending proposal
+//! before starting a new job. Retrying a request can repeat its effects.
 use super::{
     GrantClientError, GrantSession, GrantSessionOptions, GrantTransport, GrantWorkResult,
     UnpinnedOffer, access_bundle::AccessBundle, bind_endpoint,

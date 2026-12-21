@@ -132,3 +132,11 @@ fn has_change(payload: &[u8], kind: &str) -> bool {
         .chain(&frame.changes)
         .any(|change| change.is(kind))
 }
+
+#[tokio::test]
+async fn expiry_during_nonce_advance_leaves_the_next_nonce_unused() {
+    crate::grant_client::tests::expired_resend(|path| {
+        delay_transition(path, "NonceAdvanced", 1, Duration::from_secs(6)).0
+    })
+    .await;
+}

@@ -15,6 +15,7 @@ use {
 };
 mod connections;
 mod stale_nonce;
+pub(crate) use stale_nonce::expired_resend;
 
 /// What a test answers in the provider's place, given the proposal.
 pub(crate) use hellas_client::grant::test_hook::{ACCEPT_HOOK, AcceptHook};

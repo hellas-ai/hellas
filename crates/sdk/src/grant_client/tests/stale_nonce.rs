@@ -281,3 +281,24 @@ async fn a_forged_stale_nonce_refusal_never_fast_forwards() {
         session.shutdown().await.unwrap();
     }
 }
+
+pub(crate) async fn expired_resend(
+    arm: impl FnOnce(&std::path::Path) -> hellas_channel::work_store::journal::test_support::AppendHook,
+) {
+    let f = Fixture::new().await;
+    let mut session = f.session().await;
+    f.take_nonce(session.store().channel().id, 7).await;
+    let hook = arm(&f.options().journal_root);
+    assert_err!(
+        f.run(&mut session).await,
+        GrantClientError::AdmissionExpired
+    );
+    drop(hook);
+    session.shutdown().await.unwrap();
+    drop(session);
+
+    let mut reopened = f.session().await;
+    assert_eq!(reopened.store().next_nonce().unwrap(), 8);
+    assert!(reopened.store().book().pending_proposal().is_none());
+    reopened.shutdown().await.unwrap();
+}
