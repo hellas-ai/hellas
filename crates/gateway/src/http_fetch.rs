@@ -73,10 +73,12 @@ impl From<HttpOpenError> for BackendError {
 }
 
 /// What the response status waits for after the head: the first body bytes,
-/// or the verified end of a body that has none (with its transcript, if any).
+/// the verified end of a body that has none (with its transcript, if any),
+/// or nothing, for an event stream committed at its head.
 pub(crate) enum First {
     Chunk(Vec<u8>),
     End(Option<Vec<u8>>),
+    Pending,
 }
 
 pub(super) fn router(
@@ -130,7 +132,9 @@ async fn handle(
             }
         };
     observed.model(selected.model.as_deref());
-    let result = open(&state.paid, &mut selected, |id| {
+    // An untranslated route knows nothing of the protocol: a refusal before
+    // the first body byte keeps its status rather than cutting a body.
+    let result = open(&state.paid, &mut selected, false, |id| {
         let target = state
             .targets
             .get(id)
@@ -254,6 +258,7 @@ pub(super) fn relay(
                 observed.chunk(&bytes);
                 yield Frame::data(Bytes::from(bytes));
             }
+            First::Pending => {}
             First::End(signed) => {
                 observed.complete();
                 if let Some(signed) = signed {
@@ -365,11 +370,28 @@ pub(crate) async fn buffered(mut opened: Opened) -> Result<Opened, super::WorkGa
     Ok(opened)
 }
 
+/// Whether `headers` head a server-sent event stream.
+pub(crate) fn event_stream(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(name, value)| {
+        name == "content-type"
+            && value
+                .split(';')
+                .next()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"))
+    })
+}
+
 /// Opens the job and reads it until its status can be committed: a refusal
 /// or failure that arrives before the first body byte is the response.
+///
+/// With `early`, a successful event stream is committed at its head instead:
+/// a vendor may hold its first event for as long as it reads a long prompt,
+/// and a client that waits that long for a status gives up. A failure after
+/// that head ends the body rather than choosing the status.
 pub(crate) async fn open(
     paid: &crate::route::RouteExecution,
     selection: &mut routing::Selection,
+    early: bool,
     request: impl FnMut(&str) -> Result<WorkFetchRequest, super::WorkGatewayError>,
 ) -> Result<Opened, HttpOpenError> {
     let mut stream = paid.fetch(selection, request).await?;
@@ -387,6 +409,20 @@ pub(crate) async fn open(
         }
         _ => return Err(HttpOpenError::MissingHead),
     };
+    if early
+        && (200..300).contains(&status)
+        && !wire::NULL_BODY.contains(&status)
+        && event_stream(&headers)
+    {
+        return Ok(Opened {
+            accepted,
+            status,
+            headers,
+            dropped_non_ascii,
+            first: First::Pending,
+            events: stream,
+        });
+    }
     let mut transcript = None;
     let first = loop {
         match stream.next().await.transpose()? {

@@ -43,14 +43,27 @@ where
         Ok(stream) => stream,
         Err(err) => return backend_error(&adaptor, surface, err),
     };
-    render(adaptor, parsed, backend_stream, stream, context, surface).await
+    render(
+        adaptor,
+        parsed,
+        backend_stream,
+        stream,
+        false,
+        context,
+        surface,
+    )
+    .await
 }
 
+/// Render `backend_stream` as `stream` asks. With `committed`, the backend
+/// already answered with a successful head, so a streamed response sends its
+/// SSE head at once rather than after the first event.
 pub(super) async fn render<A: WireAdaptor + Send + 'static>(
     adaptor: A,
     parsed: A::ParsedRequest,
     backend_stream: BackendStream,
     stream: bool,
+    committed: bool,
     context: RenderContext,
     surface: &'static str,
 ) -> Response
@@ -59,7 +72,7 @@ where
     A::StreamState: Send + 'static,
 {
     if stream {
-        stream_response(adaptor, parsed, backend_stream, context, surface).await
+        stream_response(adaptor, parsed, backend_stream, committed, context, surface).await
     } else {
         response(adaptor, parsed, backend_stream, context, surface).await
     }
@@ -105,6 +118,7 @@ async fn stream_response<A>(
     adaptor: A,
     parsed: A::ParsedRequest,
     backend_stream: BackendStream,
+    committed: bool,
     context: RenderContext,
     surface: &'static str,
 ) -> Response
@@ -117,20 +131,23 @@ where
     let stream_provenance = backend_stream.initial_provenance;
     let mut output_events = backend_stream.events;
     // Admission is asynchronous. Preserve its HTTP refusal before committing
-    // SSE headers; failures after the first output remain stream errors.
-    let first = match output_events.next().await {
-        Some(Ok(event)) => event,
-        Some(Err(error)) => return backend_error(&adaptor, surface, error),
-        None => {
-            return backend_error(
-                &adaptor,
-                surface,
-                BackendError::failed("backend returned no output"),
-            );
-        }
-    };
-    let mut output_events =
-        futures::stream::once(std::future::ready(Ok(first))).chain(output_events);
+    // SSE headers; failures after the first output remain stream errors. A
+    // committed backend has nothing left to refuse before its first output.
+    if !committed {
+        let first = match output_events.next().await {
+            Some(Ok(event)) => event,
+            Some(Err(error)) => return backend_error(&adaptor, surface, error),
+            None => {
+                return backend_error(
+                    &adaptor,
+                    surface,
+                    BackendError::failed("backend returned no output"),
+                );
+            }
+        };
+        output_events =
+            Box::pin(futures::stream::once(std::future::ready(Ok(first))).chain(output_events));
+    }
 
     let mut response = sse_response(async_stream::stream! {
         let mut state = adaptor.initial_state(&parsed, context);
@@ -208,6 +225,7 @@ pub(super) fn backend_error<A: WireAdaptor>(
 }
 
 fn error_response<A: WireAdaptor>(adaptor: &A, status: StatusCode, message: String) -> Response {
+    super::log_error(status);
     wire_response(adaptor.render_error(status.as_u16(), message))
         .unwrap_or_else(|message| json_error(StatusCode::INTERNAL_SERVER_ERROR, message))
 }
@@ -289,6 +307,7 @@ fn render_error_events<A: WireAdaptor>(
 ) -> Vec<Event> {
     let status = super::backend_status(error);
     let message = error.to_string();
+    super::log_error(status);
     let events = adaptor.render_stream_event(
         parsed,
         state,

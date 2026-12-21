@@ -33,3 +33,10 @@ impl Refusable for AdmitCertificateResponse {
         }
     }
 }
+impl Refusable for CancelWorkResponse {
+    fn refused(refusal: WorkRefused) -> Self {
+        Self {
+            outcome: Some(cancel_work_response::Outcome::Refused(refusal)),
+        }
+    }
+}

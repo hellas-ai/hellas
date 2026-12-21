@@ -340,9 +340,11 @@ impl PreparedInvocation {
             capture.max_transcript_payload_bytes as usize,
         )?;
         let mut accepted = false;
+        let mut rejections = Vec::new();
         for admission in matching {
             let facts = AdmissionFacts::for_admission(admission, policy.limits)?;
-            if facts.check_events(events, &transcript_bytes).is_err() {
+            if let Err(e) = facts.check_events(events, &transcript_bytes) {
+                rejections.push(e);
                 continue;
             }
             let result = match admission {
@@ -384,15 +386,16 @@ impl PreparedInvocation {
                     }
                 }
             };
-            if result.is_ok() {
-                accepted = true;
-                break;
+            match result {
+                Ok(()) => {
+                    accepted = true;
+                    break;
+                }
+                Err(e) => rejections.push(e),
             }
         }
         if !accepted {
-            return Err(error(
-                "invocation result does not fit any applicable admission",
-            ));
+            return Err(no_admission_fits(&rejections));
         }
         let output_id = output.content_id()?;
         let transcript = ContentRef::for_bytes(&transcript_bytes);
@@ -402,5 +405,32 @@ impl PreparedInvocation {
             transcript,
             transcript_bytes,
         })
+    }
+}
+
+/// Keep each candidate's refusal: without it the caller cannot tell which check failed.
+fn no_admission_fits(rejections: &[CanonicalDecodeError]) -> CanonicalDecodeError {
+    let reasons = rejections
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ");
+    error(format!(
+        "invocation result does not fit any applicable admission: [{reasons}]"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_admission_fits_keeps_every_rejection_reason() {
+        let err = no_admission_fits(&[error("first refusal"), error("second refusal")]);
+        assert_eq!(
+            err.to_string(),
+            "invocation result does not fit any applicable admission: \
+             [first refusal; second refusal]"
+        );
     }
 }

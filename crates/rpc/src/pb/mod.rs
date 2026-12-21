@@ -150,18 +150,21 @@ mod id_pins {
     #[test]
     fn work_ids_are_stable() {
         use super::services::work::{
-            AcceptWork, AdmitCertificate, AgreeClose, GetStanding, Open, StreamResult, Work,
+            AcceptWork, AdmitCertificate, AgreeClose, CancelWork, GetStanding, Open, StreamResult,
+            Work,
         };
         // AdmitCertificate distinguishes confirmed, pending, cooperative-only and settled-short receipts.
         // A grant refusal names the budget limit that did not fit, cache writes included,
         // and a stale nonce names the provider's proposal nonce high-water mark.
-        assert_eq!(<Work as ServiceMarker>::SERVICE_ID, 0x430491bc);
+        // CancelWork lets a channel's owner cancel accepted grant work.
+        assert_eq!(<Work as ServiceMarker>::SERVICE_ID, 0x25ef60f4);
         assert_eq!(<Open as MethodMarker>::METHOD_ID, 0x93cb0b39);
         assert_eq!(<AgreeClose as MethodMarker>::METHOD_ID, 0xf2647db8);
         assert_eq!(<AcceptWork as MethodMarker>::METHOD_ID, 0x25a4f33b);
         assert_eq!(<GetStanding as MethodMarker>::METHOD_ID, 0x81a45feb);
         assert_eq!(<StreamResult as MethodMarker>::METHOD_ID, 0x7c559eed);
         assert_eq!(<AdmitCertificate as MethodMarker>::METHOD_ID, 0xa1316768);
+        assert_eq!(<CancelWork as MethodMarker>::METHOD_ID, 0xb9a0eda1);
     }
 
     /// The handshake carrier is its own service, so its ids are its own.

@@ -237,9 +237,7 @@ impl<E: GatewayEvent, X: std::fmt::Display + Send + 'static> Requester<E, X> {
             Box::pin(futures::StreamExt::take_until(
                 response_stream(receiver, overflow_receiver, || {
                     X::from(WorkGatewayError::Execution(Box::new(
-                        std::io::Error::other(
-                            "gateway output consumer is too slow; accepted work continues",
-                        ),
+                        std::io::Error::other("gateway output consumer is too slow"),
                     )))
                 }),
                 async move { job.cancelled().await },
@@ -311,7 +309,8 @@ impl<E: GatewayEvent, X: std::fmt::Display + Send + 'static> Requester<E, X> {
     pub(crate) fn is_closed(&self) -> bool {
         self.sender.is_closed()
     }
-    /// Disconnecting stops a request only before its proposal.
+    /// Disconnecting stops a request before its proposal and, for grant
+    /// work, cancels it at the provider after acceptance.
     pub(crate) fn stop(&self) -> crate::execution::Stop {
         let sender = self.sender.clone();
         let job = self.job.clone();
@@ -1591,12 +1590,16 @@ impl Backend {
         }
         drop(guard);
         let proposed = requester.job.proposal();
+        // A client that goes before the terminal no longer wants the result:
+        // the provider cancels the job, and this request's slot is released
+        // only once it has confirmed.
         let completed = crate::execution::run_grant(
             crate::execution::SessionSource::Shared(&target.channel.session, None),
             request,
             policy.resource,
             (context, None, stop, requester.observers(), &proposed),
             None,
+            true,
         )
         .await?;
         requester.delivery()(&completed)
@@ -1654,8 +1657,11 @@ fn backend_failed(error: &ExecutionError, pre_proposal: bool) -> bool {
                 | P::Deliver(DeliverError::Transport(_))
         ),
         ExecutionError::RecoveryRequired | ExecutionError::Io(_) => true,
+        // A refusal of the request itself says nothing about the provider:
+        // the next, well-formed request must not wait for a fresh session.
         ExecutionError::Grant(G::Refused { code, .. }) => {
-            pre_proposal || *code == GrantRefusalCode::StaleGeneration
+            (pre_proposal && !refuses_the_request(*code))
+                || *code == GrantRefusalCode::StaleGeneration
         }
         ExecutionError::Grant(error) => matches!(
             error,
@@ -1854,6 +1860,48 @@ fn pre_proposal_gateway_error(error: ExecutionError) -> WorkGatewayError {
     }
 }
 
+/// A provider's refusal of the request itself (its shape, resource or
+/// bounds) is the caller's to fix: it reaches the caller as a rejection and
+/// leaves the backend up, so the next request reuses the session instead of
+/// waiting for every job on it to end. Capacity, authority and store
+/// refusals still count against the backend.
+#[cfg(test)]
+#[test]
+fn a_refused_request_leaves_its_backend_up() {
+    use hellas_rpc::pb::work::GrantRefusalCode as C;
+    let refused = |code| {
+        ExecutionError::Grant(crate::grant_client::GrantClientError::Refused {
+            code,
+            current_revision: 0,
+            proposal_nonce_high_water: 0,
+            terminal: None,
+            limit: None,
+        })
+    };
+    for code in [
+        C::Malformed,
+        C::OutOfScope,
+        C::Origin,
+        C::PathMethod,
+        C::Tls,
+        C::Headers,
+        C::GenerationCap,
+        C::StreamUsage,
+        C::ResponseCap,
+    ] {
+        assert!(!backend_failed(&refused(code), true), "{code:?}");
+        assert!(
+            matches!(gateway_error(refused(code)), WorkGatewayError::Rejected(_)),
+            "{code:?}"
+        );
+    }
+    for code in [C::QueueCapacity, C::Unauthorized, C::StorageUnavailable] {
+        assert!(backend_failed(&refused(code), true), "{code:?}");
+        assert!(!backend_failed(&refused(code), false), "{code:?}");
+    }
+    assert!(backend_failed(&refused(C::StaleGeneration), false));
+}
+
 #[cfg(test)]
 #[test]
 fn only_funding_exhaustion_is_payment_required_before_proposal() {
@@ -2010,8 +2058,18 @@ fn grant_error(e: GrantClientError) -> WorkGatewayError {
             | C::StaleGeneration
             | C::StaleRevision,
         ) => WorkGatewayError::Denied(Box::new(e)),
-        Some(
-            C::Malformed
+        Some(code) if refuses_the_request(code) => rejected(e),
+        _ => execution(e),
+    }
+}
+
+/// Whether a grant refusal is the provider's verdict on the request: its
+/// shape, its resource or its bounds, which the caller must change.
+fn refuses_the_request(code: hellas_rpc::pb::work::GrantRefusalCode) -> bool {
+    use hellas_rpc::pb::work::GrantRefusalCode as C;
+    matches!(
+        code,
+        C::Malformed
             | C::OutOfScope
             | C::Origin
             | C::PathMethod
@@ -2019,10 +2077,8 @@ fn grant_error(e: GrantClientError) -> WorkGatewayError {
             | C::Headers
             | C::GenerationCap
             | C::StreamUsage
-            | C::ResponseCap,
-        ) => rejected(e),
-        _ => execution(e),
-    }
+            | C::ResponseCap
+    )
 }
 #[cfg(test)]
 mod grant_tests;

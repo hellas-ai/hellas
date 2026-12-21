@@ -148,12 +148,12 @@ pub(crate) fn encode(
             ("model", Some(json!(canonical.model.name))),
             (
                 "system",
-                (!system.is_empty()).then(|| JsonValue::Array(system)),
+                (!system.is_empty()).then_some(JsonValue::Array(system)),
             ),
             ("messages", Some(JsonValue::Array(turns.messages))),
             (
                 "tools",
-                (!tools.is_empty()).then(|| JsonValue::Array(tools)),
+                (!tools.is_empty()).then_some(JsonValue::Array(tools)),
             ),
             (
                 "tool_choice",

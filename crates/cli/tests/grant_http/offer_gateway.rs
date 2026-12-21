@@ -533,6 +533,89 @@ async fn a_declared_grant_backend_serves_its_offered_model() {
     host.stop().await;
 }
 
+/// A client that disconnects mid-stream no longer wants the result: the
+/// gateway cancels the grant job, the seller's executor stops, and its
+/// upstream request is closed rather than held to the end. With one slot, the
+/// next request runs only because the cancelled one released it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disconnected_client_cancels_the_sellers_upstream_request() {
+    let host = OfferHost::start().await;
+    let access = std::fs::read(host.access().await).unwrap();
+    let config = host.root().join("grant-gateway.toml");
+    std::fs::write(
+        &config,
+        toml::to_string(&json!({
+            "models": ["m@friend"],
+            "listeners": {"api": {"kind": "http", "bind": "127.0.0.1:0"}},
+            "backends": {"friend": {"kind": "grant", "max_in_flight": 1, "access": STANDARD.encode(access)}},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut process = host.client.spawn(
+        &[
+            "gateway",
+            "--config",
+            string(&config),
+            "--wrap",
+            "sh",
+            "--",
+            "-c",
+            "printf 'gateway listening on %s\\n' \"$ANTHROPIC_BASE_URL\"; printf 'gateway token %s\\n' \"$OPENAI_API_KEY\"; exec cat",
+        ],
+        "cancel-gateway.log",
+    );
+    let url = process.wait_for("gateway listening on ").await;
+    let token = process.wait_for("gateway token ").await;
+    let client = gateway_client(&token);
+    let chat = format!("{url}/v1/chat/completions");
+    let request = json!({"model":"m","messages":[],"stream":true});
+    // The upstream sends its head and first event, then holds the rest.
+    let response = post(&client, &chat, request.clone()).await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let context = hellas_channel::test_support::context();
+    let dropped = context.current();
+    drop(response);
+    // Without a cancellation the job would still end, at the allowance's
+    // five-second job limit; the cancellation closes the upstream far sooner.
+    tokio::select! {
+        () = host.https.aborted.notified() => {}
+        () = context.sleep(Duration::from_secs(30)) => {
+            panic!(
+                "the upstream request outlived its client:\n{}",
+                std::fs::read_to_string(&process.log).unwrap()
+            )
+        }
+    }
+    let waited = context.current().duration_since(dropped).unwrap();
+    assert!(
+        waited < Duration::from_secs(3),
+        "the upstream closed only after {waited:?}, at the job's own limit"
+    );
+    assert_eq!(host.https.calls.load(Ordering::SeqCst), 1);
+    // The slot is released once the seller confirms the cancellation, which
+    // races the upstream's close; a slot held to the terminal would free only
+    // at the job's limit.
+    let deadline = dropped + Duration::from_secs(3);
+    let body = loop {
+        host.https.finish.add_permits(1);
+        let response = post(&client, &chat, request.clone()).await;
+        if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
+            && context.current() < deadline
+        {
+            host.https.finish.forget_permits(1);
+            context.sleep(Duration::from_millis(50)).await;
+            continue;
+        }
+        let log = process.log.clone();
+        break assert_http_response(response, reqwest::StatusCode::OK, &[&log], &host.https).await;
+    };
+    assert!(body.contains("hello"), "{body}");
+    assert_eq!(host.https.calls.load(Ordering::SeqCst), 2);
+    process.stop().await;
+    host.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn generic_fetch_through_a_grant_uses_the_provider_sealed_credential_without_client_input() {
     let host = OfferHost::start().await;

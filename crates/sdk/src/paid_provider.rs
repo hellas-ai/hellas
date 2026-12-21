@@ -409,6 +409,15 @@ impl WorkHandler for MountedWorkService {
         self.service.stream_result(request, context).await
     }
 
+    async fn cancel_work(
+        &self,
+        request: hellas_rpc::pb::work::CancelWorkRequest,
+        context: TransportContext,
+    ) -> Result<impl Into<WithTrailer<hellas_rpc::pb::work::CancelWorkResponse>> + Send, WireStatus>
+    {
+        self.service.cancel_work(request, context).await
+    }
+
     async fn admit_certificate(
         &self,
         request: AdmitCertificateRequest,
@@ -802,6 +811,17 @@ impl WorkHandler for MountedWork {
         match self.handler(&context, request.route.as_ref())? {
             Some(service) => service.stream_result(request, context).await,
             None => UnmountedWork.stream_result(request, context).await,
+        }
+    }
+    async fn cancel_work(
+        &self,
+        request: hellas_rpc::pb::work::CancelWorkRequest,
+        context: TransportContext,
+    ) -> Result<impl Into<WithTrailer<hellas_rpc::pb::work::CancelWorkResponse>> + Send, WireStatus>
+    {
+        match self.handler(&context, request.route.as_ref())? {
+            Some(service) => wt(service.cancel_work(request, context)).await,
+            None => wt(UnmountedWork.cancel_work(request, context)).await,
         }
     }
     async fn admit_certificate(

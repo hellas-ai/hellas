@@ -1,7 +1,9 @@
 use crate::{HttpRoute, HttpTarget, Presentation, WorkEvent, WorkFetchRequest};
 use axum::{body::Body, http::Request};
 use base64::Engine as _;
+use commonware_runtime::Clock as _;
 use hellas_adaptors::seller::{Dialect, Quirk, Seller};
+use hellas_channel::test_support::context;
 use hellas_fetch::http::{HttpFetchRequest, HttpResponseEvent};
 use hellas_rpc::output::{AdaptorEvent, OutputEvent, StopReason};
 use serde_json::{Value, json};
@@ -667,9 +669,10 @@ async fn failed_translation_tries_the_next_signed_format_before_proposing() {
 
 /// A Messages client sends its normal version header. Under production
 /// operation policies for Chat and Responses, which list no
-/// `anthropic-version`, the request is translated and sent with the
-/// destination's headers only; an unsupported version or a beta is refused
-/// before anything is sent.
+/// `anthropic-version` or `anthropic-beta`, the request is translated and sent
+/// with the destination's headers only: an unsupported version is refused
+/// before anything is sent, and the client's beta tokens, like Claude Code's,
+/// stay behind.
 #[tokio::test]
 async fn messages_clients_reach_openai_operations_with_their_version_header() {
     use hellas_fetch::{profile::Profile, resource::Operation};
@@ -708,32 +711,82 @@ async fn messages_clients_reach_openai_operations_with_their_version_header() {
                 .unwrap();
             app.clone().oneshot(request)
         };
+        let response = send("anthropic-version", "2020-01-01").await.unwrap();
+        assert_eq!(response.status(), 400, "{dialect:?}");
+        assert!(vendor.requests.lock().unwrap().is_empty());
         for (name, value) in [
-            ("anthropic-version", "2020-01-01"),
-            ("anthropic-beta", "files-api-2025-04-14"),
+            ("user-agent", "claude-cli/2"),
+            (
+                "anthropic-beta",
+                "claude-code-20250219,interleaved-thinking-2025-05-14",
+            ),
         ] {
             let response = send(name, value).await.unwrap();
-            assert_eq!(response.status(), 400, "{dialect:?} {name}");
-            assert!(vendor.requests.lock().unwrap().is_empty());
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            assert_eq!(status, 200, "{dialect:?} {name}: {body:?}");
+            assert!(String::from_utf8_lossy(&body).contains("Hello"));
+            assert_eq!(sent(&vendor, dialect)["model"], "m");
+            let requests = std::mem::take(&mut *vendor.requests.lock().unwrap());
+            assert!(
+                requests[0]
+                    .headers
+                    .iter()
+                    .all(|(name, _)| !name.starts_with("anthropic-")),
+                "{:?}",
+                requests[0].headers
+            );
         }
-        let response = send("user-agent", "claude-cli/2").await.unwrap();
-        let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        assert_eq!(status, 200, "{dialect:?}: {body:?}");
-        assert!(String::from_utf8_lossy(&body).contains("Hello"));
-        assert_eq!(sent(&vendor, dialect)["model"], "m");
-        let requests = vendor.requests.lock().unwrap();
-        assert!(
-            requests[0]
-                .headers
-                .iter()
-                .all(|(name, _)| !name.starts_with("anthropic-")),
-            "{:?}",
-            requests[0].headers
-        );
     }
+}
+
+/// The client's beta tokens govern nothing once translated, but a body field
+/// the destination cannot express is still refused, whatever beta named it.
+#[tokio::test]
+async fn a_translated_beta_still_refuses_what_the_destination_cannot_express() {
+    let dialect = Dialect::OpenaiChat;
+    let (app, vendor) = formats_with(vec![seller(dialect)], hello(dialect), |_, route| {
+        let mut op = hellas_fetch::resource::Operation::profiled(
+            path(dialect),
+            hellas_fetch::profile::Profile::OpenaiChatV1 {
+                max_output_tokens: 16,
+            },
+            4096,
+        );
+        op.replace = vec!["authorization".into()];
+        route.operation = Some(op);
+        route.tls = Some(hellas_fetch::HttpTls {
+            roots: hellas_fetch::HttpTrustRoots::WebPki,
+            spki_sha256: vec![],
+        });
+    })
+    .await;
+    let request = Request::post("/v1/messages")
+        .header("content-type", "application/json")
+        .header(
+            "anthropic-version",
+            hellas_fetch::profile::ANTHROPIC_VERSION,
+        )
+        .header("anthropic-beta", "files-api-2025-04-14")
+        .body(Body::from(
+            json!({"model": "m", "max_tokens": 8, "messages": [{"role": "user",
+                "content": [{"type": "document",
+                    "source": {"type": "file", "file_id": "file_1"}}]}]})
+            .to_string(),
+        ))
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), 400);
+    let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&body).contains("unsupported Anthropic document block"),
+        "{body:?}"
+    );
+    assert!(vendor.requests.lock().unwrap().is_empty());
 }
 
 /// A paid response the caller's response cap cut: the head, `prefix` as
@@ -891,6 +944,51 @@ async fn codex_turn_two_sends_its_reasoning_without_null_fields() {
             "encrypted_content": "SEALED-1"})
     );
     assert!(sent.get("tool_choice").is_none(), "{sent}");
+}
+
+/// Turn two of a reasoning model's tool loop replays its reasoning. A Chat
+/// seller takes it back as the `reasoning_content` of the assistant turn it
+/// preceded, from codex's Responses items and claude's thinking blocks alike.
+#[tokio::test]
+async fn replayed_reasoning_reaches_a_chat_seller_as_reasoning_content() {
+    let call = json!({"id": "call_1", "type": "function",
+        "function": {"name": "read", "arguments": "{}"}});
+    for (dialect, body, expected) in [
+        (
+            Dialect::OpenaiResponses,
+            json!({"model": "m", "input": [
+                {"type": "message", "role": "user", "content": "read SPEC.md"},
+                {"type": "reasoning", "id": "rs_1", "content": null,
+                    "summary": [{"type": "summary_text", "text": "Read the spec."}]},
+                {"type": "function_call", "call_id": "call_1", "name": "read",
+                    "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "spec"},
+            ]}),
+            json!({"role": "assistant", "content": null, "tool_calls": [call],
+                "reasoning_content": "Read the spec."}),
+        ),
+        (
+            Dialect::AnthropicMessages,
+            json!({"model": "m", "max_tokens": 16, "messages": [
+                {"role": "user", "content": "read SPEC.md"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "Read the spec."},
+                    {"type": "tool_use", "id": "call_1", "name": "read", "input": {}},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "call_1", "content": "spec"},
+                ]},
+            ]}),
+            json!({"role": "assistant", "content": null, "tool_calls": [call],
+                "reasoning_content": "Read the spec."}),
+        ),
+    ] {
+        let (app, vendor) = app(seller(Dialect::OpenaiChat), hello(Dialect::OpenaiChat)).await;
+        let (status, reply) = post(app, path(dialect), body).await;
+        assert_eq!(status, 200, "{dialect:?}: {reply}");
+        let sent = sent(&vendor, Dialect::OpenaiChat);
+        assert_eq!(sent["messages"][1], expected, "{dialect:?}: {sent}");
+    }
 }
 
 /// A vendor's refusal reaches the client in the vendor's words, read from
@@ -1078,4 +1176,396 @@ async fn a_refusal_names_the_closest_operations_reason_first() {
         .unwrap_or_else(|| panic!("{message}"));
     assert!(headers < query, "{message}");
     assert!(vendor.requests.lock().unwrap().is_empty());
+}
+
+/// The signed operation a production seller offers for `dialect`: a profile
+/// with an output cap, no queries, a credential header and public TLS.
+fn production(dialect: Dialect, route: &mut HttpRoute) {
+    use hellas_fetch::{profile::Profile, resource::Operation};
+    let profile = match dialect {
+        Dialect::OpenaiChat => Profile::OpenaiChatV1 {
+            max_output_tokens: 16,
+        },
+        Dialect::OpenaiResponses => Profile::OpenaiResponsesV1 {
+            max_output_tokens: 16,
+        },
+        Dialect::AnthropicMessages => Profile::AnthropicMessagesV1 {
+            max_output_tokens: 16,
+        },
+    };
+    let mut op = Operation::profiled(path(dialect), profile, 4096);
+    op.replace = vec!["authorization".into()];
+    route.operation = Some(op);
+    route.tls = Some(hellas_fetch::HttpTls {
+        roots: hellas_fetch::HttpTrustRoots::WebPki,
+        spki_sha256: vec![],
+    });
+}
+
+/// A query belongs to the client's protocol. Claude Code posts Messages to
+/// `/v1/messages?beta=true`; translated for a seller of another protocol,
+/// whose operation offers no query, the request goes without it.
+#[tokio::test]
+async fn a_translated_request_leaves_the_clients_query_behind() {
+    let clients = [
+        (
+            Dialect::OpenaiChat,
+            json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+        (
+            Dialect::OpenaiResponses,
+            json!({"model": "m", "input": "hi"}),
+        ),
+        (
+            Dialect::AnthropicMessages,
+            json!({"model": "m", "max_tokens": 8,
+                "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+    ];
+    for dialect in DIALECTS {
+        for (client, body) in &clients {
+            if *client == dialect {
+                continue;
+            }
+            let (app, vendor) = formats_with(vec![seller(dialect)], hello(dialect), |_, route| {
+                production(dialect, route)
+            })
+            .await;
+            let (status, reply) =
+                post(app, &format!("{}?beta=true", path(*client)), body.clone()).await;
+            assert_eq!(status, 200, "{client:?} to {dialect:?}: {reply}");
+            // `sent` checks the URL is the operation's path, with no query.
+            assert_eq!(sent(&vendor, dialect)["model"], "m");
+        }
+    }
+}
+
+/// Responses names instructions `developer`. Chat sellers all take
+/// `system`, and some chat templates refuse `developer`, so a translated
+/// request carries `system`; a Chat client's own role is sent as it chose.
+#[tokio::test]
+async fn developer_instructions_reach_a_chat_seller_as_system() {
+    let dialect = Dialect::OpenaiChat;
+    let (responses, vendor) = app(seller(dialect), hello(dialect)).await;
+    let (status, reply) = post(
+        responses,
+        "/v1/responses",
+        json!({"model": "m", "input": [
+            {"type": "message", "role": "developer", "content": "be brief"},
+            {"type": "message", "role": "user", "content": "hi"},
+        ]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{reply}");
+    let roles: Vec<_> = sent(&vendor, dialect)["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message["role"].clone())
+        .collect();
+    assert_eq!(roles, [json!("system"), json!("user")]);
+
+    let (chat, vendor) = app(seller(dialect), hello(dialect)).await;
+    let request = json!({"model": "m", "messages": [
+        {"role": "developer", "content": "be brief"},
+        {"role": "user", "content": "hi"},
+    ]});
+    let (status, reply) = post(chat, "/v1/chat/completions", request.clone()).await;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(sent(&vendor, dialect), request);
+}
+
+/// A seller that sends its event-stream head, then holds the body until
+/// released, and records when its stream is dropped.
+struct Held {
+    release: Arc<tokio::sync::Notify>,
+    dropped: Arc<std::sync::atomic::AtomicBool>,
+    reply: String,
+}
+
+struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl crate::WorkExecutionBackend for Held {
+    crate::test_support::no_run!();
+    fn backends(&self) -> Vec<crate::BackendInfo> {
+        crate::test_support::backend(None)
+    }
+    fn drain(&self) -> futures::future::BoxFuture<'_, Result<(), crate::WorkShutdownError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn fetch(
+        &self,
+        _: &str,
+        _: Arc<crate::jobs::Job>,
+        _: WorkFetchRequest,
+    ) -> Result<crate::WorkFetchStream, crate::WorkGatewayError> {
+        let http = |event| WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(event)));
+        let release = self.release.clone();
+        let flag = DropFlag(self.dropped.clone());
+        let body = base64::engine::general_purpose::STANDARD.encode(&self.reply);
+        Ok(Box::pin(async_stream::stream! {
+            let _flag = flag;
+            yield Ok(http(HttpResponseEvent::Head {
+                dropped_non_ascii: false,
+                status: 200,
+                headers: vec![("content-type".into(), "text/event-stream".into())],
+            }));
+            release.notified().await;
+            yield Ok(http(HttpResponseEvent::Body { base64: body }));
+            yield Ok(WorkEvent::Output(OutputEvent::Finished {
+                stop_reason: StopReason::EndOfText,
+                usage: None,
+            }));
+        }))
+    }
+}
+
+/// A vendor reading a long prompt sends its event-stream head long before
+/// its first event. A streaming client gets its status and SSE headers at
+/// that head, in every protocol and whether or not the request is
+/// translated, and dropping the response drops the Fetch stream.
+#[tokio::test]
+async fn a_streamed_response_is_committed_at_the_sellers_head() {
+    let clients = [
+        (
+            "/v1/chat/completions",
+            json!({"model": "m", "stream": true, "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+        (
+            "/v1/responses",
+            json!({"model": "m", "stream": true, "input": "hi"}),
+        ),
+        (
+            "/v1/messages",
+            json!({"model": "m", "max_tokens": 16, "stream": true,
+                "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+    ];
+    for dialect in DIALECTS {
+        for (client, request) in &clients {
+            let held = Arc::new(Held {
+                release: Arc::new(tokio::sync::Notify::new()),
+                dropped: Default::default(),
+                reply: hello(dialect),
+            });
+            let app = serve(held.clone(), vec![seller(dialect)], |_, _| {}).await;
+            let response = tokio::select! {
+                response = post_response(app.clone(), client, request.clone()) => response,
+                () = context().sleep(std::time::Duration::from_secs(5)) => {
+                    panic!("{client} to {dialect:?}: no head before the body")
+                }
+            };
+            assert_eq!(response.status(), 200, "{client} to {dialect:?}");
+            assert!(
+                response.headers()["content-type"]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("text/event-stream"),
+                "{client} to {dialect:?}"
+            );
+            assert!(!held.dropped.load(std::sync::atomic::Ordering::SeqCst));
+            drop(response);
+            assert!(
+                held.dropped.load(std::sync::atomic::Ordering::SeqCst),
+                "{client} to {dialect:?}: the Fetch stream outlived its client"
+            );
+
+            // Released, the same request streams the vendor's words.
+            let response = post_response(app, client, request.clone()).await;
+            held.release.notify_one();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            assert!(
+                String::from_utf8_lossy(&body).contains("Hello"),
+                "{client} to {dialect:?}: {body:?}"
+            );
+        }
+    }
+}
+
+/// A non-streaming request still waits for the body: its status may yet be
+/// a refusal read from it.
+#[tokio::test]
+async fn an_unstreamed_response_waits_for_the_body() {
+    let dialect = Dialect::OpenaiChat;
+    let held = Arc::new(Held {
+        release: Arc::new(tokio::sync::Notify::new()),
+        dropped: Default::default(),
+        reply: hello(dialect),
+    });
+    let app = serve(held.clone(), vec![seller(dialect)], |_, _| {}).await;
+    let pending = post_response(app, "/v1/responses", json!({"model": "m", "input": "hi"}));
+    tokio::pin!(pending);
+    tokio::select! {
+        response = &mut pending => panic!("answered before the body: {}", response.status()),
+        () = context().sleep(std::time::Duration::from_millis(200)) => {}
+    }
+    held.release.notify_one();
+    assert_eq!(pending.await.status(), 200);
+}
+
+/// A complete seller response followed by a signed transcript of `size`
+/// bytes.
+struct Signed {
+    reply: String,
+    size: usize,
+}
+
+impl crate::WorkExecutionBackend for Signed {
+    crate::test_support::no_run!();
+    fn backends(&self) -> Vec<crate::BackendInfo> {
+        crate::test_support::backend(None)
+    }
+    fn drain(&self) -> futures::future::BoxFuture<'_, Result<(), crate::WorkShutdownError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn fetch(
+        &self,
+        _: &str,
+        _: Arc<crate::jobs::Job>,
+        _: WorkFetchRequest,
+    ) -> Result<crate::WorkFetchStream, crate::WorkGatewayError> {
+        let http = |event| {
+            Ok(WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
+                event,
+            ))))
+        };
+        Ok(Box::pin(futures::stream::iter([
+            http(HttpResponseEvent::Head {
+                dropped_non_ascii: false,
+                status: 200,
+                headers: vec![("content-type".into(), "text/event-stream".into())],
+            }),
+            http(HttpResponseEvent::Body {
+                base64: base64::engine::general_purpose::STANDARD.encode(&self.reply),
+            }),
+            Ok(WorkEvent::Transcript(vec![b't'; self.size])),
+            Ok(WorkEvent::Output(OutputEvent::Finished {
+                stop_reason: StopReason::EndOfText,
+                usage: None,
+            })),
+        ])))
+    }
+}
+
+/// A translated response carries its signed transcript inline in `hellas`
+/// while the base64 fits the raw route's inline bound, and otherwise only its
+/// SHA-256 as `transcript_digest`, so a long job's final SSE line stays small.
+#[tokio::test]
+async fn a_large_transcript_reaches_the_client_as_its_digest() {
+    use hellas_rpc::provenance::{MAX_INLINE_TRANSCRIPT_BYTES, encode_hex};
+    use sha2::Digest as _;
+    let dialect = Dialect::OpenaiChat;
+    // The largest transcript whose base64 fits, and one byte-triple more.
+    let fits = MAX_INLINE_TRANSCRIPT_BYTES / 4 * 3;
+    for (size, inline) in [(fits, true), (fits + 3, false)] {
+        for stream in [true, false] {
+            let app = serve(
+                Arc::new(Signed {
+                    reply: hello(dialect),
+                    size,
+                }),
+                vec![seller(dialect)],
+                |_, _| {},
+            )
+            .await;
+            let (status, body) = post(
+                app,
+                "/v1/responses",
+                json!({"model": "m", "stream": stream, "input": "hi"}),
+            )
+            .await;
+            assert_eq!(status, 200, "{size} stream={stream}: {body}");
+            let encoded = base64::engine::general_purpose::STANDARD.encode(vec![b't'; size]);
+            let digest = encode_hex(&sha2::Sha256::digest(vec![b't'; size]).into());
+            assert_eq!(
+                body.contains(&format!(r#""transcript":"{encoded}""#)),
+                inline,
+                "{size} stream={stream}"
+            );
+            assert_eq!(
+                body.contains(&format!(r#""transcript_digest":"{digest}""#)),
+                !inline,
+                "{size} stream={stream}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_chat_stream_without_done_does_not_complete_a_response() {
+    let chat = Dialect::OpenaiChat;
+    let reply = hello(chat).replace("data: [DONE]\n\n", "");
+    for stream in [false, true] {
+        let (app, _) = app(seller(chat), reply.clone()).await;
+        let (status, body) = post(
+            app,
+            "/v1/responses",
+            json!({"model": "m", "input": "hi", "stream": stream}),
+        )
+        .await;
+        assert!(body.contains("without [DONE]"), "{status} {body}");
+        assert!(!body.contains("response.completed"), "{body}");
+        if stream {
+            assert_eq!(status, 200);
+            assert!(body.contains("Hello"));
+        } else {
+            assert!(status >= 400);
+        }
+    }
+}
+
+#[tokio::test]
+async fn thinking_edits_survive_passthrough_and_cannot_be_lost_in_translation() {
+    let mut request = json!({"model":"m","max_tokens":16,"messages":[
+        {"role":"user","content":"first"},
+        {"role":"assistant","content":[
+            {"type":"thinking","thinking":"old","signature":"sig"},
+            {"type":"text","text":"one"}
+        ]},
+        {"role":"user","content":"second"},
+        {"role":"assistant","content":[
+            {"type":"thinking","thinking":"new","signature":"sig"},
+            {"type":"text","text":"two"}
+        ]},
+        {"role":"user","content":"next"}
+    ],"context_management":{"edits":[{"type":"clear_thinking_20251015",
+        "keep":{"type":"thinking_turns","value":1}}]}});
+    let messages = Dialect::AnthropicMessages;
+    let chat = Dialect::OpenaiChat;
+    let (native, vendor) = app(seller(messages), hello(messages)).await;
+    let (status, body) = post(native, path(messages), request.clone()).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(sent(&vendor, messages), request);
+
+    let (translated, vendor) = app(seller(chat), hello(chat)).await;
+    let (status, body) = post(translated.clone(), path(messages), request.clone()).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(vendor.requests.lock().unwrap().is_empty());
+
+    request["context_management"]["edits"][0]["keep"] = json!("all");
+    let (status, body) = post(translated, path(messages), request).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        sent(&vendor, chat)["messages"][1]["reasoning_content"],
+        "old"
+    );
+}
+
+#[tokio::test]
+async fn chat_translation_rejects_reasoning_without_an_assistant_turn() {
+    let reason = json!({"type":"reasoning", "summary":[{"type":"summary_text","text":"context"}]});
+    let user = json!({"type":"message","role":"user","content":"hello"});
+    for input in [json!([user, reason]), json!([reason, user])] {
+        let (app, vendor) = app(seller(Dialect::OpenaiChat), hello(Dialect::OpenaiChat)).await;
+        let (status, _) = post(app, "/v1/responses", json!({"model":"m","input":input})).await;
+        assert_eq!(status, 400);
+        assert!(vendor.requests.lock().unwrap().is_empty());
+    }
 }

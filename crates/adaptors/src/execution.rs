@@ -268,8 +268,16 @@ pub struct Provenance {
     /// [`hellas_rpc::provenance::encode_public_key`] renders it.
     pub provider: Option<String>,
     /// Base64 of the canonical provider-signed transcript, once the job
-    /// has completed.
+    /// has completed, while the encoding fits
+    /// [`hellas_rpc::provenance::MAX_INLINE_TRANSCRIPT_BYTES`].
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub transcript: Option<String>,
+    /// Lowercase hex SHA-256 of the canonical provider-signed transcript, in
+    /// place of `transcript` when its encoding would exceed that bound: the
+    /// transcript is not delivered, and the digest verifies a copy obtained
+    /// out of band.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transcript_digest: Option<String>,
 }
 
 impl Provenance {
@@ -281,8 +289,9 @@ impl Provenance {
         if next.provider.is_some() {
             self.provider = next.provider;
         }
-        if next.transcript.is_some() {
+        if next.transcript.is_some() || next.transcript_digest.is_some() {
             self.transcript = next.transcript;
+            self.transcript_digest = next.transcript_digest;
         }
     }
 }
@@ -318,6 +327,9 @@ pub enum OutputItem {
         id: String,
         name: String,
         namespace: Option<String>,
+        /// A completed response can still contain an unfinished call.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        incomplete: bool,
         arguments: JsonValue,
     },
     StructuredJson(JsonValue),

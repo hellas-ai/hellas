@@ -2,14 +2,15 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::{AdaptorError, AdaptorResult};
 
-/// The `hellas` object: `commitment`, `provider` and `transcript`, each
-/// present once known.
+/// The `hellas` object: `commitment`, `provider` and `transcript` or
+/// `transcript_digest`, each present once known.
 pub(crate) fn provenance_json(provenance: &crate::Provenance) -> Option<JsonValue> {
     let mut object = JsonMap::new();
     for (name, value) in [
         ("commitment", &provenance.commitment),
         ("provider", &provenance.provider),
         ("transcript", &provenance.transcript),
+        ("transcript_digest", &provenance.transcript_digest),
     ] {
         if let Some(value) = value {
             object.insert(name.to_string(), JsonValue::String(value.clone()));

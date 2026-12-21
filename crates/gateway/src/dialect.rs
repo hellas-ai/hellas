@@ -4,7 +4,7 @@
 use super::backend::provenance::completed_provenance;
 use super::{WorkEvent, route::RouteExecution};
 use crate::http_fetch::observation::{Metrics, Observation};
-use crate::http_fetch::{First, Opened, mark_dropped_fields, open};
+use crate::http_fetch::{First, Opened, event_stream, mark_dropped_fields, open};
 use crate::{HttpTarget, RoutingError, routing::Selection};
 use axum::{
     Router,
@@ -130,6 +130,11 @@ fn candidate<'a>(
             {
                 return Err((Stage::Model, "model outside the offered operation".into()));
             }
+            let same = Some(format.seller.dialect) == client;
+            // A query is the client protocol's, like Claude Code's
+            // `?beta=true` on Messages: it reaches only a seller of that
+            // protocol, and a translated request goes without it.
+            let query = query.filter(|_| same);
             if let Some(op) = &route.operation
                 && !match query {
                     None => op.queries.is_empty(),
@@ -138,7 +143,6 @@ fn candidate<'a>(
             {
                 return Err((Stage::Query, "query outside the offered operation".into()));
             }
-            let same = Some(format.seller.dialect) == client;
             let mut headers = headers.clone();
             if same {
                 for name in ["openai-beta", "anthropic-beta", "anthropic-version"] {
@@ -155,10 +159,7 @@ fn candidate<'a>(
                     }
                 }
             } else {
-                if ["anthropic-beta", "openai-beta"]
-                    .iter()
-                    .any(|n| headers.contains_key(*n))
-                {
+                if headers.contains_key("openai-beta") {
                     return Err((
                         Stage::Headers,
                         "cannot translate a vendor beta header".into(),
@@ -167,11 +168,23 @@ fn candidate<'a>(
                 // Ingress checked the client's version against its own
                 // protocol; the destination's comes from its operation.
                 headers.remove("anthropic-version");
+                // Like the query, a Messages client's beta tokens (Claude
+                // Code's `claude-code-20250219,...`) are its protocol's: the
+                // codec has already refused any body field the destination
+                // cannot express, so the tokens have nothing left to govern.
+                headers.remove("anthropic-beta");
             }
             let encoding = |e: String| (Stage::Encoding, e);
             let encoded = if same && !format.seller.requires_rewrite(canonical) {
                 None
             } else {
+                if client == Some(Dialect::AnthropicMessages)
+                    && hellas_adaptors::anthropic::clears_history(raw, canonical)
+                {
+                    return Err(encoding(
+                        "cannot translate a request to clear thinking history".into(),
+                    ));
+                }
                 Some(
                     format
                         .seller
@@ -286,7 +299,7 @@ where
             let mut selected_candidate = None;
             let mut observed = Observation::new(&state.metrics, uri.path(), selection.job.jobs());
             observed.model(selection.model.as_deref());
-            let opened = match open(&state.execution, &mut selection, |id| {
+            let opened = match open(&state.execution, &mut selection, stream, |id| {
                 let target = state
                     .targets
                     .get(id)
@@ -317,13 +330,7 @@ where
                     BackendError::failed("selected operation unavailable"),
                 );
             };
-            let is_vendor_stream = opened.headers.iter().any(|(name, value)| {
-                name == "content-type"
-                    && value
-                        .split(';')
-                        .next()
-                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"))
-            });
+            let is_vendor_stream = event_stream(&opened.headers);
             if candidate.encoded.is_none()
                 && (!is_vendor_stream || !(200..300).contains(&opened.status))
             {
@@ -369,8 +376,13 @@ where
             if header("content-encoding").is_some_and(|v| v != "identity") {
                 return rejected(BackendError::failed("encoded seller response"));
             }
-            let First::Chunk(first) = first else {
-                return rejected(BackendError::failed("seller response has no body"));
+            // An event stream committed at its head has no body yet.
+            let (first, early) = match first {
+                First::Chunk(first) => (Some(first), false),
+                First::Pending => (None, true),
+                First::End(_) => {
+                    return rejected(BackendError::failed("seller response has no body"));
+                }
             };
             if !(200..300).contains(&status) {
                 // The vendor's words, from the evidence the outcome classifier
@@ -381,6 +393,7 @@ where
                     .as_ref()
                     .and_then(|op| op.profile.as_ref())
                     .map_or(candidate.dialect, |profile| profile.error_dialect());
+                let first = first.unwrap_or_default();
                 let refused = refusal(status, first, events, limit, errors, is_vendor_stream);
                 return rejected(refused.await);
             }
@@ -402,8 +415,10 @@ where
             );
             let context = crate::dispatch::render_context(surface, selection.job.now());
             marked(
-                crate::dispatch::render(adaptor, parsed, stream_out, stream, context, surface)
-                    .await,
+                crate::dispatch::render(
+                    adaptor, parsed, stream_out, stream, early, context, surface,
+                )
+                .await,
             )
         },
     )
@@ -455,7 +470,7 @@ async fn refusal(
 }
 
 fn decode(
-    first: Vec<u8>,
+    first: Option<Vec<u8>>,
     mut events: crate::WorkFetchStream,
     mut decoder: Decoder,
     accepted: Option<hellas_rpc::provenance::ExecutionProvenance>,
@@ -465,7 +480,7 @@ fn decode(
     let failed = |error: hellas_adaptors::AdaptorError| BackendError::failed(error.to_string());
     async_stream::try_stream! {
         let mut size = 0usize;
-        let mut body = Some(first);
+        let mut body = first;
         loop {
             let bytes = match body.take() {
                 Some(bytes) => bytes,
