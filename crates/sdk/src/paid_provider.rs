@@ -18,7 +18,7 @@ use hellas_channel::work::{
     CloseEndpoint, OBSERVATION_MAX_AGE, OBSERVATION_POLL, OBSERVATION_SETUP_POLL, RunError,
     RunOutcome, WorkBackend, WorkService, run_accepted_work,
 };
-use hellas_channel::work_close::TxSink;
+use hellas_channel::work_close::{CloseProgress, TxSink};
 use hellas_channel::work_handshake::{PaymentAdmission, SetupEndpoint, SetupService};
 use hellas_channel::work_open::{SetupAdvance, SetupDriveError, SetupProgress, SetupQuery};
 use hellas_channel::work_store::setup::SetupEnd;
@@ -923,12 +923,7 @@ async fn drive_channel<T: TxSink + Sync>(
     let busy = match advance_paid_work_clock(&channel.service, snapshot, sink).await {
         Ok(progress) => {
             debug!(setup, close = ?progress, "the channel advanced");
-            matches!(
-                progress,
-                hellas_channel::work_close::CloseProgress::Opened { .. }
-                    | hellas_channel::work_close::CloseProgress::Submitted { .. }
-                    | hellas_channel::work_close::CloseProgress::ContestedSubmitted { .. }
-            )
+            !matches!(progress, CloseProgress::Nothing | CloseProgress::Settled)
         }
         Err(error) => {
             let _ = channel.service.suspend().await;
