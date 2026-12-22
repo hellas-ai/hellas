@@ -901,7 +901,7 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
                 "missing verified chain evidence cannot establish a refund"
             );
             let reopen = PaidWorkSession::open(
-                unavailable.clone(),
+                case.options.clone(),
                 case.endpoint.clone(),
                 client_settlement(),
                 case.owner.clone(),
