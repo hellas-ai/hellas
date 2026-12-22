@@ -84,6 +84,11 @@ pub enum CloseProgress {
         /// What the node did with the final transaction.
         outcome: hellas_rpc::SubmitTxOutcome,
     },
+    /// An expiry was offered for inclusion. Watch for the contest it opens.
+    ExpirySubmitted {
+        /// What the node did with the transaction.
+        outcome: hellas_rpc::SubmitTxOutcome,
+    },
     /// A retained start was handed to consensus at this height. It is
     /// not included until a block says so.
     Submitted {
@@ -684,8 +689,10 @@ async fn advance_close_inner<C: CloseChannel, T: TxSink + ?Sized, V: SigVerifier
         });
     }
     if observed.height >= descriptor.payment_terms().horizon.get() {
-        sink.submit(Tx::move_action(action(&descriptor, ChannelAction::Expire)))
-            .await?;
+        let expiry = Tx::move_action(action(&descriptor, ChannelAction::Expire));
+        return Ok(CloseProgress::ExpirySubmitted {
+            outcome: sink.submit(expiry).await?,
+        });
     }
     Ok(CloseProgress::Nothing)
 }

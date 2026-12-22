@@ -3,3 +3,7 @@
 # the Nix builds and dev shells put it on PATH.
 [target.'cfg(target_os = "linux")']
 rustflags = ["-C", "link-arg=-fuse-ld=lld"]
+
+# Commonware uses the pthread default. Give musl Rust's usual 2 MiB for TLS.
+[target.'cfg(all(target_os = "linux", target_env = "musl"))']
+rustflags = ["-C", "link-arg=-Wl,-z,stack-size=2097152"]

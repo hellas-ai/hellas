@@ -111,3 +111,28 @@ async fn the_worker_durably_answers_an_understatement_and_reoffers_until_include
     let close = contested_close(channel, &edge, &answered, mature).unwrap();
     assert!(matches!(close, Tx::Close { .. }));
 }
+
+#[tokio::test]
+async fn expiry_submission_keeps_the_close_in_flight() {
+    let paid = paid_job().await;
+    let edge = fixture::payment_object();
+    let sink = Mempool::default();
+    let before = fixture::observed_at(fixture::HORIZON - 1, &edge, None);
+    assert_eq!(
+        paid.service.advance_close(&before, &sink).await.unwrap(),
+        CloseProgress::Nothing
+    );
+    assert!(sink.taken().is_empty());
+
+    let due = fixture::observed_at(fixture::HORIZON, &edge, None);
+    let progress = paid.service.advance_close(&due, &sink).await.unwrap();
+    assert_eq!(
+        progress,
+        CloseProgress::ExpirySubmitted {
+            outcome: hellas_rpc::SubmitTxOutcome::Enqueued,
+        }
+    );
+    assert!(matches!(sink.taken().as_slice(),
+        [Tx::Move { action }] if matches!(action.action, ChannelAction::Expire)
+    ));
+}
