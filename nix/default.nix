@@ -311,7 +311,7 @@ let
     installPhaseCommand = ''
       install -Dm644 target/wasm32-unknown-unknown/release/libhellas_rpc.rlib "$out/lib/libhellas_rpc.rlib"
       mkdir -p "$out/lib/deps"
-      cp target/wasm32-unknown-unknown/release/deps/*.rlib "$out/lib/deps/"
+      cp target/wasm32-unknown-unknown/release/build/*/*/out/lib*.rlib "$out/lib/deps/"
     '';
   };
 
