@@ -2042,7 +2042,7 @@ fn a_buyer_that_lost_its_journal_is_served_while_its_old_channel_settles() {
             drop(session);
             endpoint.close().await;
             case.devnet
-                .seal_through(channel.payment_terms().horizon.get())
+                .seal_through(old.payment_terms().horizon.get())
                 .await;
             for edge in [old.edge(), channel.edge()] {
                 Box::pin(sealing_until_released(&mut case.devnet, edge)).await;

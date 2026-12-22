@@ -1152,7 +1152,7 @@ fn daemon_refuses_a_quote_beyond_its_configured_payment_deadline() {
     });
 }
 
-struct PaidScenario<S = PaidWorkSession> {
+struct PaidScenario<S = PaidWorkSession, Q = hellas_sdk::paid_client::PaidQuote> {
     identity: NodeIdentity,
     root: tempfile::TempDir,
     devnet: Devnet,
@@ -1170,7 +1170,7 @@ struct PaidScenario<S = PaidWorkSession> {
     provider_config: WorkConfig,
     options: PaidWorkOptions,
     prepared_input: PreparedInvocation,
-    quote: hellas_sdk::paid_client::PaidQuote,
+    quote: Q,
     session: S,
 }
 
@@ -1193,14 +1193,68 @@ async fn paid_fixture_for(
     runtime: commonware_runtime::tokio::Context,
     http: Option<hellas_sdk::daemon_config::Backend>,
 ) -> PaidScenario<()> {
-    paid_fixture_with_heartbeat(runtime, http, true).await
+    let check_gateway = http.is_none();
+    paid_fixture_with(
+        runtime,
+        http,
+        true,
+        async move |options, endpoint, owner, approvals| {
+            Box::pin(check_other_enrollment_refused(
+                options,
+                endpoint,
+                owner.clone(),
+                approvals,
+            ))
+            .await;
+            Box::pin(check_other_contract_refused(
+                options,
+                endpoint,
+                owner.clone(),
+                approvals,
+            ))
+            .await;
+            let quote = hellas_sdk::paid_client::request_paid_quote(
+                options,
+                endpoint,
+                &client_settlement(),
+                FRIEND.principal(),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(quote.funding_value, CLIENT_FUNDING);
+            assert_eq!(quote.terms.side[0].cap, PRICE * 10);
+            let journals = hellas_channel::work_store::discover_setups(
+                &options.journal_root(),
+                options.config.network(),
+            )
+            .await
+            .unwrap();
+            assert!(journals.setups.is_empty() && journals.unidentified.is_empty());
+            if check_gateway {
+                Box::pin(check_gateway_quote(options, owner.clone())).await;
+            }
+            assert!(
+                approvals.0.lock().unwrap().is_empty(),
+                "discovery never approves money"
+            );
+            quote
+        },
+    )
+    .await
 }
 
-async fn paid_fixture_with_heartbeat(
+async fn paid_fixture_with<Q>(
     runtime: commonware_runtime::tokio::Context,
     http: Option<hellas_sdk::daemon_config::Backend>,
     heartbeat: bool,
-) -> PaidScenario<()> {
+    discover: impl AsyncFnOnce(
+        &PaidWorkOptions,
+        &iroh::Endpoint,
+        Arc<hellas_sdk::client_owner::ClientOwner>,
+        &Approvals,
+    ) -> Q,
+) -> PaidScenario<(), Q> {
     let mut policy = paid_policy();
     if http.is_some() {
         policy.invocation_policy = paid_terms(http.as_ref());
@@ -1254,8 +1308,6 @@ async fn paid_fixture_with_heartbeat(
         devnet.seal_at(first_timestamp + 100).await;
         devnet.seal_at(first_timestamp + 200).await;
         devnet.keep_certifying();
-    } else {
-        devnet.seal_at(first_timestamp + 100).await;
     }
 
     // The owner stores standing policy once; no client route or channel exists.
@@ -1270,12 +1322,8 @@ async fn paid_fixture_with_heartbeat(
         .await
         .unwrap();
     drop(store);
-    let mut config = work_config(&devnet, root.path().join("provider-journal"));
+    let config = work_config(&devnet, root.path().join("provider-journal"));
     let relays = remote::Relays::start(&devnet).await;
-    if !heartbeat {
-        // A manually driven chain seals the provider's Open when it enters the mempool.
-        config.chain = config.chain.with_validators(relays.urls.clone()).unwrap();
-    }
     let (provider, _, provider_content) =
         start_provider_for(root.path(), config.clone(), &identity, http.clone(), None).await;
     let authority = provider.administration().unwrap().node();
@@ -1396,46 +1444,7 @@ async fn paid_fixture_with_heartbeat(
     );
     let endpoint = bind_paid_endpoint(client_transport.clone()).await.unwrap();
     assert!(!options.journal_root().exists());
-    Box::pin(check_other_enrollment_refused(
-        &options,
-        &endpoint,
-        owner.clone(),
-        &approvals,
-    ))
-    .await;
-    let fresh = options.clone();
-    Box::pin(check_other_contract_refused(
-        &fresh,
-        &endpoint,
-        owner.clone(),
-        &approvals,
-    ))
-    .await;
-    let quote = hellas_sdk::paid_client::request_paid_quote(
-        &options,
-        &endpoint,
-        &client_settlement(),
-        FRIEND.principal(),
-        None,
-    )
-    .await
-    .unwrap();
-    assert_eq!(quote.funding_value, CLIENT_FUNDING);
-    assert_eq!(quote.terms.side[0].cap, PRICE * 10);
-    let journals = hellas_channel::work_store::discover_setups(
-        &options.journal_root(),
-        options.config.network(),
-    )
-    .await
-    .unwrap();
-    assert!(journals.setups.is_empty() && journals.unidentified.is_empty());
-    if http.is_none() {
-        Box::pin(check_gateway_quote(&options, owner.clone())).await;
-    }
-    assert!(
-        approvals.0.lock().unwrap().is_empty(),
-        "discovery never approves money"
-    );
+    let quote = discover(&options, &endpoint, owner.clone(), &approvals).await;
     PaidScenario {
         identity,
         root,
@@ -1943,6 +1952,10 @@ async fn paid_finish(case: PaidScenario) {
         .unwrap();
     session.shutdown().await;
     drop(session);
+    upstream
+        .pause
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    upstream.release.notify_one();
     let mut session = PaidWorkSession::open(
         options.clone(),
         endpoint.clone(),
@@ -1962,11 +1975,6 @@ async fn paid_finish(case: PaidScenario) {
         })
         .await
         .unwrap();
-    eprintln!("h6: reopened metadata-only client; releasing backend");
-    upstream
-        .pause
-        .store(false, std::sync::atomic::Ordering::SeqCst);
-    upstream.release.notify_one();
     let loaded = hellas_sdk::job::Job::load(&job_folder).await.unwrap();
     let result = hellas_sdk::transact::transact(
         &mut session,
