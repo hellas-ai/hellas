@@ -1642,7 +1642,8 @@ impl WorkRunner {
                 }
                 continue;
             }
-            if chain.is_none() {
+            let reconnecting = chain.is_none();
+            if reconnecting {
                 let mut cursor = 0;
                 for clock in &self.clocks {
                     if let Driven::Channel(channel) = &clock.driven
@@ -1664,10 +1665,13 @@ impl WorkRunner {
                 self.suspend_all().await;
                 chain = None;
             }
-            let poll = if self
-                .clocks
-                .iter()
-                .any(|clock| clock.busy || matches!(clock.driven, Driven::Setup { .. }))
+            // Losing the source also drops finalized notifications. Retry once
+            // promptly so an in-flight close can still meet its deadline.
+            let poll = if (!reconnecting && chain.is_none())
+                || self
+                    .clocks
+                    .iter()
+                    .any(|clock| clock.busy || matches!(clock.driven, Driven::Setup { .. }))
             {
                 OBSERVATION_SETUP_POLL
             } else {
