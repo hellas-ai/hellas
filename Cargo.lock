@@ -595,7 +595,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d7b9decdf35d8908a7e3ef02f64c5e9b1695e230154c0e8de3969142d9b94c"
 dependencies = [
  "futures",
- "pharos",
+ "pharos 0.5.3",
+ "rustc_version 0.4.1",
+]
+
+[[package]]
+name = "async_io_stream"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "271de5d79c55cdaa0d025432ea0ea85c29fd20df538c4fb1751ef355150de082"
+dependencies = [
+ "futures",
+ "pharos 0.6.0",
  "rustc_version 0.4.1",
 ]
 
@@ -2466,7 +2477,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccc2776f0c61eca1ca32528f85548abd1a4be8fb53d1b21c013e4f18da1e7090"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -4377,7 +4388,7 @@ dependencies = [
  "web-time",
  "webpki-roots",
  "windows-sys 0.101.0",
- "ws_stream_wasm",
+ "ws_stream_wasm 0.8.0",
 ]
 
 [[package]]
@@ -5094,7 +5105,7 @@ dependencies = [
  "tracing",
  "url",
  "webpki-roots",
- "ws_stream_wasm",
+ "ws_stream_wasm 0.7.5",
 ]
 
 [[package]]
@@ -7045,6 +7056,16 @@ name = "pharos"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e9567389417feee6ce15dd6527a8a1ecac205ef62c2932bcf3d9f6fc5b78b414"
+dependencies = [
+ "futures",
+ "rustc_version 0.4.1",
+]
+
+[[package]]
+name = "pharos"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "04844d3c295c2f04874f4b93ddfe997949a80631656d6a75af9193854f0751e7"
 dependencies = [
  "futures",
  "rustc_version 0.4.1",
@@ -10602,11 +10623,30 @@ version = "0.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c173014acad22e83f16403ee360115b38846fe754e735c5d9d3803fe70c6abc"
 dependencies = [
- "async_io_stream",
+ "async_io_stream 0.3.3",
  "futures",
  "js-sys",
  "log",
- "pharos",
+ "pharos 0.5.3",
+ "rustc_version 0.4.1",
+ "send_wrapper",
+ "thiserror 2.0.21",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
+name = "ws_stream_wasm"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4826e94a33276aa892810cc62de7644bc232546aaaaf38aa0f9fafe0d40ba4f"
+dependencies = [
+ "async_io_stream 0.4.1",
+ "futures",
+ "js-sys",
+ "log",
+ "pharos 0.6.0",
  "rustc_version 0.4.1",
  "send_wrapper",
  "thiserror 2.0.21",
