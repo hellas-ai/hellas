@@ -11,7 +11,6 @@ pub(super) struct Source {
     pub tips_unavailable: Arc<AtomicBool>,
     tip_refusals: Arc<tokio::sync::Semaphore>,
     certified_tip_reads: tokio::sync::watch::Sender<u64>,
-    submitted: Arc<tokio::sync::Notify>,
     pub attempts: Arc<AtomicUsize>,
     archive_replay: Arc<AtomicU64>,
     applied_replay: Arc<AtomicU64>,
@@ -81,16 +80,7 @@ impl hellas_chain::LightClient for Source {
         ) -> Option<hellas_chain::Verified<hellas_chain::ObjectSnapshot>>
     );
     forward!(get_finalization(payload: hellas_chain::domain::Digest) -> Option<Vec<u8>>);
-    async fn submit_tx(
-        &self,
-        tx: Transaction,
-    ) -> Result<hellas_chain::SubmitTxOutcome, QueryError> {
-        let outcome = self.local.submit_tx(tx).await?;
-        if outcome == hellas_chain::SubmitTxOutcome::Enqueued {
-            self.submitted.notify_one();
-        }
-        Ok(outcome)
-    }
+    forward!(submit_tx(tx: Transaction) -> hellas_chain::SubmitTxOutcome);
     forward!(get_validators() -> Vec<String>);
     async fn get_consensus_info(&self) -> Result<ConsensusInfo, QueryError> {
         hellas_channel::test_support::context()
@@ -239,7 +229,6 @@ impl Relays {
             tips_unavailable: Arc::new(AtomicBool::new(false)),
             tip_refusals: Arc::new(tokio::sync::Semaphore::new(0)),
             certified_tip_reads: tokio::sync::watch::channel(0).0,
-            submitted: Default::default(),
             attempts: Arc::new(AtomicUsize::new(0)),
             archive_replay: Arc::new(AtomicU64::new(0)),
             applied_replay: Arc::new(AtomicU64::new(replay)),
@@ -593,17 +582,12 @@ fn a_read_refused_by_a_closing_source_moves_with_its_subscription() {
 #[test]
 fn a_paid_open_at_height_two_succeeds_when_blocks_arrive() {
     run(|runtime| async move {
-        let mut case = paid_fixture_with_heartbeat(runtime, None, false).await;
+        let mut case = paid_fixture_with(runtime, None, false, async |_, _, _, _| ()).await;
+        // Seal only once setup has finished so height two is still fresh at open.
+        case.devnet.seal().await;
         assert_eq!(case.devnet.height(), 2);
-        let mut buyer = Relays::start(&case.devnet).await;
-        case.options.config.chain = case
-            .options
-            .config
-            .chain
-            .with_validators(buyer.urls.clone())
-            .unwrap();
         case.options.acceptance.min_response_wait = Duration::from_millis(1);
-        let mut reads = buyer.source.certified_tip_reads.subscribe();
+        let mut reads = case.relays.source.certified_tip_reads.subscribe();
         let open = PaidWorkSession::open(
             case.options,
             case.endpoint.clone(),
@@ -612,28 +596,22 @@ fn a_paid_open_at_height_two_succeeds_when_blocks_arrive() {
             SessionOpenMode::Any,
             SessionFundingOptions::default(),
         );
-        let produce = async {
-            // The relay has fixed its certified response. Even a block sealed before
-            // the buyer receives it cannot change the height of that first read.
-            reads.changed().await.unwrap();
-            assert_eq!(*reads.borrow(), 2);
-            case.devnet
-                .seal_at(case.devnet.head().timestamp() + 100)
-                .await;
-            case.devnet.keep_certifying();
-            buyer.source.submitted.notified().await;
-            case.devnet.seal().await;
-            case.relays.source.submitted.notified().await;
-            case.devnet.seal().await;
-            Ok(())
-        };
-        let (mut session, ()) = tokio::try_join!(open, produce).unwrap();
+        tokio::pin!(open);
+        tokio::select! {
+            result = &mut open => panic!("open ended before the first certified read: {:?}", result.err()),
+            changed = reads.changed() => changed.unwrap(),
+        }
+        assert_eq!(*reads.borrow(), 2);
+        case.devnet
+            .seal_at(case.devnet.head().timestamp() + 100)
+            .await;
+        case.devnet.keep_certifying();
+        let mut session = include_submissions(&mut case.devnet, open).await.unwrap();
         assert_eq!(case.approvals.0.lock().unwrap().len(), 1);
         session.shutdown().await;
         case.endpoint.close().await;
         case.provider.shutdown().await.unwrap();
         case.provider_content.close().await;
-        buyer.shutdown().await;
         case.relays.shutdown().await;
         case.devnet.shutdown().await;
     });

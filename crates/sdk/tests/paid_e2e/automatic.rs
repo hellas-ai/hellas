@@ -383,9 +383,8 @@ impl Provider {
         config: WorkConfig,
         compute: HostCompute,
         identity: NodeIdentity,
-        port: u16,
     ) -> impl std::future::Future<Output = Self> + 'a {
-        Box::pin(Self::start_inner(root, config, compute, identity, port))
+        Box::pin(Self::start_inner(root, config, compute, identity))
     }
 
     async fn start_inner(
@@ -393,7 +392,6 @@ impl Provider {
         config: WorkConfig,
         compute: HostCompute,
         identity: NodeIdentity,
-        port: u16,
     ) -> Self {
         let enrollment = provider_enrollment(&identity);
         let location = StoreLocation::for_test(&root.join("authority"));
@@ -439,11 +437,8 @@ impl Provider {
                 WorkSetup::ALPN.as_bytes().to_vec(),
                 hellas_rpc::services::work::Work::ALPN.as_bytes().to_vec(),
             ])
-            // One socket, kept across restarts: a client dialing this identity
-            // again retains its earlier paths, and a path to a released port
-            // can reach an unrelated endpoint that bound it since.
             .clear_ip_transports()
-            .bind_addr(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+            .bind_addr(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
             .unwrap()
             .bind()
             .await
@@ -569,9 +564,6 @@ impl Provider {
             .await
             .unwrap();
     }
-    fn port(&self) -> u16 {
-        self.endpoint.bound_sockets()[0].port()
-    }
     fn addr(&self) -> EndpointAddr {
         EndpointAddr::from_parts(
             self.endpoint.id(),
@@ -592,6 +584,13 @@ impl Provider {
     async fn shutdown(self) {
         self.stop().await.unwrap();
     }
+}
+
+// Keep the buyer identity but forget paths to the provider's released UDP port.
+async fn restart_client(client: Endpoint) -> Endpoint {
+    let key = client.secret_key().clone();
+    client.close().await;
+    bind_paid_endpoint(key).await.unwrap()
 }
 
 async fn connect_offer(client: &Endpoint, provider: &Provider) -> IrohTransport {
@@ -1652,7 +1651,6 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
         config.clone(),
         compute.clone(),
         identity.clone(),
-        0,
     )
     .await;
     let endpoint = bind_paid_endpoint(iroh::SecretKey::generate())
@@ -1837,19 +1835,18 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
         .is_err(),
         "an ambiguous durable failure cannot be followed by another allocation"
     );
-    let port = provider.port();
     assert!(matches!(
         provider.stop().await,
         Err(hellas_sdk::paid_provider::PaidProviderError::Mount(
             hellas_sdk::paid_provider::MountError::OfferAllocation(_)
         ))
     ));
+    let endpoint = restart_client(endpoint).await;
     provider = Provider::start(
         root.path(),
         config.clone(),
         compute.clone(),
         identity.clone(),
-        port,
     )
     .await;
     let first = granted(
@@ -2089,14 +2086,14 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
         );
     }
     // A restart reads both standing terms and original offers from their journals.
-    let port = provider.port();
     provider.shutdown().await;
+    let third_peer = restart_client(third_peer).await;
+    let endpoint = restart_client(endpoint).await;
     provider = Provider::start(
         root.path(),
         config.clone(),
         compute.clone(),
         identity.clone(),
-        port,
     )
     .await;
     assert_eq!(
@@ -2346,7 +2343,6 @@ async fn finish(case: Box<Case>) {
     }.await;
     drop(transport);
     third_peer.close().await;
-    let port = provider.port();
     provider.shutdown().await;
     let location = StoreLocation::for_test(&config.chain.provider().join("channels"));
     let store = SetupStore::open(
@@ -2363,12 +2359,12 @@ async fn finish(case: Box<Case>) {
         Some(SetupEnd::Aborted(SetupAbort::OpenExpired))
     );
     drop(store);
+    let endpoint = restart_client(endpoint).await;
     provider = Provider::start(
         root.path(),
         config.clone(),
         compute.clone(),
         identity.clone(),
-        port,
     )
     .await;
 
@@ -2430,7 +2426,6 @@ async fn finish(case: Box<Case>) {
     fresh.shutdown().await;
     drop(fresh);
     // The client settles its edge while the provider is down.
-    let port = provider.port();
     provider.shutdown().await;
     assert_eq!(
         sealing_while(
@@ -2448,12 +2443,12 @@ async fn finish(case: Box<Case>) {
         .provider_payout,
         0
     );
+    let endpoint = restart_client(endpoint).await;
     provider = Provider::start(
         root.path(),
         config.clone(),
         compute.clone(),
         identity.clone(),
-        port,
     )
     .await;
     fresh_args.provider_addrs = provider.endpoint.bound_sockets();
