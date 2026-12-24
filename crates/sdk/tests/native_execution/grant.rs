@@ -190,7 +190,6 @@ async fn local_grant_session_executes_without_http() {
         reply: Reply::text("fixture output", 1),
         ..Backend::default()
     };
-    let started = backend.started.clone();
     let service = GrantService::new(
         store,
         Arc::new(principal(2).1),
@@ -443,9 +442,11 @@ async fn local_grant_session_executes_without_http() {
             provider: hellas_client::ProviderAddress::of(&provider).unwrap(),
         })
         .unwrap();
-    let accepted = Arc::new(tokio::sync::Notify::new());
+    // Disconnect only after this invocation starts. Acceptance alone can precede
+    // dispatch, in which case dropping the request can prevent execution.
+    let first_output = Arc::new(tokio::sync::Notify::new());
     {
-        let notified = accepted.clone();
+        let notified = first_output.clone();
         let signer = principal(1).1;
         let operation = super::execute(
             hellas_sdk::execution::ExecutionSession::Grant(&mut session),
@@ -453,7 +454,10 @@ async fn local_grant_session_executes_without_http() {
             terms,
             &signer,
             hellas_sdk::execution::ExecutionObservers {
-                accepted: Some(Arc::new(move |_| notified.notify_one())),
+                progress: Some(Arc::new(move |_| {
+                    notified.notify_one();
+                    Ok(())
+                })),
                 ..Default::default()
             },
             Some(&mut third),
@@ -461,7 +465,7 @@ async fn local_grant_session_executes_without_http() {
         tokio::pin!(operation);
         tokio::select! {
             result = &mut operation => panic!("held grant ended before cancellation: {:?}", result.err()),
-            () = accepted.notified() => (),
+            () = first_output.notified() => (),
         }
     }
     let facts = hellas_sdk::execution::ExecutionSession::Grant(&mut session)
@@ -486,9 +490,6 @@ async fn local_grant_session_executes_without_http() {
         .await
         .is_err()
     );
-    while calls.load(Ordering::SeqCst) < 3 {
-        started.notified().await;
-    }
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     finish.release();
     session.shutdown().await.unwrap();
