@@ -1,11 +1,3 @@
 [profile.default]
 # One hang guard for every test: a test still running after ten minutes fails.
 slow-timeout = { period = "60s", terminate-after = 10 }
-
-# Each paid devnet starts several peers sharing the host's UDP port range.
-[test-groups.paid-devnet]
-max-threads = 8
-
-[[profile.default.overrides]]
-filter = 'binary(=native_execution)'
-test-group = 'paid-devnet'
