@@ -95,14 +95,8 @@ async fn at_height(mut store: ChannelStore, height: u64) -> ChannelStore {
 }
 
 async fn raw_client_endpoint(root: &std::path::Path) -> PaidEndpoint {
-    match endpoint(
-        ready(),
-        store_at_cursor(root, hellas_kernel::Side::A).await,
-        client(),
-    ) {
-        Ok(endpoint) => endpoint,
-        Err(error) => panic!("the fixture client endpoint binds: {error}"),
-    }
+    let store = store_at_cursor(root, hellas_kernel::Side::A).await;
+    endpoint(ready(), store, client()).expect("the fixture client endpoint binds")
 }
 
 async fn client_endpoint(root: &std::path::Path) -> ClientService {
@@ -111,14 +105,13 @@ async fn client_endpoint(root: &std::path::Path) -> ClientService {
 }
 
 async fn provider_service(root: &std::path::Path) -> WorkService {
-    match endpoint(
-        ready(),
-        store_at_cursor(root, hellas_kernel::Side::B).await,
-        provider(),
-    ) {
-        Ok(endpoint) => WorkService::new(context(), endpoint),
-        Err(error) => panic!("the fixture provider endpoint binds: {error}"),
-    }
+    provider_from_store(store_at_cursor(root, hellas_kernel::Side::B).await)
+}
+
+fn provider_from_store(store: ChannelStore) -> WorkService {
+    let endpoint =
+        endpoint(ready(), store, provider()).expect("the fixture provider endpoint binds");
+    WorkService::new(context(), endpoint)
 }
 
 // In-process replay must finish SQLite pool shutdown before opening another
@@ -453,16 +446,19 @@ async fn one_observer_per_endpoint_wakes_both_lanes_on_a_duplex_connection() {
 async fn an_accepted_exchange_leaves_both_signatures_on_both_disks() {
     let client_root = temp();
     let provider_root = temp();
-    let service = provider_service(provider_root.path()).await;
+    // Open both journals before stamping the fixed observations.
+    let provider_store = store_at_cursor(provider_root.path(), hellas_kernel::Side::B).await;
+    let content = hellas_channel::test_support::channel::program_content().await;
+    let mut endpoint = client_endpoint(client_root.path()).await;
+    let service = provider_from_store(provider_store);
     let (client_transport, server_transport) = transport_pair();
     let serving = serve(server_transport, service.clone());
 
-    let mut endpoint = client_endpoint(client_root.path()).await;
     let accepted = propose_work(
         client_transport,
         &mut endpoint,
         &proposal(1),
-        &hellas_channel::test_support::channel::program_content().await,
+        &content,
         &Default::default(),
         None,
     )
@@ -516,7 +512,6 @@ async fn an_accepted_exchange_leaves_both_signatures_on_both_disks() {
 async fn a_retained_compute_proposal_resumes_after_an_interrupted_preacceptance_rpc() {
     let client_root = temp();
     let provider_root = temp();
-    let service = provider_service(provider_root.path()).await;
     let (client_transport, server_transport) = transport_pair();
     let entered = Arc::new(tokio::sync::Notify::new());
     let seen = entered.clone();
@@ -584,6 +579,7 @@ async fn a_retained_compute_proposal_resumes_after_an_interrupted_preacceptance_
     ));
 
     let (client_transport, server_transport) = transport_pair();
+    let service = provider_service(provider_root.path()).await;
     let serving = serve(server_transport, service);
     let mut endpoint =
         hellas_channel::test_support::channel::endpoint(ready(), store, client()).unwrap();
@@ -2533,24 +2529,9 @@ async fn managed_observers_start_closed_and_repeated_tip_cannot_restore_suspende
     let client_root = temp();
     let provider_root = temp();
     // The journals are caught up, but neither managed source has published readiness yet.
-    let mut client = ClientService::new(
-        context(),
-        endpoint(
-            ready(),
-            store_at_cursor(client_root.path(), hellas_kernel::Side::A).await,
-            client(),
-        )
-        .unwrap(),
-    );
-    let provider = WorkService::new(
-        context(),
-        endpoint(
-            ready(),
-            store_at_cursor(provider_root.path(), hellas_kernel::Side::B).await,
-            provider(),
-        )
-        .unwrap(),
-    );
+    let provider_store = store_at_cursor(provider_root.path(), hellas_kernel::Side::B).await;
+    let mut client = ClientService::new(context(), raw_client_endpoint(client_root.path()).await);
+    let provider = provider_from_store(provider_store);
     provider.require_observer().await.unwrap();
     assert!(matches!(
         client.readiness().await,
