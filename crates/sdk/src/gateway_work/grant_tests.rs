@@ -1003,6 +1003,14 @@ async fn remote_jobs_get_the_configured_deadline_even_on_a_warm_session() {
         .with_max_job_millis(20 * 60_000)
         .build()
         .await;
+    drop(fixture.session().await);
+    fixture.remote.endpoint.set_alpns(Vec::new());
+    let timeout = fixture.options().control_timeout;
+    commonware_runtime::Clock::sleep(
+        &hellas_channel::test_support::context(),
+        timeout + Duration::from_millis(100),
+    )
+    .await;
     fixture.result(None).await.unwrap();
     let channel = fixture.session().await.store().channel().id;
     let state = fixture.host.world.snapshot().await;
@@ -1016,7 +1024,7 @@ async fn remote_jobs_get_the_configured_deadline_even_on_a_warm_session() {
         panic!("one finished job")
     };
     let a = terminal.outcome.authorization;
-    let span = a.terminal_deadline_ms.0 - (a.acceptance_deadline_ms.0 - 5_000);
+    let span = a.terminal_deadline_ms.0 - (a.acceptance_deadline_ms.0 - timeout.as_millis() as u64);
     assert!(
         (20 * 60_000 - 1_000..=20 * 60_000).contains(&span),
         "signed {span} ms"
