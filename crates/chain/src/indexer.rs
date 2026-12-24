@@ -10,7 +10,7 @@ use crate::{
 };
 #[cfg(any(test, feature = "full-node"))]
 use crate::{config::Config, consensus::Finalization};
-use commonware_codec::Encode;
+use commonware_codec::{Encode, EncodeSize as _};
 use commonware_cryptography::certificate::Verifier as CertificateVerifier;
 
 // Both roles use the same threshold certificate format. Only validators carry a roster.
@@ -33,7 +33,7 @@ use commonware_consensus::{
     simplex::marshal::{self, Start, core::Actor as MarshalActor, standard::Standard},
     types::ViewDelta,
 };
-use commonware_cryptography::{Digestible, sha256::Digest};
+use commonware_cryptography::{Digested, Digestible, sha256::Digest};
 #[cfg(any(test, feature = "full-node"))]
 use commonware_runtime::{Clock, Metrics, Spawner, Storage};
 #[cfg(any(test, feature = "full-node"))]
@@ -248,31 +248,33 @@ impl<S: CertificateVerifier> ChainIndexer<S> {
     }
 
     pub async fn get_finalization(&self, payload: Digest) -> Result<Option<Vec<u8>>, QueryError> {
-        let Some((height, stored_payload)) = self.marshal.get_info(&payload).await else {
-            return Ok(None);
-        };
-        if stored_payload != payload {
-            return Err(QueryError::StateUnavailable(
-                "finalization index returned a mismatched payload".to_string(),
-            ));
-        }
         Ok(self
-            .get_finalized_block_at(height, payload)
+            .finalized(FinalizedBlockQuery::Payload(payload))
             .await?
-            .map(|block| block.snapshot.finalization))
+            .map(|(_, proof)| proof))
     }
 
     pub async fn get_latest_block(&self) -> Result<Option<LatestBlock>, QueryError> {
         Ok(self
-            .get_finalized_block(FinalizedBlockQuery::Latest)
+            .finalized(FinalizedBlockQuery::Latest)
             .await?
-            .map(|block| block.snapshot))
+            .map(|(block, proof)| latest_block(block.inner(), block.digest(), proof)))
     }
 
     pub async fn get_finalized_block(
         &self,
         query: FinalizedBlockQuery,
     ) -> Result<Option<FinalizedBlock>, QueryError> {
+        Ok(self
+            .finalized(query)
+            .await?
+            .map(|(block, proof)| finalized_block(block.inner(), proof)))
+    }
+
+    async fn finalized(
+        &self,
+        query: FinalizedBlockQuery,
+    ) -> Result<Option<(Digested<HellasBlock>, Vec<u8>)>, QueryError> {
         let info = match query {
             FinalizedBlockQuery::Latest => self.marshal.get_info(MarshalIdentifier::Latest).await,
             FinalizedBlockQuery::Height(height) => self.marshal.get_info(Height::new(height)).await,
@@ -288,14 +290,6 @@ impl<S: CertificateVerifier> ChainIndexer<S> {
                 "finalized block index returned a mismatched payload".to_string(),
             ));
         }
-        self.get_finalized_block_at(height, payload).await
-    }
-
-    async fn get_finalized_block_at(
-        &self,
-        height: Height,
-        payload: Digest,
-    ) -> Result<Option<FinalizedBlock>, QueryError> {
         #[cfg(feature = "full-node")]
         if height.get()
             < self
@@ -315,17 +309,16 @@ impl<S: CertificateVerifier> ChainIndexer<S> {
                 "finalized block digest did not match index".to_string(),
             ));
         }
-        let block = block.inner();
-        let finalization = self.finality_proof(block).await?;
-        Ok(Some(finalized_block(block, finalization)))
+        let proof = self.finality_proof(block.inner()).await?;
+        Ok(Some((block, proof)))
     }
 
     pub(crate) async fn finality_proof(&self, block: &HellasBlock) -> Result<Vec<u8>, QueryError> {
         let height = block.height();
         let mut descendants = Vec::new();
-        let mut candidate = block.clone();
         let mut proof_bytes = 0usize;
         loop {
+            let candidate = descendants.last().unwrap_or(block);
             if let Some(finalization) = self.marshal.get_finalization(candidate.height()).await {
                 if finalization.proposal.payload != candidate.digest()
                     || finalization.proposal.round != candidate.context().round
@@ -362,26 +355,29 @@ impl<S: CertificateVerifier> ChainIndexer<S> {
                     "finalized ancestry is not contiguous".into(),
                 ));
             }
-            proof_bytes = proof_bytes.saturating_add(child.encode().len());
+            proof_bytes = proof_bytes.saturating_add(child.encode_size());
             if proof_bytes > crate::finality_proof::MAX_FINALITY_PROOF_BYTES {
                 return Err(QueryError::FinalityProofUnavailable {
                     height: height.get(),
                 });
             }
-            candidate = child.inner().clone();
-            descendants.push(candidate.clone());
+            descendants.push(child.inner().clone());
         }
+    }
+}
+
+fn latest_block(block: &HellasBlock, payload: Digest, finalization: Vec<u8>) -> LatestBlock {
+    LatestBlock {
+        height: block.height().get(),
+        payload,
+        state_root: block.state_root(),
+        finalization,
     }
 }
 
 pub(crate) fn finalized_block(block: &HellasBlock, finalization: Vec<u8>) -> FinalizedBlock {
     FinalizedBlock {
-        snapshot: LatestBlock {
-            height: block.height().get(),
-            payload: block.digest(),
-            state_root: block.state_root(),
-            finalization,
-        },
+        snapshot: latest_block(block, block.digest(), finalization),
         block: block.encode().to_vec(),
     }
 }

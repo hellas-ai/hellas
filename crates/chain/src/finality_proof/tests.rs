@@ -346,7 +346,13 @@ fn archive_reconstructs_descendant_finality_for_every_ancestor() {
             .publish_proof(blocks[1].clone(), &encoded)
             .await
             .unwrap();
-        assert_eq!(source.get_latest_block().await.unwrap().unwrap().height, 3);
+        assert_eq!(
+            source.get_latest_block().await.unwrap().unwrap(),
+            snapshot(
+                &blocks[3],
+                FinalityProof::encode(&certificate, &[]).unwrap()
+            )
+        );
         let answer = source
             .get_finalized_block(crate::FinalizedBlockQuery::Height(1))
             .await

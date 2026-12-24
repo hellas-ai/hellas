@@ -148,12 +148,8 @@ mod tests {
             );
             let verifier = schedule.proof();
             let check = |block: &HellasBlock, committee| {
-                let bundle = verifier.bundle(super::finalized_block(
-                    block,
-                    finality_envelope(committee, block),
-                ));
-                verifier.verify(
-                    bundle,
+                verifier.verify_finalized(
+                    super::finalized_block(block, finality_envelope(committee, block)),
                     crate::proof_verify::ProofQuery::Block(crate::FinalizedBlockQuery::Height(
                         block.height().get(),
                     )),
