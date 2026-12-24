@@ -71,7 +71,8 @@ pub fn encode_challenge(challenge: &SessionChallenge) -> Result<Vec<u8>, Authent
     out.bytes(challenge.binding.as_bytes());
     out.u64(challenge.issued_at.0);
     out.u64(challenge.deadline.0);
-    out.u64(challenge.session_expires.0);
+    // Zero cannot be a valid absolute deadline. It denotes connection-bound Work.
+    out.u64(challenge.session_expires.map_or(0, |end| end.0));
     Ok(out.into_bytes())
 }
 
@@ -84,7 +85,10 @@ pub fn decode_challenge(bytes: &[u8]) -> Result<SessionChallenge, Authentication
         binding: Digest::from_bytes(input.bytes_32()?),
         issued_at: UnixMillis(input.u64()?),
         deadline: UnixMillis(input.u64()?),
-        session_expires: UnixMillis(input.u64()?),
+        session_expires: match input.u64()? {
+            0 => None,
+            end => Some(UnixMillis(end)),
+        },
     };
     input.finish()?;
     challenge

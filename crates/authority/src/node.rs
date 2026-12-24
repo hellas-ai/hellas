@@ -199,9 +199,26 @@ impl NodeCoordinator {
         secret: &CredentialSecret,
         key: SessionKey<'_>,
     ) -> Result<AuthenticatedCaller, NodeStoreError> {
+        self.authenticate_local(secret, key, false).await
+    }
+    pub async fn authenticate_work(
+        &self,
+        secret: &CredentialSecret,
+        key: &ProducerSigningKey,
+    ) -> Result<AuthenticatedCaller, NodeStoreError> {
+        self.authenticate_local(secret, SessionKey::Node(key), true)
+            .await
+    }
+    async fn authenticate_local(
+        &self,
+        secret: &CredentialSecret,
+        key: SessionKey<'_>,
+        work: bool,
+    ) -> Result<AuthenticatedCaller, NodeStoreError> {
         // No transport exists to bind; the challenge nonce keeps each proof fresh.
         let binding = Digest::hash(b"hellas.auth.in-process.v1");
         let pending = self.begin_authentication(binding).await?;
+        let pending = if work { pending.for_work() } else { pending };
         let authority = pending.challenge().authority;
         let proof = key
             .prove(pending.challenge(), authority, binding, secret.id())

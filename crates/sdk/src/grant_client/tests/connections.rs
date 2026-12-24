@@ -676,6 +676,7 @@ async fn content_id_reads_use_the_live_grant_on_the_authenticated_work_carrier()
                 server,
                 stopped,
                 crate::transport_admission::IDLE_TIMEOUT,
+                crate::provider::RESULT_SLOTS,
             )
             .await
         });

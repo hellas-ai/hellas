@@ -515,33 +515,6 @@ fn a_bucket_bounds_bursts_and_refunds_only_on_release() {
     assert_eq!(admitted, 8 + 10_000 / 500);
 }
 
-/// Finding 11A: expiring occupancy is a known wake time.
-#[test]
-fn occupancy_counts_against_held_until_it_expires_and_is_never_charged() {
-    let mut book = tree(vec![held(1)]);
-    book.occupy(id(1), &Candidate::path(SHARED, requests(1)), 3000)
-        .unwrap();
-    let ask = wait(2, SHARED, requests(1), None);
-    assert_eq!(
-        decide(&book, &empty(), &ask, 1000),
-        Decision::Wait {
-            not_before: Some(3000)
-        }
-    );
-    assert_eq!(next_event(&book, &ask, 1000), Some(3000));
-    assert_eq!(book.charge(id(1), Usage::Unknown, 1000), Discharged::Gone);
-    assert_eq!(book.release(id(1)), Discharged::Gone);
-    assert_eq!(
-        book.node(ACCOUNT)
-            .unwrap()
-            .counter(Meter::Requests, Window::Total)
-            .used,
-        0
-    );
-    book.admit(&empty(), &ask, 3000).unwrap();
-    assert_eq!(book.occupied(ACCOUNT, Meter::Requests, 3000), 0);
-}
-
 /// Findings 11B and 20: a block refuses with its status until it expires,
 /// and its expiry is a wake time even after a live hold ends.
 #[test]
@@ -738,11 +711,6 @@ enum Op {
     Release {
         hold: usize,
     },
-    Occupy {
-        leaf: usize,
-        charge: u64,
-        ttl: u64,
-    },
     Advance(u64),
     Configure {
         node: usize,
@@ -786,7 +754,6 @@ fn op() -> impl Strategy<Value = Op> {
             .prop_map(|(leaf, charge, deadline, wait)| Op::Ask { leaf, charge, deadline, wait }),
         2 => (0..8usize, proptest::option::of(0u64..8)).prop_map(|(hold, observed)| Op::Charge { hold, observed }),
         1 => (0..8usize).prop_map(|hold| Op::Release { hold }),
-        1 => (0..3usize, 0u64..4, 1u64..5000).prop_map(|(leaf, charge, ttl)| Op::Occupy { leaf, charge, ttl }),
         2 => (0u64..4 * HOUR).prop_map(Op::Advance),
         1 => (1..5usize, limits()).prop_map(|(node, limits)| Op::Configure { node, limits }),
         1 => Just(Op::Crash),
@@ -798,7 +765,6 @@ fn op() -> impl Strategy<Value = Op> {
 struct Model {
     holds: Vec<(HoldId, Key, u64)>,
     charges: Vec<(Key, u64, Millis)>,
-    occupancy: Vec<(HoldId, Key, u64, Millis)>,
     now: Millis,
 }
 impl Model {
@@ -810,13 +776,6 @@ impl Model {
             .iter()
             .filter(|h| Self::under(book, h.1, key))
             .map(|h| h.2)
-            .sum()
-    }
-    fn occupied(&self, book: &Book, key: Key) -> u64 {
-        self.occupancy
-            .iter()
-            .filter(|o| o.3 > self.now && Self::under(book, o.1, key))
-            .map(|o| o.2)
             .sum()
     }
     fn used(&self, book: &Book, key: Key, window: Window) -> u64 {
@@ -839,7 +798,7 @@ impl Model {
                 };
                 let held = self.reserved(book, *key);
                 match l.window {
-                    Window::Held => held + self.occupied(book, *key) + charge <= t,
+                    Window::Held => held + charge <= t,
                     Window::Bucket { .. } => true,
                     window => {
                         let allow = match (l.pace, window.bounds(self.now)) {
@@ -861,10 +820,6 @@ fn check(book: &Book, model: &Model) -> Result<(), TestCaseError> {
             book.reserved(key, Meter::OutputTokens),
             model.reserved(book, key)
         );
-        prop_assert_eq!(
-            book.occupied(key, Meter::OutputTokens, model.now),
-            model.occupied(book, key)
-        );
         for window in Window::CALENDAR {
             let used = book
                 .node(key)
@@ -874,13 +829,8 @@ fn check(book: &Book, model: &Model) -> Result<(), TestCaseError> {
             prop_assert_eq!(used, model.used(book, key, window));
         }
     }
-    // I7: serialize → restore → rebuild occupancy gives the same book.
+    // I7: serialize → restore gives the same book.
     let mut restored: Book = serde_json::from_str(&serde_json::to_string(book).unwrap()).unwrap();
-    for (id, leaf, charge, until) in &model.occupancy {
-        restored
-            .occupy(*id, &Candidate::path(*leaf, tokens(*charge)), *until)
-            .unwrap();
-    }
     restored.advance(model.now);
     prop_assert_eq!(&restored, book);
     Ok(())
@@ -997,23 +947,9 @@ fn run(tree: &[Vec<Limit>; 5], ops: &[Op]) -> Result<Book, TestCaseError> {
                     prop_assert_eq!(book.release(id), Discharged::Gone);
                 }
             }
-            Op::Occupy { leaf, charge, ttl } => {
-                next = next.wrapping_add(1);
-                let until = model.now + ttl;
-                book.occupy(
-                    id(next),
-                    &Candidate::path(LEAVES[leaf], tokens(charge)),
-                    until,
-                )
-                .unwrap();
-                model
-                    .occupancy
-                    .push((id(next), LEAVES[leaf], charge, until));
-            }
             Op::Advance(by) => {
                 model.now += by;
                 book.advance(model.now);
-                model.occupancy.retain(|o| o.3 > model.now);
             }
             Op::Configure { node, limits } => {
                 let key = NODES[node];
@@ -1021,8 +957,7 @@ fn run(tree: &[Vec<Limit>; 5], ops: &[Op]) -> Result<Book, TestCaseError> {
                 book.configure(key, Some(Spec { limits, ..old })).unwrap();
             }
             Op::Crash => {
-                // I8: process-owned holds are charged once at their reservation;
-                // occupancy is never charged.
+                // I8: process-owned holds are charged once at their reservation.
                 for (id, leaf, reserved) in model.holds.drain(..) {
                     prop_assert_eq!(
                         book.charge(id, Usage::Unknown, model.now),

@@ -31,7 +31,7 @@ pub struct WorkConnection {
 }
 pub(super) struct ConnectionWork {
     funding: Funding,
-    pub(super) unverified: Mutex<Option<admission::UnverifiedConnection>>,
+    pub(super) unverified: std::sync::Arc<Mutex<Option<admission::UnverifiedConnection>>>,
 }
 enum Funding {
     Grants(GrantWork),
@@ -163,7 +163,11 @@ impl WorkRouter {
                     // The session ends at its expiry on the node's clock.
                     let expiry = SystemTime::from(session.expires());
                     Ok((
-                        Funding::Grants(grants.for_session(session, binding, authorization)),
+                        Funding::Grants(
+                            grants
+                                .for_session(session, binding, authorization)
+                                .on_connection(lease.cancellation.clone()),
+                        ),
                         Some(expiry),
                     ))
                 }
@@ -177,14 +181,27 @@ impl WorkRouter {
                     handshake::iroh_failure(transport.connection(), s, HANDSHAKE_EXPIRED)
                 })?;
         drop(pending);
+        // Leave QUIC credit for control even when every job is streaming.
+        lease
+            .connection
+            .set_max_concurrent_bi_streams(crate::provider::WORK_STREAMS.into());
         let connection = lease.connection.clone();
         let cancellation = lease.cancellation.clone();
         let context = self.context.clone();
+        let unverified = std::sync::Arc::new(Mutex::new(unverified));
+        let pending_payment = unverified.clone();
         lease.expiry = Some(tokio::spawn(async move {
             let expiry = async {
                 match expiry {
                     Some(deadline) => context.sleep_until(deadline).await,
-                    None => std::future::pending().await,
+                    None => {
+                        context
+                            .sleep(crate::transport_admission::MAX_LIFETIME)
+                            .await;
+                        if pending_payment.lock().is_ok_and(|peer| peer.is_none()) {
+                            std::future::pending::<()>().await;
+                        }
+                    }
                 }
             };
             tokio::select! { _ = expiry => { connection.close(0u32.into(), b"Work session expired"); }, _ = connection.closed() => {} }
@@ -193,7 +210,7 @@ impl WorkRouter {
         Ok(WorkConnection {
             server: WorkServer(ConnectionWork {
                 funding,
-                unverified: Mutex::new(unverified),
+                unverified,
             }),
             exporter,
             _lease: lease,
@@ -293,8 +310,5 @@ impl ConnectionWork {
     }
 }
 
-/// Called only after independently pinned confidential_open succeeded.
-/// Returns a grant session's lifetime on the host's clock; payment connections
-/// have none. The caller places it on its own clock, from before this call.
 #[cfg(test)]
 mod tests;

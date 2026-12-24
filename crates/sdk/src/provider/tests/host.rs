@@ -201,6 +201,7 @@ impl Host {
                             server,
                             tokio::sync::watch::channel(false).1,
                             crate::provider::RPC_CONNECTION_IDLE_TIMEOUT,
+                            crate::provider::RESULT_SLOTS,
                         )
                         .await;
                     }

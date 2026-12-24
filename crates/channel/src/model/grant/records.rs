@@ -44,10 +44,6 @@ pub enum GrantError {
     Generation,
     #[error("resource is quarantined")]
     Quarantined,
-    #[error(
-        "this grant had jobs end without verified usage today; until the UTC day ends, those jobs and its jobs in flight may not exceed three"
-    )]
-    Unverified,
 }
 
 pub fn grant_producer(provider: &ProviderEnrollmentBundle) -> Result<Key, GrantError> {

@@ -326,13 +326,14 @@ impl ContentBinding {
         binding.refresh(store, now)?;
         let subject = binding.access.caller(store, now)?.subject();
         let binding = std::sync::Arc::new(binding);
-        store.register_delivery(
-            subject,
-            crate::work_store::grant::delivery::DeliveryEntry::Content(std::sync::Arc::downgrade(
-                &binding,
-            )),
-            now,
-        )?;
+        use crate::work_store::grant::delivery::DeliveryEntry;
+        let weak = std::sync::Arc::downgrade(&binding);
+        let entry = if binding.work.is_some() {
+            DeliveryEntry::WorkContent(weak)
+        } else {
+            DeliveryEntry::Content(weak)
+        };
+        store.register_delivery(subject, entry, now)?;
         let writer = crate::grant_service::delivery::content_authority(binding.clone());
         let monitoring = binding.clone();
         let ended = move || {

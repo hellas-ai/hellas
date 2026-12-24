@@ -239,6 +239,7 @@ async fn an_upstream_serves_the_resource_it_sells() {
         method: "request".into(),
         upstream: Upstream::Http {
             allowed_hosts: vec![],
+            silence_timeout_seconds: None,
             plain_http_hosts: vec![],
             allow_private_addresses: false,
             credentials: vec![],
@@ -1033,6 +1034,7 @@ fn an_http_resource_serves_https_or_plain_http_on_a_host_the_owner_names() {
             method: "request".into(),
             upstream: Upstream::Http {
                 allowed_hosts: vec!["api.example".into(), "vllm.lan".into()],
+                silence_timeout_seconds: None,
                 plain_http_hosts: plain.clone(),
                 allow_private_addresses: false,
                 credentials: vec![],
@@ -1091,6 +1093,7 @@ fn a_request_at_the_body_ceiling_fits_every_bound_derived_from_it() {
             method: "responses".into(),
             upstream: Upstream::Http {
                 allowed_hosts: vec![],
+                silence_timeout_seconds: None,
                 plain_http_hosts: vec![],
                 allow_private_addresses: false,
                 credentials: vec![],

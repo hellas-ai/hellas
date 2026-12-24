@@ -10,7 +10,7 @@ use hellas_auth::authority::UnixMillis;
 use std::collections::BTreeMap;
 
 const MAX_BUDGET_NODES: usize = 1024;
-pub(crate) const MAX_CONCURRENT: u16 = 256;
+pub const MAX_CONCURRENT: u16 = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LedgerError {

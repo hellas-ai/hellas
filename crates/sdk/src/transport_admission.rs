@@ -14,7 +14,7 @@ pub(crate) const PER_IP: usize = 4;
 pub(crate) const PER_SUBNET: usize = 16;
 pub(crate) const PER_IDENTITY: usize = 4;
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
-// Even continuous cheap requests release their occupancy budgets within 15 minutes.
+// Public connections release their occupancy budget even under continuous traffic.
 pub(crate) const MAX_LIFETIME: Duration = Duration::from_secs(15 * 60);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -54,6 +54,7 @@ impl Admission {
             self.rates.admit(ip, now).then_some((slot, handshake))
         })();
         let Some((slot, handshake)) = permits else {
+            tracing::debug!("connection refused by address, handshake or rate limit");
             incoming.refuse();
             return None;
         };
@@ -73,7 +74,7 @@ pub(crate) struct PendingConnection {
     identities: Arc<KeyedSlots<[u8; 32]>>,
 }
 impl PendingConnection {
-    /// The connection's one lifetime deadline starts when its handshake completes.
+    /// The public connection deadline starts when its handshake completes.
     pub(crate) async fn finish(
         self,
         context: &commonware_runtime::tokio::Context,
@@ -86,6 +87,7 @@ impl PendingConnection {
             .identities
             .try_acquire(*connection.remote_id().as_bytes())
         else {
+            tracing::debug!("connection refused by identity limit");
             connection.close(503u32.into(), b"peer at capacity");
             return None;
         };
@@ -111,6 +113,11 @@ impl AdmittedConnection {
         context: &commonware_runtime::tokio::Context,
         serve: F,
     ) -> Option<F::Output> {
+        // Work owns its own handshake deadline and bounds unauthenticated peers.
+        use hellas_wire::ServiceMarker as _;
+        if self.connection.alpn() == hellas_rpc::services::work::Work::ALPN.as_bytes() {
+            return Some(serve.await);
+        }
         tokio::select! {
             output = serve => Some(output),
             () = context.sleep_until(self.deadline) => None,

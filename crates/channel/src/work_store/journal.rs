@@ -412,13 +412,15 @@ impl Journal {
         self.poisoned = true;
         log.rotate(checkpoint).await?;
         (self.generation, self.records, self.bytes) = (generation, 0, checkpoint.len() as u64);
-        self.poisoned = false;
         // `secure_delete` zeroes the database pages, but the WAL still holds the
         // frames the deleted records were written in until it is truncated. The
         // rotation is already committed, so a failure here is reported, not fatal.
         if let Err(error) = sqlite::truncate(&log.0).await {
             tracing::warn!(target: TARGET, kind = ?self.id.kind, %error, "journal WAL was not truncated after rotation");
         }
+        // Until the last await returns, cancellation can still leave the
+        // caller holding the state from before this checkpoint.
+        self.poisoned = false;
         if let Some(ms) = rotation.ms() {
             tracing::event!(
                 name: "rotation_tail_ms", target: TARGET, LEVEL,

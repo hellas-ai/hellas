@@ -126,7 +126,7 @@ impl Meter {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Window {
-    /// Live holds plus unexpired occupancy.
+    /// Live holds.
     Held,
     /// Up to `amount` tokens, refilling one every `every` ms.
     Bucket {
@@ -378,7 +378,7 @@ pub enum ConfigError {
     Limits,
     /// Missing parent, a cycle, or a changed parent.
     Parent,
-    /// Holds, occupancy, children or current usage remain; set limits to 0 instead.
+    /// Holds, children or current usage remain; set limits to 0 instead.
     InUse,
 }
 
@@ -470,10 +470,6 @@ pub struct Book {
     nodes: BTreeMap<Key, Node>,
     #[serde(with = "entries")]
     holds: BTreeMap<HoldId, Reservation>,
-    /// Charged work that still occupies `Held` capacity until its deadline.
-    /// The owner derives it again after a restore; it is never charged.
-    #[serde(skip)]
-    occupancy: BTreeMap<HoldId, (Reservation, Millis)>,
     high_water: Millis,
 }
 impl Book {
@@ -518,16 +514,7 @@ impl Book {
             .filter(|h| h.path.contains(&key))
             .fold(0, |n, h| n.saturating_add(h.debit(key).reserved.get(meter)))
     }
-    /// Unexpired occupancy through `key`.
-    pub fn occupied(&self, key: Key, meter: Meter, now: Millis) -> u64 {
-        self.occupancy
-            .values()
-            .filter(|(h, until)| *until > now && h.path.contains(&key))
-            .fold(0, |n, (h, _)| {
-                n.saturating_add(h.debit(key).reserved.get(meter))
-            })
-    }
-    /// Changes limits only. Counters, holds and occupancy are untouched, so a
+    /// Changes limits only. Counters and holds are untouched, so a
     /// lowered limit still counts work already admitted. A hold does not record
     /// how its bucket debit was made, so changing a bucket's basis while a hold
     /// passes through `key` is refused with [`ConfigError::InUse`] and changes
@@ -546,7 +533,6 @@ impl Book {
             });
             if used
                 || self.holds.values().any(|h| h.path.contains(&key))
-                || self.occupancy.values().any(|(h, _)| h.path.contains(&key))
                 || self.nodes.values().any(|n| n.spec.parent == Some(key))
             {
                 return Err(ConfigError::InUse);
@@ -634,8 +620,6 @@ impl Book {
         for node in self.nodes.values_mut() {
             node.advance(self.high_water);
         }
-        let now = self.high_water;
-        self.occupancy.retain(|_, (_, until)| *until > now);
     }
     /// Test every candidate against the live queue and record just the winner.
     /// The returned index identifies the account to journal with this hold.
@@ -758,19 +742,6 @@ impl Book {
         }
         Discharged::Released
     }
-    /// Keeps already-charged scopes occupied until the enforceable deadline.
-    pub fn occupy(
-        &mut self,
-        id: HoldId,
-        candidate: &Candidate,
-        until: Millis,
-    ) -> Result<(), Refusal> {
-        let held = candidate.expand(self)?.reservation;
-        if until > self.high_water {
-            self.occupancy.insert(id, (held, until));
-        }
-        Ok(())
-    }
     /// Merge overlapping reports into one outage. A gap starts a new wait budget.
     pub fn block(
         &mut self,
@@ -839,7 +810,6 @@ impl Book {
                         limit: *limit,
                         used: node.counter_at(limit.meter, limit.window, now).used,
                         reserved: self.reserved(*key, limit.meter),
-                        occupied: self.occupied(*key, limit.meter, now),
                         tokens: match limit.window {
                             Window::Bucket { every, .. } => {
                                 Some(node.tokens(limit.meter, limit.amount, every, now).tokens)
@@ -899,7 +869,6 @@ pub struct LimitView {
     pub limit: Limit,
     pub used: u64,
     pub reserved: u64,
-    pub occupied: u64,
     pub tokens: Option<u64>,
 }
 
@@ -1090,21 +1059,10 @@ fn shortfall(
     match limit.window {
         Window::Held => {
             let live = book.reserved(key, limit.meter);
-            let occupied = book.occupied(key, limit.meter, now);
-            if need(live.saturating_add(occupied)).is_some_and(|n| n <= t) {
+            if need(live).is_some_and(|n| n <= t) {
                 return None;
             }
-            // Only expiring occupancy is a known time; a live hold ends whenever it ends.
-            let recheck = (live == 0 && queued == 0)
-                .then(|| {
-                    book.occupancy
-                        .values()
-                        .filter(|(h, until)| *until > now && h.path.contains(&key))
-                        .map(|(_, until)| *until)
-                        .max()
-                })
-                .flatten();
-            Some((charge > t, recheck))
+            Some((charge > t, None))
         }
         Window::Bucket { every, basis } => {
             let tokens = node.tokens(limit.meter, limit.amount, every, now);
@@ -1163,7 +1121,7 @@ fn shortfall(
 }
 
 /// The earliest time after `now` at which anything on the ask's path changes
-/// without a mutation: occupancy or block expiry, a bucket token, a pace
+/// without a mutation: block expiry, a bucket token, a pace
 /// time, a window rollover.
 pub fn next_event(book: &Book, ask: &Ask, now: Millis) -> Option<Millis> {
     let now = now.max(book.high_water);
@@ -1176,12 +1134,6 @@ pub fn next_event(book: &Book, ask: &Ask, now: Millis) -> Option<Millis> {
     for key in &path {
         let node = &book.nodes[key];
         times.extend(node.block.map(|(until, _)| until));
-        times.extend(
-            book.occupancy
-                .values()
-                .filter(|(h, _)| h.path.contains(key))
-                .map(|(_, until)| *until),
-        );
         for limit in &node.spec.limits {
             match limit.window {
                 Window::Bucket { every, .. } => {

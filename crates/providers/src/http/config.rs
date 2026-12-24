@@ -11,6 +11,9 @@ use std::{path::PathBuf, sync::Arc};
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpProviderConfig {
+    /// Maximum wait for final headers or the next response chunk. Defaults to 600 seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silence_timeout_seconds: Option<std::num::NonZeroU32>,
     #[serde(default)]
     pub allowed_hosts: Vec<String>,
     #[serde(default)]
@@ -319,7 +322,8 @@ impl HttpProviderConfig {
             },
             credentials,
             context,
-        )?;
+        )?
+        .with_silence_timeout_seconds(self.silence_timeout_seconds);
         FetchRouteEntry::new(
             std::sync::Arc::new(provider),
             std::sync::Arc::new(

@@ -153,7 +153,7 @@ async fn an_input_token_limit_refuses_windows_that_cannot_count_it() {
 }
 
 #[tokio::test]
-async fn crash_recovery_charges_metered_work_once_and_consumes_unverified_slots() {
+async fn crash_recovery_charges_metered_work_once() {
     for checkpoint in [false, true] {
         let directory = tempfile::tempdir().unwrap();
         let mut node = work_node(directory.path()).build().await;
@@ -185,11 +185,6 @@ async fn crash_recovery_charges_metered_work_once_and_consumes_unverified_slots(
                     .unwrap();
                 assert_eq!(terminal.outcome.outcome, GrantOutcome::Indeterminate);
             }
-            let next = node.proposal(FRIEND, ids::ALLOWANCE, 4);
-            assert_err!(
-                node.accept(FRIEND, ids::FRIEND_GRANT, &next).await,
-                NodeStoreError::Grant(GrantError::Unverified)
-            );
         }
     }
 }

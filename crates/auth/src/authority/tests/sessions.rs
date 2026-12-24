@@ -76,7 +76,7 @@ fn identity_proof_binds_every_challenge_field() {
         |c| c.binding = other_binding(),
         |c| c.issued_at = UnixMillis(11),
         |c| c.deadline.0 -= 1,
-        |c| c.session_expires.0 -= 1,
+        |c| c.session_expires.as_mut().unwrap().0 -= 1,
     ];
     for change in changes {
         let pending = connection.pending();
@@ -315,6 +315,29 @@ fn sessions_expire_after_fifteen_minutes_even_with_a_long_lived_credential() {
         ),
         AuthorityError::Credential
     );
+}
+
+#[test]
+fn work_session_requires_node_proof_and_ends_at_credential_expiry() {
+    let connection = Connection::new();
+    let pending = connection.pending().for_work();
+    let proof = connection.sign(&pending);
+    let session = connection.complete(pending, &proof).unwrap();
+    assert_eq!(session.expires(), UnixMillis(1_800_000));
+    session
+        .authenticate(&connection.state, binding(), UnixMillis(1_799_999))
+        .unwrap();
+    assert!(
+        session
+            .authenticate(&connection.state, binding(), UnixMillis(1_800_000))
+            .is_err()
+    );
+    let pending = connection.pending().for_work();
+    let proof = connection.passkey(&pending, ROOT);
+    assert!(connection.complete(pending, &proof).is_err());
+    let admin = connection.pending();
+    let signed = connection.sign(&admin);
+    assert!(connection.complete(admin.for_work(), &signed).is_err());
 }
 
 #[test]

@@ -79,6 +79,15 @@ pub async fn issue<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     recv: &mut R,
     send: &mut W,
 ) -> Result<Issued, WireStatus> {
+    issue_challenge(node, binding, recv, send, false).await
+}
+async fn issue_challenge<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    node: &NodeCoordinator,
+    binding: Digest,
+    recv: &mut R,
+    send: &mut W,
+    work: bool,
+) -> Result<Issued, WireStatus> {
     if recv.read_u8().await.map_err(|_| denied())? != VERSION {
         return Err(denied());
     }
@@ -86,6 +95,7 @@ pub async fn issue<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         .begin_authentication(binding)
         .await
         .map_err(node_error)?;
+    let pending = if work { pending.for_work() } else { pending };
     send_message(
         send,
         &encode_challenge(pending.challenge()).map_err(|_| unavailable())?,
@@ -103,7 +113,7 @@ pub async fn accept<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     send: &mut W,
     framing: Framing,
 ) -> Result<AuthenticatedSession, WireStatus> {
-    let issued = issue(node, binding, recv, send).await?;
+    let issued = issue_challenge(node, binding, recv, send, true).await?;
     complete(node, issued, binding, recv, framing).await
 }
 
@@ -156,6 +166,18 @@ pub struct Challenged<R, W> {
 /// Open the exchange and read the host's challenge.
 pub async fn challenge<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     binding: Digest,
+    recv: R,
+    send: W,
+    framing: Framing,
+) -> Result<Challenged<R, W>, WireStatus> {
+    let exchange = read_challenge(binding, recv, send, framing).await?;
+    if exchange.challenge.session_expires.is_none() {
+        return Err(denied());
+    }
+    Ok(exchange)
+}
+async fn read_challenge<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    binding: Digest,
     mut recv: R,
     mut send: W,
     framing: Framing,
@@ -183,11 +205,16 @@ pub async fn connect<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     recv: &mut R,
     send: &mut W,
     framing: Framing,
-) -> Result<(Duration, SessionChallenge), WireStatus> {
-    let mut challenged = challenge(binding, recv, send, framing).await?;
+) -> Result<(), WireStatus> {
+    let mut challenged = read_challenge(binding, recv, send, framing).await?;
+    if challenged.challenge.session_expires.is_some() {
+        return Err(WireStatus::new(
+            WireCode::FailedPrecondition,
+            "provider requires a timed Work session",
+        ));
+    }
     let proof = challenged.prove(authority, credential.id(), key).await?;
-    let lifetime = challenged.respond(credential, &proof).await?;
-    Ok((lifetime, challenged.challenge))
+    challenged.respond(credential, &proof).await
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Challenged<R, W> {
@@ -223,20 +250,12 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Challenged<R, W> {
         Ok(())
     }
 
-    /// Send the proof and read the host's acknowledgement. Returns the
-    /// session's length on the host's clock; the caller places it on its own.
+    /// Send the proof and read the host acknowledgement.
     pub async fn respond(
         &mut self,
         credential: &CredentialSecret,
         proof: &SessionProof,
-    ) -> Result<Duration, WireStatus> {
-        let lifetime = self
-            .challenge
-            .session_expires
-            .0
-            .checked_sub(self.challenge.issued_at.0)
-            .map(Duration::from_millis)
-            .ok_or_else(denied)?;
+    ) -> Result<(), WireStatus> {
         let response = encode_response(credential, proof).map_err(|_| denied())?;
         send_message(&mut self.send, &response).await?;
         if matches!(self.framing, Framing::Substream) {
@@ -250,7 +269,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Challenged<R, W> {
         if matches!(self.framing, Framing::Substream) {
             eof(&mut self.recv).await?;
         }
-        Ok(lifetime)
+        Ok(())
     }
 
     pub fn into_parts(self) -> (R, W, SessionChallenge) {

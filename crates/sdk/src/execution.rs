@@ -538,8 +538,8 @@ pub type Delivery<'a> = Box<
 
 #[derive(Default)]
 pub struct Controls<'a> {
-    /// One deadline over queueing, execution, delivery and report, on the
-    /// clock of the session that runs it.
+    /// Local wait limit on the session clock across queueing, execution, delivery and report.
+    /// Expiry does not send a cancellation or shorten the signed job deadline.
     pub deadline: Option<SystemTime>,
     pub stop: Option<Stop>,
     pub observers: ExecutionObservers,
@@ -785,8 +785,8 @@ impl ExecutionSession<'_> {
     /// The one request lifecycle, on a session the caller opened and closes.
     /// It prepares the input, proposes and collects it, retains a tracked
     /// result, hands it to `controls.deliver` and only then reports it.
-    /// `controls.stop` abandons the request only before its proposal; after
-    /// it, collection and payment continue until `controls.deadline`.
+    /// After proposal, a stop requests cancellation of grant work. Paid
+    /// collection and settlement continue until `controls.deadline`.
     ///
     /// Boxed rather than an `async fn`: every command and gateway awaits it
     /// inside its own future, and its state must not be composed inline there.
@@ -844,7 +844,6 @@ impl ExecutionSession<'_> {
                     resource,
                     (&context, deadline, &stop, observers, &proposed),
                     attempt.as_deref_mut(),
-                    false,
                 )
                 .await?
             }
@@ -1054,20 +1053,16 @@ pub(crate) fn paid_completed(result: crate::paid_client::PaidWorkResult) -> Comp
     }
 }
 
-/// With `cancel`, a stop after acceptance asks the provider to cancel the job
-/// and, once it confirms, ends the attempt as [`RequestStopped::Disconnected`]:
-/// a gateway whose client has gone. Without it, accepted work is collected to
-/// its terminal whatever the caller does, as a command's tracked attempt
-/// requires.
+/// After acceptance, a stop requests cancellation. On confirmation, retire
+/// the accepted job from the grant client journal. Otherwise keep collecting
+/// within the existing deadlines.
 pub(crate) async fn run_grant(
     mut source: SessionSource<'_, crate::grant_client::GrantSession>,
     request: &WorkRequest,
     resource: ResourceId,
     (context, deadline, stop, observers, proposed): RunControls<'_>,
     mut attempt: Option<&mut ExecutionAttempt>,
-    cancel: bool,
 ) -> Attempted<Completed> {
-    let recover = matches!(source, SessionSource::Direct(_));
     let mut held = before_proposal(context, deadline, stop, None, source.borrow()).await?;
     let session = held.get().map_err(pre)?;
     let tracker = match attempt.as_deref_mut() {
@@ -1082,9 +1077,7 @@ pub(crate) async fn run_grant(
     };
     let assurance = session.assurance();
     before_proposal(context, deadline, stop, None, async {
-        if recover {
-            session.recover().await?;
-        }
+        session.recover().await?;
         session.refresh().await
     })
     .await?
@@ -1134,6 +1127,7 @@ pub(crate) async fn run_grant(
         }
     })?;
     drop(held);
+    let work = result.work_id();
     let collected = within(
         context,
         deadline,
@@ -1141,18 +1135,22 @@ pub(crate) async fn run_grant(
             observers.progress,
             observers.accepted,
             observers.verified,
-            cancel.then_some(stop),
+            Some(stop),
         ),
     )
-    .await?
-    .map_err(|error| match error {
-        crate::grant_client::GrantClientError::Cancelled => {
-            AttemptError::Stopped(RequestStopped::Disconnected)
-        }
-        error => committed(error),
-    })?;
+    .await?;
     let mut held = within(context, deadline, source.borrow()).await?;
     let session = held.get().map_err(committed)?;
+    let collected = match collected {
+        Ok(collected) => collected,
+        Err(crate::grant_client::GrantClientError::Cancelled) => {
+            within(context, deadline, session.cancelled(work))
+                .await?
+                .map_err(committed)?;
+            return Err(AttemptError::Stopped(RequestStopped::Disconnected));
+        }
+        Err(error) => return Err(committed(error)),
+    };
     let result = within(context, deadline, session.complete(collected))
         .await?
         .map_err(committed)?;

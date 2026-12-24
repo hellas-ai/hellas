@@ -130,6 +130,11 @@ account's header or change trust roots to impersonate its origin. Give the
 account only the operations it is intended to expose; an operation's exact
 `queries` bound query strings too.
 
+Set `silence_timeout_seconds` in the HTTP upstream to a positive number of
+seconds (default 600). It limits the wait for final headers and each gap
+between body chunks. The 20-minute total limit and earlier job deadlines
+still apply.
+
 DNS answers are resolved and checked on every request. Connections are reused
 only for the same origin, DNS address set and TLS roots/pins.
 Each provider retains at most 32 client pools, with at most four idle connections

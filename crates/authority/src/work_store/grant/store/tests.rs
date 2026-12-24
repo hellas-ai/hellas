@@ -185,9 +185,8 @@ async fn checkpoint_bound_covers_every_commit_and_replay_matches_live_state() {
 }
 
 /// Kill the store while an acceptance append is in flight and another job is
-/// running. Reopening charges the running job once at its reservation, keeps
-/// its occupancy without charging it again, and the interrupted acceptance
-/// either committed whole or left nothing.
+/// running. Recovery charges the running job once and releases both slots.
+/// The interrupted acceptance either committed whole or left nothing.
 #[tokio::test]
 async fn a_store_killed_mid_append_recovers_every_hold_exactly_once() {
     let directory = tempfile::tempdir().unwrap();
@@ -241,7 +240,6 @@ async fn a_store_killed_mid_append_recovers_every_hold_exactly_once() {
         reserved.get(Meter::Requests),
         "the running job is charged once at its reservation"
     );
-    assert_eq!(book.occupied(machine, Meter::Requests, 1001), 1);
     let channel = store.state().channel(a.channel_id).unwrap().job_book();
     assert_eq!(
         channel.terminal_by_id(running).unwrap().outcome.outcome,
@@ -263,14 +261,6 @@ async fn a_store_killed_mid_append_recovers_every_hold_exactly_once() {
     assert_eq!(
         store.state(),
         &recovered,
-        "occupancy is derived again, never charged twice"
-    );
-    let deadline = a.terminal_deadline_ms.0;
-    assert_eq!(
-        store
-            .state()
-            .ledger()
-            .occupied(machine, Meter::Requests, deadline),
-        0
+        "reopening must not charge the interrupted job twice"
     );
 }

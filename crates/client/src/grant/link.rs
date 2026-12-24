@@ -9,7 +9,7 @@ use hellas_wire::{
 use iroh::{Endpoint, EndpointAddr, EndpointId, TransportAddr};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 pub struct WorkLink {
@@ -19,15 +19,12 @@ pub struct WorkLink {
     pub producer: std::sync::Mutex<Option<hellas_auth::PublicKey>>,
     // Open is authenticated once per exact connection and ALPN. Serialize dials
     // so concurrent callers cannot reuse a connection before its proof passes.
-    setup_connection: tokio::sync::Mutex<Option<Session>>,
-    work_connection: tokio::sync::Mutex<Option<Session>>,
+    setup_connection: tokio::sync::Mutex<Option<iroh::endpoint::Connection>>,
+    work_connection: tokio::sync::Mutex<Option<iroh::endpoint::Connection>>,
     application: Option<(Arc<ClientProfile>, Arc<hellas_auth::ProducerSigningKey>)>,
-    /// Times the Work authentication handshake and dates grant sessions.
+    /// Times the Work authentication handshake.
     context: Arc<commonware_runtime::tokio::Context>,
 }
-
-/// A connection and the time its grant session expires, if it has one.
-type Session = (iroh::endpoint::Connection, Option<SystemTime>);
 
 struct PendingConnection(Option<iroh::endpoint::Connection>);
 impl Drop for PendingConnection {
@@ -85,53 +82,25 @@ impl WorkLink {
     }
 
     pub async fn setup(&self) -> ClientResult<IrohTransport> {
-        self.connect(
-            hellas_rpc::services::work_setup::WorkSetup::ALPN.as_bytes(),
-            None,
-        )
-        .await
-        .map(|(transport, _)| transport)
-    }
-
-    /// A Work connection of a payment link, whose sessions do not expire.
-    pub async fn work(&self) -> ClientResult<IrohTransport> {
-        self.connect(hellas_rpc::services::work::Work::ALPN.as_bytes(), None)
+        self.connect(hellas_rpc::services::work_setup::WorkSetup::ALPN.as_bytes())
             .await
-            .map(|(transport, _)| transport)
     }
 
-    /// A Work connection whose grant session lasts at least `need` from now,
-    /// if a fresh one can; otherwise a fresh connection. Returns when its
-    /// session expires.
-    pub async fn work_for(
-        &self,
-        need: Duration,
-    ) -> ClientResult<(IrohTransport, Option<SystemTime>)> {
-        self.connect(
-            hellas_rpc::services::work::Work::ALPN.as_bytes(),
-            Some(need),
-        )
-        .await
+    /// All concurrent calls on this link share one authenticated connection.
+    pub async fn work(&self) -> ClientResult<IrohTransport> {
+        self.connect(hellas_rpc::services::work::Work::ALPN.as_bytes())
+            .await
     }
 
-    async fn connect(
-        &self,
-        alpn: &[u8],
-        need: Option<Duration>,
-    ) -> ClientResult<(IrohTransport, Option<SystemTime>)> {
+    async fn connect(&self, alpn: &[u8]) -> ClientResult<IrohTransport> {
         let cache = if alpn == hellas_rpc::services::work::Work::ALPN.as_bytes() {
             &self.work_connection
         } else {
             &self.setup_connection
         };
         let mut cached = cache.lock().await;
-        let now = self.context.current();
-        let usable_until = need.map(|need| now + need);
-        if let Some((connection, expires)) = cached.as_ref().filter(|(c, expires)| {
-            c.close_reason().is_none()
-                && expires.zip(usable_until).is_none_or(|(e, until)| e > until)
-        }) {
-            return Ok((IrohTransport::new(connection.clone()), *expires));
+        if let Some(connection) = cached.as_ref().filter(|c| c.close_reason().is_none()) {
+            return Ok(IrohTransport::new(connection.clone()));
         }
         // A failed authentication never enters the cache. Reconnects repeat Open
         // and still have to match the producer pinned by the session.
@@ -148,22 +117,20 @@ impl WorkLink {
             })?;
         let mut pending = PendingConnection(Some(connection.clone()));
         let transport = IrohTransport::new(connection);
-        let authenticated: ClientResult<Option<SystemTime>> = async {
-            let trust = &self.trust;
-            let producer = if alpn == hellas_rpc::services::work::Work::ALPN.as_bytes() {
-                crate::confidential_open::<hellas_rpc::services::work::Open>(&transport, trust)
-                    .await?
-            } else {
-                crate::confidential_open::<hellas_rpc::services::work_setup::Open>(
-                    &transport, trust,
-                )
+        let work = alpn == hellas_rpc::services::work::Work::ALPN.as_bytes();
+        let producer = if work {
+            crate::confidential_open::<hellas_rpc::services::work::Open>(&transport, &self.trust)
                 .await?
-            };
-            self.require_producer(producer)?;
-            if alpn != hellas_rpc::services::work::Work::ALPN.as_bytes() {
-                return Ok(None);
-            }
-            let lifetime = connect_work(
+        } else {
+            crate::confidential_open::<hellas_rpc::services::work_setup::Open>(
+                &transport,
+                &self.trust,
+            )
+            .await?
+        };
+        self.require_producer(producer)?;
+        if work {
+            connect_work(
                 &transport,
                 self.application
                     .as_ref()
@@ -172,14 +139,10 @@ impl WorkLink {
             )
             .await
             .map_err(|error| ClientError::wire("Work handshake failed", error))?;
-            // Measured from before the dial, so the session never outlasts it.
-            Ok(lifetime.map(|lifetime| now + lifetime))
         }
-        .await;
-        let expires = authenticated?;
-        *cached = Some((transport.connection().clone(), expires));
+        *cached = Some(transport.connection().clone());
         pending.0 = None;
-        Ok((transport, expires))
+        Ok(transport)
     }
 }
 
@@ -192,12 +155,11 @@ pub const GRANT: u8 = hellas_rpc::pb::work::FundingKind::Grant as u8;
 
 /// Name this connection's funding. A grant authenticates the application
 /// credential bound to `identity`; a payment is acknowledged by the provider.
-/// Returns the grant session's lifetime.
 pub async fn connect_work(
     transport: &IrohTransport,
     application: Option<(&ClientProfile, &hellas_auth::ProducerSigningKey)>,
     context: &commonware_runtime::tokio::Context,
-) -> Result<Option<Duration>, WireStatus> {
+) -> Result<(), WireStatus> {
     let handshake = async {
         let (mut send, mut recv) = transport
             .connection()
@@ -219,14 +181,13 @@ pub async fn connect_work(
                 handshake::Framing::Substream,
             )
             .await
-            .map(|(lifetime, _)| Some(lifetime))
         } else {
             send.write_all(&[PAYMENT]).await.map_err(|_| denied())?;
             send.shutdown().await.map_err(|_| denied())?;
             if recv.read_u8().await.map_err(|_| denied())? != PAYMENT {
                 return Err(denied());
             }
-            eof(&mut recv).await.map(|()| None)
+            eof(&mut recv).await
         }
     };
     handshake::bounded(

@@ -44,11 +44,8 @@ pub use oauth::{
 
 const CHUNK_BYTES: usize = 16 * 1024;
 const DNS_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long the response body may go without producing a byte.
-const IDLE: Duration = Duration::from_secs(90);
-/// How long the upstream may take, from the call, to send its final response
-/// head, however many 1xx heads come first.
-const HEAD: Duration = Duration::from_secs(90);
+/// Time to final headers and between response chunks.
+const DEFAULT_SILENCE: Duration = Duration::from_secs(10 * 60);
 /// The whole exchange, head and body.
 const TOTAL: Duration = Duration::from_secs(20 * 60);
 
@@ -89,6 +86,7 @@ pub struct HttpFetchProvider {
     policy: HttpEgressPolicy,
     credentials: Arc<Vec<HttpCredential>>,
     clients: Arc<clients::Clients>,
+    silence_timeout: Duration,
     /// Resolves refreshable credentials and times DNS and idle responses.
     context: Arc<commonware_runtime::tokio::Context>,
 }
@@ -190,8 +188,17 @@ impl HttpFetchProvider {
             policy,
             credentials: Arc::new(credentials),
             clients: Arc::new(clients::Clients::default()),
+            silence_timeout: DEFAULT_SILENCE,
             context: Arc::new(context),
         })
+    }
+
+    /// Override the wait for final response headers and gaps in the body.
+    pub fn with_silence_timeout_seconds(mut self, seconds: Option<std::num::NonZeroU32>) -> Self {
+        if let Some(seconds) = seconds {
+            self.silence_timeout = Duration::from_secs(seconds.get().into()).min(TOTAL);
+        }
+        self
     }
 
     /// The credentials for exactly the headers admission authorised. Generic
@@ -336,10 +343,11 @@ impl HttpFetchProvider {
                 request.body().map_err(|_| fault("invalid HTTP body"))?,
             )))
             .map_err(|_| fault("invalid HTTP request"))?;
+        let silence = self.silence_timeout;
         let deadline = self.context.current() + TOTAL;
         let result = tokio::select! {
             response = client.request(outbound).instrument(trace.span.clone()) => Some(response),
-            () = self.context.sleep(HEAD) => None,
+            () = self.context.sleep(silence) => None,
         };
         let response = match result {
             // No head means no output: the upstream's failure, which the
@@ -453,7 +461,7 @@ impl HttpFetchProvider {
             let mut upstream = response.into_body().into_data_stream();
             let mut received = 0usize;
             loop {
-                let idle = context.sleep(IDLE);
+                let idle = context.sleep(silence);
                 let next = tokio::select! {
                     next = upstream.next() => Some(next),
                     () = idle => None,

@@ -357,6 +357,7 @@ fn upstream(
             method: "responses".into(),
             upstream: Upstream::Http {
                 allowed_hosts: vec!["api.openai.com".into()],
+                silence_timeout_seconds: None,
                 plain_http_hosts: vec![],
                 allow_private_addresses: false,
                 credentials: vec![Credential {
