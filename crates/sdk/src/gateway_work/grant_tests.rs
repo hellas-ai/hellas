@@ -49,6 +49,7 @@ struct FixtureBuilder {
     max_job_millis: Option<u64>,
     transport_key: u8,
     capacity: u16,
+    large_fetch_reservations: bool,
     max_in_flight: usize,
     hold_first: bool,
     stop_on_cancel: bool,
@@ -105,6 +106,18 @@ impl FixtureBuilder {
         let template = chat_resource("https://private.fixture", 6);
         let resource = &mut allowance.definition.policies[0];
         resource.name = "chat".into();
+        if self.large_fetch_reservations {
+            // Large permitted prompts and result spools must still admit 24 small requests.
+            let [Admission::Fetch { admission }] =
+                resource.invocation_policy.admissions.as_mut_slice()
+            else {
+                panic!("expected a single Fetch admission");
+            };
+            admission.limits.max_request_body_bytes =
+                hellas_fetch::http::MAX_FETCH_REQUEST_BODY_BYTES as u32;
+            admission.limits.max_spool_bytes =
+                hellas_rpc::protocol::invocation::MAX_INVOCATION_BYTES as u64;
+        }
         use_http(resource, template.clone());
         if self.two_resources {
             let mut second = resource.clone();
@@ -230,6 +243,7 @@ impl Fixture {
             max_job_millis: None,
             transport_key: 5,
             capacity: 2,
+            large_fetch_reservations: false,
             max_in_flight: 32,
             hold_first: false,
             stop_on_cancel: false,
@@ -1384,6 +1398,7 @@ async fn check_grant_failover(first: Fixture, second: Fixture, network: tokio::r
 async fn a_full_grant_shares_one_connection_and_leaves_control_capacity() {
     let fixture = FixtureBuilder {
         capacity: 24,
+        large_fetch_reservations: true,
         ..Fixture::builder()
             .with_max_job_millis(30 * 60_000)
             .with_budget(1_000)

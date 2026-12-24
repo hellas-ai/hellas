@@ -26,7 +26,7 @@ use hellas_rpc::pb::work::{
     WorkStreamEvent, WorkStreamTerminal, accept_work_response, get_standing_response,
     work_stream_event,
 };
-use hellas_rpc::protocol::invocation::PreparedInvocation;
+use hellas_rpc::protocol::invocation::{CapacityDomain, PreparedInvocation};
 use hellas_wire::{TransportContext, WireStatus};
 use std::{
     collections::BTreeMap,
@@ -62,29 +62,14 @@ const FETCH_JOB_RAM: usize = 2 * hellas_rpc::fetch::prepared_input_bytes(
     hellas_fetch::http::MAX_FETCH_REQUEST_BODY_BYTES as u32,
 ) as usize
     + hellas_rpc::protocol::invocation::MAX_INVOCATION_BYTES
-    + hellas_fetch::json::parsed_json_bytes(hellas_fetch::http::MAX_FETCH_REQUEST_BODY_BYTES)
-    + hellas_rpc::fetch::MAX_FETCH_STREAM_BYTES;
-/// RAM a running Fetch job needs besides its input and spool: its request
-/// parsed at the body limit and the upstream stream buffer.
-fn fetch_transient_ram(
-    policy: &hellas_rpc::protocol::invocation::InvocationPolicy,
-    manifest: &hellas_rpc::ProgramManifest,
-) -> usize {
-    policy
-        .candidates_for(manifest)
-        .filter_map(|admission| match admission {
-            hellas_rpc::protocol::invocation::Admission::Fetch { admission } => Some(
-                hellas_fetch::json::parsed_json_bytes(
-                    admission.limits.max_request_body_bytes as usize,
-                ) + hellas_rpc::fetch::MAX_FETCH_STREAM_BYTES,
-            ),
-            hellas_rpc::protocol::invocation::Admission::Compute(_) => None,
-        })
-        .max()
-        .unwrap_or(0)
+    + fetch_transient_ram(hellas_fetch::http::MAX_FETCH_REQUEST_BODY_BYTES);
+/// Fetch admission verifies one inline request artifact. Its JSON cannot
+/// exceed either the signed input containing it or the HTTP request limit.
+const fn fetch_transient_ram(bytes: usize) -> usize {
+    hellas_fetch::json::parsed_json_bytes(bytes) + hellas_rpc::fetch::MAX_FETCH_STREAM_BYTES
 }
 /// RAM live grant jobs and their retained results may reserve together:
-/// sixteen Fetch jobs at the ceiling, as a coding agent with subagents runs.
+/// sixteen maximum-size Fetch jobs or more smaller ones.
 const MAX_RAM: usize = 16 * FETCH_JOB_RAM;
 fn event_ram(event: &OutputEventEnvelope) -> usize {
     event.payload().len().saturating_mul(2).saturating_add(1024)
@@ -572,12 +557,21 @@ impl GrantService {
                     .ephemeral_bytes(&scope)
                     .await
                     .map_err(|_| refused(GrantRefusalCode::StateCapacity))?;
+                let (transient, job_limit) = match facts.capacity_domain {
+                    CapacityDomain::Fetch => {
+                        let bytes = prepared_input
+                            .len()
+                            .min(hellas_fetch::http::MAX_FETCH_REQUEST_BODY_BYTES);
+                        (fetch_transient_ram(bytes), FETCH_JOB_RAM)
+                    }
+                    CapacityDomain::Gpu => (0, MAX_COMPUTE_JOB_RAM),
+                };
                 let reserve = input
                     .retained_heap_bytes()
                     .unwrap_or(usize::MAX)
                     .saturating_add(ephemeral_bytes.try_into().unwrap_or(usize::MAX))
                     .saturating_add(facts.max_spool_bytes.try_into().unwrap_or(usize::MAX))
-                    .saturating_add(fetch_transient_ram(&policy.invocation_policy, manifest));
+                    .saturating_add(transient);
                 {
                     let mut held = self
                         .inner
@@ -597,15 +591,7 @@ impl GrantService {
                     });
                     if held.live.len()
                         >= usize::from(crate::work_store::grant::ledger::MAX_CONCURRENT)
-                        || reserve
-                            > match facts.capacity_domain {
-                                hellas_rpc::protocol::invocation::CapacityDomain::Fetch => {
-                                    FETCH_JOB_RAM
-                                }
-                                hellas_rpc::protocol::invocation::CapacityDomain::Gpu => {
-                                    MAX_COMPUTE_JOB_RAM
-                                }
-                            }
+                        || reserve > job_limit
                         || held
                             .live
                             .values()
