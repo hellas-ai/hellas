@@ -1041,35 +1041,30 @@ impl Sealer {
             fresh,
         )
         .with_owner_root(owner_root.unwrap());
-        let certificate = finalization(&self.fixture, &block);
-        // Marshal publishes certification before Stateful commits execution.
-        for ((validator, executed), writer) in self
+        let certificate = finalization(&self.fixture, &block).encode();
+        let proof = crate::finality_proof::FinalityProof::encode(&certificate, &[]).unwrap();
+        // Publish before applying on each validator. Their durable writes are independent.
+        let commits = self
             .validators
             .iter()
             .zip(executed)
             .zip(std::mem::take(&mut tip.writers))
-        {
-            validator
-                .indexer
-                .publish_proof(
-                    block.clone(),
-                    &crate::finality_proof::FinalityProof::encode(
-                        &certificate.clone().encode(),
-                        &[],
-                    )
-                    .unwrap(),
-                )
-                .await
-                .expect("a certified block is ingested");
-            let (writer, snapshot, barrier) = writer.apply(executed).await.finalize().await;
-            assert!(barrier.durable().await);
-            validator.snapshots.send_replace(Some(snapshot));
-            tip.writers.push(writer);
-            assert_eq!(
-                validator.index.apply_finalized(&block),
-                Ok(ApplyOutcome::Applied),
-            );
-        }
+            .map(async |((validator, executed), writer)| {
+                validator
+                    .indexer
+                    .publish_proof(block.clone(), &proof)
+                    .await
+                    .expect("a certified block is ingested");
+                let (writer, snapshot, barrier) = writer.apply(executed).await.finalize().await;
+                assert!(barrier.durable().await);
+                validator.snapshots.send_replace(Some(snapshot));
+                assert_eq!(
+                    validator.index.apply_finalized(&block),
+                    Ok(ApplyOutcome::Applied),
+                );
+                writer
+            });
+        tip.writers = futures::future::join_all(commits).await;
         tip.head = block.clone();
         *self.head.lock().unwrap() = block.clone();
         for events in &self.activity {
@@ -1082,7 +1077,7 @@ impl Sealer {
                     payload: block.digest(),
                 },
                 signers: vec![],
-                certificate: certificate.encode().to_vec(),
+                certificate: certificate.to_vec(),
             });
         }
         for node in &self.full_nodes {
