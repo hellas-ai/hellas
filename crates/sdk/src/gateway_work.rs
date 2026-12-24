@@ -1613,7 +1613,6 @@ impl Backend {
             policy.resource,
             (context, None, stop, requester.observers(), &proposed),
             None,
-            true,
         )
         .await?;
         requester.delivery()(&completed)
@@ -2060,7 +2059,16 @@ fn grant_error(e: GrantClientError) -> WorkGatewayError {
         _ => grant_dial_failed(&e),
     };
     if unreachable {
+        let reason = if grant_dial_failed(&e) {
+            "provider_dial"
+        } else {
+            "wire_unavailable"
+        };
+        tracing::warn!(reason, "grant provider unavailable");
         return WorkGatewayError::Unreachable(Box::new(e));
+    }
+    if let Some(reason) = code {
+        tracing::debug!(?reason, "grant request refused");
     }
     match code {
         Some(C::Budget) => WorkGatewayError::Quota(Box::new(e)),

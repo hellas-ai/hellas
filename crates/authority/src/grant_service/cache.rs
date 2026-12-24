@@ -92,11 +92,22 @@ impl ResultCache {
 
     /// A weak timer never owns the node writer, service, body or execution across
     /// a wait. Cache drop wakes it; deadline changes are installed by the writer.
-    pub(super) fn monitor(self: &Arc<Self>, context: Arc<commonware_runtime::tokio::Context>) {
+    pub(super) fn monitor(
+        self: &Arc<Self>,
+        context: Arc<commonware_runtime::tokio::Context>,
+        disconnected: Option<Cancellation>,
+    ) {
         let weak = Arc::downgrade(self);
         let changed = self.changed.clone();
         let cancellation = self.cancellation.clone();
         tokio::spawn(async move {
+            let closed = async {
+                match disconnected {
+                    Some(signal) => signal.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::pin!(closed);
             loop {
                 let notified = changed.notified();
                 tokio::pin!(notified);
@@ -122,6 +133,7 @@ impl ResultCache {
                 let expiry = context.sleep_until(SystemTime::from(expires));
                 tokio::select! {
                     () = cancellation.cancelled() => return,
+                    () = &mut closed => { cancellation.cancel(); return; }
                     () = notified => {},
                     () = expiry => {},
                 }

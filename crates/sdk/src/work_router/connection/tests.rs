@@ -9,7 +9,7 @@ async fn refused_and_malformed_paid_requests_do_not_return_admission_tokens() {
     for n in 0..8 {
         let connection = ConnectionWork {
             funding: Funding::Payment(MountedWork::default()),
-            unverified: Mutex::new(Some(admission.admit(peer, now).unwrap())),
+            unverified: Mutex::new(Some(admission.admit(peer, now).unwrap())).into(),
         };
         let response = wt(connection.accept_work(
             AcceptWorkRequest {

@@ -5,7 +5,7 @@ use hellas_channel::work::admission::Cancellation;
 use std::{io, task::Context};
 
 pub(crate) struct Delivery {
-    pub(super) id: Digest,
+    pub(crate) id: Digest,
     pub(super) authorization: GrantJobAuthorizationV1,
     access: Access,
     cancellation: Cancellation,

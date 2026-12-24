@@ -307,6 +307,7 @@ async fn one_slow_rpc_does_not_serialize_its_connection() {
             WorkSetupServer(witness),
             tokio::sync::watch::channel(false).1,
             crate::provider::RPC_CONNECTION_IDLE_TIMEOUT,
+            0,
         )
         .await
     });

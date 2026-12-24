@@ -30,7 +30,7 @@ async fn a_durable_proposal_is_not_replaced_when_admission_expires() {
 async fn ambiguous_acceptance_recovers_original_work_without_replacement() {
     let fixture = Fixture::builder().with_max_job_millis(30_000).build().await;
     // The actual Accepted INSERT commits, but its acknowledgement misses the
-    // control timeout. The provider continues independently of the client RPC.
+    // control timeout. Closing the connection cancels it before dispatch.
     let (hook, delayed) = delay_transition(
         &fixture.host.root.path().join("provider"),
         "Accepted",
@@ -66,7 +66,7 @@ async fn ambiguous_acceptance_recovers_original_work_without_replacement() {
     assert!(session.store().book().pending_proposal().is_none());
     assert_eq!(session.store().next_nonce().unwrap(), 3);
     drop(session);
-    assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 1);
     fixture.shutdown().await;
 }
 

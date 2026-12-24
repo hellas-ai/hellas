@@ -136,6 +136,7 @@ struct Live {
     cache: Arc<ResultCache>,
     prefix: cache::Prefix,
     reserved_ram: usize,
+    terminal_read: bool,
     phase: LivePhase,
 }
 impl Live {
@@ -586,11 +587,16 @@ impl GrantService {
                     if !matches!(held.status, ServiceStatus::Serving) {
                         return Err(refused(GrantRefusalCode::QueueCapacity));
                     }
-                    held.live.retain(|_, l| {
+                    // Release completed grant output after its final writer
+                    // has gone. Keep unread results across accept → stream.
+                    held.live.retain(|id, l| {
                         l.phase.active()
-                            || (l.authorization.delivery_deadline_ms >= now && l.cache.retained())
+                            || (l.authorization.delivery_deadline_ms >= now
+                                && l.cache.retained()
+                                && (!l.terminal_read || store.delivering(*id)))
                     });
-                    if held.live.len() >= 256
+                    if held.live.len()
+                        >= usize::from(crate::work_store::grant::ledger::MAX_CONCURRENT)
                         || reserve
                             > match facts.capacity_domain {
                                 hellas_rpc::protocol::invocation::CapacityDomain::Fetch => {
@@ -660,7 +666,7 @@ impl GrantService {
                 let registered_at = self.node.observed_time(&store);
                 let cancellation =
                     store.register_execution(id, a, access.clone(), &cache, registered_at);
-                cache.monitor(self.node.context.clone());
+                cache.monitor(self.node.context.clone(), access.disconnected.clone());
                 let mut held = self
                     .inner
                     .lock()
@@ -672,6 +678,7 @@ impl GrantService {
                         policy: policy.clone(),
                         facts,
                         cache,
+                        terminal_read: false,
                         prefix: Default::default(),
                         reserved_ram: reserve,
                         phase: LivePhase::Queued,
@@ -1042,7 +1049,7 @@ impl GrantService {
         position: usize,
     ) -> Result<(Option<WorkStreamEvent>, UnixMillis), WorkRefused> {
         let store = self.node.writer().await?;
-        let held = self
+        let mut held = self
             .inner
             .lock()
             .map_err(|_| refused(GrantRefusalCode::StorageUnavailable))?;
@@ -1050,7 +1057,7 @@ impl GrantService {
         let now = self.node.observed_time(&store);
         let wake_at = delivery.refresh(&store, now)?;
         let id = delivery.id;
-        let live = held.live.get(&id).ok_or_else(|| {
+        let live = held.live.get_mut(&id).ok_or_else(|| {
             store
                 .state()
                 .channel(delivery.authorization.channel_id)
@@ -1097,6 +1104,7 @@ impl GrantService {
             ));
         }
         if let Some(signed) = live.phase.result() {
+            live.terminal_read = true;
             let last = body
                 .events
                 .last()

@@ -126,7 +126,7 @@ fn bounded_canonical_messages_complete_authentication_and_reject_malformed_frame
     swapped[kind] = PROOF_PASSKEY as u8;
     assert!(decode_response(&swapped).is_err());
     let mut excessive = decode_challenge(challenge).unwrap();
-    excessive.session_expires = UnixMillis(u64::MAX);
+    excessive.session_expires = Some(UnixMillis(u64::MAX));
     assert!(encode_challenge(&excessive).is_err());
     // Decoder errors redact attacker-controlled tags, even when they look secret.
     let mut hostile = DagCborEncoder::new();

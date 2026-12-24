@@ -331,7 +331,7 @@ impl GrantTarget {
             &Arc::new(commonware_runtime::Supervisor::child(context, "work_link")),
         )?;
         let deadline = context.current() + timeout;
-        let link = transport.connect(context, deadline, timeout).await?;
+        let link = transport.connect(context, deadline).await?;
         let (standing, _) =
             GrantSession::query_standing(self, client, context, deadline, &link).await?;
         UnpinnedOffer::decode(&standing.offer.encode()?, standing.now)
@@ -406,10 +406,9 @@ impl GrantSessionOptions {
             &self.context,
             "Work/Open",
             self.context.current() + self.control_timeout,
-            link.work_for(Duration::ZERO),
+            link.work(),
         )
-        .await??
-        .0;
+        .await??;
         Ok(hellas_store::content::RemoteStore::new(
             connection,
             hellas_store::content::Reservations::ram(
@@ -460,20 +459,16 @@ async fn control_call<T>(
 }
 
 impl SessionTransport {
-    /// The remote session lasts at least `need` unless a fresh one cannot.
     async fn connect(
         &self,
         context: &commonware_runtime::tokio::Context,
         deadline: SystemTime,
-        need: Duration,
     ) -> Result<Link> {
         control_call(context, "Work/Open", deadline, async {
             match self {
-                Self::Remote(link) => {
-                    let (transport, expires) =
-                        link.work_for(need).await.map_err(GrantClientError::from)?;
-                    Ok(Link::Remote(transport, expires))
-                }
+                Self::Remote(link) => Ok(Link::Remote(
+                    link.work().await.map_err(GrantClientError::from)?,
+                )),
                 Self::Local {
                     service,
                     application,
@@ -481,17 +476,16 @@ impl SessionTransport {
                 } => {
                     let caller = service
                         .node()
-                        .authenticate_session(
-                            &application.credential,
-                            hellas_authority::node::SessionKey::Node(signer),
-                        )
+                        .authenticate_work(&application.credential, signer)
                         .await?;
                     if caller.authority() != application.authority {
                         return Err(GrantError::Audience.into());
                     }
-                    let work = service.for_caller(caller, application.authorization);
                     let exporter = rand::random();
                     let cancellation = hellas_channel::work::admission::Cancellation::new();
+                    let work = service
+                        .for_caller(caller, application.authorization)
+                        .on_connection(cancellation.clone());
                     let context = hellas_wire::TransportContext {
                         open_exporter: Some(exporter),
                         ..Default::default()
@@ -605,9 +599,7 @@ impl PreparedUpload {
     }
 }
 enum Link {
-    /// The host closes the connection, and cancels its work, when the
-    /// authenticated session expires.
-    Remote(IrohTransport, Option<SystemTime>),
+    Remote(IrohTransport),
     Local(
         Box<GrantWork>,
         [u8; 32],
@@ -623,17 +615,11 @@ impl Drop for Link {
     }
 }
 impl Link {
-    fn expires(&self) -> Option<SystemTime> {
-        match self {
-            Self::Remote(_, expires) => *expires,
-            Self::Local(_, _, _, _) => None,
-        }
-    }
     async fn standing(&self, request: GetStandingRequest) -> Result<GetStandingResponse> {
         match self {
-            Self::Remote(t, _) => hellas_rpc::services::work::WorkClientImpl::new(
-                IrohTransport::new(t.connection().clone()),
-            )
+            Self::Remote(t) => hellas_rpc::services::work::WorkClientImpl::new(IrohTransport::new(
+                t.connection().clone(),
+            ))
             .get_standing(request)
             .await
             .map_err(GrantClientError::from),
@@ -656,7 +642,7 @@ impl Link {
         }
         if let Some((input, content)) = input {
             let (exporter, transport) = match self {
-                Self::Remote(transport, _) => (
+                Self::Remote(transport) => (
                     transport
                         .context()
                         .open_exporter
@@ -727,7 +713,7 @@ impl Link {
                 }};
             }
             let transferred = match self {
-                Self::Remote(remote, _) => {
+                Self::Remote(remote) => {
                     transfer!(IrohTransport::new(remote.connection().clone()))
                 }
                 Self::Local(_, _, _, _) => transfer!(transport.ok_or(GrantError::Malformed)?),
@@ -757,9 +743,9 @@ impl Link {
     }
     async fn accept_existing(&self, request: AcceptWorkRequest) -> Result<AcceptWorkResponse> {
         match self {
-            Self::Remote(t, _) => hellas_rpc::services::work::WorkClientImpl::new(
-                IrohTransport::new(t.connection().clone()),
-            )
+            Self::Remote(t) => hellas_rpc::services::work::WorkClientImpl::new(IrohTransport::new(
+                t.connection().clone(),
+            ))
             .accept_work(request)
             .await
             .map_err(GrantClientError::from),
@@ -768,9 +754,9 @@ impl Link {
     }
     async fn cancel(&self, request: CancelWorkRequest) -> Result<CancelWorkResponse> {
         match self {
-            Self::Remote(t, _) => hellas_rpc::services::work::WorkClientImpl::new(
-                IrohTransport::new(t.connection().clone()),
-            )
+            Self::Remote(t) => hellas_rpc::services::work::WorkClientImpl::new(IrohTransport::new(
+                t.connection().clone(),
+            ))
             .cancel_work(request)
             .await
             .map_err(GrantClientError::from),
@@ -782,7 +768,7 @@ impl Link {
         request: StreamResultRequest,
     ) -> Result<BoxStream<'static, Result<WorkStreamEvent>>> {
         match self {
-            Self::Remote(t, _) => {
+            Self::Remote(t) => {
                 let mut stream = hellas_rpc::services::work::WorkClientImpl::new(
                     IrohTransport::new(t.connection().clone()),
                 )
@@ -888,9 +874,7 @@ impl GrantSession {
             &options.signer,
             context,
         )?;
-        let link = transport
-            .connect(context, deadline, options.control_timeout)
-            .await?;
+        let link = transport.connect(context, deadline).await?;
         let (standing, observed_at) =
             Self::query_standing(&target, client, context, deadline, &link).await?;
         let offer = standing.offer;
@@ -962,11 +946,7 @@ impl GrantSession {
     }
     async fn link(&self, deadline: SystemTime) -> Result<Link> {
         self.transport
-            .connect(
-                &self.options.context,
-                deadline,
-                self.options.control_timeout,
-            )
+            .connect(&self.options.context, deadline)
             .await
     }
     async fn query_standing(
@@ -1302,6 +1282,11 @@ impl GrantSession {
         })
     }
 
+    pub async fn cancelled(&mut self, work: Digest) -> Result<()> {
+        self.store.cancelled(work).await?;
+        Ok(())
+    }
+
     pub async fn complete(&mut self, completed: GrantCollected) -> Result<GrantWorkResult> {
         let GrantCollected {
             facts,
@@ -1356,22 +1341,8 @@ impl GrantSession {
         )?;
         let request_commitment = input.request.commitment()?;
         let grace = self.options.control_timeout;
-        // When even a fresh session cannot cover the grant, let requests
-        // arriving within one control timeout share the dial. The signed
-        // deadline below is still bounded by the actual session expiry.
-        let lifetime = Duration::from_millis(hellas_auth::authority::MAX_SESSION_LIFETIME_MS);
-        let need = Duration::from_millis(self.offer.offer().grant.max_job_millis.get()) + grace;
-        let need = if need >= lifetime {
-            lifetime.saturating_sub(grace).max(grace)
-        } else {
-            need
-        };
-        // Connection and standing are one setup with one deadline.
         let deadline = self.options.context.current() + grace;
-        let link = self
-            .transport
-            .connect(&self.options.context, deadline, need)
-            .await?;
+        let link = self.link(deadline).await?;
         // Preparation and connection setup must not spend an old standing's
         // admission window. Its clock includes every wait after response arrival.
         self.refresh_on(&link, deadline).await?;
@@ -1398,18 +1369,7 @@ impl GrantSession {
             .0
             .checked_add(self.offer.offer().grant.max_job_millis.get())
             .ok_or(GrantError::Malformed)?;
-        // Work must end, and report its terminal state, before the session
-        // that delivers it expires; the host would cancel it at that instant.
         let local = self.options.context.current();
-        let terminal = link.expires().map_or(terminal, |expires| {
-            let carried = expires
-                .duration_since(local)
-                .unwrap_or(Duration::ZERO)
-                .saturating_sub(grace)
-                .as_millis()
-                .min(u128::from(u64::MAX)) as u64;
-            terminal.min(now.0.saturating_add(carried))
-        });
         let span = terminal.saturating_sub(now.0);
         // Integer milliseconds need one tick for admission and one for execution.
         if span < 2 {
@@ -1656,6 +1616,10 @@ async fn disconnect_preserves_verified_delivery_and_waits_for_confirmation_on_er
 }
 
 impl GrantDelivery {
+    pub fn work_id(&self) -> Digest {
+        self.id
+    }
+
     pub async fn collect(
         self,
         progress: Option<PaidProgress>,

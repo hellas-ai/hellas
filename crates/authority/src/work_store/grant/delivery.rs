@@ -35,11 +35,15 @@ impl DeliveryEntry {
 }
 
 const MAX_DELIVERIES: usize = 1024;
-/// One subject's share of the live deliveries, so a single caller cannot hold
-/// the whole table. Filling it takes 16 subjects holding grants.
-pub(crate) const MAX_DELIVERIES_PER_SUBJECT: usize = 64;
+/// A subject can read every job in a full grant without occupying the whole table.
+pub(crate) const MAX_DELIVERIES_PER_SUBJECT: usize = super::store::MAX_OPEN_JOBS;
 
 impl NodeStore {
+    pub(crate) fn delivering(&self, id: hellas_auth::Digest) -> bool {
+        self.deliveries.iter().any(|(_, entry)|
+            matches!(entry, DeliveryEntry::Work(w) if w.upgrade().is_some_and(|d| d.id == id)))
+    }
+
     pub(crate) fn register_delivery(
         &mut self,
         subject: PrincipalId,

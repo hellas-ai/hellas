@@ -785,8 +785,8 @@ impl ExecutionSession<'_> {
     /// The one request lifecycle, on a session the caller opened and closes.
     /// It prepares the input, proposes and collects it, retains a tracked
     /// result, hands it to `controls.deliver` and only then reports it.
-    /// `controls.stop` abandons the request only before its proposal; after
-    /// it, collection and payment continue until `controls.deadline`.
+    /// After proposal, a stop requests cancellation of grant work. Paid
+    /// collection and settlement continue until `controls.deadline`.
     ///
     /// Boxed rather than an `async fn`: every command and gateway awaits it
     /// inside its own future, and its state must not be composed inline there.
@@ -844,7 +844,6 @@ impl ExecutionSession<'_> {
                     resource,
                     (&context, deadline, &stop, observers, &proposed),
                     attempt.as_deref_mut(),
-                    false,
                 )
                 .await?
             }
@@ -1065,7 +1064,6 @@ pub(crate) async fn run_grant(
     resource: ResourceId,
     (context, deadline, stop, observers, proposed): RunControls<'_>,
     mut attempt: Option<&mut ExecutionAttempt>,
-    cancel: bool,
 ) -> Attempted<Completed> {
     let recover = matches!(source, SessionSource::Direct(_));
     let mut held = before_proposal(context, deadline, stop, None, source.borrow()).await?;
@@ -1134,6 +1132,7 @@ pub(crate) async fn run_grant(
         }
     })?;
     drop(held);
+    let work = result.work_id();
     let collected = within(
         context,
         deadline,
@@ -1141,18 +1140,22 @@ pub(crate) async fn run_grant(
             observers.progress,
             observers.accepted,
             observers.verified,
-            cancel.then_some(stop),
+            Some(stop),
         ),
     )
-    .await?
-    .map_err(|error| match error {
-        crate::grant_client::GrantClientError::Cancelled => {
-            AttemptError::Stopped(RequestStopped::Disconnected)
-        }
-        error => committed(error),
-    })?;
+    .await?;
     let mut held = within(context, deadline, source.borrow()).await?;
     let session = held.get().map_err(committed)?;
+    let collected = match collected {
+        Ok(collected) => collected,
+        Err(crate::grant_client::GrantClientError::Cancelled) => {
+            within(context, deadline, session.cancelled(work))
+                .await?
+                .map_err(committed)?;
+            return Err(AttemptError::Stopped(RequestStopped::Disconnected));
+        }
+        Err(error) => return Err(committed(error)),
+    };
     let result = within(context, deadline, session.complete(collected))
         .await?
         .map_err(committed)?;

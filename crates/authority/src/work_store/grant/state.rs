@@ -6,9 +6,7 @@ use super::{
 use crate::model::grant::records::{check_grant_provider, grant_producer};
 use crate::model::grant::{
     ChannelClient,
-    budget::{
-        BudgetDef, BudgetNode, Charge, Limit, Meter, Usage, UsageObservation, Window, overran,
-    },
+    budget::{BudgetDef, BudgetNode, Charge, Limit, Meter, Usage, UsageObservation, overran},
     grant_channel_id, grant_work_id,
     records::{GrantDef, GrantError, GrantPolicy},
 };
@@ -46,21 +44,12 @@ pub struct State {
     pub(super) history: BTreeMap<(GrantId, Revision), GrantDef>,
     pub(super) catalogue: BTreeMap<ResourceId, GrantPolicy>,
     pub(super) resources: BTreeMap<ResourceId, ResourceHealth>,
-    /// Per grant, the UTC day and how many of its jobs that day settled
-    /// without verified usage.
+    /// Legacy counters retained for format-8 checkpoint compatibility.
     unverified: BTreeMap<GrantId, (u64, u16)>,
 }
-/// Jobs a grant may settle without verified usage in one UTC day before it
-/// accepts no more until the day ends; a verified job does not reset it.
-/// Until a grant's first such job today, its budget's `max_in_flight` alone
-/// bounds its jobs in flight; after it, each job in flight holds one of the
-/// remaining places. So a grant of concurrency N has at most max(N, this)
-/// unverified jobs per day: N in flight may all fail before the first settles.
-pub const MAX_UNVERIFIED_PER_DAY: u16 = 3;
 /// A verified overrun of the signed output cap quarantines a resource for
 /// every recipient; only the owner's repair (`WorkMutation::Repair`) clears
-/// it. Jobs without verified usage count against their own grant instead
-/// (`MAX_UNVERIFIED_PER_DAY`), so one recipient cannot disable a resource.
+/// it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceHealth {
     pub configured: bool,
@@ -650,26 +639,6 @@ impl State {
                 execution.replay(self, a.grant_id, now)?;
                 let client = ChannelClient::recorded(execution.caller())?;
                 self.check_terms(a, client, now)?;
-                // Once a job of this grant ended unverified today, each job in
-                // flight may too, so it holds one of the day's remaining places.
-                if !replay {
-                    let settled = self
-                        .unverified
-                        .get(&a.grant_id)
-                        .filter(|(day, _)| *day == Window::Day.id(now.0))
-                        .map_or(0, |(_, count)| usize::from(*count));
-                    if settled > 0 {
-                        let in_flight: usize = self
-                            .channels
-                            .values()
-                            .filter(|c| c.funding.grant == a.grant_id)
-                            .map(|c| c.book.jobs().count())
-                            .sum();
-                        if settled + in_flight >= usize::from(MAX_UNVERIFIED_PER_DAY) {
-                            return Err(GrantError::Unverified.into());
-                        }
-                    }
-                }
                 self.mount(a.grant_id, client)?;
                 verify(client.signer(), *client_signature, id)?;
                 verify(grant_producer(self.provider()?)?, *provider_signature, id)?;
@@ -902,7 +871,6 @@ impl State {
             .admissions
             .get_mut(&work)
             .ok_or(NodeStoreError::Malformed)?;
-        let strict_accounting = admission.reserved.get(Meter::InputTokens) > 0;
         let mut usage = usage;
         if let UsageObservation::Fetch(exchange) = observation {
             if result.is_none()
@@ -999,14 +967,6 @@ impl State {
                 .checked_add(1)
                 .ok_or(NodeStoreError::Malformed)?;
             health.quarantined |= overrun;
-            if strict_accounting && fault {
-                let day = Window::Day.id(now.0);
-                let count = self.unverified.entry(auth.grant_id).or_insert((day, 0));
-                if count.0 != day {
-                    *count = (day, 0);
-                }
-                count.1 = count.1.saturating_add(1);
-            }
         }
         book.rest_at(JobTerminal {
             proposal: (),

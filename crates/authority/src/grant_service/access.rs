@@ -19,6 +19,7 @@ pub fn allowance_resource(authority: AuthorityId, allowance: GrantId) -> Resourc
 #[derive(Clone)]
 pub(crate) struct Access {
     evidence: Arc<Evidence>,
+    pub(super) disconnected: Option<hellas_channel::work::admission::Cancellation>,
     authorization: GrantId,
 }
 enum Evidence {
@@ -29,6 +30,7 @@ enum Evidence {
 impl Access {
     pub(crate) fn for_caller(caller: AuthenticatedCaller, authorization: GrantId) -> Self {
         Self {
+            disconnected: None,
             evidence: Arc::new(Evidence::Native(caller)),
             authorization,
         }
@@ -39,6 +41,7 @@ impl Access {
         authorization: GrantId,
     ) -> Self {
         Self {
+            disconnected: None,
             evidence: Arc::new(Evidence::Session(session, binding)),
             authorization,
         }
@@ -103,6 +106,13 @@ impl Access {
         store: &NodeStore,
         now: UnixMillis,
     ) -> Result<&'a AuthenticatedCaller, NodeStoreError> {
+        if self
+            .disconnected
+            .as_ref()
+            .is_some_and(|closed| closed.is_cancelled())
+        {
+            return Err(AuthorityError::Denied.into());
+        }
         Ok(match self.evidence.as_ref() {
             Evidence::Native(caller) => caller,
             Evidence::Session(session, binding) => {
@@ -196,6 +206,7 @@ impl GrantService {
         GrantWork {
             service: self.clone(),
             access: Access {
+                disconnected: None,
                 evidence: Arc::new(evidence),
                 authorization,
             },
@@ -203,6 +214,14 @@ impl GrantService {
     }
 }
 impl GrantWork {
+    /// Bind jobs at acceptance, including the gap before result delivery starts.
+    pub fn on_connection(
+        mut self,
+        disconnected: hellas_channel::work::admission::Cancellation,
+    ) -> Self {
+        self.access.disconnected = Some(disconnected);
+        self
+    }
     /// Hosts recheck their session before decoding another RPC. Exact execution
     /// permission is still checked under the writer at each protected effect.
     pub async fn authenticate(&self) -> Result<(), NodeStoreError> {

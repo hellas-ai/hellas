@@ -169,6 +169,7 @@ async fn quiescing_finishes_an_active_response_before_closing_the_session() {
             stream,
             stopping,
             RPC_CONNECTION_IDLE_TIMEOUT,
+            crate::provider::RESULT_SLOTS,
         )
         .await
     });
@@ -200,6 +201,7 @@ async fn a_connection_without_a_first_stream_is_reaped() {
         GatedStream(Default::default()),
         tokio::sync::watch::channel(false).1,
         Duration::ZERO,
+        0,
     )
     .await
     .unwrap_err();

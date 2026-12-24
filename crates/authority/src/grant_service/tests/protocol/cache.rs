@@ -169,7 +169,7 @@ async fn an_expired_cache_is_discarded_without_a_delivery_or_mutation() {
     // The monitor holds only a weak cache and the runtime clock, never the writer.
     let cache = ResultCache::new(UnixMillis(1100), Arc::new(Notify::new()));
     cache.lock().unwrap().bytes = 1;
-    cache.monitor(Arc::new(hellas_channel::test_support::context()));
+    cache.monitor(Arc::new(hellas_channel::test_support::context()), None);
     cache.cancellation().cancelled().await;
     discarded(&cache);
 }
