@@ -513,7 +513,7 @@ impl Devnet {
                 config
                     .peers
                     .extend(devnet.full_nodes.iter().map(|node| node.endpoint_addr()));
-                let node = crate::node::FullNode::start(config).await.unwrap();
+                let node = crate::node::FullNode::start_local(config).await.unwrap();
                 devnet.full_nodes.push(node);
             }
             Arc::get_mut(&mut devnet.sealer)

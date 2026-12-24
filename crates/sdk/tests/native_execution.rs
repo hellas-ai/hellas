@@ -62,11 +62,29 @@ use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent, OutputEvent};
 use hellas_rpc::protocol::invocation::{self as invocation, InvocationPolicy, PreparedInvocation};
 use hellas_rpc::{Assurance, ContentId, Retention};
 use hellas_sdk::paid_client::{
-    PaidWorkOptions, PaidWorkSession, SessionFundingOptions, SessionOpenMode, bind_paid_endpoint,
+    PaidWorkOptions, PaidWorkSession, SessionFundingOptions, SessionOpenMode,
 };
 use hellas_sdk::work_config::WorkConfig;
 use hellas_sdk::{FetchRoute, FetchRouteEntry, FetchRouteRegistry, NodeIdentity, RootProver};
 use hellas_store::content::{LocalStore, MemoryStore, Reservations, Scope};
+
+// Paid fixtures dial explicit addresses, including the reserved provider
+// that advertises Work before its daemon starts.
+async fn bind_paid_endpoint(
+    key: iroh::SecretKey,
+) -> Result<iroh::Endpoint, iroh::endpoint::BindError> {
+    use hellas_rpc::services::{work::Work, work_setup::WorkSetup};
+    use hellas_wire::ServiceMarker as _;
+
+    iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .secret_key(key)
+        .alpns(vec![
+            WorkSetup::ALPN.as_bytes().to_vec(),
+            Work::ALPN.as_bytes().to_vec(),
+        ])
+        .bind()
+        .await
+}
 
 async fn fresh_client_content(root: &std::path::Path) -> hellas_store::content::DiskStore {
     assert!(
@@ -550,10 +568,14 @@ async fn start_provider_for(
     };
     let configuration = hellas_sdk::daemon::testing::configuration(&document).await;
     let (echo, secrets) = document.redacted();
+    let endpoint = match endpoint {
+        Some(endpoint) => endpoint,
+        None => bind_paid_endpoint(identity.transport_key()).await.unwrap(),
+    };
     let provider = hellas_sdk::daemon::testing::Daemon::open(
         hellas_sdk::daemon::Options {
             discovery: false,
-            endpoint,
+            endpoint: Some(endpoint),
             remote_control: Default::default(),
             request_timeouts: Default::default(),
             context: hellas_channel::test_support::context(),

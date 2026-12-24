@@ -13,6 +13,7 @@ use hellas_rpc::{
 };
 use hellas_wire::peers::PeerManager;
 use hellas_wire::{Dispatcher, ServiceMarker, StreamTransport, WireStatus, iroh::IrohTransport};
+use iroh::endpoint::presets;
 use std::{sync::Mutex as StdMutex, time::Duration};
 use tokio::sync::oneshot;
 
@@ -40,13 +41,21 @@ impl Drop for Lease {
 impl FullNode {
     /// Starts one execution store and one peer sync loop. Clones share both.
     pub async fn start(config: Config) -> Result<Self, Error> {
-        Self::start_inner(config, Indexing::Off).await
+        Self::start_inner(config, Indexing::Off, presets::N0).await
     }
     #[cfg(feature = "indexer-api")]
     pub(crate) async fn start_indexed(config: Config, partition: String) -> Result<Self, Error> {
-        Self::start_inner(config, Indexing::On { partition }).await
+        Self::start_inner(config, Indexing::On { partition }, presets::N0).await
     }
-    async fn start_inner(config: Config, indexing: Indexing) -> Result<Self, Error> {
+    #[cfg(all(any(test, feature = "test-support"), feature = "validator"))]
+    pub(crate) async fn start_local(config: Config) -> Result<Self, Error> {
+        Self::start_inner(config, Indexing::Off, presets::Minimal).await
+    }
+    async fn start_inner(
+        config: Config,
+        indexing: Indexing,
+        preset: impl presets::Preset + Send + 'static,
+    ) -> Result<Self, Error> {
         config.info()?;
         // Fail fast before Commonware waits for the storage directory lock.
         let lock =
@@ -61,7 +70,7 @@ impl FullNode {
                 let runtime = crate::chain_dir::runtime_config(&indexing.storage(&config.chain));
                 runtime::Runner::new(runtime).start(move |context| async move {
                     let mut serving = tokio::task::JoinSet::new();
-                    let bound = iroh::Endpoint::builder(iroh::endpoint::presets::N0)
+                    let bound = iroh::Endpoint::builder(preset)
                         .alpns(vec![ChainSync::ALPN.as_bytes().to_vec(), Node::ALPN.as_bytes().to_vec()])
                         .bind().await.map_err(storage);
                     let endpoint = match bound {
