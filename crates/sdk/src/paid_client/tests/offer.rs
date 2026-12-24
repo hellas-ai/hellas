@@ -12,7 +12,6 @@ use std::sync::Arc;
 async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_refuse() {
     async {
         let fixture = PaidFixture::new();
-        let service = fixture.provider().await;
         let server = Endpoint::builder(presets::Minimal)
             .alpns(vec![Work::ALPN.as_bytes().to_vec()])
             .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
@@ -46,16 +45,6 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
         );
         let trust = hellas_client::ProviderTrustAnchor::new(imported.offer().provider.content_id(), Assurance::ProducerSigned, Default::default(), crate::identity::assertion_counters(fixture.root.path()));
         trust.verify_enrollment(&imported.offer().provider).unwrap();
-        let backend = super::recovery::Backend::default();
-        let backend_calls = backend.0.clone();
-        let mount = crate::paid_provider::MountedWork::with_backend(backend);
-        mount
-            .mount(
-                hellas_wire::peers::PeerId::from_bytes(*client_endpoint.id().as_bytes()),
-                &service,
-            )
-            .await
-            .unwrap();
         use crate::grant_client::tests::principal;
         use crate::grant_client::{GrantSessionOptions, GrantTransport, UnpinnedOffer};
         use hellas_auth::authority::{GrantId, UnixMillis};
@@ -113,6 +102,20 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
             grant.id,
         )
         .await;
+        let client_store = fixture.store(hellas_channel::work_store::Role::Client).await;
+        let content = client_store.content_store();
+        let service = fixture.provider().await;
+        let client = fixture.client_from_store(client_store).await;
+        let backend = super::recovery::Backend::default();
+        let backend_calls = backend.0.clone();
+        let mount = crate::paid_provider::MountedWork::with_backend(backend);
+        mount
+            .mount(
+                hellas_wire::peers::PeerId::from_bytes(*client_endpoint.id().as_bytes()),
+                &service,
+            )
+            .await
+            .unwrap();
         let payment = mount.clone();
         let mount = crate::work_router::WorkRouter::both(mount, grants.clone(), hellas_channel::test_support::context());
         let offer = SignedOffer::sign(
@@ -214,14 +217,6 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
                 }
             }
         });
-        let client_store = fixture.store(hellas_channel::work_store::Role::Client).await;
-        let content = client_store.content_store();
-        let client = ClientService::new(hellas_channel::test_support::context(), hellas_channel::test_support::channel::endpoint(fixture.ready.clone(), client_store, crate::test_support::signer(1)).unwrap());
-        client
-            .observer()
-            .observe_ready(fixture.ready.clone())
-            .await
-            .unwrap();
         let mut session = PaidWorkSession {
             provider_assurance: Assurance::ProducerSigned,
             setup_id: fixture.proposal.setup_id(),

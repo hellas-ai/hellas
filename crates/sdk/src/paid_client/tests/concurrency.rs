@@ -131,7 +131,7 @@ async fn cancelling_delivery_keeps_paid_work_and_credit_accounting() {
 async fn paid_concurrency(cancel: bool) {
     async {
         let fixture = PaidFixture::new();
-        let provider = fixture.provider().await;
+        let (mut client, provider) = fixture.services().await;
         let (started, mut starts) = mpsc::unbounded_channel();
         let gates = std::array::from_fn(|_| Arc::new(Semaphore::new(0)));
         let mount = crate::paid_provider::MountedWork::with_backend(Controlled {
@@ -148,7 +148,6 @@ async fn paid_concurrency(cancel: bool) {
             .await
             .unwrap();
         let (server, dialer, serving) = serve_channel(&fixture, &endpoint, mount, &provider).await;
-        let mut client = fixture.client().await;
         let content = client_content(&mut client).await;
         let session = Arc::new(Mutex::new(PaidWorkSession {
             provider_assurance: Assurance::ProducerSigned,
@@ -348,7 +347,7 @@ async fn funded_capacity_refuses_before_signing_or_consuming_a_nonce() {
         // Co-sign without executing: every open job must keep its reservation.
         let signature = crate::test_support::signer(2).sign(
             fixture
-                .ready
+                .descriptor
                 .channel()
                 .job_consent(id, hellas_kernel::Side::B),
         );

@@ -668,20 +668,20 @@ pub async fn store_at(
     side: Side,
     height: u64,
 ) -> ChannelStore {
-    let content = content_store(root).await;
-    store_at_with_content(root, ready, side, height, content).await
+    store_for_channel(root, ready.channel(), side, height).await
 }
-pub async fn store_at_with_content(
+
+pub(crate) async fn store_for_channel(
     root: &std::path::Path,
-    ready: &ReadyChannel,
+    channel: &crate::model::work::PaidChannel,
     side: Side,
     height: u64,
-    content: hellas_store::content::DiskStore,
 ) -> ChannelStore {
+    let content = content_store(root).await;
     let location = StoreLocation::for_test(root);
     let mut store = match ChannelStore::open(
         &location,
-        ready.channel().clone(),
+        channel.clone(),
         side,
         origin(),
         content.clone(),
@@ -952,11 +952,14 @@ pub async fn checked_job() -> Checked {
 pub async fn delivered_job() -> Checked {
     let client_root = tempfile::tempdir().expect("a temp dir");
     let provider_root = tempfile::tempdir().expect("a temp dir");
-    let ready = ready();
-    let mut client_store = store_at(client_root.path(), &ready, Side::A, CURSOR).await;
-    let mut provider_store = store_at(provider_root.path(), &ready, Side::B, CURSOR).await;
+    let descriptor = descriptor();
+    let mut client_store =
+        store_for_channel(client_root.path(), descriptor.channel(), Side::A, CURSOR).await;
+    let mut provider_store =
+        store_for_channel(provider_root.path(), descriptor.channel(), Side::B, CURSOR).await;
     let id = accept(&mut [&mut client_store, &mut provider_store]).await;
 
+    let ready = ready_of(&descriptor, CURSOR);
     let Ok(provider_endpoint) = endpoint(ready.clone(), provider_store, provider()) else {
         panic!("the provider endpoint binds");
     };
