@@ -54,6 +54,8 @@ only after deterministic replay matches the certified state and owner roots.
 
 ## Run the native origin
 
+Use the `hellas` binary from `nix build .#cli-validator` for the commands below.
+
 For a disposable custom network, give generated genesis a fresh `--network-id`
 and export the public epoch-zero trust from the validator configuration. A
 registered network ID must keep its shipped genesis:

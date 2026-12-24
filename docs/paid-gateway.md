@@ -388,7 +388,7 @@ is about four minutes. A buyer refuses a horizon beyond its
 `--max-horizon-blocks`, or a paid backend's `acceptance.max_horizon_blocks`
 (default 100,000, about 5.5 hours).
 
-All HTTP requests require a scoped gateway bearer. See [HTTP authority](admin.md#http-gateway-authority)
+See [HTTP authority](admin.md#http-gateway-authority)
 and the [HTTP gateway guide](http-gateway.md) for stateless and persistent services.
 
 When every candidate fails before proposal, a buyer funding or channel

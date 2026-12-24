@@ -73,27 +73,29 @@ prints a table of model, modality, API path, backend, state and jobs in flight.
 The same model selection is available in a TOML service configuration; there
 are no per-modality flags.
 
-The default HTTP address is `127.0.0.1:8080`; `--bind ADDRESS:PORT` changes it.
-On a loopback address the foreground gateway admits local callers without a
-bearer, provided the request names a loopback `Host` and no foreign `Origin`
-(refusing DNS rebinding and cross-site pages). Any local process can then use
-the gateway and what it can spend. `--require-auth`, or any non-loopback
-`--bind`, makes every request present a
-scoped `gateway.invoke` bearer, as `Authorization: Bearer` on any route or,
-on the Messages route (`/v1/messages`) only, as `x-api-key`, so a client's
-`ANTHROPIC_API_KEY` works. It is the same credential and the same check;
-presenting both is refused. The foreground command prints its bearer to the
-terminal, or passes it directly to a child:
+Without `--config`, the foreground gateway listens on `127.0.0.1:8080` by
+default. Change it with `--bind ADDRESS:PORT`. On loopback, any local process
+can spend through the gateway without a bearer if the request host and any
+browser `Origin` are loopback. Use `--require-auth` to require a bearer.
+A non-loopback bind always requires one.
+
+Send the `gateway.invoke` bearer in the `Authorization: Bearer` header.
+The `/v1/messages` route also accepts `x-api-key` for clients that use
+`ANTHROPIC_API_KEY` and rejects requests that send both headers.
+
+When authentication is required, the foreground command prints its bearer to
+the controlling terminal unless you use `--wrap` or `--bearer-file`.
 
 ```sh
 hellas gateway --model hf://ggml-org/Qwen3-0.6B-GGUF@afe8ad3577aa22500b3cd1c880f153b3b0e1cae8/Qwen3-0.6B-BF16.gguf --wrap claude
 ```
 
 `--wrap` supplies OpenAI and Anthropic URLs and tokens, and drains accepted
-work when the child exits. For headless clients, use `--bearer-file PATH`:
+work when the child exits. For headless clients, `--bearer-file` writes the
+token to a private file.
 
 ```sh
-hellas gateway --model hf://ggml-org/Qwen3-0.6B-GGUF@afe8ad3577aa22500b3cd1c880f153b3b0e1cae8/Qwen3-0.6B-BF16.gguf --bearer-file "$HOME/gateway.bearer"
+hellas gateway --model hf://ggml-org/Qwen3-0.6B-GGUF@afe8ad3577aa22500b3cd1c880f153b3b0e1cae8/Qwen3-0.6B-BF16.gguf --require-auth --bearer-file "$HOME/gateway.bearer"
 # In another shell:
 curl -H "Authorization: Bearer $(cat "$HOME/gateway.bearer")" \
   -H "Content-Type: application/json" \

@@ -133,8 +133,7 @@ fn owner_state_uses_the_consensus_digest() {
     assert_eq!(a.chain().as_path(), first.as_path());
     assert_eq!(b.chain().as_path(), second.as_path());
 }
-// Unbounded: `run` guards the whole fixture, and a per-phase deadline would
-// drop a seal mid-commit.
+// Finish any in-flight block before returning the result.
 async fn sealing<T>(devnet: &mut Devnet, work: impl Future<Output = T>) -> T {
     tokio::pin!(work);
     loop {

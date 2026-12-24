@@ -1,9 +1,9 @@
 # Chain
 
 The standard CLI includes `chain query`, `chain open`, and `chain close`.
-The `indexer` feature adds `chain indexer serve`; the `validator` feature adds
-`chain validator config`, `chain validator run`, and
-`chain validator check-config`.
+The `indexer` feature adds `chain indexer serve`. The `validator` feature
+includes the indexer and adds `chain validator`. Run
+`nix run .#cli-validator -- chain validator --help` for the available commands.
 
 Validator metrics default to `127.0.0.1`. A remote scraper requires an explicit
 `metrics_bind_address` in validator TOML, `--metrics-bind-address` when generating

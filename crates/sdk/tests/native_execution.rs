@@ -758,8 +758,7 @@ impl RootProver for SoftwareRoot {
 }
 
 /// Drives `work` to completion while sealing a block every `period`, as
-/// a live proposer would. Unbounded: `run` guards the whole fixture against
-/// a hang, and a per-phase deadline would drop a seal mid-commit.
+/// a live proposer would.
 async fn sealing_while<T>(
     devnet: &mut Devnet,
     period: Duration,
