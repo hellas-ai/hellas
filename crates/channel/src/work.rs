@@ -156,6 +156,7 @@ use crate::work_close::{
     CatchUpError, CloseChannel, CloseError, CloseProgress, TxSink, advance_close, observe,
 };
 
+use crate::work_store::channel::UploadState;
 use crate::work_store::{
     Channel, ChannelRecord, ChannelStateError, ChannelStore, JobPhase, JobState, PaidCertificate,
     TerminalOutcome, WorkStoreError,
@@ -2553,7 +2554,16 @@ impl WorkService {
                     let _changed = changed;
                     // Use the readiness captured under this same writer; neither
                     // observer suspension nor task scheduling can split admission.
-                    acceptance_response(endpoint.decide(&request, execution, ready, proposal).await)
+                    let work = proposal.2;
+                    let result = endpoint.decide(&request, execution, ready, proposal).await;
+                    if result
+                        .as_ref()
+                        .is_err_and(|r| r.code == WorkRefusal::Declined)
+                        && let Some((_, _, Some(upload))) = endpoint.store.contents.get_mut(&work)
+                    {
+                        upload.declined = true;
+                    }
+                    acceptance_response(result)
                 })
                 .await
                 .map_err(|_| EndpointError::Poisoned)

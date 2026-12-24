@@ -4,7 +4,7 @@ use hellas_private::StoreLocation;
 type ContentEntry = (
     hellas_store::content::LocalStore,
     hellas_store::content::Scope,
-    Option<([u8; 32], bool)>,
+    Option<UploadState>,
 );
 
 /// The durable channel journal: the state above and the file it is

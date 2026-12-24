@@ -2685,3 +2685,62 @@ async fn an_older_readiness_decision_cannot_displace_the_current_height() {
         height
     );
 }
+
+#[tokio::test]
+async fn declined_execution_allows_a_different_upload_on_the_same_connection() {
+    use futures::StreamExt as _;
+    use hellas_channel::test_support::{channel::fixture_uploads, drive_upload};
+    use hellas_channel::work::admission::{AdmissionError, Cancellation};
+
+    let root = temp();
+    let service = provider_service(root.path()).await;
+    let connection = Cancellation::new();
+    let upload = async |nonce, carrier: &Cancellation| {
+        let (wire, frames) =
+            fixture_uploads(ready().channel(), &signed_request(nonce, u64::from(nonce)));
+        let stream = service
+            .upload_stream(
+                Box::pin(futures::stream::iter(frames.into_iter().map(Ok))),
+                hellas_wire::TransportContext {
+                    open_exporter: Some([7; 32]),
+                    ..Default::default()
+                },
+                carrier.clone(),
+            )
+            .await;
+        stream.map(|s| (wire, s))
+    };
+    let (first, mut replies) = upload(1, &connection).await.unwrap();
+    // Both the environment and input are readable before the stream ends.
+    for _ in 0..2 {
+        while !replies.next().await.unwrap().unwrap().complete {}
+    }
+    assert!(upload(2, &connection).await.is_err());
+    let decline = async |wire: &AcceptWorkRequest| {
+        let response = service
+            .accept(
+                wire,
+                Some(Box::new(|_, _, _| Err(AdmissionError::Capacity.into()))),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refusal_code(&response), WorkRefusalCode::Declined);
+    };
+    decline(&first).await;
+    assert!(upload(2, &connection).await.is_err());
+    drive_upload(Ok(replies)).await.unwrap();
+    // An abandoned opening cannot evict the first job's retryable input.
+    let abandoned = Cancellation::new();
+    abandoned.cancel();
+    assert!(upload(2, &abandoned).await.is_err());
+    decline(&first).await;
+    let (second, stream) = upload(2, &connection).await.unwrap();
+    drive_upload(Ok(stream)).await.unwrap();
+    assert!(upload(3, &connection).await.is_err());
+    decline(&second).await;
+    let (third, stream) = upload(3, &connection).await.unwrap();
+    drive_upload(Ok(stream)).await.unwrap();
+    let accepted = service.accept(&third, None).await.unwrap();
+    assert!(matches!(accepted.outcome, Some(Outcome::Accepted(_))));
+    connection.cancel();
+}

@@ -47,14 +47,32 @@ impl ChannelStore {
     pub(crate) fn has_content_scope(&self, work: Digest, reservation: u64) -> bool {
         self.contents.get(&work).is_some_and(|(_, scope, _)| matches!(&scope.kind, ScopeKind::Work { reservation: current, .. } if *current == reservation))
     }
-    pub(crate) fn other_pending_content(&self, work: Digest) -> bool {
-        self.contents.keys().any(|id| {
-            *id != work
-                && self
-                    .state()
-                    .job_by_id(*id)
-                    .is_none_or(|job| job.provider_signature().is_none())
-        })
+    pub(crate) async fn make_room_for_upload(
+        &mut self,
+        work: Digest,
+    ) -> Result<(), WorkStoreError> {
+        let mut replace = None;
+        for (&id, (_, scope, upload)) in &self.contents {
+            let job = self.state().job_by_id(id);
+            if id == work || job.is_some_and(|j| j.provider_signature().is_some()) {
+                continue;
+            }
+            // Keep a declined upload retryable until a different proposal needs the slot.
+            if replace.is_none()
+                && job.is_none()
+                && self.state().terminal_by_id(id).is_none()
+                && upload.is_some_and(|u| u.declined && !u.active)
+                && let ScopeKind::Work { reservation, .. } = scope.kind
+            {
+                replace = Some((id, reservation));
+            } else {
+                return Err(Error::Conflict.into());
+            }
+        }
+        if let Some((id, reservation)) = replace {
+            self.discard_unaccepted_content(id, reservation).await?;
+        }
+        Ok(())
     }
     pub fn content_store(&self) -> DiskStore {
         self.content.clone()

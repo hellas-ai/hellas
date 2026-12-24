@@ -47,6 +47,13 @@ mod store;
 
 pub use store::ChannelStore;
 
+#[derive(Clone, Copy)]
+pub(crate) struct UploadState {
+    pub(crate) exporter: [u8; 32],
+    pub(crate) active: bool,
+    pub(crate) declined: bool,
+}
+
 /// Domain of a channel journal's key.
 const CHANNEL_KEY: &[u8] = b"hellas.work.channel-journal-key.v1";
 
