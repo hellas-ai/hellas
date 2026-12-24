@@ -95,14 +95,8 @@ async fn at_height(mut store: ChannelStore, height: u64) -> ChannelStore {
 }
 
 async fn raw_client_endpoint(root: &std::path::Path) -> PaidEndpoint {
-    match endpoint(
-        ready(),
-        store_at_cursor(root, hellas_kernel::Side::A).await,
-        client(),
-    ) {
-        Ok(endpoint) => endpoint,
-        Err(error) => panic!("the fixture client endpoint binds: {error}"),
-    }
+    let store = store_at_cursor(root, hellas_kernel::Side::A).await;
+    endpoint(ready(), store, client()).expect("the fixture client endpoint binds")
 }
 
 async fn client_endpoint(root: &std::path::Path) -> ClientService {
@@ -111,14 +105,13 @@ async fn client_endpoint(root: &std::path::Path) -> ClientService {
 }
 
 async fn provider_service(root: &std::path::Path) -> WorkService {
-    match endpoint(
-        ready(),
-        store_at_cursor(root, hellas_kernel::Side::B).await,
-        provider(),
-    ) {
-        Ok(endpoint) => WorkService::new(context(), endpoint),
-        Err(error) => panic!("the fixture provider endpoint binds: {error}"),
-    }
+    provider_from_store(store_at_cursor(root, hellas_kernel::Side::B).await)
+}
+
+fn provider_from_store(store: ChannelStore) -> WorkService {
+    let endpoint =
+        endpoint(ready(), store, provider()).expect("the fixture provider endpoint binds");
+    WorkService::new(context(), endpoint)
 }
 
 // In-process replay must finish SQLite pool shutdown before opening another
@@ -453,16 +446,19 @@ async fn one_observer_per_endpoint_wakes_both_lanes_on_a_duplex_connection() {
 async fn an_accepted_exchange_leaves_both_signatures_on_both_disks() {
     let client_root = temp();
     let provider_root = temp();
-    let service = provider_service(provider_root.path()).await;
+    // Open both journals before stamping the fixed observations.
+    let provider_store = store_at_cursor(provider_root.path(), hellas_kernel::Side::B).await;
+    let content = hellas_channel::test_support::channel::program_content().await;
+    let mut endpoint = client_endpoint(client_root.path()).await;
+    let service = provider_from_store(provider_store);
     let (client_transport, server_transport) = transport_pair();
     let serving = serve(server_transport, service.clone());
 
-    let mut endpoint = client_endpoint(client_root.path()).await;
     let accepted = propose_work(
         client_transport,
         &mut endpoint,
         &proposal(1),
-        &hellas_channel::test_support::channel::program_content().await,
+        &content,
         &Default::default(),
         None,
     )
@@ -516,7 +512,6 @@ async fn an_accepted_exchange_leaves_both_signatures_on_both_disks() {
 async fn a_retained_compute_proposal_resumes_after_an_interrupted_preacceptance_rpc() {
     let client_root = temp();
     let provider_root = temp();
-    let service = provider_service(provider_root.path()).await;
     let (client_transport, server_transport) = transport_pair();
     let entered = Arc::new(tokio::sync::Notify::new());
     let seen = entered.clone();
@@ -584,6 +579,7 @@ async fn a_retained_compute_proposal_resumes_after_an_interrupted_preacceptance_
     ));
 
     let (client_transport, server_transport) = transport_pair();
+    let service = provider_service(provider_root.path()).await;
     let serving = serve(server_transport, service);
     let mut endpoint =
         hellas_channel::test_support::channel::endpoint(ready(), store, client()).unwrap();
@@ -2533,24 +2529,9 @@ async fn managed_observers_start_closed_and_repeated_tip_cannot_restore_suspende
     let client_root = temp();
     let provider_root = temp();
     // The journals are caught up, but neither managed source has published readiness yet.
-    let mut client = ClientService::new(
-        context(),
-        endpoint(
-            ready(),
-            store_at_cursor(client_root.path(), hellas_kernel::Side::A).await,
-            client(),
-        )
-        .unwrap(),
-    );
-    let provider = WorkService::new(
-        context(),
-        endpoint(
-            ready(),
-            store_at_cursor(provider_root.path(), hellas_kernel::Side::B).await,
-            provider(),
-        )
-        .unwrap(),
-    );
+    let provider_store = store_at_cursor(provider_root.path(), hellas_kernel::Side::B).await;
+    let mut client = ClientService::new(context(), raw_client_endpoint(client_root.path()).await);
+    let provider = provider_from_store(provider_store);
     provider.require_observer().await.unwrap();
     assert!(matches!(
         client.readiness().await,
@@ -2684,4 +2665,105 @@ async fn an_older_readiness_decision_cannot_displace_the_current_height() {
         service.readiness().await.unwrap().finalized_height(),
         height
     );
+}
+
+#[tokio::test]
+async fn a_refused_job_allows_a_different_upload_on_the_same_connection() {
+    use futures::StreamExt as _;
+    use hellas_channel::test_support::{
+        channel::{anchor_at, fixture_uploads},
+        drive_upload,
+    };
+    use hellas_channel::work::{
+        AnchorCertification,
+        admission::{AdmissionError, Cancellation},
+    };
+
+    let root = temp();
+    let service = provider_service(root.path()).await;
+    let connection = Cancellation::new();
+    let upload = async |request: AcceptWorkRequest, carrier: &Cancellation| {
+        let (wire, frames) = fixture_uploads(ready().channel(), &request);
+        let stream = service
+            .upload_stream(
+                Box::pin(futures::stream::iter(frames.into_iter().map(Ok))),
+                hellas_wire::TransportContext {
+                    open_exporter: Some([7; 32]),
+                    ..Default::default()
+                },
+                carrier.clone(),
+            )
+            .await;
+        stream.map(|s| (wire, s))
+    };
+    let older = || signed_request_with(2, 2, anchor_at(CURSOR - 1));
+    let (first, mut replies) = upload(signed_request(1, 1), &connection).await.unwrap();
+    // Both the environment and input are readable before the stream ends.
+    for _ in 0..2 {
+        while !replies.next().await.unwrap().unwrap().complete {}
+    }
+    assert!(upload(older(), &connection).await.is_err());
+    let decline = async |wire: &AcceptWorkRequest| {
+        let response = service
+            .accept(
+                wire,
+                Some(Box::new(|_, _, _| Err(AdmissionError::Capacity.into()))),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refusal_code(&response), WorkRefusalCode::Declined);
+    };
+    decline(&first).await;
+    assert!(upload(older(), &connection).await.is_err());
+    drive_upload(Ok(replies)).await.unwrap();
+    // An abandoned opening cannot evict the first job's retryable input.
+    let abandoned = Cancellation::new();
+    abandoned.cancel();
+    assert!(upload(older(), &abandoned).await.is_err());
+    decline(&first).await;
+    let (second, stream) = upload(older(), &connection).await.unwrap();
+    drive_upload(Ok(stream)).await.unwrap();
+    assert!(upload(signed_request(3, 3), &connection).await.is_err());
+    // A lost reply is ambiguous. Only a definite refusal releases the slot.
+    let lookup = async |answer| {
+        service
+            .accept_with_anchor(&second, None, |_| async { answer })
+            .await
+    };
+    assert_eq!(
+        lookup(AnchorCertification::TimedOut)
+            .await
+            .unwrap_err()
+            .code(),
+        hellas_wire::WireCode::DeadlineExceeded
+    );
+    assert!(upload(signed_request(3, 3), &connection).await.is_err());
+    let refused = lookup(AnchorCertification::Unavailable).await.unwrap();
+    assert_eq!(refusal_code(&refused), WorkRefusalCode::NotReady);
+    assert_eq!(service.content_upload_count().await.unwrap(), 1);
+    let (third, stream) = upload(signed_request(3, 3), &connection).await.unwrap();
+    drive_upload(Ok(stream)).await.unwrap();
+    let accepted = service.accept(&third, None).await.unwrap();
+    assert!(matches!(accepted.outcome, Some(Outcome::Accepted(_))));
+    connection.cancel();
+}
+
+#[tokio::test]
+async fn a_late_anchor_failure_returns_the_signature_from_a_concurrent_retry() {
+    use hellas_channel::test_support::channel::{anchor_at, fixture_uploads};
+    use hellas_channel::work::AnchorCertification;
+    let root = temp();
+    let service = provider_service(root.path()).await;
+    let request = signed_request_with(1, 1, anchor_at(CURSOR - 1));
+    let (wire, _) = fixture_uploads(ready().channel(), &request);
+    let response = service
+        .accept_with_anchor(&wire, None, |_| async {
+            let retry = accept_uploaded_service(&service, &request).await;
+            accepted_signature(&retry);
+            AnchorCertification::Unavailable
+        })
+        .await
+        .unwrap();
+    accepted_signature(&response);
+    assert_eq!(response, service.accept(&wire, None).await.unwrap());
 }

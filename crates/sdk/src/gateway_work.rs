@@ -1161,9 +1161,9 @@ impl ExecutorGateway {
 }
 impl Backend {
     async fn close_sessions(&self) -> Result<(), WorkShutdownError> {
+        use std::sync::atomic::Ordering;
         match &self.state {
             BackendState::Grant(target) => {
-                use std::sync::atomic::Ordering;
                 if !(target.channel.retired.load(Ordering::Acquire)
                     || target.channel.down.load(Ordering::Acquire))
                     || target.channel.active.load(Ordering::Acquire) != 0
@@ -1183,10 +1183,13 @@ impl Backend {
                 }
             }
             BackendState::Paid(target) => {
+                // Retirement and the last user must synchronize on the lock.
+                // Other completions can release their slot without waiting for a proposal.
+                if !self.slots.is_closed() && target.active.load(Ordering::Acquire) != 0 {
+                    return Ok(());
+                }
                 let mut session = target.session.lock().await;
-                if self.slots.is_closed()
-                    && target.active.load(std::sync::atomic::Ordering::Acquire) == 0
-                {
+                if self.slots.is_closed() && target.active.load(Ordering::Acquire) == 0 {
                     session.take();
                 }
             }
@@ -2316,7 +2319,6 @@ mod output_tests {
         let backend = gateway.backend("paid").unwrap();
         let first = backend.slots.clone().acquire_owned().await.unwrap();
         let second = backend.slots.clone().acquire_owned().await.unwrap();
-        // Completed users may still own their scheduling permits until their task returns.
         let next = ExecutorGateway::prepare(
             Default::default(),
             gateway.signer.clone(),
@@ -2324,10 +2326,24 @@ mod output_tests {
             Some(&gateway),
             &Default::default(),
         );
-        gateway.retire(&next).await.unwrap();
         let BackendState::Paid(paid) = &backend.state else {
             unreachable!()
         };
+        use futures::FutureExt as _;
+        let held = paid.session.lock().await;
+        assert!(backend.close_sessions().now_or_never().is_none());
+        let active = backend.use_session().unwrap();
+        backend
+            .close_sessions()
+            .now_or_never()
+            .expect("cleanup waited for another paid job")
+            .unwrap();
+
+        let mut retiring = std::pin::pin!(gateway.retire(&next));
+        assert!(futures::poll!(&mut retiring).is_pending());
+        // The last user leaves while retirement waits. Both permits are still held.
+        drop((active, held));
+        retiring.await.unwrap();
         assert!(
             paid.session.lock().await.is_none(),
             "retired session must close once no user remains"

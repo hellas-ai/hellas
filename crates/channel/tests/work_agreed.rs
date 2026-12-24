@@ -42,6 +42,7 @@ async fn both_sides_sign_the_same_body_after_the_payers_last_deadline() {
     fixture::advance(&mut a, deadlines.payment.get()).await;
     assert!(a.state().terminal_by_id(id).is_some());
     a.rotate().await.unwrap();
+    a.content_store().close().await;
     drop(a);
     let mut a = fixture::store_at(a_root.path(), &ready, Side::A, deadlines.payment.get()).await;
     assert!(matches!(
@@ -132,6 +133,7 @@ async fn a_late_signed_result_can_prove_a_precontest_job_after_restart() {
         .await
         .unwrap();
     store.rotate().await.unwrap();
+    store.content_store().close().await;
     drop(store);
     drop(held.client);
     let mut retained =

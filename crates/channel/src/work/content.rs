@@ -406,7 +406,7 @@ impl WorkService {
             .contents
             .get(&work)
             .and_then(|content| content.2)
-            .is_some_and(|(_, active)| !active))
+            .is_some_and(|upload| !upload.active))
     }
     pub(super) fn content_scope(&self, scope: Scope, authorization: WorkAuthorization) -> Scope {
         self.bound_content_scope(scope, authorization, None)
@@ -594,6 +594,7 @@ impl WorkService {
                 .map_err(|_| status(Error::Denied))?;
         }
         let host = self.clone();
+        let opening_connection = connection.clone();
         // Admission and map insertion outlive a cancelled RPC together; dropping
         // the detached result then runs cleanup for the actual completed scope.
         let (authorization, manifest, policy, facts, store, scope, fresh, cleanup) =
@@ -634,12 +635,17 @@ impl WorkService {
                     .contents
                     .get(&work)
                     .and_then(|content| content.2);
-                if upload.is_some_and(|(owner, active)| owner != exporter || active) {
+                if upload.is_some_and(|u| u.exporter != exporter || u.active) {
                     return Err(status(Error::Conflict));
                 }
-                if endpoint.store.other_pending_content(work) {
-                    return Err(status(Error::Conflict));
+                if opening_connection.is_cancelled() {
+                    return Err(status(Error::Denied));
                 }
+                endpoint
+                    .store
+                    .make_room_for_upload(work)
+                    .await
+                    .map_err(status)?;
                 let fresh = upload.is_none();
                 let (store, scope) = endpoint
                     .store
@@ -652,12 +658,16 @@ impl WorkService {
                     .await
                     .map_err(status)?;
                 let cleanup = host.pending_content_cleanup(&scope);
-                endpoint
+                let (_, _, upload) = endpoint
                     .store
                     .contents
                     .get_mut(&work)
-                    .ok_or_else(|| status(Error::Denied))?
-                    .2 = Some((exporter, true));
+                    .ok_or_else(|| status(Error::Denied))?;
+                *upload = Some(UploadState {
+                    exporter,
+                    active: true,
+                    refused: false,
+                });
                 Ok::<_, WireStatus>((
                     authorization,
                     manifest,
@@ -721,7 +731,7 @@ impl WorkService {
                 let (local, scope) = endpoint.store.invocation_content(id).map_err(status)?;
                 local.require_complete(&scope, None).await.map_err(status)?;
                 if !endpoint.store.has_content_scope(id, reservation) { Err(status(Error::Denied))?; }
-                endpoint.store.contents.get_mut(&id).and_then(|content|content.2.as_mut()).ok_or_else(||status(Error::Denied))?.1 = false;
+                endpoint.store.contents.get_mut(&id).and_then(|content|content.2.as_mut()).ok_or_else(||status(Error::Denied))?.active = false;
             }
             cleanup.0.clear();
         }).with_write_authority(writer))
