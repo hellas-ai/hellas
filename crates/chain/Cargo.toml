@@ -106,7 +106,6 @@ indexer = [
     "dep:commonware-runtime",
     "dep:commonware-storage",
     "dep:commonware-utils",
-    "dep:dirs",
     "dep:futures",
     "dep:futures-util",
     "dep:p256",
@@ -186,7 +185,6 @@ commonware-runtime = { workspace = true, optional = true }
 commonware-storage = { workspace = true, optional = true }
 commonware-stream = { workspace = true, optional = true }
 commonware-utils = { workspace = true, optional = true }
-dirs = { workspace = true, optional = true }
 event-listener = { version = "5", optional = true }
 futures = { workspace = true, optional = true }
 futures-util = { version = "0.3", optional = true, default-features = false, features = [

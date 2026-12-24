@@ -60,7 +60,6 @@ commonware-runtime = "=2026.12.0"
 commonware-storage = { version = "=2026.12.0", default-features = false }
 commonware-stream = "=2026.12.0"
 commonware-utils = { version = "=2026.12.0", default-features = false }
-dirs = "7"
 ed25519-dalek = { version = "3.0.0", default-features = false }
 futures = "0.3"
 futures-core = "0.3"
