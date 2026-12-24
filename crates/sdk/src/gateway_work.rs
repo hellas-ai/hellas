@@ -1220,20 +1220,6 @@ impl Backend {
                 })
             ))
         );
-        // A failed dial before proposal leaves the shared journal intact.
-        // While other requests hold it, let the next request dial again.
-        if pre_proposal
-            && let BackendState::Grant(grant) = &self.state
-            && let ExecutionError::Grant(error) = error
-            && grant_dial_failed(error)
-            && grant
-                .channel
-                .active
-                .load(std::sync::atomic::Ordering::Acquire)
-                > 1
-        {
-            return;
-        }
         if waiting || backend_failed(error, pre_proposal) {
             if !waiting && let BackendState::Paid(paid) = &self.state {
                 let mut reopen = paid.reopen.lock().unwrap();
@@ -1586,20 +1572,13 @@ impl Backend {
                     .map_err(|error| pre(error.into()))?;
             }
         }
-        if self.down.load(std::sync::atomic::Ordering::Acquire) && guard.is_some() {
-            return Err(pre(ExecutionError::RecoveryRequired));
-        }
         if guard.is_none() {
-            let opened = unless_stopped(stop, None, async {
-                let mut session =
-                    crate::grant_client::GrantSession::open(options.clone(), transport.clone())
-                        .await?;
-                session.recover().await?;
-                Ok::<_, crate::grant_client::GrantClientError>(session)
-            })
-            .await?
-            .map_err(|error| pre(error.into()))?;
-            *guard = Some(opened);
+            let open = crate::grant_client::GrantSession::open(options.clone(), transport.clone());
+            *guard = Some(
+                unless_stopped(stop, None, open)
+                    .await?
+                    .map_err(|error| pre(error.into()))?,
+            );
             self.health(None, 0);
         }
         drop(guard);
@@ -1615,6 +1594,11 @@ impl Backend {
             None,
         )
         .await?;
+        // A failed request affects routing preference. Only the journal can
+        // tell us that a proposal needs recovery before the next admission.
+        if self.down.load(std::sync::atomic::Ordering::Acquire) {
+            self.health(None, 0);
+        }
         requester.delivery()(&completed)
             .map_err(|error| committed(ExecutionError::Delivery(error)))?;
         Ok(completed)

@@ -1065,7 +1065,6 @@ pub(crate) async fn run_grant(
     (context, deadline, stop, observers, proposed): RunControls<'_>,
     mut attempt: Option<&mut ExecutionAttempt>,
 ) -> Attempted<Completed> {
-    let recover = matches!(source, SessionSource::Direct(_));
     let mut held = before_proposal(context, deadline, stop, None, source.borrow()).await?;
     let session = held.get().map_err(pre)?;
     let tracker = match attempt.as_deref_mut() {
@@ -1080,9 +1079,7 @@ pub(crate) async fn run_grant(
     };
     let assurance = session.assurance();
     before_proposal(context, deadline, stop, None, async {
-        if recover {
-            session.recover().await?;
-        }
+        session.recover().await?;
         session.refresh().await
     })
     .await?
