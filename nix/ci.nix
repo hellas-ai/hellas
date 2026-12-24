@@ -42,7 +42,7 @@ let
         import tomli_w
         from pathlib import Path
         config = tomllib.loads(Path("${cargoConfig}").read_text())
-        del config["source"]["crates-io"]["replace-with"]
+        del config["source"]["crates-io"]
         Path(os.environ["out"]).write_text(tomli_w.dumps(config))
         PYTHON
       '';
