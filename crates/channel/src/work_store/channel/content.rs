@@ -44,8 +44,14 @@ impl ChannelStore {
         self.state.restore_input(work, input)?;
         Ok(())
     }
+    pub(crate) fn content_reservation(&self, work: Digest) -> Option<u64> {
+        match self.contents.get(&work)?.1.kind {
+            ScopeKind::Work { reservation, .. } => Some(reservation),
+            _ => None,
+        }
+    }
     pub(crate) fn has_content_scope(&self, work: Digest, reservation: u64) -> bool {
-        self.contents.get(&work).is_some_and(|(_, scope, _)| matches!(&scope.kind, ScopeKind::Work { reservation: current, .. } if *current == reservation))
+        self.content_reservation(work) == Some(reservation)
     }
     pub(crate) async fn make_room_for_upload(
         &mut self,
@@ -57,11 +63,11 @@ impl ChannelStore {
             if id == work || job.is_some_and(|j| j.provider_signature().is_some()) {
                 continue;
             }
-            // Keep a declined upload retryable until a different proposal needs the slot.
+            // Keep a refused upload retryable until a different proposal needs the slot.
             if replace.is_none()
                 && job.is_none()
                 && self.state().terminal_by_id(id).is_none()
-                && upload.is_some_and(|u| u.declined && !u.active)
+                && upload.is_some_and(|u| u.refused && !u.active)
                 && let ScopeKind::Work { reservation, .. } = scope.kind
             {
                 replace = Some((id, reservation));

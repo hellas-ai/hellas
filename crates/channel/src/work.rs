@@ -641,7 +641,7 @@ impl PaidEndpoint {
         &mut self,
         request: &AcceptWorkRequest,
         execution: Option<AcceptExecution>,
-        ready: Result<ReadyChannel, EndpointError>,
+        ready: Result<ReadyChannel, Refusal>,
         proposal: (WorkAuthorization, Sig, Digest),
     ) -> Result<(Digest, Sig), Refusal> {
         let (authorization, client_signature, work_id) = proposal;
@@ -652,8 +652,7 @@ impl PaidEndpoint {
         if !self.accepting {
             return Err(Refusal::new(WorkRefusal::NotReady, "provider is draining"));
         }
-        let ready =
-            ready.map_err(|error| Refusal::new(endpoint_refusal(error), error.to_string()))?;
+        let ready = ready?;
         if self.state().is_closing() {
             return Err(Refusal::new(WorkRefusal::Declined, "channel is closing"));
         }
@@ -2474,10 +2473,13 @@ impl WorkService {
         Fut: Future<Output = AnchorCertification> + Send,
     {
         let proposal = match self.endpoint().await {
-            Ok(endpoint) => endpoint.authenticate_proposal(request),
+            Ok(endpoint) => endpoint.authenticate_proposal(request).map(|proposal| {
+                let reservation = endpoint.store.content_reservation(proposal.2);
+                (proposal, reservation)
+            }),
             Err(error) => Err(Refusal::new(endpoint_refusal(error), error.to_string())),
         };
-        let proposal = match proposal {
+        let (proposal, reservation) = match proposal {
             Ok(proposal) => proposal,
             Err(refusal) => return Ok(acceptance_response(Err(refusal))),
         };
@@ -2521,10 +2523,14 @@ impl WorkService {
                             ))));
                         }
                         AnchorCertification::Unavailable => {
-                            return Ok(acceptance_response(Err(Refusal::new(
-                                endpoint_refusal(EndpointError::ObservationStale),
-                                "no certified source could check the proposal anchor",
-                            ))));
+                            // Another call may have committed while the lookup ran.
+                            break (
+                                self.endpoint.lock_owned().await,
+                                Err(Refusal::new(
+                                    WorkRefusal::NotReady,
+                                    "no certified source could check the proposal anchor",
+                                )),
+                            );
                         }
                     }
                     if anchor.height.get() > height {
@@ -2543,7 +2549,10 @@ impl WorkService {
                     continue;
                 }
             }
-            break (endpoint, ready);
+            break (
+                endpoint,
+                ready.map_err(|error| Refusal::new(endpoint_refusal(error), error.to_string())),
+            );
         };
         let result = match endpoint {
             Ok(mut endpoint) => {
@@ -2556,12 +2565,14 @@ impl WorkService {
                     // observer suspension nor task scheduling can split admission.
                     let work = proposal.2;
                     let result = endpoint.decide(&request, execution, ready, proposal).await;
-                    if result
-                        .as_ref()
-                        .is_err_and(|r| r.code == WorkRefusal::Declined)
-                        && let Some((_, _, Some(upload))) = endpoint.store.contents.get_mut(&work)
+                    if result.as_ref().is_err_and(|r| {
+                        r.code == WorkRefusal::Declined
+                            || (r.code == WorkRefusal::NotReady
+                                && reservation
+                                    .is_some_and(|id| endpoint.store.has_content_scope(work, id)))
+                    }) && let Some((_, _, Some(upload))) = endpoint.store.contents.get_mut(&work)
                     {
-                        upload.declined = true;
+                        upload.refused = true;
                     }
                     acceptance_response(result)
                 })

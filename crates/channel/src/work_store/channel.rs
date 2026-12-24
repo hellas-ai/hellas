@@ -51,7 +51,7 @@ pub use store::ChannelStore;
 pub(crate) struct UploadState {
     pub(crate) exporter: [u8; 32],
     pub(crate) active: bool,
-    pub(crate) declined: bool,
+    pub(crate) refused: bool,
 }
 
 /// Domain of a channel journal's key.

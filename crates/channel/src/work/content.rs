@@ -666,7 +666,7 @@ impl WorkService {
                 *upload = Some(UploadState {
                     exporter,
                     active: true,
-                    declined: false,
+                    refused: false,
                 });
                 Ok::<_, WireStatus>((
                     authorization,
