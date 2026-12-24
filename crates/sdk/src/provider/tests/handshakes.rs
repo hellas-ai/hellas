@@ -11,20 +11,20 @@ use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 
 async fn provider() -> (tempfile::TempDir, Daemon) {
-    provider_on(0).await
+    let root = tempfile::tempdir().unwrap();
+    let handle = provider_on(root.path(), 0).await;
+    (root, handle)
 }
 
-async fn provider_on(port: u16) -> (tempfile::TempDir, Daemon) {
-    let root = tempfile::tempdir().unwrap();
-    let handle = daemon(
-        root.path(),
+async fn provider_on(root: &std::path::Path, port: u16) -> Daemon {
+    daemon(
+        root,
         port,
         iroh::SecretKey::from_bytes(&[49; 32]),
         None,
         None,
     )
-    .await;
-    (root, handle)
+    .await
 }
 
 fn socket(provider: &Daemon) -> SocketAddr {
@@ -196,7 +196,8 @@ async fn completed_session_does_not_cancel_another_handshake() {
 /// the old endpoint bound and refusing new handshakes for that identity.
 #[tokio::test]
 async fn shutdown_releases_the_identity_and_port_for_a_successor() {
-    let (_root, provider) = provider().await;
+    let (root, provider) = provider().await;
+    let id = provider.node_id();
     let address = socket(&provider);
     let client = endpoint().await;
     let mut paused = PausedHandshake::new(&provider, Ipv4Addr::LOCALHOST).await;
@@ -207,15 +208,16 @@ async fn shutdown_releases_the_identity_and_port_for_a_successor() {
     };
     paused.stalled().await;
     provider.shutdown().await.unwrap();
-    let (_successor_root, successor) = provider_on(address.port()).await;
+    let successor = provider_on(root.path(), address.port()).await;
+    assert_eq!(successor.node_id(), id);
     let connection = client
         .connect(
-            EndpointAddr::new(successor.node_id()).with_ip_addr(address),
+            EndpointAddr::new(id).with_ip_addr(address),
             Node::ALPN.as_bytes(),
         )
         .await
         .unwrap();
-    info(&connection, successor.node_id()).await;
+    info(&connection, id).await;
     unanswered.abort();
     drop(paused);
     client.close().await;

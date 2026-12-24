@@ -2153,8 +2153,7 @@ async fn paid_finish(case: PaidScenario) {
     devnet.shutdown().await;
 }
 
-// Include submissions as they arrive. Idle heights follow the heartbeat so
-// a slow signer has the full response window.
+// Include submissions as they arrive. Let the heartbeat advance idle heights.
 async fn wait_for_channel(
     devnet: &mut Devnet,
     edge: hellas_kernel::EdgeId,
