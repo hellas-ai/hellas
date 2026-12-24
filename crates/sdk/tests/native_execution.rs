@@ -666,7 +666,6 @@ impl hellas_executor::FetchProvider for PausedFetch {
             if self.pause.load(std::sync::atomic::Ordering::SeqCst) {
                 self.started.notify_one();
                 self.release.notified().await;
-                eprintln!("h6: gated upstream released");
             }
             Ok(response)
         })
@@ -1651,7 +1650,6 @@ async fn paid_setup(
 }
 
 async fn paid_finish(case: PaidScenario) {
-    eprintln!("H4 setup complete; checking transport recovery");
     let PaidScenario {
         identity,
         root,
@@ -1750,7 +1748,6 @@ async fn paid_finish(case: PaidScenario) {
     let mut options = options;
     options.provider_addrs = addresses(&provider);
     let endpoint = bind_paid_endpoint(client_transport.clone()).await.unwrap();
-    eprintln!("H4 transport recovered; testing offline/stale-root recovery");
     let old_cursor = resumed_height;
     Box::pin(advance_offline(&mut devnet, &relays)).await;
     let offline_tip = devnet.height();
@@ -1856,7 +1853,6 @@ async fn paid_finish(case: PaidScenario) {
     ))
     .await;
     endpoint.close().await;
-    eprintln!("H4 offline recovery complete; running paid job");
     let client_producer = ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap();
     let job = hellas_sdk::job::Job::fetch(
         shared_http_target(),
@@ -1960,12 +1956,10 @@ async fn paid_finish(case: PaidScenario) {
         session.needs_recovery(),
         "cancellation keeps recovery armed for the next request"
     );
-    eprintln!("h6: first attempt interrupted after backend dispatch");
     let interrupted = session
         .with_state(|state| {
             let jobs = state.jobs().collect::<Vec<_>>();
             assert_eq!(jobs.len(), 1);
-            eprintln!("h6: interrupted client phase {:?}", jobs[0].phase());
             (jobs[0].work_id(), jobs[0].authorization().proposal_nonce)
         })
         .await
@@ -2004,7 +1998,6 @@ async fn paid_finish(case: PaidScenario) {
     )
     .await
     .unwrap();
-    eprintln!("h6: accepted retry paid once");
     assert!(
         !session.needs_recovery(),
         "the completed payment clears recovery"
@@ -2021,7 +2014,6 @@ async fn paid_finish(case: PaidScenario) {
         interrupted.1,
         "retry creates no second proposal"
     );
-    eprintln!("H4 paid job complete; settling");
     session.shutdown().await;
     drop(session);
     let settled_provider_payout = sealing_while(
@@ -2076,7 +2068,6 @@ async fn paid_finish(case: PaidScenario) {
 
     assert_eq!(earnings.len(), 2);
     assert!(earnings.contains(&principal[0]));
-    eprintln!("H4 settlement complete; opening second channel");
     // A kept quote is used only if it can still fund a channel. A session
     // opened with one that cannot asks for a fresh quote instead, which a
     // zero funding limit refuses and the real limits fund.
