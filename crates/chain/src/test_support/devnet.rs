@@ -754,7 +754,7 @@ impl Devnet {
     pub async fn stop_certifying(&mut self) {
         if let Some((stop, task)) = self.heartbeat.take() {
             drop(stop);
-            let _ = task.await;
+            task.await.expect("the devnet heartbeat completes");
         }
     }
 
