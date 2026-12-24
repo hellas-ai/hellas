@@ -153,6 +153,11 @@ pub struct Usage {
     pub total_tokens: Option<u64>,
     /// Of `input_tokens`, how many the vendor served from its prompt cache.
     pub cached_input_tokens: Option<u64>,
+    /// Of `input_tokens`, how many the vendor wrote to its prompt cache.
+    /// Gateway-only detail decoded from signed HTTP bytes. Keep the signed
+    /// Fetch event and terminal codecs unchanged.
+    #[serde(skip)]
+    pub cache_write_input_tokens: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

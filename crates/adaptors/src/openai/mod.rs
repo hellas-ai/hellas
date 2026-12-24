@@ -118,16 +118,44 @@ pub(super) fn response_format_json(
     })
 }
 
+fn stream_include_usage(object: &serde_json::Map<String, JsonValue>) -> crate::AdaptorResult<bool> {
+    let Some(value) = object.get("stream_options") else {
+        return Ok(false);
+    };
+    if value.is_null() {
+        return Ok(false);
+    }
+    let options = value.as_object().ok_or_else(|| {
+        crate::AdaptorError::invalid_request("`stream_options` must be a JSON object")
+    })?;
+    crate::json::optional_bool(options, "include_usage").map(|value| value.unwrap_or(false))
+}
+
+fn token_details(usage: crate::Usage) -> Option<JsonValue> {
+    let mut details = serde_json::Map::new();
+    if let Some(read) = usage.cached_input_tokens {
+        details.insert("cached_tokens".into(), read.into());
+    }
+    if let Some(written) = usage.cache_write_input_tokens {
+        details.insert("cache_write_tokens".into(), written.into());
+    }
+    (!details.is_empty()).then_some(JsonValue::Object(details))
+}
+
 pub(super) fn usage_json(usage: crate::Usage) -> JsonValue {
     let prompt_tokens = usage.input_tokens.unwrap_or(0);
     let completion_tokens = usage.output_tokens.unwrap_or(0);
-    json!({
+    let mut json = json!({
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "total_tokens": usage.total_tokens.unwrap_or_else(|| {
             prompt_tokens.saturating_add(completion_tokens)
         }),
-    })
+    });
+    if let Some(details) = token_details(usage) {
+        json["prompt_tokens_details"] = details;
+    }
+    json
 }
 
 pub(super) fn finish_reason_json(stop_reason: crate::StopReason) -> JsonValue {

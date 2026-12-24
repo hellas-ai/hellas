@@ -125,7 +125,7 @@ fn render_response_accepts_raw_assistant_message() {
             input_tokens: Some(3),
             output_tokens: Some(2),
             total_tokens: Some(5),
-            cached_input_tokens: None,
+            ..Default::default()
         }),
         stop_reason: StopReason::EndOfText,
         provenance: Some(Provenance {
@@ -150,6 +150,7 @@ fn render_response_accepts_raw_assistant_message() {
     assert_eq!(body["object"], "chat.completion");
     assert_eq!(body["choices"][0]["message"]["content"], "done");
     assert_eq!(body["usage"]["prompt_tokens"], 3);
+    assert!(body["usage"].get("prompt_tokens_details").is_none());
     assert_eq!(
         body["hellas"],
         json!({"commitment": "aa".repeat(32), "provider": "secp256k1:02", "transcript": "c2lnbmVk"})
@@ -205,7 +206,7 @@ fn stream_event_renders_usage_and_done() {
                     input_tokens: Some(1),
                     output_tokens: Some(2),
                     total_tokens: Some(3),
-                    cached_input_tokens: None,
+                    ..Default::default()
                 }),
             },
         )

@@ -356,17 +356,23 @@ impl Decoder {
         Ok(events)
     }
 
-    /// Input is reported once, at the start; output grows to its final count.
     fn usage(&mut self, usage: &JsonValue) {
-        let count = |key: &str| usage[key].as_u64();
-        if let Some(input) = count("input_tokens") {
-            let cached = count("cache_read_input_tokens").unwrap_or(0);
-            let written = count("cache_creation_input_tokens").unwrap_or(0);
-            self.usage.input_tokens = Some(input + cached + written);
-            self.usage.cached_input_tokens = Some(cached);
-        }
-        if let Some(output) = count("output_tokens") {
-            self.usage.output_tokens = Some(output);
+        // message_delta can update any subset of the cumulative counts.
+        for (key, field) in [
+            ("input_tokens", &mut self.usage.input_tokens),
+            (
+                "cache_read_input_tokens",
+                &mut self.usage.cached_input_tokens,
+            ),
+            (
+                "cache_creation_input_tokens",
+                &mut self.usage.cache_write_input_tokens,
+            ),
+            ("output_tokens", &mut self.usage.output_tokens),
+        ] {
+            if let Some(count) = usage[key].as_u64() {
+                *field = Some(count);
+            }
         }
     }
 }
@@ -384,8 +390,24 @@ impl StreamDecoder for Decoder {
             AdaptorError::invalid_response("Messages stream ended without a stop")
         })?;
         let mut usage = self.usage;
-        if let (Some(input), Some(output)) = (usage.input_tokens, usage.output_tokens) {
-            usage.total_tokens = Some(input + output);
+        if usage.input_tokens.is_none()
+            && (usage.cached_input_tokens.is_some() || usage.cache_write_input_tokens.is_some())
+        {
+            return Err(AdaptorError::invalid_response(
+                "Messages cache usage without input tokens",
+            ));
+        }
+        if let Some(input) = usage.input_tokens {
+            let input = input
+                .checked_add(usage.cached_input_tokens.unwrap_or(0))
+                .and_then(|n| n.checked_add(usage.cache_write_input_tokens.unwrap_or(0)))
+                .ok_or_else(|| AdaptorError::invalid_response("Messages input usage overflow"))?;
+            usage.input_tokens = Some(input);
+            if let Some(output) = usage.output_tokens {
+                usage.total_tokens = Some(input.checked_add(output).ok_or_else(|| {
+                    AdaptorError::invalid_response("Messages total usage overflow")
+                })?);
+            }
         }
         events.push(OutputEvent::Finished {
             stop_reason,

@@ -311,7 +311,7 @@ impl ParsedChatCompletionRequest {
         let tool_choice = crate::json::present(object, "tool_choice").cloned();
         let max_tokens = max_tokens(object)?;
         let stream = optional_bool(object, "stream")?;
-        let include_usage = stream_include_usage(object)?;
+        let include_usage = super::stream_include_usage(object)?;
         let reasoning_effort = crate::json::present(object, "reasoning_effort")
             .map(crate::ReasoningEffort::deserialize)
             .transpose()
@@ -638,19 +638,6 @@ fn chat_chunk_json(
         body["usage"] = usage;
     }
     attach_hellas(body, state.provenance.as_ref())
-}
-
-fn stream_include_usage(object: &JsonMap<String, JsonValue>) -> AdaptorResult<bool> {
-    let Some(value) = object.get("stream_options") else {
-        return Ok(false);
-    };
-    if value.is_null() {
-        return Ok(false);
-    }
-    let options = value
-        .as_object()
-        .ok_or_else(|| AdaptorError::invalid_request("`stream_options` must be a JSON object"))?;
-    optional_bool(options, "include_usage").map(|value| value.unwrap_or(false))
 }
 
 fn max_tokens(object: &JsonMap<String, JsonValue>) -> AdaptorResult<Option<u32>> {

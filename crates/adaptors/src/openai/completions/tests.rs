@@ -59,7 +59,8 @@ fn render_response_uses_completion_shape() {
             input_tokens: Some(1),
             output_tokens: Some(2),
             total_tokens: Some(3),
-            cached_input_tokens: None,
+            cached_input_tokens: Some(0),
+            ..Default::default()
         }),
         stop_reason: StopReason::EndOfText,
         provenance: Some(Provenance {
@@ -84,6 +85,7 @@ fn render_response_uses_completion_shape() {
     assert_eq!(body["object"], "text_completion");
     assert_eq!(body["choices"][0]["text"], " world");
     assert_eq!(body["usage"]["total_tokens"], 3);
+    assert_eq!(body["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
     assert_eq!(
         body["hellas"],
         json!({"commitment": "aa".repeat(32), "provider": "secp256k1:02", "transcript": "c2lnbmVk"})
@@ -178,7 +180,7 @@ fn render_stream_events_carry_provenance_in_chunks() {
             &mut state,
             OutputEvent::Finished {
                 stop_reason: StopReason::EndOfText,
-                usage: None,
+                usage: Some(Usage::default()),
             },
         )
         .unwrap();

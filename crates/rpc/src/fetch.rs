@@ -916,7 +916,7 @@ mod payload_tests {
                 input_tokens: Some(3),
                 output_tokens: Some(4),
                 total_tokens: Some(7),
-                cached_input_tokens: None,
+                ..Default::default()
             }),
         };
 
@@ -925,6 +925,16 @@ mod payload_tests {
 
         assert_eq!(decoded.to_output_event(), event);
         assert_eq!(decoded.billable_units(), 4);
+
+        let mut translated = event;
+        let OutputEvent::Finished {
+            usage: Some(usage), ..
+        } = &mut translated
+        else {
+            panic!("expected terminal usage");
+        };
+        usage.cache_write_input_tokens = Some(1);
+        assert_eq!(encode_fetch_terminal_payload(&translated).unwrap(), encoded);
     }
 
     #[test]

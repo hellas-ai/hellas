@@ -113,6 +113,7 @@ struct VendorUsage {
 #[derive(Deserialize)]
 struct InputTokensDetails {
     cached_tokens: Option<u64>,
+    cache_write_tokens: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -440,7 +441,11 @@ impl ResponsesDecoder {
                 total_tokens: usage.total_tokens,
                 cached_input_tokens: usage
                     .input_tokens_details
+                    .as_ref()
                     .and_then(|details| details.cached_tokens),
+                cache_write_input_tokens: usage
+                    .input_tokens_details
+                    .and_then(|details| details.cache_write_tokens),
             })
             .ok_or_else(|| {
                 AdaptorError::invalid_response("Responses terminal has no output token usage")
