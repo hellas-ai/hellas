@@ -1,8 +1,19 @@
 use super::*;
 use futures_util::{StreamExt as _, stream::BoxStream};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Duration};
 
 type Subscription = BoxStream<'static, Result<GetFinalizedBlockResponse, QueryError>>;
+
+#[cfg_attr(
+    not(target_family = "wasm"),
+    expect(
+        clippy::disallowed_methods,
+        reason = "native and browser light clients share this transport timer and carry no runtime clock"
+    )
+)]
+fn retry_after(delay: Duration) -> impl Future<Output = ()> {
+    n0_future::time::sleep(delay)
+}
 
 async fn subscribe(source: &Connection) -> Result<Subscription, QueryError> {
     source.read(acknowledged).await
@@ -159,7 +170,7 @@ impl RemoteLightClient {
                 }
                 if let Some(replacement) = client.sources.while_current(
                     &source, true, client.replace_source(&source, &tried),
-                ).await.flatten() {
+                ).await {
                     tried.insert(replacement.0.address.clone());
                     installed = Some(replacement);
                 }
@@ -201,56 +212,70 @@ impl RemoteLightClient {
         Ok(blocks)
     }
 
-    /// Race the remaining sources once. If none serves the verified floors, only
-    /// another subscription's handoff or the caller's own deadline can wake this wait.
+    /// Retry each route independently so a silent peer cannot hold up a recovered one.
+    /// The caller drops the race on a handoff or when the subscription ends.
     async fn replace_source(
         &self,
         failed: &Arc<Connection>,
         tried: &BTreeSet<String>,
-    ) -> Option<(Arc<Connection>, Subscription)> {
-        let applied = self.sources.active().applied;
+    ) -> (Arc<Connection>, Subscription) {
         let mut candidates = self
             .validators
             .iter()
-            .filter(|address| !tried.contains(*address))
             .map(|address| async move {
-                let candidate = Self::connect(address.clone(), self.proof_verifier.clone())
-                    .await
-                    .ok()?;
-                let connection = candidate.sources.connection();
-                let stream = subscribe(&connection).await.ok()?;
-                let tip = candidate.get_latest_block().await.ok()??.height;
-                let applied = if applied > 0 {
-                    candidate
-                        .get_applied_finalized_block(FinalizedBlockQuery::Latest)
-                        .await
-                        .ok()??
-                        .snapshot
-                        .height
-                } else {
-                    0
-                };
-                Some((connection, stream, tip, applied))
+                let mut delay = Duration::from_millis(500);
+                if tried.contains(address) {
+                    retry_after(delay).await;
+                }
+                loop {
+                    if let Some(next) = self.try_replace_source(failed, address).await {
+                        return next;
+                    }
+                    retry_after(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(5));
+                }
             })
             .collect::<futures_util::stream::FuturesUnordered<_>>();
-        while let Some(candidate) = candidates.next().await {
-            let Some((connection, stream, tip, applied)) = candidate else {
-                continue;
-            };
-            let mut active = self.sources.active();
-            if !Arc::ptr_eq(&active.connection, failed) {
-                return None;
-            }
-            if tip < active.floor() || applied < active.applied {
-                continue;
-            }
-            active.finalized = tip;
-            active.applied = applied;
-            active.connection = connection.clone();
-            active.seeking = false;
-            self.sources.changed.notify(usize::MAX);
-            return Some((connection, stream));
+        match candidates.next().await {
+            Some(next) => next,
+            // A clone without routes waits for another watcher to change the source.
+            None => std::future::pending().await,
         }
-        std::future::pending().await
+    }
+
+    async fn try_replace_source(
+        &self,
+        failed: &Arc<Connection>,
+        address: &str,
+    ) -> Option<(Arc<Connection>, Subscription)> {
+        let candidate = Self::connect(address, self.proof_verifier.clone())
+            .await
+            .ok()?;
+        let connection = candidate.sources.connection();
+        let stream = subscribe(&connection).await.ok()?;
+        let tip = candidate.get_latest_block().await.ok()??.height;
+        let applied = if self.sources.active().applied > 0 {
+            candidate
+                .get_applied_finalized_block(FinalizedBlockQuery::Latest)
+                .await
+                .ok()??
+                .snapshot
+                .height
+        } else {
+            0
+        };
+        let mut active = self.sources.active();
+        if !Arc::ptr_eq(&active.connection, failed)
+            || tip < active.floor()
+            || applied < active.applied
+        {
+            return None;
+        }
+        active.finalized = tip;
+        active.applied = applied;
+        active.connection = connection.clone();
+        active.seeking = false;
+        self.sources.changed.notify(usize::MAX);
+        Some((connection, stream))
     }
 }
