@@ -14,10 +14,10 @@ struct Fixture {
 impl Fixture {
     async fn new(path: &std::path::Path) -> Self {
         let (store, secret) = setup_with_credential(path).await;
-        let request = request(&store, 1);
         let backend = Backend::default();
         let (service, _, credential) = service(path, store, backend.clone(), &secret).await;
         let work = Self::session(&service, &credential, Digest::hash(b"binding")).await;
+        let (request, _) = request(&service, 1).await;
         let (request, chunks) =
             grant_upload_requests(&request, &principal(1).1, network(), [7; 32]);
         let connection = hellas_channel::work::admission::Cancellation::new();
@@ -227,15 +227,15 @@ async fn quota_refusal_releases_staging_for_the_next_proposal_without_waiting() 
         GrantRefusalCode::Budget
     );
     assert!(!f.staged());
-    let next = {
+    {
         let node = f.service.node();
         let mut store = node.writer().await.unwrap();
         store
             .configure_machine(vec![], 4, UnixMillis(1000))
             .await
             .unwrap();
-        request(&store, 2)
-    };
+    }
+    let (next, _) = request(&f.service, 2).await;
     accepted_id(accept_grant(&f.work, &next, &principal(1).1).await);
     f.backend.started.notified().await;
     assert_eq!(f.backend.calls.load(Ordering::SeqCst), 1);
@@ -313,7 +313,7 @@ async fn unowned_refusals_preserve_the_original_stage() {
         .is_err()
     );
     assert!(f.staged());
-    let other = request(&f.service.node().writer().await.unwrap(), 2);
+    let (other, _) = request(&f.service, 2).await;
     let (wire, chunks) = grant_upload_requests(&other, &principal(1).1, network(), [7; 32]);
     assert!(
         upload_grant_frames(

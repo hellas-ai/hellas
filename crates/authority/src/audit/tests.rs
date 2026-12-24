@@ -68,7 +68,6 @@ async fn checked_services_audit_reads_and_final_refusals_without_request_content
     let directory = tempfile::tempdir().unwrap();
     let (store, secret) = common::setup_with_credential(directory.path()).await;
     let (mut authorization, _, input) = common::proposal(&store, 1);
-    let signature = common::live(&mut authorization, &common::principal(1).1);
     let service = GrantService::new(
         store,
         Arc::new(common::principal(2).1),
@@ -155,6 +154,7 @@ async fn checked_services_audit_reads_and_final_refusals_without_request_content
         assert_eq!(event["reason"], "permission_denied");
     }
     // Permission succeeds, but unavailable execution capacity refuses the final operation.
+    let signature = common::live(&mut authorization, &common::principal(1).1);
     let response = common::accept_grant(
         &work,
         &AcceptWorkRequest {

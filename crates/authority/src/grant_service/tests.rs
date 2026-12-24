@@ -10,8 +10,6 @@ use hellas_channel::test_support::backend::{Backend, Reply};
 async fn start(directory: &std::path::Path, backend: Backend) -> (GrantService, ChannelId, Digest) {
     let (store, secret) = common::setup_with_credential(directory).await;
     let (mut authorization, _, input) = common::proposal(&store, 1);
-    let signature = common::live(&mut authorization, &common::principal(1).1);
-    let id = grant_work_id(common::network(), &authorization);
     let service = GrantService::new(
         store,
         Arc::new(common::principal(2).1),
@@ -28,6 +26,8 @@ async fn start(directory: &std::path::Path, backend: Backend) -> (GrantService, 
         authorization.grant_id,
     )
     .await;
+    let signature = common::live(&mut authorization, &common::principal(1).1);
+    let id = grant_work_id(common::network(), &authorization);
     let response = crate::test_support::accept_grant(
         &work_service,
         &AcceptWorkRequest {

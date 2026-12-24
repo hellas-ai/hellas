@@ -7,10 +7,9 @@ use super::*;
 async fn authority_expiry_wakes_delivery_and_rejects_buffered_output() {
     let dir = tempfile::tempdir().unwrap();
     let (store, secret) = setup_with_credential(dir.path()).await;
-    let request = request(&store, 1);
-    let auth = GrantJobAuthorizationV1::decode(&request.authorization).unwrap();
     let backend = Backend::default();
     let (service, work, _) = service(dir.path(), store, backend.clone(), &secret).await;
+    let (request, auth) = request(&service, 1).await;
     let id = accepted_id(
         crate::test_support::accept_grant(
             &work,

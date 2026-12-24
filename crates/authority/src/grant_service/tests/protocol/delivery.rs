@@ -70,13 +70,12 @@ async fn committed_loss_cannot_revive_a_native_stream_or_an_unpolled_carrier_bin
     for remove_right in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let (store, secret) = setup_with_credential(dir.path()).await;
-        let request = request(&store, 1);
-        let a = GrantJobAuthorizationV1::decode(&request.authorization).unwrap();
         let backend = Backend {
             reply: Reply::text("private-grant-result", 2),
             ..Backend::default()
         };
         let (service, work, _) = service(dir.path(), store, backend.clone(), &secret).await;
+        let (request, a) = request(&service, 1).await;
         let id = accepted_id(
             crate::test_support::accept_grant(
                 &work,
@@ -302,11 +301,10 @@ async fn delivery_write_rechecks_under_writer_and_releases_it_on_backpressure() 
     for target in [AccessTarget::Credential, AccessTarget::Grant] {
         let dir = tempfile::tempdir().unwrap();
         let (store, secret) = setup_with_credential(dir.path()).await;
-        let request = request(&store, 1);
-        let a = GrantJobAuthorizationV1::decode(&request.authorization).unwrap();
         let backend = Backend::default();
         let (service, work, credential) =
             service(dir.path(), store, backend.clone(), &secret).await;
+        let (request, a) = request(&service, 1).await;
         let id = accepted_id(
             crate::test_support::accept_grant(
                 &work,
@@ -371,11 +369,10 @@ async fn rpc_revocation_blocks_stream_body_and_end_at_the_carrier() {
             async {
                 let dir = tempfile::tempdir().unwrap();
                 let (store, secret) = setup_with_credential(dir.path()).await;
-                let request = request(&store, 1);
-                let a = GrantJobAuthorizationV1::decode(&request.authorization).unwrap();
                 let backend = Backend::default();
                 let (service, work, credential) =
                     service(dir.path(), store, backend.clone(), &secret).await;
+                let (request, a) = request(&service, 1).await;
                 let id = accepted_id(
                     crate::test_support::accept_grant(
                         &work,

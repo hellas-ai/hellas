@@ -43,16 +43,20 @@ fn context() -> TransportContext {
         ..Default::default()
     }
 }
-/// A proposal for a service on the real clock.
-fn request(store: &NodeStore, nonce: u64) -> AcceptWorkRequest {
-    let (mut a, _, input) = proposal(store, nonce);
+/// Start the proposal clock after opening the stores and issuing the service credential.
+async fn request(
+    service: &GrantService,
+    nonce: u64,
+) -> (AcceptWorkRequest, GrantJobAuthorizationV1) {
+    let (mut a, _, input) = proposal(&service.node().writer().await.unwrap(), nonce);
     let signature = live(&mut a, &principal(1).1);
-    AcceptWorkRequest {
+    let request = AcceptWorkRequest {
         route: Some(WorkRoute::grant(a.channel_id.0)),
         authorization: a.encode(),
         client_signature: signature.bytes().to_vec(),
         prepared_input: input.canonical_bytes().unwrap(),
-    }
+    };
+    (request, a)
 }
 fn accepted_id(response: AcceptWorkResponse) -> Digest {
     let accepted = match response.outcome {

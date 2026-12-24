@@ -33,13 +33,12 @@ fn terminal(state: &State, a: &GrantJobAuthorizationV1, id: Digest) -> GrantOutc
 async fn the_owner_cancels_running_work_and_it_settles_as_its_terminal_says() {
     let dir = tempfile::tempdir().unwrap();
     let (store, secret) = setup_with_credential(dir.path()).await;
-    let request = request(&store, 1);
-    let a = GrantJobAuthorizationV1::decode(&request.authorization).unwrap();
     let backend = Backend {
         stop_on_cancel: true,
         ..Backend::default()
     };
     let (service, work, _credential) = service(dir.path(), store, backend.clone(), &secret).await;
+    let (request, a) = request(&service, 1).await;
     let id = accepted_id(
         crate::test_support::accept_grant(
             &work,
@@ -122,10 +121,9 @@ async fn the_owner_cancels_running_work_and_it_settles_as_its_terminal_says() {
 async fn cancelling_finished_work_changes_nothing_and_unknown_work_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let (store, secret) = setup_with_credential(dir.path()).await;
-    let request = request(&store, 1);
-    let a = GrantJobAuthorizationV1::decode(&request.authorization).unwrap();
     let backend = Backend::default();
     let (service, work, _credential) = service(dir.path(), store, backend.clone(), &secret).await;
+    let (request, a) = request(&service, 1).await;
     let id = accepted_id(
         crate::test_support::accept_grant(
             &work,

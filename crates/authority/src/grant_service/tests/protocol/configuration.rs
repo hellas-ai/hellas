@@ -7,15 +7,22 @@ async fn resource_changes_keep_or_cancel_execution_and_delivery() {
         for completed in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let (store, secret) = setup_with_credential(dir.path()).await;
-            let request = request(&store, 1);
-            let a = GrantJobAuthorizationV1::decode(&request.authorization).unwrap();
-            let accepted = store.state().policy_for(&a).unwrap().clone();
             let backend = Backend::default();
             let (service, work, credential) =
                 service(dir.path(), store, backend.clone(), &secret).await;
+            let (request, a) = request(&service, 1).await;
             let id = accepted_id(
                 crate::test_support::accept_grant(&work, &request, &principal(1).1).await,
             );
+            let accepted = service
+                .node()
+                .writer()
+                .await
+                .unwrap()
+                .state()
+                .policy_for(&a)
+                .unwrap()
+                .clone();
             backend.started.notified().await;
             let cache = cache::cached(&service, id);
             if completed {
@@ -69,8 +76,6 @@ async fn quarantine_ends_delivery_even_when_a_resource_keeps_old_terms() {
         .await
         .unwrap();
     store.define(def, UnixMillis(1000)).await.unwrap();
-    let request = request(&store, 1);
-    let a = GrantJobAuthorizationV1::decode(&request.authorization).unwrap();
     let backend = Backend {
         reply: Reply::events(Reply::http(
             200,
@@ -80,6 +85,7 @@ async fn quarantine_ends_delivery_even_when_a_resource_keeps_old_terms() {
         ..Backend::default()
     };
     let (service, work, _) = service(dir.path(), store, backend.clone(), &secret).await;
+    let (request, a) = request(&service, 1).await;
     let id = accepted_id(crate::test_support::accept_grant(&work, &request, &principal(1).1).await);
     backend.started.notified().await;
     let binding = service

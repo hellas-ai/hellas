@@ -18,13 +18,12 @@ async fn a_vendor_server_error_is_free_and_does_not_fault_the_route() {
         .await
         .unwrap();
     store.define(def, UnixMillis(1000)).await.unwrap();
-    let request = request(&store, 1);
-    let a = GrantJobAuthorizationV1::decode(&request.authorization).unwrap();
     let backend = Backend {
         reply: Reply::usage(500, false),
         ..Backend::default()
     };
     let (service, work_service, _) = service(dir.path(), store, backend.clone(), &secret).await;
+    let (request, a) = request(&service, 1).await;
     let work = accepted_id(
         crate::test_support::accept_grant(
             &work_service,
