@@ -1047,8 +1047,8 @@ impl GrantSession {
         self.store.tick(self.now()).await?;
         Ok(standing)
     }
-    /// Probe the original proposal after its acceptance window. Never upload
-    /// an abandoned request again, even when its connection is still open.
+    /// Look up the original proposal without uploading its input again.
+    /// A signed acceptance is conclusive even while the window is open.
     pub async fn recover(&mut self) -> Result<Recovery> {
         self.recover_tracked(None).await
     }
@@ -1068,10 +1068,7 @@ impl GrantSession {
         let signature = job.client_signature();
         let deadline = self.options.context.current() + self.options.control_timeout;
         let link = self.link(deadline).await?;
-        self.refresh_on(&link, deadline).await?;
-        if self.now() <= a.acceptance_deadline_ms {
-            return Err(GrantClientError::RecoveryTooEarly);
-        }
+        let standing = self.refresh_on(&link, deadline).await?;
         let request = AcceptWorkRequest {
             route: Some(WorkRoute::grant(a.channel_id.0)),
             authorization: a.encode(),
@@ -1085,6 +1082,16 @@ impl GrantSession {
             link.accept_existing(request),
         )
         .await??;
+        // The lookup can overtake the original request. Only a probe started
+        // after the seller's acceptance window closed can establish refusal.
+        if standing.now <= a.acceptance_deadline_ms
+            && matches!(
+                response.outcome,
+                Some(accept_work_response::Outcome::Refused(_))
+            )
+        {
+            return Err(GrantClientError::RecoveryTooEarly);
+        }
         match self.apply_acceptance(id, response, true, tracker).await {
             Ok(()) => Ok(Recovery::Accepted(id)),
             Err(error @ GrantClientError::Refused { .. }) => {

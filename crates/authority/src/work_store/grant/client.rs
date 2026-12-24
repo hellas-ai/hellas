@@ -334,9 +334,9 @@ impl GrantClientStore {
         .await?;
         Ok(signature)
     }
-    /// An uncertain response remains pending, including after restart. A body
-    /// lost at restart can only be probed after the signed acceptance deadline;
-    /// the provider then returns its old co-signature or a conclusive refusal.
+    /// An unanswered proposal survives restart. A lookup can recover the
+    /// provider's signature immediately. A refusal is conclusive only when
+    /// the lookup starts after the signed acceptance deadline.
     pub async fn resume(&mut self, work: Digest, now: UnixMillis) -> Result<(), NodeStoreError> {
         self.commit(
             now,

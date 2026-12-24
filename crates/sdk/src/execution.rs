@@ -538,8 +538,8 @@ pub type Delivery<'a> = Box<
 
 #[derive(Default)]
 pub struct Controls<'a> {
-    /// One deadline over queueing, execution, delivery and report, on the
-    /// clock of the session that runs it.
+    /// Local wait limit on the session clock across queueing, execution, delivery and report.
+    /// Expiry does not send a cancellation or shorten the signed job deadline.
     pub deadline: Option<SystemTime>,
     pub stop: Option<Stop>,
     pub observers: ExecutionObservers,
@@ -1053,11 +1053,9 @@ pub(crate) fn paid_completed(result: crate::paid_client::PaidWorkResult) -> Comp
     }
 }
 
-/// With `cancel`, a stop after acceptance asks the provider to cancel the job
-/// and, once it confirms, ends the attempt as [`RequestStopped::Disconnected`]:
-/// a gateway whose client has gone. Without it, accepted work is collected to
-/// its terminal whatever the caller does, as a command's tracked attempt
-/// requires.
+/// After acceptance, a stop requests cancellation. On confirmation, retire
+/// the accepted job from the grant client journal. Otherwise keep collecting
+/// within the existing deadlines.
 pub(crate) async fn run_grant(
     mut source: SessionSource<'_, crate::grant_client::GrantSession>,
     request: &WorkRequest,

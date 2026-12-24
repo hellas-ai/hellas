@@ -29,10 +29,10 @@ impl Executor {
 
     /// Run `job` once. A retained result is delivered again without opening
     /// anything. One `deadline` on `context` covers opening, queueing,
-    /// execution, delivery, its report and settlement; `stop` abandons only
-    /// unproposed work. An unresolved earlier attempt is reported with its
-    /// facts. `observers` see acceptance and signed output prefixes as they
-    /// arrive.
+    /// execution, delivery, its report and settlement. After proposal,
+    /// `stop` requests cancellation of grant work. Paid collection continues.
+    /// An unresolved earlier attempt is reported with its facts. `observers`
+    /// see acceptance and signed output prefixes as they arrive.
     #[expect(
         clippy::too_many_arguments,
         reason = "one invocation's whole lifecycle"
