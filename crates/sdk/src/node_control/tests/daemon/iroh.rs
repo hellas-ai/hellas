@@ -84,6 +84,7 @@ async fn both_listeners_keep_admitted_backends_when_fetch_configuration_changes(
                     service: "openai".into(),
                     method: "responses".into(),
                     upstream: Upstream::Http {
+                        silence_timeout_seconds: None,
                         plain_http_hosts: vec![],
                         allowed_hosts: vec!["localhost".into()],
                         allow_private_addresses: true,

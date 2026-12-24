@@ -26,7 +26,7 @@ use hellas_rpc::pb::work::{
     WorkStreamEvent, WorkStreamTerminal, accept_work_response, get_standing_response,
     work_stream_event,
 };
-use hellas_rpc::protocol::invocation::PreparedInvocation;
+use hellas_rpc::protocol::invocation::{CapacityDomain, PreparedInvocation};
 use hellas_wire::{TransportContext, WireStatus};
 use std::{
     collections::BTreeMap,
@@ -62,29 +62,14 @@ const FETCH_JOB_RAM: usize = 2 * hellas_rpc::fetch::prepared_input_bytes(
     hellas_fetch::http::MAX_FETCH_REQUEST_BODY_BYTES as u32,
 ) as usize
     + hellas_rpc::protocol::invocation::MAX_INVOCATION_BYTES
-    + hellas_fetch::json::parsed_json_bytes(hellas_fetch::http::MAX_FETCH_REQUEST_BODY_BYTES)
-    + hellas_rpc::fetch::MAX_FETCH_STREAM_BYTES;
-/// RAM a running Fetch job needs besides its input and spool: its request
-/// parsed at the body limit and the upstream stream buffer.
-fn fetch_transient_ram(
-    policy: &hellas_rpc::protocol::invocation::InvocationPolicy,
-    manifest: &hellas_rpc::ProgramManifest,
-) -> usize {
-    policy
-        .candidates_for(manifest)
-        .filter_map(|admission| match admission {
-            hellas_rpc::protocol::invocation::Admission::Fetch { admission } => Some(
-                hellas_fetch::json::parsed_json_bytes(
-                    admission.limits.max_request_body_bytes as usize,
-                ) + hellas_rpc::fetch::MAX_FETCH_STREAM_BYTES,
-            ),
-            hellas_rpc::protocol::invocation::Admission::Compute(_) => None,
-        })
-        .max()
-        .unwrap_or(0)
+    + fetch_transient_ram(hellas_fetch::http::MAX_FETCH_REQUEST_BODY_BYTES);
+/// Fetch admission verifies one inline request artifact. Its JSON cannot
+/// exceed either the signed input containing it or the HTTP request limit.
+const fn fetch_transient_ram(bytes: usize) -> usize {
+    hellas_fetch::json::parsed_json_bytes(bytes) + hellas_rpc::fetch::MAX_FETCH_STREAM_BYTES
 }
 /// RAM live grant jobs and their retained results may reserve together:
-/// sixteen Fetch jobs at the ceiling, as a coding agent with subagents runs.
+/// sixteen maximum-size Fetch jobs or more smaller ones.
 const MAX_RAM: usize = 16 * FETCH_JOB_RAM;
 fn event_ram(event: &OutputEventEnvelope) -> usize {
     event.payload().len().saturating_mul(2).saturating_add(1024)
@@ -136,6 +121,7 @@ struct Live {
     cache: Arc<ResultCache>,
     prefix: cache::Prefix,
     reserved_ram: usize,
+    terminal_read: bool,
     phase: LivePhase,
 }
 impl Live {
@@ -571,12 +557,21 @@ impl GrantService {
                     .ephemeral_bytes(&scope)
                     .await
                     .map_err(|_| refused(GrantRefusalCode::StateCapacity))?;
+                let (transient, job_limit) = match facts.capacity_domain {
+                    CapacityDomain::Fetch => {
+                        let bytes = prepared_input
+                            .len()
+                            .min(hellas_fetch::http::MAX_FETCH_REQUEST_BODY_BYTES);
+                        (fetch_transient_ram(bytes), FETCH_JOB_RAM)
+                    }
+                    CapacityDomain::Gpu => (0, MAX_COMPUTE_JOB_RAM),
+                };
                 let reserve = input
                     .retained_heap_bytes()
                     .unwrap_or(usize::MAX)
                     .saturating_add(ephemeral_bytes.try_into().unwrap_or(usize::MAX))
                     .saturating_add(facts.max_spool_bytes.try_into().unwrap_or(usize::MAX))
-                    .saturating_add(fetch_transient_ram(&policy.invocation_policy, manifest));
+                    .saturating_add(transient);
                 {
                     let mut held = self
                         .inner
@@ -586,20 +581,17 @@ impl GrantService {
                     if !matches!(held.status, ServiceStatus::Serving) {
                         return Err(refused(GrantRefusalCode::QueueCapacity));
                     }
-                    held.live.retain(|_, l| {
+                    // Release completed grant output after its final writer
+                    // has gone. Keep unread results across accept → stream.
+                    held.live.retain(|id, l| {
                         l.phase.active()
-                            || (l.authorization.delivery_deadline_ms >= now && l.cache.retained())
+                            || (l.authorization.delivery_deadline_ms >= now
+                                && l.cache.retained()
+                                && (!l.terminal_read || store.delivering(*id)))
                     });
-                    if held.live.len() >= 256
-                        || reserve
-                            > match facts.capacity_domain {
-                                hellas_rpc::protocol::invocation::CapacityDomain::Fetch => {
-                                    FETCH_JOB_RAM
-                                }
-                                hellas_rpc::protocol::invocation::CapacityDomain::Gpu => {
-                                    MAX_COMPUTE_JOB_RAM
-                                }
-                            }
+                    if held.live.len()
+                        >= usize::from(crate::work_store::grant::ledger::MAX_CONCURRENT)
+                        || reserve > job_limit
                         || held
                             .live
                             .values()
@@ -660,7 +652,7 @@ impl GrantService {
                 let registered_at = self.node.observed_time(&store);
                 let cancellation =
                     store.register_execution(id, a, access.clone(), &cache, registered_at);
-                cache.monitor(self.node.context.clone());
+                cache.monitor(self.node.context.clone(), access.disconnected.clone());
                 let mut held = self
                     .inner
                     .lock()
@@ -672,6 +664,7 @@ impl GrantService {
                         policy: policy.clone(),
                         facts,
                         cache,
+                        terminal_read: false,
                         prefix: Default::default(),
                         reserved_ram: reserve,
                         phase: LivePhase::Queued,
@@ -1042,7 +1035,7 @@ impl GrantService {
         position: usize,
     ) -> Result<(Option<WorkStreamEvent>, UnixMillis), WorkRefused> {
         let store = self.node.writer().await?;
-        let held = self
+        let mut held = self
             .inner
             .lock()
             .map_err(|_| refused(GrantRefusalCode::StorageUnavailable))?;
@@ -1050,7 +1043,7 @@ impl GrantService {
         let now = self.node.observed_time(&store);
         let wake_at = delivery.refresh(&store, now)?;
         let id = delivery.id;
-        let live = held.live.get(&id).ok_or_else(|| {
+        let live = held.live.get_mut(&id).ok_or_else(|| {
             store
                 .state()
                 .channel(delivery.authorization.channel_id)
@@ -1097,6 +1090,7 @@ impl GrantService {
             ));
         }
         if let Some(signed) = live.phase.result() {
+            live.terminal_read = true;
             let last = body
                 .events
                 .last()

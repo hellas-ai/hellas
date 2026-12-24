@@ -178,6 +178,7 @@ impl ShareFixtureBuilder {
         let mut routes = FetchRouteRegistry::new();
         let entry = hellas_providers::HttpProviderConfig {
             allowed_hosts: vec!["localhost".into()],
+            silence_timeout_seconds: None,
             plain_http_hosts: vec![],
             allow_private_addresses: true,
             credentials: vec![hellas_providers::HttpCredentialConfig {
@@ -458,6 +459,7 @@ fn share_document(
         method: "fetch".into(),
         upstream: Upstream::Http {
             allowed_hosts: vec!["localhost".into()],
+            silence_timeout_seconds: None,
             plain_http_hosts: vec![],
             allow_private_addresses: true,
             credentials: vec![Credential {

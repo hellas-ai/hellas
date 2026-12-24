@@ -1136,7 +1136,10 @@ async fn an_upstream_that_never_sends_a_head_fails_at_the_head_limit() {
     let call = tokio::spawn(async move { provider.run(prepared(&request)).await.map(|_| ()) });
     request_read.await.unwrap();
     tokio::time::pause();
-    tokio::time::advance(HEAD).await;
+    tokio::time::advance(Duration::from_secs(599)).await;
+    tokio::task::yield_now().await;
+    assert!(!call.is_finished());
+    tokio::time::advance(Duration::from_secs(1)).await;
     // With nothing else to run, a paused runtime jumps to its next timer:
     // this second, if the call is still waiting at the head limit.
     let error = tokio::select! {
@@ -1155,6 +1158,36 @@ async fn an_upstream_that_never_sends_a_head_fails_at_the_head_limit() {
         "fetch provider failed: HTTP response head timed out"
     );
     upstream.abort();
+}
+
+#[tokio::test]
+async fn configured_silence_timeout_applies_between_body_chunks() {
+    let (listener, provider, request) = plaintext_origin().await;
+    let provider = provider.with_silence_timeout_seconds(std::num::NonZeroU32::new(3));
+    let upstream = tokio::spawn(async move {
+        let mut socket = accept_get(&listener).await;
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na")
+            .await
+            .unwrap();
+        socket
+    });
+    let mut response = provider.run(prepared(&request)).await.unwrap();
+    let _socket = upstream.await.unwrap();
+    assert_eq!(response.stream.next().await.unwrap().unwrap().len(), 1);
+    tokio::time::pause();
+    let clock = context();
+    tokio::select! {
+        _ = response.stream.next() => panic!("body timed out before three seconds"),
+        () = clock.sleep(Duration::from_secs(2)) => {}
+    }
+    tokio::select! {
+        next = response.stream.next() => {
+            let error = next.unwrap().unwrap_err();
+            assert!(error.to_string().contains("HTTP response timed out"));
+        }
+        () = clock.sleep(Duration::from_secs(2)) => panic!("body outlived the configured timeout"),
+    }
 }
 
 #[tokio::test]

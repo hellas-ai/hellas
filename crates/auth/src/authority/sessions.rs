@@ -30,7 +30,8 @@ pub struct SessionChallenge {
     pub binding: Digest,
     pub issued_at: UnixMillis,
     pub deadline: UnixMillis,
-    pub session_expires: UnixMillis,
+    /// Work sessions are connection-bound. All sessions end at credential expiry.
+    pub session_expires: Option<UnixMillis>,
 }
 
 impl SessionChallenge {
@@ -38,11 +39,12 @@ impl SessionChallenge {
     /// authority generation and an independently obtained transport binding.
     pub fn validate(&self) -> Result<(), AuthorityError> {
         let challenge_lifetime = self.deadline.0.checked_sub(self.issued_at.0);
-        let session_lifetime = self.session_expires.0.checked_sub(self.issued_at.0);
+
         if self.generation == 0
             || !challenge_lifetime.is_some_and(|n| n > 0 && n <= MAX_CHALLENGE_LIFETIME_MS)
-            || !session_lifetime.is_some_and(|n| n > 0 && n <= MAX_SESSION_LIFETIME_MS)
-            || self.deadline > self.session_expires
+            || self.session_expires.is_some_and(|end| {
+                end < self.deadline || end.0 - self.issued_at.0 > MAX_SESSION_LIFETIME_MS
+            })
         {
             return Err(AuthorityError::Credential);
         }
@@ -111,7 +113,7 @@ impl SessionChallenge {
                 self.binding.as_bytes(),
                 &self.issued_at.0.to_be_bytes(),
                 &self.deadline.0.to_be_bytes(),
-                &self.session_expires.0.to_be_bytes(),
+                &self.session_expires.map_or(0, |t| t.0).to_be_bytes(),
                 &credential.0,
             ],
         )
@@ -125,6 +127,12 @@ pub struct PendingAuthentication {
 }
 
 impl PendingAuthentication {
+    /// The server selects this policy before issuing the signed Work challenge.
+    pub fn for_work(mut self) -> Self {
+        self.challenge.session_expires = None;
+        self
+    }
+
     pub fn challenge(&self) -> &SessionChallenge {
         &self.challenge
     }
@@ -159,7 +167,11 @@ impl PendingAuthentication {
             )
             .map_err(|_| AuthorityError::Credential)?,
         }
-        caller.expires = caller.expires.min(self.challenge.session_expires);
+        if let Some(end) = self.challenge.session_expires {
+            caller.expires = caller.expires.min(end);
+        } else if !matches!(proof, SessionProof::Daily(_)) {
+            return Err(AuthorityError::Credential);
+        }
         Ok(AuthenticatedSession { caller, binding })
     }
 }
@@ -235,7 +247,7 @@ impl AuthorityState {
                 binding,
                 issued_at: now,
                 deadline: UnixMillis(deadline),
-                session_expires: UnixMillis(session_expires),
+                session_expires: Some(UnixMillis(session_expires)),
             },
         })
     }

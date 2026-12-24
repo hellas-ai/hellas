@@ -236,8 +236,8 @@ async fn local_sessions_keep_authenticated_payloads_out_of_journals() {
 /// Resolving a lost acceptance after its deadline is decided at the store,
 /// with literal times, by `lost_body_probe_returns_the_old_cosignature_or_a_conclusive_expiry`.
 #[tokio::test]
-async fn lost_acceptance_waits_for_the_acceptance_deadline_without_replaying_input() {
-    for accepted in [false, true] {
+async fn lost_acceptance_recovers_before_the_deadline_without_replaying_input() {
+    for probe_first in [false, true] {
         let f = Fixture::new().await;
         let live = hellas_channel::test_support::now().0;
         let mut session = f.session().await;
@@ -313,32 +313,48 @@ async fn lost_acceptance_waits_for_the_acceptance_deadline_without_replaying_inp
             .propose(&offer, a, &input, &principal(1).1, UnixMillis(live), None)
             .await
             .unwrap();
-        if accepted {
-            let caller = f
-                .service
-                .node()
-                .authenticate_session(
-                    &f.application.credential,
-                    hellas_authority::node::SessionKey::Node(&principal(1).1),
-                )
-                .await
-                .unwrap();
-            let work = f.service.for_caller(caller, f.application.authorization);
-            let request = AcceptWorkRequest {
-                route: Some(WorkRoute::grant(channel.0)),
-                authorization: a.encode(),
-                client_signature: signature.bytes().to_vec(),
-                prepared_input: input.canonical_bytes().unwrap(),
-            };
-            let response =
-                hellas_authority::test_support::accept_grant(&work, &request, &principal(1).1)
-                    .await;
+        if probe_first {
+            // The lookup overtakes the original proposal. An early miss cannot
+            // release the nonce or mark the tracked attempt rejected.
             assert!(matches!(
-                response.outcome,
-                Some(accept_work_response::Outcome::Accepted(_))
+                crate::execution::ExecutionSession::Grant(&mut session)
+                    .recover(&mut attempt)
+                    .await,
+                Err(crate::execution::ExecutionError::Grant(
+                    GrantClientError::RecoveryTooEarly
+                ))
             ));
+            assert_eq!(session.store().book().pending_proposal(), Some(id));
+            assert!(session.store().next_nonce().is_err());
+            assert_eq!(
+                attempt.inspect().unwrap().acceptance,
+                crate::execution::Acceptance::Unknown
+            );
+            assert_eq!(f.calls.load(Ordering::SeqCst), 0);
         }
-        drop(session); // Crash after proposal fsync, possibly after provider acceptance.
+        let caller = f
+            .service
+            .node()
+            .authenticate_session(
+                &f.application.credential,
+                hellas_authority::node::SessionKey::Node(&principal(1).1),
+            )
+            .await
+            .unwrap();
+        let work = f.service.for_caller(caller, f.application.authorization);
+        let request = AcceptWorkRequest {
+            route: Some(WorkRoute::grant(channel.0)),
+            authorization: a.encode(),
+            client_signature: signature.bytes().to_vec(),
+            prepared_input: input.canonical_bytes().unwrap(),
+        };
+        let response =
+            hellas_authority::test_support::accept_grant(&work, &request, &principal(1).1).await;
+        assert!(matches!(
+            response.outcome,
+            Some(accept_work_response::Outcome::Accepted(_))
+        ));
+        drop(session); // Crash before recording the seller’s acceptance.
         let mut resumed = f.session().await;
         assert!(matches!(
             resumed
@@ -353,18 +369,17 @@ async fn lost_acceptance_waits_for_the_acceptance_deadline_without_replaying_inp
                 .await,
             Err(GrantClientError::RecoveryRequired)
         ));
-        // Without the body, only an expired acceptance window is conclusive.
-        assert!(matches!(
-            crate::execution::ExecutionSession::Grant(&mut resumed)
-                .recover(&mut attempt)
-                .await,
-            Err(crate::execution::ExecutionError::Grant(
-                GrantClientError::RecoveryTooEarly
-            ))
-        ));
-        assert_eq!(resumed.store().book().pending_proposal(), Some(id));
+        let facts = crate::execution::ExecutionSession::Grant(&mut resumed)
+            .recover(&mut attempt)
+            .await
+            .unwrap();
+        assert_eq!(facts.work, Some(id));
+        assert_eq!(facts.acceptance, crate::execution::Acceptance::Accepted);
+        assert!(resumed.now() < a.acceptance_deadline_ms);
+        assert!(resumed.store().book().pending_proposal().is_none());
+        assert_eq!(resumed.store().next_nonce().unwrap(), 2);
         resumed.shutdown().await.unwrap();
-        assert!(f.calls.load(Ordering::SeqCst) <= usize::from(accepted));
+        assert!(f.calls.load(Ordering::SeqCst) <= 1);
     }
 }
 

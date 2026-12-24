@@ -224,7 +224,7 @@ async fn response_registry_is_bounded_and_does_not_retain_abandoned_responses() 
         Ok::<_, WorkRefused>(delivery)
     };
     let now = UnixMillis(1000);
-    let responses: Vec<_> = (0..crate::work_store::grant::delivery::MAX_DELIVERIES_PER_SUBJECT)
+    let responses: Vec<_> = (0..usize::from(crate::work_store::grant::ledger::MAX_CONCURRENT))
         .map(|_| bind(&mut store, &expiring, now).unwrap())
         .collect();
     let Err(refused) = bind(&mut store, &lasting, now) else {

@@ -186,6 +186,7 @@ impl Upstream {
             })
             .into();
         Ok(Self::Http {
+            silence_timeout_seconds: None,
             plain_http_hosts: vec![],
             allowed_hosts: vec![parsed.host_str().ok_or("upstream has no host")?.into()],
             allow_private_addresses: false,

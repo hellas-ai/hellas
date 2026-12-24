@@ -31,8 +31,7 @@ pub struct ResourceGrant {
     /// Required for a metered resource (one with a generation profile),
     /// refused for any other.
     pub quota: Option<MeteredQuota>,
-    /// Jobs at once. Before a job of the day ends without verified usage, all
-    /// of them may, so this bounds the share's unpaid input per day.
+    /// Maximum number of jobs the contact may run at once.
     pub max_in_flight: NonZeroU16,
     /// An omitted duration uses the resource's execution timeout.
     pub max_job: Option<Duration>,

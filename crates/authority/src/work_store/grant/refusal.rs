@@ -134,7 +134,7 @@ impl From<&NodeStoreError> for WorkRefused {
                 GrantError::OutOfScope | GrantError::AccountBacked => C::OutOfScope,
                 GrantError::StateCapacity => C::StateCapacity,
                 GrantError::Generation => C::StaleGeneration,
-                GrantError::Quarantined | GrantError::Unverified => C::Quarantined,
+                GrantError::Quarantined => C::Quarantined,
                 GrantError::Malformed
                 | GrantError::UnsupportedKey
                 | GrantError::UnsupportedRoot

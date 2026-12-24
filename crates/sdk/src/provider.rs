@@ -65,6 +65,9 @@ pub(crate) mod discovery;
 mod node;
 pub(crate) use node::NodeHandlerImpl;
 const MAX_RPC_IN_FLIGHT_PER_CONNECTION: usize = 16;
+pub(crate) const RESULT_SLOTS: usize =
+    hellas_authority::work_store::grant::ledger::MAX_CONCURRENT as usize;
+pub(crate) const WORK_STREAMS: u32 = (RESULT_SLOTS + MAX_RPC_IN_FLIGHT_PER_CONNECTION) as u32;
 
 const RPC_CONNECTION_IDLE_TIMEOUT: Duration = IDLE_TIMEOUT;
 
@@ -136,6 +139,7 @@ impl Services {
                 server,
                 quiesce,
                 RPC_CONNECTION_IDLE_TIMEOUT,
+                0,
             )
             .await;
             Ok(())
@@ -153,6 +157,7 @@ impl Services {
                 server,
                 quiesce,
                 RPC_CONNECTION_IDLE_TIMEOUT,
+                0,
             )
             .await;
             Ok(())
@@ -169,6 +174,7 @@ impl Services {
                 server,
                 quiesce,
                 RPC_CONNECTION_IDLE_TIMEOUT,
+                crate::provider::RESULT_SLOTS,
             )
             .await;
             Ok(())
@@ -195,6 +201,7 @@ pub(crate) async fn serve_content(
         hellas_rpc::services::content::ContentServer(service),
         quiesce.clone(),
         RPC_CONNECTION_IDLE_TIMEOUT,
+        0,
     );
     // Public reads and watches carry no reply obligation during shutdown.
     tokio::select! {
@@ -218,6 +225,7 @@ pub(crate) async fn serve_loop<T, S>(
     server: S,
     mut quiesce: watch::Receiver<bool>,
     idle_timeout: Duration,
+    result_slots: usize,
 ) -> Result<(), WireStatus>
 where
     T: StreamTransport + Send + Sync + 'static,
@@ -247,6 +255,10 @@ where
         }
     });
 
+    // A held result stream must never consume the last control slot needed
+    // by CancelWork. Both paid and grant delivery use the same method.
+    use hellas_wire::{MethodMarker as _, Stream as _};
+    let mut results = JoinSet::new();
     let mut dispatches = JoinSet::new();
     let mut draining = false;
     let mut result = Ok(());
@@ -259,10 +271,14 @@ where
             continue;
         }
 
-        let idle = dispatches.is_empty();
+        let idle = dispatches.is_empty() && results.is_empty();
         let next = tokio::select! {
             biased;
             _ = quiescing(&mut quiesce) => { draining = true; break; }
+            completed = results.join_next(), if !results.is_empty() => {
+                log_dispatch_result(completed);
+                continue;
+            }
             next = async {
                 if idle {
                     tokio::select! {
@@ -280,9 +296,20 @@ where
         };
 
         match next {
-            Some(Ok(inbound)) => {
+            Some(Ok(mut inbound)) => {
                 let server = server.clone();
-                dispatches.spawn(async move { server.dispatch(inbound).await });
+                let tasks = if result_slots != 0
+                    && inbound.method_id == hellas_rpc::services::work::StreamResult::METHOD_ID
+                {
+                    if results.len() >= result_slots {
+                        inbound.stream.reset(WireCode::ResourceExhausted);
+                        continue;
+                    }
+                    &mut results
+                } else {
+                    &mut dispatches
+                };
+                tasks.spawn(async move { server.dispatch(inbound).await });
             }
             Some(Err(_)) => {
                 debug!("provider transport ended");
@@ -294,12 +321,14 @@ where
     }
 
     accepting.shutdown().await;
-    if draining {
-        while let Some(result) = dispatches.join_next().await {
-            log_dispatch_result(Some(result));
+    for mut tasks in [dispatches, results] {
+        if draining {
+            while let Some(result) = tasks.join_next().await {
+                log_dispatch_result(Some(result));
+            }
+        } else {
+            tasks.shutdown().await;
         }
-    } else {
-        dispatches.shutdown().await;
     }
     result
 }

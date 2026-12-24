@@ -719,14 +719,8 @@ A job that ends without verified usage (a vendor terminal with missing, repeated
 malformed or oversized usage, an unreadable result, or a crash after dispatch) may
 still have had all its input processed, so it is charged its output reservation and
 at least its own request size in uncached input tokens. Recovery uses the original
-reservation when an older admission record has no request length. A grant whose jobs end without
-verified usage three times in a UTC day accepts no more that day; a verified job does
-not reset the count, and other grants of the resource are not affected. Until the first
-such job of the day, only the share's concurrency bounds its jobs in flight; after it,
-each job in flight holds one of the remaining places. A share of concurrency N therefore
-has at most max(N, 3) such jobs a day, each up to a context window of unpaid input:
-concurrency is the owner's exposure lever. A metered
-HTTP request must use the operation's response cap, so it cannot cut usage off.
+reservation when an older admission record has no request length.
+A metered HTTP request must use the operation's response cap, so it cannot cut usage off.
 
 Provisioning uses the client-side `machines --credential-source FILE
 --provider-config FILE create --spec FILE` command, with matching `list` and

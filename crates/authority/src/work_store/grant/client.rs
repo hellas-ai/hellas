@@ -334,9 +334,9 @@ impl GrantClientStore {
         .await?;
         Ok(signature)
     }
-    /// An uncertain response remains pending, including after restart. A body
-    /// lost at restart can only be probed after the signed acceptance deadline;
-    /// the provider then returns its old co-signature or a conclusive refusal.
+    /// An unanswered proposal survives restart. A lookup can recover the
+    /// provider's signature immediately. A refusal is conclusive only when
+    /// the lookup starts after the signed acceptance deadline.
     pub async fn resume(&mut self, work: Digest, now: UnixMillis) -> Result<(), NodeStoreError> {
         self.commit(
             now,
@@ -438,9 +438,38 @@ impl GrantClientStore {
         Ok(())
     }
     pub async fn rotate(&mut self) -> Result<(), NodeStoreError> {
-        let checkpoint = encode(&self.snapshot(&self.state))?;
+        self.checkpoint(self.snapshot(&self.state)).await
+    }
+
+    async fn checkpoint(&mut self, snapshot: Snapshot) -> Result<(), NodeStoreError> {
+        let checkpoint = encode(&snapshot)?;
         self.journal.rotate(&checkpoint).await?;
         self.checkpoint_bound.measured(checkpoint.len());
+        Ok(())
+    }
+
+    /// Only after the provider confirms cancellation. Preserve the nonce and
+    /// the checkpoint format so an older client can still open the journal.
+    pub async fn cancelled(&mut self, work: Digest) -> Result<(), NodeStoreError> {
+        self.reopen_if_poisoned().await?;
+        self.retire(|job| job.work_id == work && job.phase() == JobPhase::Accepted)
+            .await
+    }
+
+    async fn retire(
+        &mut self,
+        resolved: impl Fn(&JobState<GrantFunding>) -> bool,
+    ) -> Result<(), NodeStoreError> {
+        let mut state = self.state.clone();
+        let pending = state.book.pending_proposal();
+        state
+            .book
+            .jobs
+            .retain(|id, job| Some(*id) == pending || !resolved(job));
+        if state.book.jobs.len() != self.state.book.jobs.len() {
+            self.checkpoint(self.snapshot(&state)).await?;
+            self.state = state;
+        }
         Ok(())
     }
 
@@ -451,6 +480,10 @@ impl GrantClientStore {
         new: bool,
     ) -> Result<(), NodeStoreError> {
         self.reopen_if_poisoned().await?;
+        if matches!(change, Change::Proposed { .. }) && self.state.book.jobs.len() >= MAX_JOBS {
+            self.retire(|job| matches!(job.phase(), JobPhase::HalfSigned | JobPhase::Ready))
+                .await?;
+        }
         let frame = Frame {
             namespace: NAMESPACE.into(),
             now: now.max(self.now()),
@@ -844,13 +877,12 @@ mod tests {
                         authorization: a,
                         signature,
                     };
-                    match store.commit(UnixMillis(now), change, true).await {
-                        Ok(()) => {}
-                        Err(NodeStoreError::Grant(GrantError::StateCapacity)) => {
-                            assert_eq!(store.book().jobs().len(), MAX_JOBS);
-                            full += 1;
-                        }
-                        Err(error) => panic!("{error:?}"),
+                    let at_capacity = store.book().jobs().len() == MAX_JOBS;
+                    store.commit(UnixMillis(now), change, true).await.unwrap();
+                    if at_capacity {
+                        assert!(store.book().job_by_id(work).is_some());
+                        assert!(store.book().jobs().len() <= MAX_JOBS);
+                        full += 1;
                     }
                 }
                 (0..=3, Some(work)) => {
