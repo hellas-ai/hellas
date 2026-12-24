@@ -11,7 +11,7 @@ use crate::model::grant::{
     records::{GrantDef, GrantError, GrantPolicy},
 };
 use hellas_admission::Revision;
-use hellas_admission::{Ask, Book, Candidate, Discharged, Queue, Reservation};
+use hellas_admission::{Ask, Book, Discharged, Queue, Reservation};
 use hellas_auth::authority::{AdministrationRecord, AuthoritySnapshot, AuthorityState};
 use hellas_auth::authority::{ResourceId, UnixMillis};
 use hellas_auth::{Digest, PublicKey};
@@ -847,10 +847,6 @@ impl State {
             .authorization();
         let policy = self.policy_for(&auth)?;
         let resource = policy.resource;
-        let budget = self
-            .grant(auth.grant_id)
-            .ok_or(GrantError::Unauthorized)?
-            .budget;
         let (usage, fault) = observation.journal_fields();
         if outcome == GrantOutcome::Indeterminate && (fault || usage.is_some()) {
             let admission = self
@@ -948,16 +944,6 @@ impl State {
                 return Err(LedgerError::UnknownReservation.into());
             };
             let overrun = usage.is_some_and(|actual| overran(actual, reserved));
-            // Charged once; the work may still run until its enforceable lifetime ends.
-            if outcome == GrantOutcome::Indeterminate {
-                self.ledger
-                    .occupy(
-                        hold,
-                        &Candidate::path(budget.key(), reserved),
-                        auth.terminal_deadline_ms.0,
-                    )
-                    .map_err(NodeStoreError::Refused)?;
-            }
             let health = self
                 .resources
                 .get_mut(&resource)
@@ -1442,47 +1428,13 @@ impl State {
             return Err(NodeStoreError::Malformed);
         }
         let mut reservations = Vec::new();
-        let mut occupied = Vec::new();
-        let now = state.ledger.high_water();
         for channel in state.channels.values() {
             let grant = state
                 .grant(channel.funding.grant)
                 .ok_or(GrantError::Unauthorized)?;
             reservations.extend(channel.book.jobs().map(|j| (j.work_id(), grant.budget)));
-            // Occupancy is derived, never serialized: these were charged at their terminal.
-            occupied.extend(
-                channel
-                    .book
-                    .terminals()
-                    .filter(|t| {
-                        t.outcome.outcome == GrantOutcome::Indeterminate
-                            && t.outcome.authorization.terminal_deadline_ms.0 > now
-                    })
-                    .map(|t| {
-                        (
-                            t.work_id,
-                            grant.budget,
-                            t.outcome.authorization.terminal_deadline_ms,
-                        )
-                    }),
-            );
         }
         ledger::validate_reservations(&state.ledger, reservations.into_iter())?;
-        for (work, budget, until) in occupied {
-            let reserved = state
-                .admissions
-                .get(&work)
-                .ok_or(NodeStoreError::Malformed)?
-                .reserved;
-            state
-                .ledger
-                .occupy(
-                    ledger::hold(work),
-                    &Candidate::path(budget.key(), reserved),
-                    until.0,
-                )
-                .map_err(NodeStoreError::Refused)?;
-        }
         Ok(state)
     }
 }
