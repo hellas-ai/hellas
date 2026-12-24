@@ -181,7 +181,7 @@ async fn a_completed_fetch_pays_only_when_its_outcome_row_pays() {
         drop(session);
         endpoint.close().await;
         server.close().await;
-        serving.await.unwrap();
+        assert!(serving.await.unwrap());
     }
 }
 
@@ -304,10 +304,6 @@ async fn a_restarted_buyer_settles_a_delivered_fetch_by_its_outcome_row() {
         endpoint.close().await;
         server.close().await;
         // Retiring an unpaid result needs no provider exchange.
-        if paid.is_some() {
-            serving.await.unwrap();
-        } else {
-            serving.abort();
-        }
+        assert_eq!(serving.await.unwrap(), paid.is_some(), "{status}");
     }
 }

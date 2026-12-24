@@ -60,7 +60,7 @@ pub(super) async fn serve_channel(
     endpoint: &Endpoint,
     mount: crate::paid_provider::MountedWork,
     provider: &hellas_channel::work::WorkService,
-) -> (Endpoint, Arc<ProviderDialer>, tokio::task::JoinHandle<()>) {
+) -> (Endpoint, Arc<ProviderDialer>, tokio::task::JoinHandle<bool>) {
     let server = Endpoint::builder(presets::Minimal)
         .alpns(vec![Work::ALPN.as_bytes().to_vec()])
         .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
@@ -87,7 +87,10 @@ pub(super) async fn serve_channel(
     let serving = tokio::spawn({
         let server = server.clone();
         async move {
-            let transport = IrohTransport::new(server.accept().await.unwrap().await.unwrap());
+            let Some(incoming) = server.accept().await else {
+                return false;
+            };
+            let transport = IrohTransport::new(incoming.await.unwrap());
             let handler = Arc::new(
                 mount
                     .accept_iroh(
@@ -105,7 +108,8 @@ pub(super) async fn serve_channel(
                         .await;
                 });
             }
-            while calls.join_next().await.is_some() {}
+            calls.join_all().await;
+            true
         }
     });
     let dialer = Arc::new(ProviderDialer::new(
@@ -311,8 +315,7 @@ async fn paid_concurrency(cancel: bool) {
         drop(session);
         endpoint.close().await;
         server.close().await;
-        serving.abort();
-        let _ = serving.await;
+        assert!(serving.await.unwrap());
     }
     .await;
 }
@@ -551,7 +554,7 @@ async fn a_provider_serving_another_channel_cannot_replace_the_funded_edge() {
     }
     gateway.drain().await.unwrap();
     server.close().await;
-    serving.await.unwrap();
+    assert!(serving.await.unwrap());
     endpoint.close().await;
 }
 
