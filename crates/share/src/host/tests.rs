@@ -245,18 +245,15 @@ impl ShareFixtureBuilder {
             evaluator: None,
             max_in_flight: std::num::NonZeroUsize::new(2).unwrap(),
         };
-        let provider = Daemon::open(
-            runtime(
-                root.path(),
-                &provider_identity,
-                node,
-                content,
-                Some(Arc::new(UnusedRoot)),
-            ),
-            document,
-            [("openai".into(), backend)].into(),
-        )
-        .await;
+        let mut options = runtime(
+            root.path(),
+            &provider_identity,
+            node,
+            content,
+            Some(Arc::new(UnusedRoot)),
+        );
+        options.endpoint = Some(local_endpoint(&provider_identity).await);
+        let provider = Daemon::open(options, document, [("openai".into(), backend)].into()).await;
         let caller = hellas_authority::test_support::session(
             &provider.administration().unwrap().node(),
             &secret,
@@ -538,6 +535,14 @@ fn pricing() -> hellas_admission::Pricing {
     }
 }
 
+async fn local_endpoint(identity: &NodeIdentity) -> iroh::Endpoint {
+    iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .secret_key(identity.transport_key())
+        .bind()
+        .await
+        .unwrap()
+}
+
 struct ControlledGateway {
     core: Arc<Core>,
     endpoint: iroh::Endpoint,
@@ -552,9 +557,7 @@ async fn controlled_gateway(
     node: hellas_authority::node::NodeCoordinator,
 ) -> ControlledGateway {
     let content = hellas_channel::test_support::channel::content_store(&root.join("gateway")).await;
-    let endpoint = hellas_sdk::grant_client::bind_endpoint(identity.transport_key())
-        .await
-        .unwrap();
+    let endpoint = local_endpoint(identity).await;
     let routes =
         hellas_sdk::grant_routes(&session.target.offer().grant.policies[0], "friend", None)
             .unwrap();
