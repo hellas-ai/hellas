@@ -786,8 +786,7 @@ async fn sealing_while<T>(
     }
 }
 
-// The devnet heartbeat certifies idle heights. Opening only needs additional blocks
-// when a funding or Open transaction is waiting for inclusion.
+// The devnet heartbeat certifies idle heights. Seal extra blocks only for pending transactions.
 async fn include_submissions<T>(
     devnet: &mut Devnet,
     work: impl std::future::Future<Output = T>,
@@ -2154,6 +2153,36 @@ async fn paid_finish(case: PaidScenario) {
     devnet.shutdown().await;
 }
 
+// Include submissions as they arrive. Idle heights follow the heartbeat so
+// a slow signer has the full response window.
+async fn wait_for_channel(
+    devnet: &mut Devnet,
+    edge: hellas_kernel::EdgeId,
+    ready: impl Fn(&hellas_chain::WorkChannelSnapshot) -> bool,
+) -> hellas_chain::Verified<hellas_chain::WorkChannelSnapshot> {
+    let source = hellas_chain::WorkBlocks::new(devnet.validator_light_client(0));
+    let node = devnet.full_node(0).clone();
+    include_submissions(devnet, async {
+        let mut finalized = node.finalized();
+        loop {
+            finalized.borrow_and_update();
+            let snapshot = source
+                .work_channel_snapshot(hellas_chain::WorkChannelQuery {
+                    edge,
+                    funding: Default::default(),
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            if ready(&snapshot) {
+                break snapshot;
+            }
+            finalized.changed().await.expect("the node keeps running");
+        }
+    })
+    .await
+}
+
 async fn provider_close_offline(
     devnet: &mut Devnet,
     mut session: PaidWorkSession,
@@ -2195,11 +2224,7 @@ async fn provider_close_offline(
         edge: channel.edge(),
         funding: Default::default(),
     };
-    let snapshot = source
-        .work_channel_snapshot(query.clone())
-        .await
-        .unwrap()
-        .unwrap();
+    let snapshot = source.work_channel_snapshot(query).await.unwrap().unwrap();
     let Some(pending) = snapshot.record() else {
         panic!("provider start opens an actual contest")
     };
@@ -2207,37 +2232,10 @@ async fn provider_close_offline(
         pending.lanes[0], PRICE,
         "A can settle only B's certified cumulative while B is absent"
     );
-    while devnet.height() < pending.start_height + channel.payment_terms().timing.response {
-        devnet.seal().await;
-    }
-    let node = devnet.full_node(0).clone();
-    sealing_while(devnet, Duration::from_millis(100), async {
-        let mut finalized = node.finalized();
-        loop {
-            finalized.borrow_and_update();
-            if source
-                .work_channel_snapshot(query.clone())
-                .await
-                .unwrap()
-                .unwrap()
-                .edge()
-                .is_none()
-            {
-                break;
-            }
-            finalized.changed().await.expect("provider remains running");
-        }
-    })
-    .await;
-    assert!(
-        source
-            .work_channel_snapshot(query)
-            .await
-            .unwrap()
-            .unwrap()
-            .edge()
-            .is_none()
-    );
+    devnet
+        .seal_through(pending.start_height + channel.payment_terms().timing.response)
+        .await;
+    wait_for_channel(devnet, channel.edge(), |snapshot| snapshot.edge().is_none()).await;
     assert_eq!(
         holdings(devnet, CLIENT_OWNER.key())
             .await

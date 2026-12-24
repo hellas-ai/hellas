@@ -1903,29 +1903,32 @@ async fn buyer_dies_after_one_job(
     channel
 }
 
-/// Seals blocks until the edge is consumed on chain.
-async fn sealing_until_released(devnet: &mut Devnet, edge: hellas_kernel::EdgeId) {
-    let source = hellas_chain::WorkBlocks::new(devnet.validator_light_client(0));
-    let node = devnet.full_node(0).clone();
-    sealing_while(devnet, Duration::from_millis(100), async {
-        let mut finalized = node.finalized();
-        loop {
-            finalized.borrow_and_update();
-            let snapshot = source
-                .work_channel_snapshot(hellas_chain::WorkChannelQuery {
-                    edge,
-                    funding: Default::default(),
-                })
-                .await
-                .unwrap()
-                .unwrap();
-            if snapshot.edge().is_none() {
-                break;
-            }
-            finalized.changed().await.expect("the node keeps running");
+// Visit the horizons in opening order. Wait for every payment before
+// advancing through settlement so one close cannot skip the next response.
+async fn settle_channels(
+    devnet: &mut Devnet,
+    channels: &[&hellas_channel::model::work::PaidChannel],
+) {
+    let mut through = 0;
+    for channel in channels {
+        let terms = channel.payment_terms();
+        devnet.seal_through(terms.horizon.get()).await;
+        let answered = wait_for_channel(devnet, channel.edge(), |snapshot| {
+            snapshot.edge().is_none()
+                || snapshot
+                    .record()
+                    .is_some_and(|record| record.lanes[0] == PRICE)
+        })
+        .await;
+        if let Some(record) = answered.record() {
+            let window = terms.timing.response.max(terms.timing.evidence);
+            through = through.max(record.start_height + window);
         }
-    })
-    .await;
+    }
+    devnet.seal_through(through).await;
+    for channel in channels {
+        wait_for_channel(devnet, channel.edge(), |snapshot| snapshot.edge().is_none()).await;
+    }
 }
 
 /// The provider's payout from a close of `edge` that returned to both sides.
@@ -1956,10 +1959,7 @@ fn the_provider_settles_a_dead_buyers_channel_at_the_horizon() {
         Box::pin(async move {
             let mut case = paid_fixture(runtime).await;
             let channel = Box::pin(buyer_dies_after_one_job(&mut case)).await;
-            case.devnet
-                .seal_through(channel.payment_terms().horizon.get())
-                .await;
-            Box::pin(sealing_until_released(&mut case.devnet, channel.edge())).await;
+            Box::pin(settle_channels(&mut case.devnet, &[&channel])).await;
             assert_eq!(
                 provider_earnings(&case.devnet, channel.edge()).await,
                 Some(PRICE)
@@ -2035,11 +2035,8 @@ fn a_buyer_that_lost_its_journal_is_served_while_its_old_channel_settles() {
             session.shutdown().await;
             drop(session);
             endpoint.close().await;
-            case.devnet
-                .seal_through(old.payment_terms().horizon.get())
-                .await;
+            Box::pin(settle_channels(&mut case.devnet, &[&old, &channel])).await;
             for edge in [old.edge(), channel.edge()] {
-                Box::pin(sealing_until_released(&mut case.devnet, edge)).await;
                 assert_eq!(provider_earnings(&case.devnet, edge).await, Some(PRICE));
             }
             assert_eq!(
