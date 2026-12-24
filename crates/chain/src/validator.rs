@@ -1047,6 +1047,7 @@ fn run(
             Identity::new(me.clone()).with::<Blake3>(private_key, sake::X25519),
             Duration::from_secs(5),
             Duration::from_secs(10),
+            Sequential,
         ));
         let keyed: cups::Entry<sake::Keyed<PublicKey, _>> =
             handshake.keyed(sake::X25519, sake::KeyedVersion::V1, cups::Version::V1);

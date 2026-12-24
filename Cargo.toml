@@ -47,19 +47,19 @@ bytes = "1"
 catena-lang = { git = "https://github.com/hellas-ai/catena-lang.git", branch = "master", default-features = false }
 catena-models = { git = "https://github.com/hellas-ai/catena-models.git", rev = "e0c18290c7635f708c6e6dc4ec9cef8696a2d5f5" }
 ciborium = "0.2"
-commonware-actor = { git = "https://github.com/commonwarexyz/monorepo", rev = "4d0addd95fbf1619db29867db64fc0a779672c17" }
-commonware-broadcast = { git = "https://github.com/commonwarexyz/monorepo", rev = "4d0addd95fbf1619db29867db64fc0a779672c17" }
-commonware-codec = { git = "https://github.com/commonwarexyz/monorepo", rev = "4d0addd95fbf1619db29867db64fc0a779672c17", default-features = false }
-commonware-consensus = { git = "https://github.com/commonwarexyz/monorepo", rev = "4d0addd95fbf1619db29867db64fc0a779672c17" }
-commonware-cryptography = { git = "https://github.com/commonwarexyz/monorepo", rev = "4d0addd95fbf1619db29867db64fc0a779672c17", default-features = false }
-commonware-glue = { git = "https://github.com/commonwarexyz/monorepo", rev = "4d0addd95fbf1619db29867db64fc0a779672c17" }
-commonware-p2p = { git = "https://github.com/commonwarexyz/monorepo", rev = "4d0addd95fbf1619db29867db64fc0a779672c17" }
-commonware-parallel = { git = "https://github.com/commonwarexyz/monorepo", rev = "4d0addd95fbf1619db29867db64fc0a779672c17", default-features = false }
-commonware-resolver = { git = "https://github.com/commonwarexyz/monorepo", rev = "4d0addd95fbf1619db29867db64fc0a779672c17" }
-commonware-runtime = { git = "https://github.com/commonwarexyz/monorepo", rev = "4d0addd95fbf1619db29867db64fc0a779672c17" }
-commonware-storage = { git = "https://github.com/commonwarexyz/monorepo", rev = "4d0addd95fbf1619db29867db64fc0a779672c17", default-features = false }
-commonware-stream = { git = "https://github.com/commonwarexyz/monorepo", rev = "4d0addd95fbf1619db29867db64fc0a779672c17" }
-commonware-utils = { git = "https://github.com/commonwarexyz/monorepo", rev = "4d0addd95fbf1619db29867db64fc0a779672c17", default-features = false }
+commonware-actor = "=2026.12.0"
+commonware-broadcast = "=2026.12.0"
+commonware-codec = { version = "=2026.12.0", default-features = false }
+commonware-consensus = "=2026.12.0"
+commonware-cryptography = { version = "=2026.12.0", default-features = false }
+commonware-glue = "=2026.12.0"
+commonware-p2p = "=2026.12.0"
+commonware-parallel = { version = "=2026.12.0", default-features = false }
+commonware-resolver = "=2026.12.0"
+commonware-runtime = "=2026.12.0"
+commonware-storage = { version = "=2026.12.0", default-features = false }
+commonware-stream = "=2026.12.0"
+commonware-utils = { version = "=2026.12.0", default-features = false }
 dirs = "7"
 ed25519-dalek = { version = "3.0.0", default-features = false }
 futures = "0.3"
