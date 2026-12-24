@@ -4,7 +4,7 @@ use crate::chain_dir::ChainDir;
 use crate::{
     ChainIndexer, FinalizedBlockQuery,
     domain::Digest,
-    proof_verify::{PROOF_SCHEMA_VERSION, ProofBundle, ProofQuery, ProofVerifier},
+    proof_verify::{PROOF_SCHEMA_VERSION, ProofQuery, ProofVerifier},
 };
 use axum::{
     Router,
@@ -508,8 +508,8 @@ async fn answer(
             );
         }
     };
-    let bundle = proof_bundle(&state, finalized);
-    let verified = match state.verifier.verify(bundle, query) {
+    let observed_at_ms = hellas_auth::authority::UnixMillis::from(state.context.current()).0;
+    let verified = match state.verifier.verify_finalized(finalized, query) {
         Ok(block) => block,
         Err(crate::proof_verify::VerificationError::Query) => {
             return failure(
@@ -526,11 +526,9 @@ async fn answer(
             );
         }
     };
-    match crate::http_api::encode(
-        verified.bundle(),
-        protobuf,
-        crate::proof_verify::MAX_PROOF_BYTES,
-    ) {
+    let mut bundle = verified.into_bundle();
+    bundle.observed_at_ms = observed_at_ms;
+    match crate::http_api::encode(&bundle, protobuf, crate::proof_verify::MAX_PROOF_BYTES) {
         Ok((content_type, body)) => respond(StatusCode::OK, content_type, body),
         Err(()) => failure(
             &headers,
@@ -551,16 +549,10 @@ pub(crate) fn default_proof_accept(mut headers: HeaderMap, uri: &axum::http::Uri
 
 use crate::http_api::{failure, representation, respond};
 
-fn proof_bundle(state: &OriginState, finalized: crate::FinalizedBlock) -> ProofBundle {
-    let mut bundle = state.verifier.bundle(finalized);
-    bundle.observed_at_ms = hellas_auth::authority::UnixMillis::from(state.context.current()).0;
-    bundle
-}
-
 #[cfg(all(test, feature = "integration-tests"))]
 mod tests {
     use super::*;
-    use crate::owner_proof::OWNER_PAGE_LIMIT;
+    use crate::{owner_proof::OWNER_PAGE_LIMIT, proof_verify::ProofBundle};
     use commonware_cryptography::Digestible as _;
     use tower::ServiceExt as _;
 
@@ -1089,6 +1081,7 @@ mod tests {
                     } else {
                         <ProofBundle as prost::Message>::decode(body).unwrap()
                     };
+                    assert_ne!(bundle.observed_at_ms, 0);
                     let query = if uri.contains("/transactions/") {
                         ProofQuery::Transaction(tx)
                     } else {
@@ -1097,16 +1090,25 @@ mod tests {
                     assert!(verifier.verify(bundle, query).is_ok());
                 }
             }
-            let absent = app
-                .oneshot(
-                    axum::http::Request::builder()
-                        .uri(format!("/api/v1/transactions/{}/proof", "00".repeat(32)))
-                        .body(axum::body::Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(absent.status(), StatusCode::SERVICE_UNAVAILABLE);
+            for (suffix, status) in [
+                ("", StatusCode::SERVICE_UNAVAILABLE),
+                ("?height=1", StatusCode::NOT_FOUND),
+            ] {
+                let absent = app
+                    .clone()
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .uri(format!(
+                                "/api/v1/transactions/{}/proof{suffix}",
+                                "00".repeat(32)
+                            ))
+                            .body(axum::body::Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(absent.status(), status);
+            }
         });
     }
     #[test]

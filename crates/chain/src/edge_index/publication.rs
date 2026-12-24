@@ -128,7 +128,7 @@ impl Publication {
             crate::indexer::finalized_block(block, finalization),
             ProofQuery::Block(FinalizedBlockQuery::Height(block.height().get())),
         )?;
-        self.index.store.prepare(verified.bundle().clone(), changes)
+        self.index.store.prepare(verified.into_bundle(), changes)
     }
 
     pub(crate) fn finalized(&self, block: &HellasBlock) -> Result<()> {

@@ -335,16 +335,16 @@ impl Trust {
                 {
                     return Err(invalid("epoch is absent from the provisioned authority"));
                 }
-                verifier
-                    .verify_snapshot(&incoming.snapshot, &incoming.block)
+                proof
+                    .verify(verifier, &incoming.snapshot)
                     .map_err(invalid)?;
             }
             #[cfg(feature = "indexer-api")]
             Self::Schedule(schedule) => {
-                let verifier = schedule.proof();
-                verifier
-                    .verify(
-                        verifier.bundle(incoming.clone()),
+                schedule
+                    .proof()
+                    .verify_finalized(
+                        incoming.clone(),
                         crate::proof_verify::ProofQuery::Block(FinalizedBlockQuery::Height(
                             incoming.snapshot.height,
                         )),
