@@ -6,6 +6,11 @@ use hellas_rpc::output::OutputEvent;
 use hellas_rpc::services::work::Work;
 use tokio::sync::{Mutex, Semaphore, mpsc};
 
+async fn client_content(client: &mut ClientService) -> hellas_store::content::DiskStore {
+    let mut endpoint = client.client().await.unwrap();
+    endpoint.store().await.unwrap().content_store()
+}
+
 struct Controlled {
     backend: hellas_channel::test_support::backend::Backend,
     started: mpsc::UnboundedSender<usize>,
@@ -144,14 +149,7 @@ async fn paid_concurrency(cancel: bool) {
             .unwrap();
         let (server, dialer, serving) = serve_channel(&fixture, &endpoint, mount, &provider).await;
         let mut client = fixture.client().await;
-        let content = client
-            .client()
-            .await
-            .unwrap()
-            .store()
-            .await
-            .unwrap()
-            .content_store();
+        let content = client_content(&mut client).await;
         let session = Arc::new(Mutex::new(PaidWorkSession {
             provider_assurance: Assurance::ProducerSigned,
             setup_id: fixture.proposal.setup_id(),
@@ -396,7 +394,9 @@ async fn funded_capacity_refuses_before_signing_or_consuming_a_nonce() {
         })
         .await
         .unwrap();
+    let content = client_content(&mut client).await;
     client.close().await.unwrap();
+    content.close().await;
     drop(client);
     let reopened = fixture
         .store(hellas_channel::work_store::Role::Client)
@@ -633,14 +633,7 @@ pub(crate) async fn cached_paid_backend() -> (
         .await
         .unwrap();
     let mut client = fixture.client().await;
-    let content = client
-        .client()
-        .await
-        .unwrap()
-        .store()
-        .await
-        .unwrap()
-        .content_store();
+    let content = client_content(&mut client).await;
     let options = PaidWorkOptions {
         content,
         config,
