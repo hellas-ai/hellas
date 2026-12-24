@@ -338,8 +338,12 @@ request, and the job's slot is released once the seller confirms. The job
 ends with the terminal the seller records and is charged as that terminal
 says, usually its reservation; a job that had already ended is left as it
 was. If the seller does not confirm, the gateway keeps collecting the job to
-its terminal. A paid job is not cancelled: its collection and settlement
-remain owned by the daemon, and cancellation only stops delivery. Shutdown
+its terminal. Losing the shared Work connection cancels all running grant
+jobs on it, including CLI jobs. Dropping one HTTP request leaves other jobs
+on the connection alone. Once the seller hands the terminal to the stream
+and its last writer closes, the seller can discard the grant response body
+even if the client missed it. For paid jobs the daemon retains collection and
+settlement obligations, and cancellation only stops delivery. Shutdown
 drains these obligations. Fetch payloads held
 only in memory cannot be reconstructed after restart; retained signatures and
 payment evidence still support recovery without replaying the request.

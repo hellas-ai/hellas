@@ -161,7 +161,7 @@ pub enum GrantClientError {
         first.saturating_add(1)
     )]
     StaleNonce { first: u64, second: u64 },
-    #[error("the acceptance deadline has not passed; lost request bodies cannot be retried yet")]
+    #[error("the acceptance deadline has not passed; the proposal cannot be reconciled yet")]
     RecoveryTooEarly,
     /// The caller stopped before the terminal and the provider confirmed the
     /// cancellation, or that the job had already ended. Its usage settles as
@@ -331,7 +331,7 @@ impl GrantTarget {
             &Arc::new(commonware_runtime::Supervisor::child(context, "work_link")),
         )?;
         let deadline = context.current() + timeout;
-        let link = transport.connect(context, deadline, timeout).await?;
+        let link = transport.connect(context, deadline).await?;
         let (standing, _) =
             GrantSession::query_standing(self, client, context, deadline, &link).await?;
         UnpinnedOffer::decode(&standing.offer.encode()?, standing.now)
@@ -406,10 +406,9 @@ impl GrantSessionOptions {
             &self.context,
             "Work/Open",
             self.context.current() + self.control_timeout,
-            link.work_for(Duration::ZERO),
+            link.work(),
         )
-        .await??
-        .0;
+        .await??;
         Ok(hellas_store::content::RemoteStore::new(
             connection,
             hellas_store::content::Reservations::ram(
@@ -460,20 +459,16 @@ async fn control_call<T>(
 }
 
 impl SessionTransport {
-    /// The remote session lasts at least `need` unless a fresh one cannot.
     async fn connect(
         &self,
         context: &commonware_runtime::tokio::Context,
         deadline: SystemTime,
-        need: Duration,
     ) -> Result<Link> {
         control_call(context, "Work/Open", deadline, async {
             match self {
-                Self::Remote(link) => {
-                    let (transport, expires) =
-                        link.work_for(need).await.map_err(GrantClientError::from)?;
-                    Ok(Link::Remote(transport, expires))
-                }
+                Self::Remote(link) => Ok(Link::Remote(
+                    link.work().await.map_err(GrantClientError::from)?,
+                )),
                 Self::Local {
                     service,
                     application,
@@ -481,17 +476,16 @@ impl SessionTransport {
                 } => {
                     let caller = service
                         .node()
-                        .authenticate_session(
-                            &application.credential,
-                            hellas_authority::node::SessionKey::Node(signer),
-                        )
+                        .authenticate_work(&application.credential, signer)
                         .await?;
                     if caller.authority() != application.authority {
                         return Err(GrantError::Audience.into());
                     }
-                    let work = service.for_caller(caller, application.authorization);
                     let exporter = rand::random();
                     let cancellation = hellas_channel::work::admission::Cancellation::new();
+                    let work = service
+                        .for_caller(caller, application.authorization)
+                        .on_connection(cancellation.clone());
                     let context = hellas_wire::TransportContext {
                         open_exporter: Some(exporter),
                         ..Default::default()
@@ -605,9 +599,7 @@ impl PreparedUpload {
     }
 }
 enum Link {
-    /// The host closes the connection, and cancels its work, when the
-    /// authenticated session expires.
-    Remote(IrohTransport, Option<SystemTime>),
+    Remote(IrohTransport),
     Local(
         Box<GrantWork>,
         [u8; 32],
@@ -623,17 +615,11 @@ impl Drop for Link {
     }
 }
 impl Link {
-    fn expires(&self) -> Option<SystemTime> {
-        match self {
-            Self::Remote(_, expires) => *expires,
-            Self::Local(_, _, _, _) => None,
-        }
-    }
     async fn standing(&self, request: GetStandingRequest) -> Result<GetStandingResponse> {
         match self {
-            Self::Remote(t, _) => hellas_rpc::services::work::WorkClientImpl::new(
-                IrohTransport::new(t.connection().clone()),
-            )
+            Self::Remote(t) => hellas_rpc::services::work::WorkClientImpl::new(IrohTransport::new(
+                t.connection().clone(),
+            ))
             .get_standing(request)
             .await
             .map_err(GrantClientError::from),
@@ -644,7 +630,7 @@ impl Link {
         &self,
         request: AcceptWorkRequest,
         work: Digest,
-        input: Option<(&PreparedUpload, &(LocalStore, Scope))>,
+        (input, content): (&PreparedUpload, &(LocalStore, Scope)),
         signer: &ProducerSigningKey,
     ) -> Result<AcceptWorkResponse> {
         #[cfg(feature = "test-support")]
@@ -654,9 +640,9 @@ impl Link {
         {
             return Ok(response);
         }
-        if let Some((input, content)) = input {
+        {
             let (exporter, transport) = match self {
-                Self::Remote(transport, _) => (
+                Self::Remote(transport) => (
                     transport
                         .context()
                         .open_exporter
@@ -727,7 +713,7 @@ impl Link {
                 }};
             }
             let transferred = match self {
-                Self::Remote(remote, _) => {
+                Self::Remote(remote) => {
                     transfer!(IrohTransport::new(remote.connection().clone()))
                 }
                 Self::Local(_, _, _, _) => transfer!(transport.ok_or(GrantError::Malformed)?),
@@ -736,7 +722,7 @@ impl Link {
                 // A lost acceptance ACK can outlive its ephemeral upload scope.
                 // Recover the durable co-signature or a current policy refusal.
                 // Missing upload content is Malformed; preserve the transfer error
-                // in that case so an interrupted upload stays resumable.
+                // when the provider has no recorded acceptance.
                 let response = self.accept_existing(request.clone()).await?;
                 if matches!(
                     &response.outcome,
@@ -757,20 +743,54 @@ impl Link {
     }
     async fn accept_existing(&self, request: AcceptWorkRequest) -> Result<AcceptWorkResponse> {
         match self {
-            Self::Remote(t, _) => hellas_rpc::services::work::WorkClientImpl::new(
-                IrohTransport::new(t.connection().clone()),
-            )
+            Self::Remote(t) => hellas_rpc::services::work::WorkClientImpl::new(IrohTransport::new(
+                t.connection().clone(),
+            ))
             .accept_work(request)
             .await
             .map_err(GrantClientError::from),
             Self::Local(s, _, _, _) => Ok(s.accept(&request).await),
         }
     }
+    async fn cancel_work(
+        &self,
+        channel: ChannelId,
+        id: Digest,
+        context: &commonware_runtime::tokio::Context,
+        control_timeout: Duration,
+    ) -> bool {
+        let request = CancelWorkRequest {
+            route: Some(WorkRoute::grant(channel.0)),
+            work_id: id.as_bytes().to_vec(),
+        };
+        let cancelled = control_call(
+            context,
+            "Work/CancelWork",
+            context.current() + control_timeout,
+            self.cancel(request),
+        )
+        .await
+        .and_then(|response| response)
+        .and_then(|response| match response.outcome {
+            Some(
+                cancel_work_response::Outcome::Cancelled(_)
+                | cancel_work_response::Outcome::Ended(_),
+            ) => Ok(()),
+            Some(cancel_work_response::Outcome::Refused(refusal)) => {
+                Err(refusal_error(&refusal, None)?)
+            }
+            None => Err(GrantProtocolError::CancelOutcome.into()),
+        });
+        if let Err(error) = &cancelled {
+            tracing::warn!(work = %id, %error, "provider did not confirm cancellation");
+        }
+        cancelled.is_ok()
+    }
     async fn cancel(&self, request: CancelWorkRequest) -> Result<CancelWorkResponse> {
         match self {
-            Self::Remote(t, _) => hellas_rpc::services::work::WorkClientImpl::new(
-                IrohTransport::new(t.connection().clone()),
-            )
+            Self::Remote(t) => hellas_rpc::services::work::WorkClientImpl::new(IrohTransport::new(
+                t.connection().clone(),
+            ))
             .cancel_work(request)
             .await
             .map_err(GrantClientError::from),
@@ -782,7 +802,7 @@ impl Link {
         request: StreamResultRequest,
     ) -> Result<BoxStream<'static, Result<WorkStreamEvent>>> {
         match self {
-            Self::Remote(t, _) => {
+            Self::Remote(t) => {
                 let mut stream = hellas_rpc::services::work::WorkClientImpl::new(
                     IrohTransport::new(t.connection().clone()),
                 )
@@ -827,13 +847,6 @@ enum GrantSelection<'a> {
     Resource(hellas_auth::authority::ResourceId),
 }
 
-#[derive(Clone)]
-struct PendingUpload {
-    body: PreparedInvocation,
-    content: (LocalStore, Scope),
-    hints: hellas_store::content::SourceHints,
-}
-
 pub struct GrantSession {
     options: GrantSessionOptions,
     transport: SessionTransport,
@@ -844,7 +857,6 @@ pub struct GrantSession {
     standing_now: UnixMillis,
     /// When `observed` arrived, on the session's clock.
     observed_at: SystemTime,
-    pending_body: std::collections::BTreeMap<Digest, PendingUpload>,
 }
 impl GrantSession {
     pub fn reusable_with(&self, options: &GrantSessionOptions) -> bool {
@@ -888,9 +900,7 @@ impl GrantSession {
             &options.signer,
             context,
         )?;
-        let link = transport
-            .connect(context, deadline, options.control_timeout)
-            .await?;
+        let link = transport.connect(context, deadline).await?;
         let (standing, observed_at) =
             Self::query_standing(&target, client, context, deadline, &link).await?;
         let offer = standing.offer;
@@ -920,7 +930,6 @@ impl GrantSession {
             observed: standing.now,
             standing_now: standing.now,
             observed_at,
-            pending_body: Default::default(),
         })
     }
     pub fn offer(&self) -> &SignedOffer {
@@ -962,11 +971,7 @@ impl GrantSession {
     }
     async fn link(&self, deadline: SystemTime) -> Result<Link> {
         self.transport
-            .connect(
-                &self.options.context,
-                deadline,
-                self.options.control_timeout,
-            )
+            .connect(&self.options.context, deadline)
             .await
     }
     async fn query_standing(
@@ -1042,8 +1047,8 @@ impl GrantSession {
         self.store.tick(self.now()).await?;
         Ok(standing)
     }
-    /// Resolve only the existing proposal, without executing a replacement.
-    /// When the body was lost, an accepted proof reports Accepted with no output.
+    /// Look up the original proposal without uploading its input again.
+    /// A signed acceptance is conclusive even while the window is open.
     pub async fn recover(&mut self) -> Result<Recovery> {
         self.recover_tracked(None).await
     }
@@ -1061,46 +1066,33 @@ impl GrantSession {
             .ok_or(GrantProtocolError::PendingProposal)?;
         let a = *job.authorization();
         let signature = job.client_signature();
-        let prepared = self.pending_body.get(&id).cloned();
-        let prepared = match prepared {
-            Some(PendingUpload {
-                body,
-                content,
-                hints,
-            }) => Some((PreparedUpload::new(&body, &content, hints).await?, content)),
-            None => None,
-        };
-        let probe = prepared.is_none();
         let deadline = self.options.context.current() + self.options.control_timeout;
         let link = self.link(deadline).await?;
-        if probe {
-            self.refresh_on(&link, deadline).await?;
-            if self.now() <= a.acceptance_deadline_ms {
-                return Err(GrantClientError::RecoveryTooEarly);
-            }
-        }
+        let standing = self.refresh_on(&link, deadline).await?;
         let request = AcceptWorkRequest {
             route: Some(WorkRoute::grant(a.channel_id.0)),
             authorization: a.encode(),
             client_signature: signature.bytes().to_vec(),
-            prepared_input: prepared
-                .as_ref()
-                .map(|_| encode_reference(a.input_content))
-                .unwrap_or_default(),
+            prepared_input: Vec::new(),
         };
         let response = control_call(
             &self.options.context,
             "Work/AcceptWork recovery",
             self.options.context.current() + self.options.control_timeout,
-            link.accept(
-                request,
-                id,
-                prepared.as_ref().map(|(input, content)| (input, content)),
-                &self.options.signer,
-            ),
+            link.accept_existing(request),
         )
         .await??;
-        match self.apply_acceptance(id, response, probe, tracker).await {
+        // The lookup can overtake the original request. Only a probe started
+        // after the seller's acceptance window closed can establish refusal.
+        if standing.now <= a.acceptance_deadline_ms
+            && matches!(
+                response.outcome,
+                Some(accept_work_response::Outcome::Refused(_))
+            )
+        {
+            return Err(GrantClientError::RecoveryTooEarly);
+        }
+        match self.apply_acceptance(id, response, true, tracker).await {
             Ok(()) => Ok(Recovery::Accepted(id)),
             Err(error @ GrantClientError::Refused { .. }) => {
                 if self.store.book().pending_proposal().is_none() {
@@ -1132,7 +1124,6 @@ impl GrantSession {
                         .map_err(GrantClientError::from)?,
                 );
                 self.store.accepted(id, signature, self.now()).await?;
-                self.pending_body.remove(&id);
                 Ok(())
             }
             Some(accept_work_response::Outcome::Refused(refusal)) => {
@@ -1152,7 +1143,6 @@ impl GrantSession {
                         }
                     );
                 if conclusive && !malformed_probe {
-                    self.pending_body.remove(&id);
                     if let Some(tracker) = tracker {
                         tracker
                             .mark_rejected(id)
@@ -1179,7 +1169,6 @@ impl GrantSession {
             return Err(GrantProtocolError::AcceptanceIdentity.into());
         }
         if pending == Some(work) {
-            self.pending_body.remove(&work);
             self.store.refused(work, self.now()).await?;
         }
         Ok(())
@@ -1302,6 +1291,11 @@ impl GrantSession {
         })
     }
 
+    pub async fn cancelled(&mut self, work: Digest) -> Result<()> {
+        self.store.cancelled(work).await?;
+        Ok(())
+    }
+
     pub async fn complete(&mut self, completed: GrantCollected) -> Result<GrantWorkResult> {
         let GrantCollected {
             facts,
@@ -1356,16 +1350,8 @@ impl GrantSession {
         )?;
         let request_commitment = input.request.commitment()?;
         let grace = self.options.control_timeout;
-        // Connection and standing are one setup with one deadline.
-        let deadline = self.options.context.current() + self.options.control_timeout;
-        let link = self
-            .transport
-            .connect(
-                &self.options.context,
-                deadline,
-                Duration::from_millis(self.offer.offer().grant.max_job_millis.get()) + grace,
-            )
-            .await?;
+        let deadline = self.options.context.current() + grace;
+        let link = self.link(deadline).await?;
         // Preparation and connection setup must not spend an old standing's
         // admission window. Its clock includes every wait after response arrival.
         self.refresh_on(&link, deadline).await?;
@@ -1392,18 +1378,7 @@ impl GrantSession {
             .0
             .checked_add(self.offer.offer().grant.max_job_millis.get())
             .ok_or(GrantError::Malformed)?;
-        // Work must end, and report its terminal state, before the session
-        // that delivers it expires; the host would cancel it at that instant.
         let local = self.options.context.current();
-        let terminal = link.expires().map_or(terminal, |expires| {
-            let carried = expires
-                .duration_since(local)
-                .unwrap_or(Duration::ZERO)
-                .saturating_sub(grace)
-                .as_millis()
-                .min(u128::from(u64::MAX)) as u64;
-            terminal.min(now.0.saturating_add(carried))
-        });
         let span = terminal.saturating_sub(now.0);
         // Integer milliseconds need one tick for admission and one for execution.
         if span < 2 {
@@ -1441,7 +1416,7 @@ impl GrantSession {
         let sent = self
             .send_proposal(
                 &a,
-                (input, &prepared, content, hints),
+                (input, &prepared, content),
                 &link,
                 now,
                 proposed,
@@ -1474,7 +1449,7 @@ impl GrantSession {
                 match self
                     .send_proposal(
                         &a,
-                        (input, &prepared, content, hints),
+                        (input, &prepared, content),
                         &link,
                         now,
                         proposed,
@@ -1515,12 +1490,7 @@ impl GrantSession {
     async fn send_proposal(
         &mut self,
         a: &GrantJobAuthorizationV1,
-        (input, prepared, content, hints): (
-            &PreparedInvocation,
-            &PreparedUpload,
-            &(LocalStore, Scope),
-            &hellas_store::content::SourceHints,
-        ),
+        (input, prepared, content): (&PreparedInvocation, &PreparedUpload, &(LocalStore, Scope)),
         link: &Link,
         now: UnixMillis,
         proposed: Option<&std::sync::atomic::AtomicBool>,
@@ -1539,14 +1509,6 @@ impl GrantSession {
             .store
             .propose(&self.offer, *a, input, &self.options.signer, now, proposed)
             .await?;
-        self.pending_body.insert(
-            id,
-            PendingUpload {
-                body: input.clone(),
-                content: content.clone(),
-                hints: hints.clone(),
-            },
-        );
         let request = AcceptWorkRequest {
             route: Some(WorkRoute::grant(a.channel_id.0)),
             authorization: a.encode(),
@@ -1559,10 +1521,27 @@ impl GrantSession {
             &self.options.context,
             "Work/AcceptWork proposal",
             self.options.context.current() + self.options.control_timeout,
-            link.accept(request, id, Some((prepared, content)), &self.options.signer),
+            link.accept(request, id, (prepared, content), &self.options.signer),
         )
-        .await??;
-        self.apply_acceptance(id, response, false, tracker).await?;
+        .await
+        .and_then(|reply| reply);
+        let accepted = match response {
+            Ok(response) => self.apply_acceptance(id, response, false, tracker).await,
+            Err(error) => Err(error),
+        };
+        // The seller may already be executing when its acknowledgement is
+        // lost. Cancel just this ID, keeping the proposal pending until we
+        // can authenticate the seller's recorded decision.
+        if accepted.is_err() && self.store.book().pending_proposal() == Some(id) {
+            link.cancel_work(
+                a.channel_id,
+                id,
+                &self.options.context,
+                self.options.control_timeout,
+            )
+            .await;
+        }
+        accepted?;
         Ok(id)
     }
     pub async fn shutdown(&mut self) -> Result<()> {
@@ -1650,6 +1629,10 @@ async fn disconnect_preserves_verified_delivery_and_waits_for_confirmation_on_er
 }
 
 impl GrantDelivery {
+    pub fn work_id(&self) -> Digest {
+        self.id
+    }
+
     pub async fn collect(
         self,
         progress: Option<PaidProgress>,
@@ -1796,34 +1779,7 @@ impl GrantDelivery {
             Err(GrantProtocolError::MissingResult.into())
         };
         // A pending cancellation must not stall delivery or extend its deadline.
-        let cancellation = async {
-            let request = CancelWorkRequest {
-                route: Some(WorkRoute::grant(channel.0)),
-                work_id: id.as_bytes().to_vec(),
-            };
-            let cancelled = control_call(
-                &context,
-                "Work/CancelWork",
-                context.current() + control_timeout,
-                link.cancel(request),
-            )
-            .await
-            .and_then(|response| response)
-            .and_then(|response| match response.outcome {
-                Some(
-                    cancel_work_response::Outcome::Cancelled(_)
-                    | cancel_work_response::Outcome::Ended(_),
-                ) => Ok(()),
-                Some(cancel_work_response::Outcome::Refused(refusal)) => {
-                    Err(refusal_error(&refusal, None)?)
-                }
-                None => Err(GrantProtocolError::CancelOutcome.into()),
-            });
-            if let Err(error) = &cancelled {
-                tracing::warn!(work = %id, %error, "provider did not confirm cancellation");
-            }
-            cancelled.is_ok()
-        };
+        let cancellation = link.cancel_work(channel, id, &context, control_timeout);
         let (signed, events, output) = tokio::select! {
             biased;
             result = collect_or_cancel(delivered, cancel, cancellation) => result?,

@@ -167,12 +167,7 @@ impl WireAdaptor for AnthropicMessagesAdaptor {
                         "role": "assistant",
                         "content": [],
                         "model": state.model,
-                        "usage": usage_json(crate::Usage {
-                            input_tokens: Some(0),
-                            output_tokens: Some(0),
-                            total_tokens: Some(0),
-                            cached_input_tokens: None,
-                        }),
+                        "usage": usage_json(crate::Usage::default()),
                     },
                 }),
                 state.provenance.as_ref(),
@@ -967,10 +962,19 @@ fn tool_call_block_index(
 }
 
 fn usage_json(usage: crate::Usage) -> JsonValue {
-    json!({
-        "input_tokens": usage.input_tokens.unwrap_or(0),
-        "output_tokens": usage.output_tokens.unwrap_or(0),
-    })
+    // Messages reports uncached input separately from cache reads and writes.
+    let mut input = usage.input_tokens.unwrap_or(0);
+    let mut json = json!({"output_tokens": usage.output_tokens.unwrap_or(0)});
+    if let Some(read) = usage.cached_input_tokens {
+        input = input.saturating_sub(read);
+        json["cache_read_input_tokens"] = json!(read);
+    }
+    if let Some(written) = usage.cache_write_input_tokens {
+        input = input.saturating_sub(written);
+        json["cache_creation_input_tokens"] = json!(written);
+    }
+    json["input_tokens"] = json!(input);
+    json
 }
 
 fn stop_reason_json(stop_reason: StopReason) -> JsonValue {

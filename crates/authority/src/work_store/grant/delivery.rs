@@ -10,12 +10,13 @@ use std::sync::Weak;
 pub(crate) enum DeliveryEntry {
     Work(Weak<Delivery>),
     Content(Weak<ContentBinding>),
+    WorkContent(Weak<ContentBinding>),
 }
 impl DeliveryEntry {
     pub(super) fn cancellation(&self) -> Option<Cancellation> {
         match self {
             Self::Work(w) => w.upgrade().map(|d| d.cancellation().clone()),
-            Self::Content(w) => w.upgrade().map(|d| d.cancellation.clone()),
+            Self::Content(w) | Self::WorkContent(w) => w.upgrade().map(|d| d.cancellation.clone()),
         }
     }
     fn refresh(&self, store: &NodeStore, now: UnixMillis) {
@@ -25,7 +26,7 @@ impl DeliveryEntry {
                     let _ = d.refresh(store, now);
                 }
             }
-            Self::Content(w) => {
+            Self::Content(w) | Self::WorkContent(w) => {
                 if let Some(d) = w.upgrade() {
                     let _ = d.refresh(store, now);
                 }
@@ -35,11 +36,24 @@ impl DeliveryEntry {
 }
 
 const MAX_DELIVERIES: usize = 1024;
-/// One subject's share of the live deliveries, so a single caller cannot hold
-/// the whole table. Filling it takes 16 subjects holding grants.
-pub(crate) const MAX_DELIVERIES_PER_SUBJECT: usize = 64;
+impl DeliveryEntry {
+    fn per_subject(&self) -> usize {
+        match self {
+            Self::Content(_) => 64,
+            Self::Work(_) => super::store::MAX_OPEN_JOBS,
+            // During handoff each job has an upload scope and an execution
+            // scope. Neither should consume a result stream's slot.
+            Self::WorkContent(_) => 2 * super::store::MAX_OPEN_JOBS,
+        }
+    }
+}
 
 impl NodeStore {
+    pub(crate) fn delivering(&self, id: hellas_auth::Digest) -> bool {
+        self.deliveries.iter().any(|(_, entry)|
+            matches!(entry, DeliveryEntry::Work(w) if w.upgrade().is_some_and(|d| d.id == id)))
+    }
+
     pub(crate) fn register_delivery(
         &mut self,
         subject: PrincipalId,
@@ -51,9 +65,12 @@ impl NodeStore {
             || self
                 .deliveries
                 .iter()
-                .filter(|(owner, _)| *owner == subject)
+                .filter(|(owner, other)| {
+                    *owner == subject
+                        && std::mem::discriminant(other) == std::mem::discriminant(&entry)
+                })
                 .count()
-                >= MAX_DELIVERIES_PER_SUBJECT
+                >= entry.per_subject()
         {
             return Err(GrantError::StateCapacity.into());
         }

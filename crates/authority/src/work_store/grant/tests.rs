@@ -9,7 +9,7 @@ use hellas_rpc::*;
 use proptest::prelude::*;
 use {crate::model::grant::budget::*, crate::model::grant::records::*, crate::model::grant::*};
 use {
-    hellas_admission::{Ask, Book, Discharged, HoldId, Key, Refusal, Why},
+    hellas_admission::{Ask, Book, Discharged, HoldId, Refusal, Why},
     hellas_authority::work_store::grant::GrantOutcome,
     hellas_authority::work_store::grant::NodeStore,
     hellas_authority::work_store::grant::NodeStoreError,
@@ -509,20 +509,7 @@ async fn checkpoint_recovery_retains_the_original_cosignature() {
             node.used(BudgetNode::Machine, Meter::Requests),
             u64::from(dispatched)
         );
-        assert_eq!(
-            node.store
-                .state()
-                .ledger()
-                .occupied(Key::Machine, Meter::Requests, 1003),
-            u64::from(dispatched)
-        );
-        assert_eq!(
-            node.store
-                .state()
-                .ledger()
-                .occupied(Key::Machine, Meter::Requests, 4000),
-            0
-        );
+        assert_eq!(node.store.state().ledger().holds().count(), 0);
         node.now = UnixMillis(1004);
         assert_eq!(
             node.accept(FRIEND, ids::FRIEND_GRANT, &request)
@@ -890,13 +877,7 @@ async fn ownership_recovery_preserves_spent_usage_pending_jobs_and_nonce_history
         GrantOutcome::Released
     );
     assert_eq!(used(&store, BudgetNode::Machine, Meter::Requests), 2);
-    assert_eq!(
-        store
-            .state()
-            .ledger()
-            .occupied(Key::Machine, Meter::Requests, 1001),
-        1
-    );
+    assert_eq!(store.state().ledger().holds().count(), 0);
     let mut replay = queued;
     replay.delivery_deadline_ms.0 += 1;
     let replay_signature = principal(1)

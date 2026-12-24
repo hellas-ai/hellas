@@ -61,7 +61,7 @@ fn render_response_accepts_raw_blocks() {
             input_tokens: Some(3),
             output_tokens: Some(2),
             total_tokens: Some(5),
-            cached_input_tokens: None,
+            ..Default::default()
         }),
         stop_reason: StopReason::EndOfText,
         provenance: Some(Provenance {
@@ -86,6 +86,8 @@ fn render_response_accepts_raw_blocks() {
     assert_eq!(body["type"], "message");
     assert_eq!(body["content"][0]["text"], "done");
     assert_eq!(body["usage"]["input_tokens"], 3);
+    assert!(body["usage"].get("cache_read_input_tokens").is_none());
+    assert!(body["usage"].get("cache_creation_input_tokens").is_none());
     assert_eq!(
         body["hellas"],
         json!({"commitment": "aa".repeat(32), "provider": "secp256k1:02", "transcript": "c2lnbmVk"})
@@ -172,13 +174,19 @@ fn stream_finish_renders_delta_and_stop() {
                     input_tokens: Some(1),
                     output_tokens: Some(2),
                     total_tokens: Some(3),
-                    cached_input_tokens: None,
+                    cached_input_tokens: Some(0),
+                    ..Default::default()
                 }),
             },
         )
         .unwrap();
     assert_eq!(events.len(), 2);
     assert_eq!(events[0].name.as_deref(), Some("message_delta"));
+    let WireEventData::Json(delta) = &events[0].data else {
+        panic!("expected message_delta")
+    };
+    assert_eq!(delta["usage"]["cache_read_input_tokens"], 0);
+    assert!(delta["usage"].get("cache_creation_input_tokens").is_none());
     assert_eq!(events[1].name.as_deref(), Some("message_stop"));
 }
 
@@ -277,7 +285,7 @@ fn stream_tool_call_events_render_anthropic_blocks() {
                     input_tokens: Some(4),
                     output_tokens: Some(2),
                     total_tokens: Some(6),
-                    cached_input_tokens: None,
+                    ..Default::default()
                 }),
             },
         )
@@ -815,4 +823,22 @@ fn claude_codes_inner_system_entry_is_hoisted_only_under_the_quirk() {
         blocks(&kept["system"]).len(),
         blocks(&request["system"]).len()
     );
+}
+
+#[test]
+fn messages_cache_counts_must_have_a_representable_input_total() {
+    use crate::seller::{Decoder, Dialect};
+    for usage in [
+        json!({"cache_read_input_tokens": 2}),
+        json!({"input_tokens": u64::MAX, "cache_creation_input_tokens": 1}),
+        json!({"input_tokens": u64::MAX, "output_tokens": 1}),
+    ] {
+        let mut decoder = Decoder::for_dialect(Dialect::AnthropicMessages);
+        let delta =
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":usage});
+        decoder
+            .push(format!("data: {delta}\n\ndata: {{\"type\":\"message_stop\"}}\n\n").as_bytes())
+            .unwrap();
+        assert!(decoder.finish().is_err());
+    }
 }

@@ -48,6 +48,8 @@ struct FixtureBuilder {
     inspect: Option<fn(&hellas_rpc::fetch::FetchInput)>,
     max_job_millis: Option<u64>,
     transport_key: u8,
+    capacity: u16,
+    large_fetch_reservations: bool,
     max_in_flight: usize,
     hold_first: bool,
     stop_on_cancel: bool,
@@ -100,9 +102,22 @@ impl FixtureBuilder {
             Window::Total,
             self.budget,
         )]);
+        allowance = allowance.with_concurrency(self.capacity);
         let template = chat_resource("https://private.fixture", 6);
         let resource = &mut allowance.definition.policies[0];
         resource.name = "chat".into();
+        if self.large_fetch_reservations {
+            // Large permitted prompts and result spools must still admit 24 small requests.
+            let [Admission::Fetch { admission }] =
+                resource.invocation_policy.admissions.as_mut_slice()
+            else {
+                panic!("expected a single Fetch admission");
+            };
+            admission.limits.max_request_body_bytes =
+                hellas_fetch::http::MAX_FETCH_REQUEST_BODY_BYTES as u32;
+            admission.limits.max_spool_bytes =
+                hellas_rpc::protocol::invocation::MAX_INVOCATION_BYTES as u64;
+        }
         use_http(resource, template.clone());
         if self.two_resources {
             let mut second = resource.clone();
@@ -128,7 +143,7 @@ impl FixtureBuilder {
             allowance.definition.max_job_millis = std::num::NonZeroU64::new(millis).unwrap();
         }
         let backend = Backend {
-            slots: Arc::new(Semaphore::new(2)),
+            slots: Arc::new(Semaphore::new(usize::from(self.capacity))),
             finish: self.completion,
             first: self
                 .hold_first
@@ -141,7 +156,7 @@ impl FixtureBuilder {
         let host = crate::test_support::Host::builder()
             .with_transport_key(self.transport_key)
             .with_allowance(allowance)
-            .with_capacity(Capacity::new(2))
+            .with_capacity(Capacity::new(self.capacity))
             .with_backend(backend)
             .build()
             .await;
@@ -227,6 +242,8 @@ impl Fixture {
             inspect: None,
             max_job_millis: None,
             transport_key: 5,
+            capacity: 2,
+            large_fetch_reservations: false,
             max_in_flight: 32,
             hold_first: false,
             stop_on_cancel: false,
@@ -994,14 +1011,20 @@ async fn queued_requests_wait_without_a_deadline_and_cancel_on_disconnect() {
     fixture.shutdown().await;
 }
 
-/// The host cancels work, and closes its connection, when the session that
-/// delivers it expires. A longer allowance is cut to what the session carries.
 #[tokio::test]
-async fn remote_jobs_end_before_the_session_that_delivers_them() {
+async fn remote_jobs_get_the_configured_deadline_even_on_a_warm_session() {
     let fixture = Fixture::builder()
         .with_max_job_millis(20 * 60_000)
         .build()
         .await;
+    drop(fixture.session().await);
+    fixture.remote.endpoint.set_alpns(Vec::new());
+    let timeout = fixture.options().control_timeout;
+    commonware_runtime::Clock::sleep(
+        &hellas_channel::test_support::context(),
+        timeout + Duration::from_millis(100),
+    )
+    .await;
     fixture.result(None).await.unwrap();
     let channel = fixture.session().await.store().channel().id;
     let state = fixture.host.world.snapshot().await;
@@ -1015,12 +1038,9 @@ async fn remote_jobs_end_before_the_session_that_delivers_them() {
         panic!("one finished job")
     };
     let a = terminal.outcome.authorization;
-    // The five-second control timeout bounds admission, and one further
-    // control timeout is kept for delivery before the session ends.
-    let span = a.terminal_deadline_ms.0 - (a.acceptance_deadline_ms.0 - 5_000);
-    let carried = hellas_auth::authority::MAX_SESSION_LIFETIME_MS - 5_000;
+    let span = a.terminal_deadline_ms.0 - (a.acceptance_deadline_ms.0 - timeout.as_millis() as u64);
     assert!(
-        span <= carried && span > carried - 1_000,
+        (20 * 60_000 - 1_000..=20 * 60_000).contains(&span),
         "signed {span} ms"
     );
     fixture.shutdown().await;
@@ -1375,6 +1395,68 @@ async fn check_grant_failover(first: Fixture, second: Fixture, network: tokio::r
 }
 
 #[tokio::test]
+async fn a_full_grant_shares_one_connection_and_leaves_control_capacity() {
+    let fixture = FixtureBuilder {
+        capacity: 24,
+        large_fetch_reservations: true,
+        ..Fixture::builder()
+            .with_max_job_millis(30 * 60_000)
+            .with_budget(1_000)
+            .max_in_flight(24)
+            .stopping_on_cancel()
+    }
+    .build()
+    .await;
+    let http = fixture.http().await;
+    drop(fixture.session().await);
+    fixture.remote.endpoint.set_alpns(Vec::new());
+    let mut held = Vec::new();
+    for _ in 0..24 {
+        let response = http.send().await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        held.push(response);
+    }
+    assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 24);
+    assert_eq!(
+        http.status().await,
+        reqwest::StatusCode::SERVICE_UNAVAILABLE
+    );
+    drop(held.pop());
+    tokio::select! {
+        () = fixture.host.backend.cancelled.notified() => {}
+        () = commonware_runtime::Clock::sleep(
+            &hellas_channel::test_support::context(), Duration::from_secs(10)
+        ) => panic!("CancelWork blocked behind open result streams"),
+    }
+    for _ in 0..24 {
+        fixture.host.backend.finish.release();
+    }
+    for response in held {
+        assert!(response.text().await.unwrap().contains("[DONE]"));
+    }
+    http.server.shutdown().await.unwrap();
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn losing_the_grant_connection_cancels_accepted_execution() {
+    let fixture = Fixture::builder().stopping_on_cancel().build().await;
+    let http = fixture.http().await;
+    let response = http.send().await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    fixture.remote.endpoint.close().await;
+    tokio::select! {
+        () = fixture.host.backend.cancelled.notified() => {}
+        () = commonware_runtime::Clock::sleep(&hellas_channel::test_support::context(), Duration::from_secs(10)) =>
+            panic!("connection loss left a grant running"),
+    }
+    drop(response);
+    fixture.host.backend.finish.release();
+    http.server.shutdown().await.unwrap();
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn grant_jobs_overlap_and_finish_after_disconnect() {
     grant_concurrency(false).await;
 }
@@ -1671,5 +1753,55 @@ async fn watch_reports_health_for_every_resource_on_a_shared_grant() {
                 .all(|backend| backend.down == down)
         );
     }
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn completed_grants_do_not_fill_the_live_job_table() {
+    let fixture = Fixture::builder()
+        .with_budget(10_000)
+        .with_max_job_millis(30 * 60_000)
+        .build()
+        .await;
+    for n in 1..=260 {
+        fixture
+            .result(None)
+            .await
+            .unwrap_or_else(|e| panic!("job {n}: {e:?}"));
+    }
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_grant_stop_cancels_accepted_work() {
+    use crate::execution::{
+        AttemptError, Controls, ExecutionSession, ExecutionTerms, RequestStopped, stop_on,
+    };
+    let fixture = Fixture::builder().stopping_on_cancel().build().await;
+    let mut session = fixture.session().await;
+    let resource = session.offer().offer().grant.policies[0].resource;
+    let started = fixture.host.backend.started.clone();
+    let controls = Controls {
+        stop: Some(stop_on(async move { started.notified().await })),
+        ..Default::default()
+    };
+    let result = ExecutionSession::Grant(&mut session)
+        .run(
+            &WorkRequest::Fetch(fixture.request(None)),
+            ExecutionTerms::Grant { resource },
+            &fixture.gateway.signer,
+            controls,
+            None,
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(AttemptError::Stopped(RequestStopped::Disconnected))
+    ));
+    assert_eq!(session.store().book().jobs().len(), 0);
+    assert_eq!(session.store().next_nonce().unwrap(), 2);
+    drop(session);
+    fixture.host.backend.cancelled.notified().await;
+    fixture.host.backend.finish.release();
     fixture.shutdown().await;
 }

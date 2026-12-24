@@ -109,6 +109,7 @@ impl Upstream {
         let Self::Http {
             allowed_hosts,
             plain_http_hosts,
+            silence_timeout_seconds,
             allow_private_addresses,
             credentials,
             ..
@@ -125,15 +126,18 @@ impl Upstream {
             })
             .collect::<Result<_, Box<dyn std::error::Error + Send + Sync>>>()?;
         Ok(FetchRouteEntry::new(
-            Arc::new(hellas_providers::HttpFetchProvider::new(
-                hellas_providers::HttpEgressPolicy {
-                    allowed_hosts: allowed_hosts.clone(),
-                    plain_http_hosts: plain_http_hosts.clone(),
-                    allow_private_addresses: *allow_private_addresses,
-                },
-                credentials,
-                context,
-            )?),
+            Arc::new(
+                hellas_providers::HttpFetchProvider::new(
+                    hellas_providers::HttpEgressPolicy {
+                        allowed_hosts: allowed_hosts.clone(),
+                        plain_http_hosts: plain_http_hosts.clone(),
+                        allow_private_addresses: *allow_private_addresses,
+                    },
+                    credentials,
+                    context,
+                )?
+                .with_silence_timeout_seconds(*silence_timeout_seconds),
+            ),
             Arc::new(hellas_providers::HttpFetchAdaptorFactory::new()?),
         )?)
     }

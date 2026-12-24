@@ -144,7 +144,7 @@ async fn distinct_application_credentials_share_one_subject_budget() {
 }
 
 #[tokio::test]
-async fn recovery_retains_duties_above_a_narrowed_concurrency_limit() {
+async fn recovery_charges_running_jobs_once_and_reopens_the_shared_slot() {
     let directory = tempfile::tempdir().unwrap();
     let mut house = Household::new(directory.path()).await;
     let [desktop, laptop] = house.proposals();
@@ -158,7 +158,7 @@ async fn recovery_retains_duties_above_a_narrowed_concurrency_limit() {
         ledger::definition(house.node.store.state().ledger(), shared_budget()).unwrap();
     budget.revision.0 += 1;
     budget.max_in_flight = NonZeroU16::new(1).unwrap();
-    budget.limits = requests(1);
+    budget.limits = requests(3);
     house
         .node
         .store
@@ -167,9 +167,17 @@ async fn recovery_retains_duties_above_a_narrowed_concurrency_limit() {
         .unwrap();
     run(&mut house.node, &house.desktop, &desktop).await;
     run(&mut house.node, &house.laptop, &laptop).await;
-    house.node.store.rotate().await.unwrap();
     house.node.now = UnixMillis(1001);
-    house.node = house.node.reopen().await;
+    for _ in 0..2 {
+        house.node.store.rotate().await.unwrap();
+        house.node = house.node.reopen().await;
+        let available = house
+            .node
+            .store
+            .allowance(shared_budget(), house.node.now)
+            .unwrap();
+        assert_eq!(available.concurrent_remaining, 1);
+    }
     for node in ledger::path(house.node.store.state().ledger(), shared_budget()).unwrap() {
         assert_eq!(house.node.used(node, Meter::Requests), 2);
         assert_eq!(
@@ -181,18 +189,23 @@ async fn recovery_retains_duties_above_a_narrowed_concurrency_limit() {
                 .reserved(node.key(), Meter::Requests),
             0
         );
-        assert_eq!(
-            house.node.store.state().ledger().occupied(
-                node.key(),
-                Meter::Requests,
-                house.node.now.0
-            ),
-            2
-        );
     }
     let extra = house.node.proposal(FRIEND, ids::LAPTOP_ALLOWANCE, 2);
-    assert_err!(submit(&mut house.node, &house.laptop, &extra).await,
-        NodeStoreError::Refused(Refusal { at, why: Why::Limit(_, Window::Held, _), .. }) if at == shared_budget().key());
+    submit(&mut house.node, &house.laptop, &extra)
+        .await
+        .unwrap();
+    run(&mut house.node, &house.laptop, &extra).await;
+    house
+        .node
+        .finish(
+            &extra,
+            Usage::Observed(Charge([1, 0, 2, 0, 0, 0, 0])),
+            false,
+        )
+        .await;
+    let over = house.node.proposal(FRIEND, ids::ALLOWANCE, 2);
+    assert_err!(submit(&mut house.node, &house.desktop, &over).await,
+        NodeStoreError::Refused(Refusal { at, why: Why::Impossible(Meter::Requests, Window::Total, _), .. }) if at == shared_budget().key());
 }
 
 #[tokio::test]

@@ -81,7 +81,8 @@ fn hello(dialect: Dialect) -> String {
                 json!({"choices": [{"index": 0, "delta": {"content": "Hello"}}]}),
                 json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
                 json!({"choices": [], "usage": {
-                    "prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4,
+                    "prompt_tokens": 6, "completion_tokens": 1, "total_tokens": 7,
+                    "prompt_tokens_details": {"cached_tokens": 2, "cache_write_tokens": 1},
                 }}),
             ]) + "data: [DONE]\n\n"
         }
@@ -99,7 +100,8 @@ fn hello(dialect: Dialect) -> String {
 /// A completed Responses stream of `events`.
 fn responses(mut events: Vec<Value>) -> String {
     events.push(json!({"type": "response.completed", "response": {
-        "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4},
+        "usage": {"input_tokens": 6, "output_tokens": 1, "total_tokens": 7,
+                  "input_tokens_details": {"cached_tokens": 2, "cache_write_tokens": 1}},
     }}));
     sse(&events)
 }
@@ -110,12 +112,13 @@ fn message(index: usize, text: &str) -> Value {
 
 /// A Messages stream of the content block events `blocks`.
 fn messages(blocks: &[Value]) -> String {
-    let mut events =
-        vec![json!({"type": "message_start", "message": {"usage": {"input_tokens": 3}}})];
+    let mut events = vec![json!({"type": "message_start", "message": {"usage": {
+        "input_tokens": 3, "cache_read_input_tokens": 2, "cache_creation_input_tokens": 1
+    }}})];
     events.extend_from_slice(blocks);
     events.push(
         json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
-        "usage": {"output_tokens": 1}}),
+        "usage": {"input_tokens": 3, "output_tokens": 1}}),
     );
     events.push(json!({"type": "message_stop"}));
     sse(&events)
@@ -258,12 +261,8 @@ const DIALECTS: [Dialect; 3] = [
     Dialect::AnthropicMessages,
 ];
 
-/// Every client protocol reaches every seller protocol through the one
-/// translated route, and a client in the seller's own protocol is sent its
-/// request as it would be natively.
-#[tokio::test]
-async fn every_client_protocol_reaches_every_seller_protocol() {
-    let clients = [
+fn clients() -> [(&'static str, Value); 4] {
+    [
         (
             "/v1/chat/completions",
             json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}),
@@ -275,13 +274,86 @@ async fn every_client_protocol_reaches_every_seller_protocol() {
                 "messages": [{"role": "user", "content": "hi"}]}),
         ),
         ("/v1/completions", json!({"model": "m", "prompt": "hi"})),
-    ];
+    ]
+}
+
+#[tokio::test]
+async fn streaming_cache_usage_survives_every_protocol_pair() {
     for dialect in DIALECTS {
-        for (client, request) in &clients {
+        for (client, mut request) in clients() {
+            let (router, _) = app(seller(dialect), hello(dialect)).await;
+            request["stream"] = json!(true);
+            if client.ends_with("/completions") {
+                request["stream_options"] = json!({"include_usage": true});
+            }
+            let (status, body) = post(router, client, request).await;
+            assert_eq!(status, 200, "{client} to {dialect:?}: {body}");
+            let mut data = body
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .rev();
+            let last = data.next().unwrap();
+            let usage = match client {
+                "/v1/responses" => {
+                    let event: Value = serde_json::from_str(last).unwrap();
+                    assert_eq!(event["type"], "response.completed");
+                    event["response"]["usage"].clone()
+                }
+                "/v1/messages" => {
+                    assert_eq!(
+                        serde_json::from_str::<Value>(last).unwrap()["type"],
+                        "message_stop"
+                    );
+                    let delta: Value = serde_json::from_str(data.next().unwrap()).unwrap();
+                    assert_eq!(delta["type"], "message_delta");
+                    delta["usage"].clone()
+                }
+                _ => {
+                    assert_eq!(last, "[DONE]");
+                    let chunk: Value = serde_json::from_str(data.next().unwrap()).unwrap();
+                    assert_eq!(chunk["choices"], json!([]));
+                    chunk["usage"].clone()
+                }
+            };
+            assert_eq!(usage, expected_usage(client), "{client} to {dialect:?}");
+        }
+    }
+}
+
+fn expected_usage(client: &str) -> Value {
+    match client {
+        "/v1/messages" => json!({
+            "input_tokens": 3, "output_tokens": 1,
+            "cache_read_input_tokens": 2, "cache_creation_input_tokens": 1,
+        }),
+        "/v1/responses" => json!({
+            "input_tokens": 6, "output_tokens": 1, "total_tokens": 7,
+            "input_tokens_details": {"cached_tokens": 2, "cache_write_tokens": 1},
+        }),
+        _ => json!({
+            "prompt_tokens": 6, "completion_tokens": 1, "total_tokens": 7,
+            "prompt_tokens_details": {"cached_tokens": 2, "cache_write_tokens": 1},
+        }),
+    }
+}
+
+/// Every client protocol reaches every seller protocol through the one
+/// translated route, and a client in the seller's own protocol is sent its
+/// request as it would be natively.
+#[tokio::test]
+async fn every_client_protocol_reaches_every_seller_protocol() {
+    for dialect in DIALECTS {
+        for (client, request) in &clients() {
             let (app, vendor) = app(seller(dialect), hello(dialect)).await;
             let (status, body) = post(app, client, request.clone()).await;
             assert_eq!(status, 200, "{client} to {dialect:?}: {body}");
             assert!(body.contains("Hello"), "{client} to {dialect:?}: {body}");
+            let response: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                response["usage"],
+                expected_usage(client),
+                "{client} to {dialect:?}"
+            );
             let sent = sent(&vendor, dialect);
             assert_eq!(sent["model"], "m");
             if *client == path(dialect) {

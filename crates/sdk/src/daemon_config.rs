@@ -141,6 +141,9 @@ pub enum BackendKind {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Upstream {
     Http {
+        /// Maximum wait for final headers or the next response chunk. Defaults to 600 seconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        silence_timeout_seconds: Option<std::num::NonZeroU32>,
         allowed_hosts: Vec<String>,
         #[serde(default)]
         plain_http_hosts: Vec<String>,

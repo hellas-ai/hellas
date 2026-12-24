@@ -241,11 +241,7 @@ impl NodeStore {
             .node(id.key())
             .ok_or(ledger::LedgerError::UnknownNode)?;
         let ancestors = ledger::path(book, id)?;
-        // Charged recovery occupancy holds capacity until its terminal deadline.
-        let active = |id: BudgetNode| {
-            book.reserved(id.key(), Meter::Requests)
-                + book.occupied(id.key(), Meter::Requests, now.0)
-        };
+        let active = |id: BudgetNode| book.reserved(id.key(), Meter::Requests);
         let mut concurrent_remaining = ledger::concurrent(node.spec());
         for ancestor in &ancestors {
             let capacity = book

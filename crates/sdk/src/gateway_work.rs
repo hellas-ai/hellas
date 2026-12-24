@@ -1572,20 +1572,13 @@ impl Backend {
                     .map_err(|error| pre(error.into()))?;
             }
         }
-        if self.down.load(std::sync::atomic::Ordering::Acquire) && guard.is_some() {
-            return Err(pre(ExecutionError::RecoveryRequired));
-        }
         if guard.is_none() {
-            let opened = unless_stopped(stop, None, async {
-                let mut session =
-                    crate::grant_client::GrantSession::open(options.clone(), transport.clone())
-                        .await?;
-                session.recover().await?;
-                Ok::<_, crate::grant_client::GrantClientError>(session)
-            })
-            .await?
-            .map_err(|error| pre(error.into()))?;
-            *guard = Some(opened);
+            let open = crate::grant_client::GrantSession::open(options.clone(), transport.clone());
+            *guard = Some(
+                unless_stopped(stop, None, open)
+                    .await?
+                    .map_err(|error| pre(error.into()))?,
+            );
             self.health(None, 0);
         }
         drop(guard);
@@ -1599,9 +1592,13 @@ impl Backend {
             policy.resource,
             (context, None, stop, requester.observers(), &proposed),
             None,
-            true,
         )
         .await?;
+        // A failed request affects routing preference. Only the journal can
+        // tell us that a proposal needs recovery before the next admission.
+        if self.down.load(std::sync::atomic::Ordering::Acquire) {
+            self.health(None, 0);
+        }
         requester.delivery()(&completed)
             .map_err(|error| committed(ExecutionError::Delivery(error)))?;
         Ok(completed)
@@ -1998,6 +1995,11 @@ fn gateway_error(error: ExecutionError) -> WorkGatewayError {
     }
 }
 
+fn grant_dial_failed(error: &GrantClientError) -> bool {
+    matches!(error, GrantClientError::Client(hellas_client::ClientError::Source { source, .. })
+        if source.is::<iroh::endpoint::ConnectError>())
+}
+
 fn grant_error(e: GrantClientError) -> WorkGatewayError {
     use hellas_rpc::pb::work::{GrantRefusalCode as C, WorkRefused};
     let code = match &e {
@@ -2038,13 +2040,19 @@ fn grant_error(e: GrantClientError) -> WorkGatewayError {
         | GrantClientError::Client(hellas_client::ClientError::Wire { source: status, .. }) => {
             status.code() == hellas_wire::WireCode::Unavailable
         }
-        GrantClientError::Client(hellas_client::ClientError::Source { source, .. }) => {
-            source.is::<iroh::endpoint::ConnectError>()
-        }
-        _ => false,
+        _ => grant_dial_failed(&e),
     };
     if unreachable {
+        let reason = if grant_dial_failed(&e) {
+            "provider_dial"
+        } else {
+            "wire_unavailable"
+        };
+        tracing::warn!(reason, "grant provider unavailable");
         return WorkGatewayError::Unreachable(Box::new(e));
+    }
+    if let Some(reason) = code {
+        tracing::debug!(?reason, "grant request refused");
     }
     match code {
         Some(C::Budget) => WorkGatewayError::Quota(Box::new(e)),
