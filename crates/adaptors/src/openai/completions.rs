@@ -19,6 +19,7 @@ pub struct ParsedCompletionRequest {
     pub prompt: String,
     pub max_tokens: Option<u32>,
     pub stream: Option<bool>,
+    pub include_usage: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,6 +28,7 @@ pub struct CompletionStreamState {
     created: i64,
     model: String,
     provenance: Option<crate::Provenance>,
+    usage: Option<crate::Usage>,
 }
 
 impl WireAdaptor for OpenAiCompletionsAdaptor {
@@ -54,6 +56,7 @@ impl WireAdaptor for OpenAiCompletionsAdaptor {
             created: context.created_at,
             model: request.model.clone(),
             provenance: None,
+            usage: None,
         }
     }
 
@@ -104,7 +107,7 @@ impl WireAdaptor for OpenAiCompletionsAdaptor {
 
     fn render_stream_event(
         &self,
-        _request: &Self::ParsedRequest,
+        request: &Self::ParsedRequest,
         state: &mut Self::StreamState,
         event: OutputEvent,
     ) -> AdaptorResult<Vec<WireStreamEvent>> {
@@ -132,8 +135,11 @@ impl WireAdaptor for OpenAiCompletionsAdaptor {
             | OutputEvent::Adaptor(_) => Err(AdaptorError::unsupported(
                 "text completions cannot render tool or adaptor-specific events",
             )),
-            OutputEvent::Usage(_)
-            | OutputEvent::ProviderItem(_)
+            OutputEvent::Usage(usage) => {
+                state.usage = Some(usage);
+                Ok(Vec::new())
+            }
+            OutputEvent::ProviderItem(_)
             | OutputEvent::TextAnnotation(_)
             | OutputEvent::ReasoningItem(_)
             | OutputEvent::Logprobs(_) => Ok(Vec::new()),
@@ -150,16 +156,24 @@ impl WireAdaptor for OpenAiCompletionsAdaptor {
                     },
                 }),
             )]),
-            OutputEvent::Finished { stop_reason, .. } => Ok(vec![
-                WireStreamEvent::json(
+            OutputEvent::Finished { stop_reason, usage } => {
+                let mut events = vec![WireStreamEvent::json(
                     None,
                     completion_chunk_json(state, String::new(), Some(stop_reason)),
-                ),
-                WireStreamEvent {
+                )];
+                if request.include_usage
+                    && let Some(usage) = usage.or(state.usage)
+                {
+                    let mut chunk = completion_chunk(state, json!([]));
+                    chunk["usage"] = usage_json(usage);
+                    events.push(WireStreamEvent::json(None, chunk));
+                }
+                events.push(WireStreamEvent {
                     name: None,
                     data: WireEventData::Text("[DONE]".to_string()),
-                },
-            ]),
+                });
+                Ok(events)
+            }
         }
     }
 
@@ -189,12 +203,14 @@ impl ParsedCompletionRequest {
         let prompt = required_string(object, "prompt")?;
         let max_tokens = optional_u32(object, "max_tokens")?;
         let stream = optional_bool(object, "stream")?;
+        let include_usage = super::stream_include_usage(object)?;
         Ok(Self {
             raw,
             model,
             prompt,
             max_tokens,
             stream,
+            include_usage,
         })
     }
 
@@ -241,17 +257,24 @@ fn completion_chunk_json(
     text: String,
     stop_reason: Option<StopReason>,
 ) -> JsonValue {
+    completion_chunk(
+        state,
+        json!([{
+            "index": 0,
+            "text": text,
+            "finish_reason": stop_reason.map(finish_reason_json),
+        }]),
+    )
+}
+
+fn completion_chunk(state: &CompletionStreamState, choices: JsonValue) -> JsonValue {
     attach_hellas(
         json!({
             "id": state.id,
             "object": "text_completion",
             "created": state.created,
             "model": state.model,
-            "choices": [{
-                "index": 0,
-                "text": text,
-                "finish_reason": stop_reason.map(finish_reason_json).unwrap_or(JsonValue::Null),
-            }],
+            "choices": choices,
         }),
         state.provenance.as_ref(),
     )

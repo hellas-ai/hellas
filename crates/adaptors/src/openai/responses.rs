@@ -1372,8 +1372,8 @@ fn usage_json(usage: Usage) -> JsonValue {
             usage.input_tokens.unwrap_or(0).saturating_add(usage.output_tokens.unwrap_or(0))
         }),
     });
-    if let Some(cached) = usage.cached_input_tokens {
-        json["input_tokens_details"] = json!({ "cached_tokens": cached });
+    if let Some(details) = super::token_details(usage) {
+        json["input_tokens_details"] = details;
     }
     json
 }
@@ -1579,6 +1579,10 @@ mod tests {
             json!([citation])
         );
         assert_eq!(completed["response"]["usage"]["input_tokens"], 12807);
+        assert_eq!(
+            completed["response"]["usage"]["input_tokens_details"]["cached_tokens"],
+            4352
+        );
     }
 
     #[test]
@@ -1662,7 +1666,7 @@ mod tests {
                         input_tokens: Some(5),
                         output_tokens: Some(1),
                         total_tokens: Some(6),
-                        cached_input_tokens: None,
+                        ..Default::default()
                     }),
                     stop_reason: StopReason::EndOfText,
                     provenance: Some(Provenance {
@@ -1810,7 +1814,7 @@ mod tests {
                             input_tokens: Some(5),
                             output_tokens: Some(1),
                             total_tokens: Some(6),
-                            cached_input_tokens: None,
+                            ..Default::default()
                         }),
                     },
                 )
@@ -2059,7 +2063,7 @@ mod tests {
                             input_tokens: Some(5),
                             output_tokens: Some(1),
                             total_tokens: Some(6),
-                            cached_input_tokens: None,
+                            ..Default::default()
                         }),
                     },
                 )

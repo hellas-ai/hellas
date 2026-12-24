@@ -271,6 +271,9 @@ impl Decoder {
                     cached_input_tokens: usage
                         .pointer("/prompt_tokens_details/cached_tokens")
                         .and_then(JsonValue::as_u64),
+                    cache_write_input_tokens: usage
+                        .pointer("/prompt_tokens_details/cache_write_tokens")
+                        .and_then(JsonValue::as_u64),
                 });
             }
             let Some(choice) = chunk["choices"].get(0) else {

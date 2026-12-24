@@ -310,7 +310,7 @@ mod tests {
                         input_tokens: Some(3),
                         output_tokens: Some(2),
                         total_tokens: Some(5),
-                        cached_input_tokens: None,
+                        ..Default::default()
                     }),
                 }
                 .into()),
@@ -358,7 +358,7 @@ mod tests {
                 input_tokens: Some(3),
                 output_tokens: Some(2),
                 total_tokens: Some(5),
-                cached_input_tokens: None,
+                ..Default::default()
             })
         );
     }
