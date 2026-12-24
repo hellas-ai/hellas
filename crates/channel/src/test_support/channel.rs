@@ -671,7 +671,7 @@ pub async fn store_at(
     store_for_channel(root, ready.channel(), side, height).await
 }
 
-pub(crate) async fn store_for_channel(
+pub async fn store_for_channel(
     root: &std::path::Path,
     channel: &crate::model::work::PaidChannel,
     side: Side,

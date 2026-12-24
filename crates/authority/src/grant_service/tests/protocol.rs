@@ -72,6 +72,22 @@ fn refusal(response: AcceptWorkResponse) -> GrantRefusalCode {
     };
     GrantRefusalCode::try_from(refused.grant.unwrap().code).unwrap()
 }
+fn grant_service(
+    store: NodeStore,
+    backend: Backend,
+    content: hellas_store::content::DiskStore,
+) -> GrantService {
+    GrantService::new(
+        store,
+        Arc::new(principal(2).1),
+        backend,
+        vec![],
+        hellas_channel::test_support::context(),
+        content,
+    )
+    .unwrap()
+}
+
 async fn service(
     root: &std::path::Path,
     store: NodeStore,
@@ -82,15 +98,8 @@ async fn service(
     super::GrantWork,
     hellas_auth::authority::CredentialSecret,
 ) {
-    let service = GrantService::new(
-        store,
-        Arc::new(principal(2).1),
-        backend,
-        vec![],
-        hellas_channel::test_support::context(),
-        crate::test_support::content_store(root).await,
-    )
-    .unwrap();
+    let content = crate::test_support::content_store(root).await;
+    let service = grant_service(store, backend, content);
     let (work, credential) =
         common_node::execution(&service, secret, &principal(1).1, GrantId([1; 16])).await;
     (service, work, credential)

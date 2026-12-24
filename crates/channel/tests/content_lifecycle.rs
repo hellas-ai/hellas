@@ -1,6 +1,8 @@
 use hellas_channel::{
+    model::setup::WorkChannelDescriptor,
     model::work::{encode_transcript, result_digest, signing_hash, work_id},
     test_support::channel as fixture,
+    work::WorkService,
     work_store::{ChannelRecord, ChannelStore},
 };
 use hellas_kernel::Secp256k1Verifier;
@@ -190,23 +192,38 @@ async fn invalid_result_leaves_exact_retained_allowance_available_for_valid_deli
     assert_eq!(actual, transcript);
 }
 
+async fn provider_journal(root: &std::path::Path) -> (WorkChannelDescriptor, ChannelStore) {
+    let descriptor = fixture::descriptor();
+    let journal = fixture::store_for_channel(
+        root,
+        descriptor.channel(),
+        hellas_kernel::Side::B,
+        fixture::CURSOR,
+    )
+    .await;
+    (descriptor, journal)
+}
+
+fn provider_service(descriptor: &WorkChannelDescriptor, journal: ChannelStore) -> WorkService {
+    let ready = fixture::ready_of(descriptor, fixture::CURSOR);
+    WorkService::new(
+        hellas_channel::test_support::context(),
+        fixture::endpoint(ready, journal, fixture::provider()).unwrap(),
+    )
+}
+
 async fn pending_upload_fixture() -> (
     tempfile::TempDir,
-    hellas_channel::work::WorkService,
+    WorkService,
     DiskStore,
     Vec<hellas_rpc::pb::content::UploadRequest>,
 ) {
     let root = tempfile::tempdir().unwrap();
-    let ready = fixture::ready();
-    let journal =
-        fixture::store_at(root.path(), &ready, hellas_kernel::Side::B, fixture::CURSOR).await;
+    let (descriptor, journal) = provider_journal(root.path()).await;
     let node = journal.content_store();
-    let service = hellas_channel::work::WorkService::new(
-        hellas_channel::test_support::context(),
-        fixture::endpoint(ready.clone(), journal, fixture::provider()).unwrap(),
-    );
+    let service = provider_service(&descriptor, journal);
     let authorization = fixture::authorization();
-    let work = work_id(ready.channel(), &authorization);
+    let work = work_id(descriptor.channel(), &authorization);
     use hellas_channel::model::work::PrivateRecord;
     let request = hellas_rpc::pb::work::AcceptWorkRequest {
         route: Some(hellas_rpc::pb::work::WorkRoute::payment(
@@ -222,7 +239,7 @@ async fn pending_upload_fixture() -> (
         ),
     };
     let (_, frames) = fixture::input_uploads(
-        ready.channel(),
+        descriptor.channel(),
         &request,
         &fixture::bundle(fixture::NONCE).canonical_bytes().unwrap(),
     );
@@ -501,12 +518,10 @@ async fn cancelling_initial_admission_waits_for_its_core_effect_and_cleans_the_a
 #[tokio::test]
 async fn a_durable_unaccepted_proposal_can_reupload_and_accept_after_reopening_without_its_body() {
     let root = tempfile::tempdir().unwrap();
-    let ready = fixture::ready();
-    let mut journal =
-        fixture::store_at(root.path(), &ready, hellas_kernel::Side::B, fixture::CURSOR).await;
+    let (descriptor, mut journal) = provider_journal(root.path()).await;
     let node = journal.content_store();
     let authorization = fixture::authorization();
-    let work = work_id(ready.channel(), &authorization);
+    let work = work_id(descriptor.channel(), &authorization);
     let bytes = fixture::bundle(fixture::NONCE).canonical_bytes().unwrap();
     fixture::commit(
         &mut journal,
@@ -535,7 +550,7 @@ async fn a_durable_unaccepted_proposal_can_reupload_and_accept_after_reopening_w
     .unwrap();
     let journal = ChannelStore::open(
         &hellas_private::StoreLocation::for_test(root.path()),
-        ready.channel().clone(),
+        descriptor.channel().clone(),
         hellas_kernel::Side::B,
         fixture::origin(),
         node.clone(),
@@ -559,10 +574,7 @@ async fn a_durable_unaccepted_proposal_can_reupload_and_accept_after_reopening_w
         ),
         (0, 0)
     );
-    let service = hellas_channel::work::WorkService::new(
-        hellas_channel::test_support::context(),
-        fixture::endpoint(ready.clone(), journal, fixture::provider()).unwrap(),
-    );
+    let service = provider_service(&descriptor, journal);
     use hellas_channel::model::work::PrivateRecord;
     let request = hellas_rpc::pb::work::AcceptWorkRequest {
         route: Some(hellas_rpc::pb::work::WorkRoute::payment(
@@ -598,12 +610,10 @@ async fn a_durable_unaccepted_proposal_can_reupload_and_accept_after_reopening_w
 #[tokio::test]
 async fn abandoning_an_unaccepted_scope_also_drops_its_cached_prepared_body_charge() {
     let root = tempfile::tempdir().unwrap();
-    let ready = fixture::ready();
-    let mut journal =
-        fixture::store_at(root.path(), &ready, hellas_kernel::Side::B, fixture::CURSOR).await;
+    let (descriptor, mut journal) = provider_journal(root.path()).await;
     let node = journal.content_store();
     let authorization = fixture::authorization();
-    let work = work_id(ready.channel(), &authorization);
+    let work = work_id(descriptor.channel(), &authorization);
     let input = fixture::bundle(fixture::NONCE).canonical_bytes().unwrap();
     fixture::seed_content(&mut journal, authorization, input.into()).await;
     let (_, scope) = journal
@@ -644,10 +654,7 @@ async fn abandoning_an_unaccepted_scope_also_drops_its_cached_prepared_body_char
         .await
         .unwrap();
     assert_eq!(node.ram_pool().held(), authorization.input_content.bytes);
-    let service = hellas_channel::work::WorkService::new(
-        hellas_channel::test_support::context(),
-        fixture::endpoint(ready.clone(), journal, fixture::provider()).unwrap(),
-    );
+    let service = provider_service(&descriptor, journal);
     use hellas_channel::model::work::PrivateRecord;
     let wire = hellas_rpc::pb::work::AcceptWorkRequest {
         route: Some(hellas_rpc::pb::work::WorkRoute::payment(
@@ -662,7 +669,7 @@ async fn abandoning_an_unaccepted_scope_also_drops_its_cached_prepared_body_char
             hellas_channel::model::work::rpc_content(authorization.input_content),
         ),
     };
-    let (_, frames) = fixture::fixture_uploads(ready.channel(), &wire);
+    let (_, frames) = fixture::fixture_uploads(descriptor.channel(), &wire);
     let connection = hellas_channel::work::admission::Cancellation::new();
     let stream = service
         .upload_stream(
@@ -1062,9 +1069,7 @@ async fn reopening_a_channel_on_a_ready_node_preserves_its_scope_and_spent_outpu
 #[tokio::test]
 async fn recovering_many_retained_jobs_loads_bodies_only_when_each_job_is_used() {
     let root = tempfile::tempdir().unwrap();
-    let ready = fixture::ready();
-    let mut journal =
-        fixture::store_at(root.path(), &ready, hellas_kernel::Side::B, fixture::CURSOR).await;
+    let (descriptor, mut journal) = provider_journal(root.path()).await;
     let node = journal.content_store();
     let mut jobs = Vec::new();
     for nonce in 1..=4 {
@@ -1079,7 +1084,7 @@ async fn recovering_many_retained_jobs_loads_bodies_only_when_each_job_is_used()
             ));
         prepared.request.input = prepared.input.content_id().unwrap();
         let authorization = hellas_channel::job::propose(
-            ready.channel(),
+            descriptor.channel(),
             hellas_kernel::Side::B,
             &fixture::work_policy(),
             fixture::fixed_price(),
@@ -1088,7 +1093,7 @@ async fn recovering_many_retained_jobs_loads_bodies_only_when_each_job_is_used()
             fixture::anchor_at(fixture::CURSOR),
         )
         .unwrap();
-        let work = work_id(ready.channel(), &authorization);
+        let work = work_id(descriptor.channel(), &authorization);
         let input = prepared.canonical_bytes().unwrap();
         fixture::seed_content(&mut journal, authorization, input.clone().into()).await;
         fixture::commit(
@@ -1148,7 +1153,7 @@ async fn recovering_many_retained_jobs_loads_bodies_only_when_each_job_is_used()
     .unwrap();
     let journal = ChannelStore::open_existing(
         &hellas_private::StoreLocation::for_test(root.path()),
-        ready.channel().clone(),
+        descriptor.channel().clone(),
         hellas_kernel::Side::B,
         fixture::origin(),
         node.clone(),
@@ -1169,6 +1174,7 @@ async fn recovering_many_retained_jobs_loads_bodies_only_when_each_job_is_used()
         (after.used, after.outstanding),
         (before.used, before.outstanding)
     );
+    let ready = fixture::ready_of(&descriptor, fixture::CURSOR);
     let mut endpoint = fixture::endpoint(ready.clone(), journal, fixture::provider()).unwrap();
     for (work, input) in &jobs {
         let now = hellas_channel::test_support::current();

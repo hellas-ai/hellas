@@ -25,6 +25,7 @@ async fn recovered_delivery_returns_durable_status_and_signed_metadata_without_r
     ] {
         let dir = tempfile::tempdir().unwrap();
         let (mut store, secret) = setup_with_credential(dir.path()).await;
+        let content = crate::test_support::content_store(dir.path()).await;
         // The recovered service reads the real clock, so record the job on it.
         let now = hellas_channel::test_support::now();
         store.tick(now).await.unwrap();
@@ -129,8 +130,9 @@ async fn recovered_delivery_returns_durable_status_and_signed_metadata_without_r
         .await
         .unwrap();
         let backend = Backend::default();
-        let (service, work_service, _credential) =
-            service(dir.path(), store, backend.clone(), &secret).await;
+        let service = grant_service(store, backend.clone(), content);
+        let (work_service, _credential) =
+            common_node::execution(&service, &secret, &principal(1).1, GrantId([1; 16])).await;
         let delivery = delivery::delivery_request(&a, work);
         let mut forged = delivery.clone();
         forged.route = Some(WorkRoute::grant(
