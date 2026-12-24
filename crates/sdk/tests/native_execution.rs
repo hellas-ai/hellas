@@ -820,14 +820,6 @@ async fn include_submissions<T>(
     }
 }
 
-async fn sealing_through_close<T>(
-    devnet: &mut Devnet,
-    _query: hellas_chain::WorkChannelQuery,
-    work: impl std::future::Future<Output = T>,
-) -> T {
-    sealing_while(devnet, Duration::from_millis(100), work).await
-}
-
 fn signed_start(
     channel: &hellas_channel::model::work::PaidChannel,
     side: hellas_kernel::Side,
@@ -1183,6 +1175,7 @@ struct PaidScenario<S = PaidWorkSession, Q = hellas_sdk::paid_client::PaidQuote>
     /// the provider itself reads by proof.
     provider_node: hellas_chain::node::FullNode,
     provider: hellas_sdk::daemon::testing::Daemon,
+    upstream: PausedFetch,
     provider_content: hellas_store::content::DiskStore,
     relays: remote::Relays,
     approvals: Arc<Approvals>,
@@ -1347,7 +1340,7 @@ async fn paid_fixture_with<Q>(
     drop(store);
     let config = work_config(&devnet, root.path().join("provider-journal"));
     let relays = remote::Relays::start(&devnet).await;
-    let (provider, _, provider_content) =
+    let (provider, upstream, provider_content) =
         start_provider_for(root.path(), config.clone(), &identity, http.clone(), None).await;
     let authority = provider.administration().unwrap().node();
     let caller = hellas_authority::test_support::session(&authority, &secret).await;
@@ -1474,6 +1467,7 @@ async fn paid_fixture_with<Q>(
         devnet,
         provider_node,
         provider,
+        upstream,
         provider_content,
         relays,
         approvals,
@@ -1499,6 +1493,7 @@ async fn paid_setup(
         mut devnet,
         provider_node,
         provider,
+        upstream,
         provider_content,
         mut relays,
         approvals,
@@ -1639,6 +1634,7 @@ async fn paid_setup(
         devnet,
         provider_node,
         provider,
+        upstream,
         provider_content,
         relays,
         approvals,
@@ -1662,6 +1658,7 @@ async fn paid_finish(case: PaidScenario) {
         mut devnet,
         provider_node: _,
         provider,
+        upstream: _,
         provider_content,
         mut relays,
         approvals,
