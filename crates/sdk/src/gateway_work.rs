@@ -1220,6 +1220,20 @@ impl Backend {
                 })
             ))
         );
+        // A failed dial before proposal leaves the shared journal intact.
+        // While other requests hold it, let the next request dial again.
+        if pre_proposal
+            && let BackendState::Grant(grant) = &self.state
+            && let ExecutionError::Grant(error) = error
+            && grant_dial_failed(error)
+            && grant
+                .channel
+                .active
+                .load(std::sync::atomic::Ordering::Acquire)
+                > 1
+        {
+            return;
+        }
         if waiting || backend_failed(error, pre_proposal) {
             if !waiting && let BackendState::Paid(paid) = &self.state {
                 let mut reopen = paid.reopen.lock().unwrap();
@@ -1998,6 +2012,11 @@ fn gateway_error(error: ExecutionError) -> WorkGatewayError {
     }
 }
 
+fn grant_dial_failed(error: &GrantClientError) -> bool {
+    matches!(error, GrantClientError::Client(hellas_client::ClientError::Source { source, .. })
+        if source.is::<iroh::endpoint::ConnectError>())
+}
+
 fn grant_error(e: GrantClientError) -> WorkGatewayError {
     use hellas_rpc::pb::work::{GrantRefusalCode as C, WorkRefused};
     let code = match &e {
@@ -2038,10 +2057,7 @@ fn grant_error(e: GrantClientError) -> WorkGatewayError {
         | GrantClientError::Client(hellas_client::ClientError::Wire { source: status, .. }) => {
             status.code() == hellas_wire::WireCode::Unavailable
         }
-        GrantClientError::Client(hellas_client::ClientError::Source { source, .. }) => {
-            source.is::<iroh::endpoint::ConnectError>()
-        }
-        _ => false,
+        _ => grant_dial_failed(&e),
     };
     if unreachable {
         return WorkGatewayError::Unreachable(Box::new(e));

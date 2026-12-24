@@ -1375,6 +1375,46 @@ async fn check_grant_failover(first: Fixture, second: Fixture, network: tokio::r
 }
 
 #[tokio::test]
+async fn a_failed_grant_redial_does_not_block_unrelated_requests() {
+    use hellas_wire::ServiceMarker as _;
+
+    let fixture = Fixture::builder()
+        .with_max_job_millis(30 * 60_000)
+        .with_budget(100)
+        .hold_completion()
+        .build()
+        .await;
+    let http = fixture.http().await;
+    // Open the channel, then refuse new connections. A long grant must still
+    // use the fresh connection even though the grant outlasts its session.
+    drop(fixture.session().await);
+    fixture.remote.endpoint.set_alpns(Vec::new());
+    let first = http.send().await;
+    assert_eq!(first.status(), reqwest::StatusCode::OK);
+
+    // Once renewal is due, one failed dial must not poison the live channel.
+    commonware_runtime::Clock::sleep(
+        &hellas_channel::test_support::context(),
+        fixture.options().control_timeout,
+    )
+    .await;
+    assert_eq!(http.status().await, reqwest::StatusCode::BAD_GATEWAY);
+    fixture.remote.endpoint.set_alpns(vec![
+        hellas_rpc::services::work::Work::ALPN.as_bytes().to_vec(),
+    ]);
+    let next = http.send().await;
+    assert_eq!(next.status(), reqwest::StatusCode::OK);
+    assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 2);
+    fixture.host.backend.finish.release();
+    fixture.host.backend.finish.release();
+    for response in [first, next] {
+        assert!(response.text().await.unwrap().contains("[DONE]"));
+    }
+    http.server.shutdown().await.unwrap();
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn grant_jobs_overlap_and_finish_after_disconnect() {
     grant_concurrency(false).await;
 }

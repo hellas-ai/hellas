@@ -1356,15 +1356,21 @@ impl GrantSession {
         )?;
         let request_commitment = input.request.commitment()?;
         let grace = self.options.control_timeout;
+        // When even a fresh session cannot cover the grant, let requests
+        // arriving within one control timeout share the dial. The signed
+        // deadline below is still bounded by the actual session expiry.
+        let lifetime = Duration::from_millis(hellas_auth::authority::MAX_SESSION_LIFETIME_MS);
+        let need = Duration::from_millis(self.offer.offer().grant.max_job_millis.get()) + grace;
+        let need = if need >= lifetime {
+            lifetime.saturating_sub(grace).max(grace)
+        } else {
+            need
+        };
         // Connection and standing are one setup with one deadline.
-        let deadline = self.options.context.current() + self.options.control_timeout;
+        let deadline = self.options.context.current() + grace;
         let link = self
             .transport
-            .connect(
-                &self.options.context,
-                deadline,
-                Duration::from_millis(self.offer.offer().grant.max_job_millis.get()) + grace,
-            )
+            .connect(&self.options.context, deadline, need)
             .await?;
         // Preparation and connection setup must not spend an old standing's
         // admission window. Its clock includes every wait after response arrival.
