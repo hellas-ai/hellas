@@ -1000,6 +1000,94 @@ async fn live_prefix_precedes_terminal_and_reserves_delivery_credit() {
 }
 
 #[tokio::test]
+async fn cancelled_payment_is_replayed_before_another_job_is_paid() {
+    use hellas_channel::work::admit_payment;
+    use hellas_kernel::Side;
+
+    let cr = temp();
+    let pr = temp();
+    let ready = ready();
+    let mut cs = store_at(cr.path(), &ready, Side::A, CURSOR).await;
+    let mut ps = store_at(pr.path(), &ready, Side::B, CURSOR).await;
+    let (first, _) = accept(&work_policy(), &mut [&mut cs, &mut ps], 1).await;
+    let (second, _) = accept(&work_policy(), &mut [&mut cs, &mut ps], 2).await;
+    let service = WorkService::new(context(), endpoint(ready.clone(), ps, provider()).unwrap());
+    let mut payer = client_service(
+        endpoint(ready.clone(), cs, client()).unwrap(),
+        ready.clone(),
+    )
+    .await;
+    let mut next = payer.worker().payer();
+    let (transport, server) = transport_pair();
+    let serving = serve(server, service.clone());
+
+    for (id, nonce) in [(first, 1), (second, 2)] {
+        run_to_result(&service, &ready, id).await;
+        fetch_result_stream(transport.clone(), &mut payer, &ready, id, |_| Ok(()))
+            .await
+            .unwrap();
+        payer
+            .client()
+            .await
+            .unwrap()
+            .verified(id, &bundle(nonce))
+            .await
+            .unwrap();
+    }
+
+    // Lose the first send and the next caller's attempt to repair it.
+    // The mux has received the request, but the provider has not handled it.
+    for (handle, id) in [(&mut payer, first), (&mut next, second)] {
+        let (lost, receiver) = transport_pair();
+        let lost = WorkClientImpl::new(lost);
+        tokio::select! {
+            result = admit_payment(&lost, handle, id) => panic!("unexpected reply: {result:?}"),
+            request = receiver.accept() => assert!(request.unwrap().is_some()),
+        }
+        handle
+            .with_state(|s| {
+                assert_eq!(s.payment(first).unwrap().certificate.cumulative, PRICE);
+                assert!(s.payment(second).is_none());
+            })
+            .await
+            .unwrap();
+    }
+    let original = payer
+        .with_state(|s| s.payment(first).unwrap())
+        .await
+        .unwrap();
+    assert!(
+        service
+            .with_state(|s| s.payment(first).is_none())
+            .await
+            .unwrap()
+    );
+
+    // The next job must still be payable after the payer restarts.
+    drop(next);
+    close_client(payer).await;
+    let cs = store_at(cr.path(), &ready, Side::A, CURSOR).await;
+    let mut payer = client_service(endpoint(ready.clone(), cs, client()).unwrap(), ready).await;
+    let wire = WorkClientImpl::new(transport);
+    assert_eq!(
+        admit_payment(&wire, &mut payer, second).await.unwrap(),
+        2 * PRICE
+    );
+    service
+        .with_state(|s| {
+            assert_eq!(s.payment(first).unwrap(), original);
+            assert_eq!(s.ledger(Side::A).credited_cumulative(), 2 * PRICE);
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        admit_payment(&wire, &mut payer, first).await.unwrap(),
+        PRICE
+    );
+    stop(serving).await;
+}
+
+#[tokio::test]
 async fn one_channel_runs_fetch_then_compute_with_per_job_retention_and_durable_verification() {
     use hellas_channel::work::admit_payment;
     struct Backend;
