@@ -423,12 +423,15 @@ fn finalized_waits_share_a_replacement_at_the_last_verified_height() {
             .source
             .tips_unavailable
             .store(true, Ordering::SeqCst);
+        // One route accepts TCP but never completes the WebSocket handshake.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut config = work_config(&devnet, root.path().join("journal"));
         config.chain = config
             .chain
             .with_validators(vec![
                 first.urls[0].clone(),
                 behind.urls[0].clone(),
+                format!("ws://{}", silent.local_addr().unwrap()),
                 current.urls[0].clone(),
             ])
             .unwrap();
@@ -485,17 +488,36 @@ fn finalized_waits_share_a_replacement_at_the_last_verified_height() {
             result = &mut last => panic!("dead sources woke the reader: {result:?}"),
             refused = behind.source.tip_refusals.acquire() => refused.unwrap().forget(),
         }
-        let stopped = hellas_sdk::execution::within(
-            &hellas_channel::test_support::context(),
-            Some(std::time::UNIX_EPOCH),
-            last,
-        )
-        .await;
+        let clock = hellas_channel::test_support::context();
+        let stopped =
+            hellas_sdk::execution::within(&clock, Some(std::time::UNIX_EPOCH), &mut last).await;
         assert!(matches!(
             stopped,
             Err(hellas_sdk::execution::RequestStopped::Deadline)
         ));
         assert!(client.needs_finalized_source());
+
+        // A clone with no routes of its own waits for the same handoff.
+        let mut passive = reader.clone().with_validators(&[]).watch_finalized();
+        behind.source.archive_replay.store(0, Ordering::SeqCst);
+        behind.source.applied_replay.store(0, Ordering::SeqCst);
+        behind
+            .source
+            .tips_unavailable
+            .store(false, Ordering::SeqCst);
+        devnet.seal().await;
+        hellas_sdk::execution::within(
+            &clock,
+            Some(clock.current() + Duration::from_secs(30)),
+            async { tokio::try_join!(passive.next(), last) },
+        )
+        .await
+        .expect("both waiters follow the recovered route")
+        .unwrap();
+        assert_eq!(
+            reader.get_latest_block().await.unwrap().unwrap().height,
+            devnet.height()
+        );
         behind.shutdown().await;
         devnet.shutdown().await;
     });

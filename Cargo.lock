@@ -3778,6 +3778,7 @@ dependencies = [
  "hellas-wire",
  "hex",
  "iroh",
+ "n0-future",
  "opentelemetry 0.33.1",
  "p256",
  "prost",
