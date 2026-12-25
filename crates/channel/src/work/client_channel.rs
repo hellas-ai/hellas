@@ -121,10 +121,21 @@ impl ClientService {
 
     /// Commits one payment before its certificate leaves the endpoint,
     /// after waiting for a fresh observation before signing new money.
+    /// This low-level method leaves delivery order to the caller. Use
+    /// [`admit_payment`] for ordered payment over a transport.
     pub async fn payment(
         &mut self,
         work_id: Digest,
     ) -> Result<AdmitCertificateRequest, PaymentError> {
+        self.prepare_payment(|_| work_id)
+            .await
+            .map(|(_, request)| request)
+    }
+
+    pub(super) async fn prepare_payment(
+        &self,
+        select: impl Fn(&PaidEndpoint) -> Digest,
+    ) -> Result<(Digest, AdmitCertificateRequest), PaymentError> {
         // Announced when the call ends, so its own wait never wakes it.
         let _changed = self.worker.endpoint.announce();
         loop {
@@ -132,6 +143,7 @@ impl ClientService {
             tokio::pin!(changed);
             changed.as_mut().enable();
             let mut endpoint = self.worker.endpoint().await?;
+            let work_id = select(&endpoint);
             let now = self.worker.context.current();
             let waiting = endpoint.state().payment(work_id).is_none()
                 && !endpoint.state().is_closing()
@@ -140,7 +152,7 @@ impl ClientService {
                     Err(EndpointError::ObservationStale)
                 );
             if !waiting {
-                return endpoint.pay(work_id, now).await;
+                return Ok((work_id, endpoint.pay(work_id, now).await?));
             }
             // Result verification can outlast a confirmation. Let the observer
             // renew it before signing, without holding its journal lock.

@@ -475,6 +475,8 @@ pub struct PaidEndpoint {
     signer: Secp256k1Signer,
     ready: Option<ReadyChannel>,
     observation: Observation,
+    // Outgoing acknowledgements are volatile. Reopening replays the last certificate.
+    acknowledged_cumulative: u64,
     accepting: bool,
 }
 
@@ -521,6 +523,7 @@ impl PaidEndpoint {
             signer,
             ready: Some(ready),
             observation,
+            acknowledged_cumulative: 0,
             accepting: true,
         })
     }
@@ -537,6 +540,7 @@ impl PaidEndpoint {
             store: close.store,
             signer: close.signer,
             ready: None,
+            acknowledged_cumulative: 0,
             accepting: true,
         }
     }
@@ -3585,6 +3589,23 @@ impl PaidEndpoint {
         Ok(())
     }
 
+    // Choose under the same lock that signs the next payment. A cancelled
+    // commit can have advanced the journal even when its caller got no result.
+    fn next_to_admit(&self, work_id: Digest) -> Digest {
+        let state = self.state();
+        let payer = state.side();
+        if state.highest_signed_cumulative(payer) > self.acknowledged_cumulative
+            && !state.signatures_frozen()
+            && state
+                .job_by_id(work_id)
+                .is_some_and(|job| job.phase() == JobPhase::Verified)
+            && let Some(previous) = state.last_payment(payer)
+        {
+            return previous.work_id;
+        }
+        work_id
+    }
+
     /// Signs the payment for one checked job, and returns the request
     /// that carries it only once it is on the disk.
     ///
@@ -3767,20 +3788,21 @@ impl PaidEndpoint {
     }
 }
 
-/// Signs one delivered job's payment and sends it over a live
-/// transport.
+/// Signs a verified job's payment and sends it to the provider.
 ///
-/// The order is the durability rule at its last step: the certificate
-/// is committed by [`PaidEndpoint::pay`] before the request is built,
-/// and the provider commits its own copy before the answer this reads is
-/// produced. A transport fault leaves a durable, unsent payment;
-/// calling this again re-sends exactly those bytes.
+/// [`PaidEndpoint::pay`] commits the certificate before sending it. The
+/// provider commits its copy before acknowledging it. If either message
+/// is lost, retrying sends the same certificate.
+///
+/// Before signing for another job, this endpoint replays its latest
+/// outgoing certificate unless it has checked the acknowledgement.
+/// The journal lock is released before each RPC.
 ///
 /// # Errors
 ///
-/// [`PaymentError::Transport`] when the call does not complete, and
-/// whatever [`PaidEndpoint::pay`] or [`PaidEndpoint::acknowledged`]
-/// raises.
+/// Returns [`PaymentError::Transport`] if an RPC fails, or an error from
+/// [`PaidEndpoint::pay`] or [`PaidEndpoint::acknowledged`]. If replay
+/// fails, the error refers to the preceding payment.
 pub async fn admit_payment<T>(
     client: &WorkClientImpl<T>,
     endpoint: &mut ClientService,
@@ -3791,9 +3813,25 @@ where
     T::Error: std::error::Error + Send + Sync + 'static,
     T::Stream: 'static,
 {
-    let request = endpoint.payment(work_id).await?;
-    let response = client.admit_certificate(request).await?;
-    endpoint.client().await?.acknowledged(work_id, &response)
+    loop {
+        let (id, request) = endpoint
+            .prepare_payment(|payer| payer.next_to_admit(work_id))
+            .await?;
+        let response = client.admit_certificate(request).await?;
+        let mut local = endpoint.client().await?;
+        let credited = local.acknowledged(id, &response)?;
+        // Retrying an old payment must never lower the acknowledged amount.
+        let state = local.state();
+        if state
+            .payment(id)
+            .is_some_and(|p| p.certificate.payer == state.side())
+        {
+            local.acknowledged_cumulative = local.acknowledged_cumulative.max(credited);
+        }
+        if id == work_id {
+            return Ok(credited);
+        }
+    }
 }
 
 /// Proposes one job over a live transport and applies the answer.
