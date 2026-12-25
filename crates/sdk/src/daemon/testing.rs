@@ -14,7 +14,12 @@ impl Daemon {
         let core = Core::open_with_backends(options, document, backends)
             .await
             .unwrap();
-        let endpoint = core.iroh_endpoints().into_iter().next().unwrap();
+        let endpoint = core.iroh_endpoints().into_iter().next().unwrap_or_else(|| {
+            panic!(
+                "no Iroh endpoint available: {:?}",
+                core.watch().0.listener_errors
+            );
+        });
         Self { core, endpoint }
     }
     pub fn node_id(&self) -> iroh::EndpointId {

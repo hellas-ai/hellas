@@ -113,7 +113,6 @@ const HORIZON: u64 = 500;
 
 pub(crate) struct PaidFixture {
     pub root: tempfile::TempDir,
-    pub ready: ReadyChannel,
     pub payment: Edge,
     pub descriptor: WorkChannelDescriptor,
     pub config: WorkConfig,
@@ -175,17 +174,11 @@ impl PaidFixture {
             payment_terms_hash(terms),
             0b1100,
         );
-        let ready = descriptor
-            .check_ready(&hellas_channel::test_support::channel::observed_at(
-                1, &payment, None,
-            ))
-            .unwrap();
         let config = WorkConfig {
             chain: chain_dir(root.path(), network),
         };
         Self {
             root,
-            ready,
             payment,
             descriptor,
             config,
@@ -205,14 +198,14 @@ impl PaidFixture {
         let content = hellas_channel::test_support::channel::content_store(&root).await;
         let store = ChannelStore::open(
             &location,
-            self.ready.channel().clone(),
+            self.descriptor.channel().clone(),
             if role == Role::Client {
                 Side::A
             } else {
                 Side::B
             },
             SetupOrigin {
-                edge: self.ready.channel().edge(),
+                edge: self.descriptor.channel().edge(),
                 height: 1,
                 payload: hellas_channel::test_support::channel::payload_at(1),
             },
@@ -247,29 +240,37 @@ impl PaidFixture {
             .unwrap();
     }
 
+    fn ready(&self) -> ReadyChannel {
+        self.descriptor
+            .check_ready(&self.observed(1, None))
+            .unwrap()
+    }
+
+    /// Open both journals before either side samples the first certified observation.
+    pub async fn services(&self) -> (ClientService, WorkService) {
+        let store = self.store(Role::Client).await;
+        let provider = self.provider().await;
+        (self.client_from_store(store).await, provider)
+    }
+
     pub async fn client(&self) -> ClientService {
-        hellas_channel::test_support::channel::client_service(
-            hellas_channel::test_support::channel::endpoint(
-                self.ready.clone(),
-                self.store(Role::Client).await,
-                signer(1),
-            )
-            .unwrap(),
-            self.ready.clone(),
-        )
-        .await
+        self.client_from_store(self.store(Role::Client).await).await
+    }
+
+    pub async fn client_from_store(&self, store: ChannelStore) -> ClientService {
+        let ready = self.ready();
+        let endpoint =
+            hellas_channel::test_support::channel::endpoint(ready.clone(), store, signer(1))
+                .unwrap();
+        hellas_channel::test_support::channel::client_service(endpoint, ready).await
     }
 
     pub async fn provider(&self) -> WorkService {
-        WorkService::new(
-            hellas_channel::test_support::context(),
-            hellas_channel::test_support::channel::endpoint(
-                self.ready.clone(),
-                self.store(Role::Provider).await,
-                signer(2),
-            )
-            .unwrap(),
-        )
+        let store = self.store(Role::Provider).await;
+        let endpoint =
+            hellas_channel::test_support::channel::endpoint(self.ready(), store, signer(2))
+                .unwrap();
+        WorkService::new(hellas_channel::test_support::context(), endpoint)
     }
 
     pub fn proposal(&self) -> JobProposal {
@@ -387,13 +388,13 @@ pub async fn upload_paid_input(
 ) {
     use hellas_channel::model::work::{WorkAuthorization, signing_hash, work_id};
     let authorization = WorkAuthorization::decode_exact(&request.authorization).unwrap();
-    let id = work_id(fixture.ready.channel(), &authorization);
+    let id = work_id(fixture.descriptor.channel(), &authorization);
     let bytes = client
         .with_state(|state| state.job_by_id(id).unwrap().prepared_input().to_vec())
         .await
         .unwrap();
     let (wire, mut frames) = hellas_channel::test_support::channel::input_uploads(
-        fixture.ready.channel(),
+        fixture.descriptor.channel(),
         request,
         &bytes,
     );

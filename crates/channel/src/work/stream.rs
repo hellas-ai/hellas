@@ -1348,34 +1348,27 @@ mod tests {
         };
         admission.limits.max_encoded_result_frame = 8192;
         let descriptor = fixture::descriptor_with(policy.clone());
-        let ready = fixture::ready_of(&descriptor, fixture::CURSOR);
         let mut input = fixture::fetch_bundle(1);
         input.application_policy = hellas_rpc::JsonBytes(policy.canonical_bytes().unwrap());
-        let provider = fixture::endpoint(
-            ready.clone(),
-            fixture::store_at(
-                provider_root.path(),
-                &ready,
-                hellas_kernel::Side::B,
-                fixture::CURSOR,
-            )
-            .await,
-            fixture::provider(),
+        let provider_store = fixture::store_for_channel(
+            provider_root.path(),
+            descriptor.channel(),
+            hellas_kernel::Side::B,
+            fixture::CURSOR,
         )
-        .unwrap();
+        .await;
+        let client_store = fixture::store_for_channel(
+            client_root.path(),
+            descriptor.channel(),
+            hellas_kernel::Side::A,
+            fixture::CURSOR,
+        )
+        .await;
+        let ready = fixture::ready_of(&descriptor, fixture::CURSOR);
+        let provider =
+            fixture::endpoint(ready.clone(), provider_store, fixture::provider()).unwrap();
         let mut client = fixture::client_service(
-            fixture::endpoint(
-                ready.clone(),
-                fixture::store_at(
-                    client_root.path(),
-                    &ready,
-                    hellas_kernel::Side::A,
-                    fixture::CURSOR,
-                )
-                .await,
-                fixture::client(),
-            )
-            .unwrap(),
+            fixture::endpoint(ready.clone(), client_store, fixture::client()).unwrap(),
             ready.clone(),
         )
         .await;

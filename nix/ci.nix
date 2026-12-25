@@ -42,7 +42,7 @@ let
         import tomli_w
         from pathlib import Path
         config = tomllib.loads(Path("${cargoConfig}").read_text())
-        del config["source"]["crates-io"]["replace-with"]
+        del config["source"]["crates-io"]
         Path(os.environ["out"]).write_text(tomli_w.dumps(config))
         PYTHON
       '';
@@ -269,8 +269,7 @@ let
     http-fetch = mkCargo "check-http-fetch" "${nextest} ${s.http}" (cargoEnv rustToolchain);
     # Native host composition has one implementation for both funding modes.
     sdk-paid-work = mkCargo "check-sdk-paid-work" ''
-      # Limit concurrent paid devnets on Darwin builders.
-      ${nextest} ${s.sdk-integration}${lib.optionalString pkgs.stdenv.hostPlatform.isDarwin " --test-threads 4"}
+      ${nextest} ${s.sdk-integration}
       cargo clippy ${s.sdk-integration} --all-targets -- -D warnings
     '' (cargoEnv rustToolchain);
     # The chain service's wire-id pins compile only under `chain`, which

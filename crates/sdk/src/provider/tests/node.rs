@@ -3754,7 +3754,7 @@ async fn payer_starts_the_close_after_its_last_job_drains() {
 /// One poll reads every channel in one batch, so a read the source holds
 /// stalls them all — for at most the certified-age bound, after which the
 /// read is abandoned, the source redialled, and every channel advances.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn a_held_read_is_abandoned_at_the_age_bound_and_every_channel_advances() {
     let dir = temp();
     let first = OfferFixture::first();
@@ -3774,13 +3774,16 @@ async fn a_held_read_is_abandoned_at_the_age_bound_and_every_channel_advances() 
         release,
     });
     let (stop, stopped) = oneshot::channel();
+    let recovered_height = LIVE_TIP + 1;
     let dials = AtomicUsize::new(0);
     let observing = tokio::spawn(async move {
         runner
             .run_over(stopped, move |_| {
-                if dials.fetch_add(1, Ordering::SeqCst) > 0 {
+                if dials.fetch_add(1, Ordering::SeqCst) == 1 {
+                    // Resume before sampling the new tip or touching the journals.
+                    tokio::time::resume();
                     for offer in [first, second] {
-                        source.set_snapshot(offer.ready_snapshot(LIVE_TIP + 1, None));
+                        source.set_snapshot(offer.ready_snapshot(recovered_height, None));
                     }
                 }
                 let source = source.clone();
@@ -3790,25 +3793,18 @@ async fn a_held_read_is_abandoned_at_the_age_bound_and_every_channel_advances() 
             .unwrap();
     });
     entered.acquire().await.unwrap().forget();
-    let held = async {
-        loop {
-            if let Some(service) = mount
-                .service(
-                    &vouched_context(second_route_peer()),
-                    second.descriptor().channel().id(),
-                )
-                .unwrap()
-                && service.readiness().await.is_ok()
-            {
-                break service;
-            }
-            tokio::task::yield_now().await;
-        }
-    }
-    .await;
-    let mut authorization = second.authorization(LIVE_TIP);
-    let height = held.with_state(|state| state.cursor().0).await.unwrap();
-    authorization.anchor = anchor(height);
+    let service = |offer: OfferFixture, peer| {
+        mount
+            .service(&vouched_context(peer), offer.descriptor().channel().id())
+            .unwrap()
+            .unwrap()
+    };
+    let blocked = service(first, first_route_peer());
+    let held = service(second, second_route_peer());
+    tokio::time::pause();
+    let ready = held.fresh_readiness().await.unwrap();
+    assert_eq!(ready.finalized_height(), recovered_height);
+    let authorization = second.authorization(recovered_height);
     let response = accept_mounted_route(
         &mount,
         second_route_peer(),
@@ -3825,6 +3821,12 @@ async fn a_held_read_is_abandoned_at_the_age_bound_and_every_channel_advances() 
     );
     stop.send(()).unwrap();
     observing.await.unwrap();
+    for channel in [&blocked, &held] {
+        assert_eq!(
+            channel.with_state(|state| state.cursor().0).await.unwrap(),
+            recovered_height
+        );
+    }
     assert!(
         held.readiness().await.is_err(),
         "already-held handlers cannot admit after shutdown"

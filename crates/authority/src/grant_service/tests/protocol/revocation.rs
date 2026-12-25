@@ -6,7 +6,6 @@ async fn revoked_queued_grant_never_dispatches_and_wrong_application_never_reser
     for target in [AccessTarget::Credential, AccessTarget::Grant] {
         let dir = tempfile::tempdir().unwrap();
         let (store, secret) = setup_with_credential(dir.path()).await;
-        let request = request(&store, 1);
         let backend = Backend {
             queued: Some(Arc::new(Notify::new())),
             ..Backend::default()
@@ -17,6 +16,7 @@ async fn revoked_queued_grant_never_dispatches_and_wrong_application_never_reser
             crate::test_support::session(&service.node(), &secret).await,
             common_node::EXECUTION_AUTHORIZATION,
         );
+        let (request, _) = request(&service, 1).await;
         assert_eq!(
             refusal(
                 crate::test_support::accept_grant(
@@ -59,14 +59,13 @@ async fn committed_revocation_cancels_execution_but_retains_physical_ownership_a
     for target in [AccessTarget::Credential, AccessTarget::Grant] {
         let dir = tempfile::tempdir().unwrap();
         let (store, secret) = setup_with_credential(dir.path()).await;
-        let request = request(&store, 1);
-        let authorization = GrantJobAuthorizationV1::decode(&request.authorization).unwrap();
         let backend = Backend {
             stop_on_cancel: true,
             ..Backend::default()
         };
         let (service, work, credential) =
             service(dir.path(), store, backend.clone(), &secret).await;
+        let (request, authorization) = request(&service, 1).await;
         let id = accepted_id(
             crate::test_support::accept_grant(
                 &work,
@@ -211,13 +210,12 @@ fn interrupted_authority_append_cancels_execution_and_recovery_keeps_the_charge(
         .block_on(async {
             let dir = tempfile::tempdir().unwrap();
             let (store, secret) = setup_with_credential(dir.path()).await;
-            let request = request(&store, 1);
-            let a = GrantJobAuthorizationV1::decode(&request.authorization).unwrap();
             let backend = Backend {
                 stop_on_cancel: true,
                 ..Backend::default()
             };
             let (service, work, credential) = service(dir.path(), store, backend.clone(), &secret).await;
+            let (request, a) = request(&service, 1).await;
             let id = accepted_id(crate::test_support::accept_grant(&work, &request, &hellas_channel::test_support::principal(1).1).await);
             backend.started.notified().await;
             let cache = cache::cached(&service, id);
@@ -290,14 +288,13 @@ async fn auth_revocation_stops_open_result_delivery_without_dropping_running_acc
     for (target, prefixes) in [(AccessTarget::Credential, 2), (AccessTarget::Grant, 1)] {
         let dir = tempfile::tempdir().unwrap();
         let (store, secret) = setup_with_credential(dir.path()).await;
-        let request = request(&store, 1);
-        let auth = GrantJobAuthorizationV1::decode(&request.authorization).unwrap();
         let backend = Backend {
             reply: Reply::text("private-grant-result", prefixes),
             ..Backend::default()
         };
         let (service, work_service, _credential) =
             service(dir.path(), store, backend.clone(), &secret).await;
+        let (request, auth) = request(&service, 1).await;
         let id = accepted_id(
             crate::test_support::accept_grant(
                 &work_service,

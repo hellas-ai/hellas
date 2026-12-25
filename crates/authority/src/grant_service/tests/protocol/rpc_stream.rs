@@ -9,12 +9,10 @@ async fn portable_grant_rpc_streams_before_terminal_reserves_once_and_survives_r
     use hellas_wire::MethodMarker as _;
     let dir = tempfile::tempdir().unwrap();
     let (store, secret) = setup_with_credential(dir.path()).await;
-    let first = request(&store, 1);
-    let second = request(&store, 2);
-    let a = GrantJobAuthorizationV1::decode(&first.authorization).unwrap();
     let backend = Backend::default();
     let (service, work_service, _credential) =
         service(dir.path(), store, backend.clone(), &secret).await;
+    let (first, a) = request(&service, 1).await;
     let portable = TransportContext {
         peer: Some(PeerIdentity([9; 32])),
         auth_level: AuthLevel::None,
@@ -79,6 +77,7 @@ async fn portable_grant_rpc_streams_before_terminal_reserves_once_and_survives_r
     let id = accepted_id(rpc.accept_work(first.clone()).await.unwrap());
     backend.started.notified().await;
     assert_eq!(accepted_id(rpc.accept_work(first).await.unwrap()), id);
+    let (second, _) = request(&service, 2).await;
     let (second, uploads) = grant_upload_requests(&second, &principal(1).1, network(), [7; 32]);
     upload(&ContentClientImpl::new(client.clone()), uploads).await;
     assert_eq!(

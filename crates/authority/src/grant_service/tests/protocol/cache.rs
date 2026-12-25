@@ -60,11 +60,10 @@ async fn revoke_discards_active_and_completed_bodies_without_delivery_polling() 
         for completed in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let (store, secret) = setup_with_credential(dir.path()).await;
-            let request = request(&store, 1);
-            let a = GrantJobAuthorizationV1::decode(&request.authorization).unwrap();
             let backend = Backend::default();
             let (service, work, credential) =
                 service(dir.path(), store, backend.clone(), &secret).await;
+            let (request, a) = request(&service, 1).await;
             let id = accepted_id(
                 crate::test_support::accept_grant(
                     &work,
@@ -189,14 +188,13 @@ async fn discarded_prefix_still_verifies_usage_and_rejects_a_different_signed_co
             .await
             .unwrap();
         store.define(def, UnixMillis(1000)).await.unwrap();
-        let request = request(&store, 1);
-        let a = GrantJobAuthorizationV1::decode(&request.authorization).unwrap();
         let backend = Backend {
             reply: Reply::usage(200, rewrite_prefix),
             ..Backend::default()
         };
         let (service, work, credential) =
             service(dir.path(), store, backend.clone(), &secret).await;
+        let (request, a) = request(&service, 1).await;
         let id = accepted_id(
             crate::test_support::accept_grant(
                 &work,
@@ -249,10 +247,9 @@ async fn catalogue_change_discards_bodies_and_cancels_bound_responses_before_lat
     {
         let directory = tempfile::tempdir().unwrap();
         let (store, secret) = setup_with_credential(directory.path()).await;
-        let request = request(&store, 1);
-        let a = GrantJobAuthorizationV1::decode(&request.authorization).unwrap();
         let backend = Backend::default();
         let (service, work, _) = service(directory.path(), store, backend.clone(), &secret).await;
+        let (request, a) = request(&service, 1).await;
         let id = accepted_id(
             crate::test_support::accept_grant(
                 &work,

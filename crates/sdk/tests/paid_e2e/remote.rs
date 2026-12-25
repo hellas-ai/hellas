@@ -12,6 +12,7 @@ pub(super) struct Source {
     tip_refusals: Arc<tokio::sync::Semaphore>,
     certified_tip_reads: tokio::sync::watch::Sender<u64>,
     pub attempts: Arc<AtomicUsize>,
+    pub close_submitted: Arc<tokio::sync::Notify>,
     archive_replay: Arc<AtomicU64>,
     applied_replay: Arc<AtomicU64>,
     pub forged: Arc<AtomicBool>,
@@ -80,7 +81,18 @@ impl hellas_chain::LightClient for Source {
         ) -> Option<hellas_chain::Verified<hellas_chain::ObjectSnapshot>>
     );
     forward!(get_finalization(payload: hellas_chain::domain::Digest) -> Option<Vec<u8>>);
-    forward!(submit_tx(tx: Transaction) -> hellas_chain::SubmitTxOutcome);
+    async fn submit_tx(
+        &self,
+        tx: Transaction,
+    ) -> Result<hellas_chain::SubmitTxOutcome, QueryError> {
+        let start = matches!(&tx, Transaction::Kernel(hellas_kernel::Tx::Move { action })
+            if matches!(action.action, hellas_kernel::ChannelAction::Start { .. }));
+        let outcome = self.local.submit_tx(tx).await?;
+        if start && outcome == hellas_chain::SubmitTxOutcome::Enqueued {
+            self.close_submitted.notify_one();
+        }
+        Ok(outcome)
+    }
     forward!(get_validators() -> Vec<String>);
     async fn get_consensus_info(&self) -> Result<ConsensusInfo, QueryError> {
         hellas_channel::test_support::context()
@@ -230,6 +242,7 @@ impl Relays {
             tip_refusals: Arc::new(tokio::sync::Semaphore::new(0)),
             certified_tip_reads: tokio::sync::watch::channel(0).0,
             attempts: Arc::new(AtomicUsize::new(0)),
+            close_submitted: Default::default(),
             archive_replay: Arc::new(AtomicU64::new(0)),
             applied_replay: Arc::new(AtomicU64::new(replay)),
             forged: Arc::new(AtomicBool::new(false)),

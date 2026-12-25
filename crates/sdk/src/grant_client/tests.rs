@@ -451,11 +451,11 @@ async fn remote_grant_session_authenticates_an_independent_client_transport() {
         .await
         .unwrap();
     assert_eq!(result.events.len(), 2);
+    serve.abort();
+    assert!(serve.await.unwrap_err().is_cancelled());
     session.shutdown().await.unwrap();
     f.service.drain().await.unwrap();
     client.close().await;
-    serve.abort();
-    let _ = serve.await;
     provider.close().await;
 }
 

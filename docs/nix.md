@@ -6,9 +6,6 @@ local Catena Compute), `.#cli-validator`, `.#cli-cuda`, `.#cli-hip`, and the
 NixOS module and GPU images build the CLI
 with Compute (`cli.override { compute = true; }`), which adds `--local` and
 serving Compute jobs.
-Hellas imports only `catena-lang` from the Catena workspace, pinned to a
-published Git revision in `Cargo.toml` and `Cargo.lock`. Nix vendors the same
-locked dependency; a sibling Catena checkout is not required.
 
 ## Local GPU one-liners
 
@@ -264,7 +261,9 @@ If Hellas reports an incompatible journal format, use the earlier release
 to settle or close paid channels and finish outstanding grant work before
 stopping the node. Keep a backup of the old home.
 
-- For a channel journal, move aside only the store named in the error.
+- For a legacy content or journal database, move the old home aside and start
+  with a fresh home.
+- For a retired channel journal format, move aside the store named in the error.
 - For `provider/authority`, bootstrap a fresh home and reissue policies and
   grants. An initialized home refuses to start without its authority journal.
 

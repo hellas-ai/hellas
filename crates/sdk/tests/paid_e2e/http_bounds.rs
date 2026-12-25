@@ -76,23 +76,19 @@ enum ExpectedResponse {
     OversizedChunked,
 }
 
-/// End to end, a response of exactly the bound is delivered and paid for,
-/// and one byte more is cut by the caller's cap and still paid for, in both
-/// framings. The bound's arithmetic, one under, at and over in both
-/// framings, is unit tested where it is enforced: in hellas-providers
-/// (`the_signed_byte_limit_admits_its_own_size_and_cuts_one_more`) and at
-/// the gateway listener
-/// (`the_listener_byte_limit_admits_its_own_size_and_cuts_one_more`).
 #[test]
 fn http_raw_response_bound_is_deliverable_over_paid_fetch() {
-    for (size, expected) in [
-        (LIMIT, ExpectedResponse::Complete),
-        (LIMIT + 1, ExpectedResponse::OversizedContentLength),
-        (LIMIT + 1, ExpectedResponse::OversizedChunked),
-    ] {
-        // Time spent streaming an earlier body must not exhaust the next channel's admission window.
-        check_paid_http_response(size, expected);
-    }
+    check_paid_http_response(LIMIT, ExpectedResponse::Complete);
+}
+
+#[test]
+fn paid_fetch_rejects_an_oversized_content_length() {
+    check_paid_http_response(LIMIT + 1, ExpectedResponse::OversizedContentLength);
+}
+
+#[test]
+fn paid_fetch_cuts_an_oversized_chunked_response() {
+    check_paid_http_response(LIMIT + 1, ExpectedResponse::OversizedChunked);
 }
 
 fn check_paid_http_response(size: usize, expected: ExpectedResponse) {

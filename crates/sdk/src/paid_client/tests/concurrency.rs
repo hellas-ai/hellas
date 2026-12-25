@@ -60,7 +60,7 @@ pub(super) async fn serve_channel(
     endpoint: &Endpoint,
     mount: crate::paid_provider::MountedWork,
     provider: &hellas_channel::work::WorkService,
-) -> (Endpoint, Arc<ProviderDialer>, tokio::task::JoinHandle<()>) {
+) -> (Endpoint, Arc<ProviderDialer>, tokio::task::JoinHandle<bool>) {
     let server = Endpoint::builder(presets::Minimal)
         .alpns(vec![Work::ALPN.as_bytes().to_vec()])
         .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
@@ -87,7 +87,10 @@ pub(super) async fn serve_channel(
     let serving = tokio::spawn({
         let server = server.clone();
         async move {
-            let transport = IrohTransport::new(server.accept().await.unwrap().await.unwrap());
+            let Some(incoming) = server.accept().await else {
+                return false;
+            };
+            let transport = IrohTransport::new(incoming.await.unwrap());
             let handler = Arc::new(
                 mount
                     .accept_iroh(
@@ -105,7 +108,8 @@ pub(super) async fn serve_channel(
                         .await;
                 });
             }
-            while calls.join_next().await.is_some() {}
+            calls.join_all().await;
+            true
         }
     });
     let dialer = Arc::new(ProviderDialer::new(
@@ -131,7 +135,7 @@ async fn cancelling_delivery_keeps_paid_work_and_credit_accounting() {
 async fn paid_concurrency(cancel: bool) {
     async {
         let fixture = PaidFixture::new();
-        let provider = fixture.provider().await;
+        let (mut client, provider) = fixture.services().await;
         let (started, mut starts) = mpsc::unbounded_channel();
         let gates = std::array::from_fn(|_| Arc::new(Semaphore::new(0)));
         let mount = crate::paid_provider::MountedWork::with_backend(Controlled {
@@ -148,7 +152,6 @@ async fn paid_concurrency(cancel: bool) {
             .await
             .unwrap();
         let (server, dialer, serving) = serve_channel(&fixture, &endpoint, mount, &provider).await;
-        let mut client = fixture.client().await;
         let content = client_content(&mut client).await;
         let session = Arc::new(Mutex::new(PaidWorkSession {
             provider_assurance: Assurance::ProducerSigned,
@@ -312,8 +315,7 @@ async fn paid_concurrency(cancel: bool) {
         drop(session);
         endpoint.close().await;
         server.close().await;
-        serving.abort();
-        let _ = serving.await;
+        assert!(serving.await.unwrap());
     }
     .await;
 }
@@ -348,7 +350,7 @@ async fn funded_capacity_refuses_before_signing_or_consuming_a_nonce() {
         // Co-sign without executing: every open job must keep its reservation.
         let signature = crate::test_support::signer(2).sign(
             fixture
-                .ready
+                .descriptor
                 .channel()
                 .job_consent(id, hellas_kernel::Side::B),
         );
@@ -552,7 +554,7 @@ async fn a_provider_serving_another_channel_cannot_replace_the_funded_edge() {
     }
     gateway.drain().await.unwrap();
     server.close().await;
-    serving.await.unwrap();
+    assert!(serving.await.unwrap());
     endpoint.close().await;
 }
 

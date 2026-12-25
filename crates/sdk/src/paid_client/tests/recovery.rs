@@ -107,8 +107,7 @@ async fn accept_uploaded_fetch(
 async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
     async {
         let fixture = PaidFixture::new();
-        let provider = fixture.provider().await;
-        let mut client = fixture.client().await;
+        let (mut client, provider) = fixture.services().await;
         let request = client
             .propose(
                 &fixture.proposal(),
@@ -144,7 +143,8 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
             .unwrap();
         assert_ne!(lost, delivered);
         let backend = Backend::default();
-        run_accepted_work(&provider, &fixture.ready, &backend, delivered, None)
+        let ready = provider.readiness().await.unwrap();
+        run_accepted_work(&provider, &ready, &backend, delivered, None)
             .await
             .unwrap();
         let (transport, server) =
@@ -162,7 +162,7 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
         hellas_channel::work::fetch_result_stream(
             transport,
             &mut client,
-            &fixture.ready,
+            &ready,
             delivered,
             |_| Ok(()),
         )

@@ -19,23 +19,24 @@ use commonware_consensus::{
 use commonware_cryptography::Digestible as _;
 use commonware_glue::stateful::db::{DatabaseSet, Merkleized as _, Unmerkleized as _};
 use commonware_runtime::{Clock as _, Handle, Supervisor as _};
-use hellas_kernel::{Auth, BlockHash, BlockHeight, CoinId, Context as KernelContext, PayloadHash};
+use hellas_kernel::{Auth, CoinId, PayloadHash};
 
 use crate::HellasBlock;
-use crate::app::Mempool;
+use crate::app::{Mempool, kernel_context};
 use crate::config::{Genesis, GenesisEntry, GenesisValidator};
 use crate::consensus::ConsensusVerifier;
 use crate::domain::{
-    Coin, Digest, KERNEL_FEES, Object, SettlementKey, TEST_NETWORK, Transaction, coin_object_id,
-    genesis_object_id,
+    Coin, Digest, MAX_BLOCK_TX_BYTES, MAX_TXS_PER_BLOCK, Object, SettlementKey, TEST_NETWORK,
+    Transaction, coin_object_id, genesis_object_id,
 };
 use crate::execution::store::{UtxoDatabase, utxo_db_config};
 use crate::execution::test_support::{ConsensusFixture, finalization, reshape_authorized};
-use crate::execution::{ChainVerifier, execute_all};
+use crate::execution::{ChainVerifier, execute_all, execute_proposal};
 use crate::genesis::GENESIS_SCHEMA_VERSION;
 use crate::indexer::fixtures::spawn_archive;
 use crate::light_client::{ConsensusInfo, LightClient as _};
 use crate::owner_index::{ApplyOutcome, OwnerIndex};
+use crate::proof_verify::transaction_digest;
 use crate::rpc::LocalLightClient;
 
 /// Runs `test` on a commonware tokio runtime whose storage lives in a
@@ -239,14 +240,7 @@ struct SealTarget {
 struct Tip {
     writers: Vec<UtxoDatabase<Runtime>>,
     head: HellasBlock,
-    height: u64,
-    /// Every transaction already in finalized history, by digest.
-    ///
-    /// A count would not do. A mempool snapshot lists its response
-    /// residents in front of its general ones, so the moment a contest
-    /// answer arrives a positional cursor re-proposes transactions that
-    /// are already on chain — which the kernel then refuses. This is the
-    /// proposer's own rule, spelled here because there is no proposer.
+    /// A lagging observer can resubmit a transaction after its mempool entry was removed.
     included: BTreeSet<Digest>,
 }
 
@@ -481,7 +475,6 @@ impl Devnet {
                 tip: Arc::new(tokio::sync::Mutex::new(Tip {
                     writers,
                     head: genesis.clone(),
-                    height: 0,
                     included: BTreeSet::new(),
                 })),
                 head: std::sync::Mutex::new(genesis.clone()),
@@ -513,7 +506,7 @@ impl Devnet {
                 config
                     .peers
                     .extend(devnet.full_nodes.iter().map(|node| node.endpoint_addr()));
-                let node = crate::node::FullNode::start(config).await.unwrap();
+                let node = crate::node::FullNode::start_local(config).await.unwrap();
                 devnet.full_nodes.push(node);
             }
             Arc::get_mut(&mut devnet.sealer)
@@ -754,13 +747,11 @@ impl Devnet {
     pub async fn stop_certifying(&mut self) {
         if let Some((stop, task)) = self.heartbeat.take() {
             drop(stop);
-            let _ = task.await;
+            task.await.expect("the devnet heartbeat completes");
         }
     }
 
-    /// Plays the proposer: everything every validator's mempool has taken
-    /// since the last block goes into the next one, and all six execute
-    /// it.
+    /// Selects a block from all six mempools using the validator's proposal rules.
     ///
     /// The fixture supplies ordering, certificates, commits and source publication;
     /// execution uses each source database's actual kernel. A block whose six state roots
@@ -794,20 +785,16 @@ impl Devnet {
         })
     }
 
-    /// Whether any validator's mempool holds a transaction no sealed block
-    /// has included yet: the event a test awaits instead of sleeping until
-    /// a submission has probably arrived.
+    /// Whether any validator has a candidate for the next block.
     pub async fn has_pending_transactions(&self) -> bool {
         let tip = self.sealer.tip.lock().await;
         for validator in &self.validators {
-            for transaction in validator.mempool.test_transactions().await {
-                let digest =
-                    <commonware_cryptography::Sha256 as commonware_cryptography::Hasher>::hash(&[
-                        &commonware_codec::Encode::encode(&transaction),
-                    ]);
-                if !tip.included.contains(&digest) {
-                    return true;
-                }
+            let pool = validator.mempool.inner.lock().await;
+            if pool
+                .entries()
+                .any(|entry| !tip.included.contains(&entry.digest))
+            {
+                return true;
             }
         }
         false
@@ -943,30 +930,44 @@ impl Sealer {
         include_mempool: bool,
         now: u64,
     ) -> HellasBlock {
+        let height = commonware_consensus::Heightable::height(&tip.head).get() + 1;
+        let kernel = kernel_context(TEST_NETWORK, Height::new(height), tip.head.digest());
+        let mut processed = BTreeSet::new();
         let mut fresh = Vec::new();
-        let mut proposed = BTreeSet::new();
         for validator in self.validators.iter().filter(|_| include_mempool) {
-            for transaction in validator.mempool.test_transactions().await {
-                let digest =
-                    <commonware_cryptography::Sha256 as commonware_cryptography::Hasher>::hash(&[
-                        &commonware_codec::Encode::encode(&transaction),
-                    ]);
-                if tip.included.contains(&digest) || !proposed.insert(digest) {
-                    continue;
+            let pool = validator.mempool.inner.lock().await;
+            for entry in pool.entries() {
+                if processed.insert(entry.digest) && !tip.included.contains(&entry.digest) {
+                    fresh.push(entry.transaction.clone());
                 }
-                fresh.push(transaction);
             }
         }
-        tip.included.extend(proposed);
-        tip.height += 1;
+        // A response valid at admission can expire before inclusion. Select
+        // at the block's actual height before the six strict replays.
+        if !fresh.is_empty() {
+            let batches = UtxoDatabase::<Runtime>::new_batches(&self.validators[0].database)
+                .await
+                .unwrap();
+            let (_, selected, retained) = execute_proposal(
+                kernel,
+                &ChainVerifier::new(),
+                fresh,
+                &self.allocations,
+                MAX_TXS_PER_BLOCK,
+                MAX_BLOCK_TX_BYTES,
+                batches,
+            )
+            .await
+            .expect("the block is proposed");
+            fresh = selected;
+            for tx in retained {
+                processed.remove(&transaction_digest(&tx));
+            }
+        }
         let timestamp = now.max(tip.head.timestamp());
 
-        // The stamp is fixed before execution and the block is readable only
-        // after it, so a block is born as old as its execution. Each
-        // validator executes on its own task, so that age is one execution,
-        // not six in a row.
-        let parent = BlockHash::from_bytes(tip.head.digest().0);
-        let height = tip.height;
+        // Replay on each validator concurrently so the block is still fresh
+        // when all six state roots are available.
         let executions: Vec<_> = self
             .validators
             .iter()
@@ -978,20 +979,10 @@ impl Sealer {
                     let batches = UtxoDatabase::<Runtime>::new_batches(&database)
                         .await
                         .unwrap();
-                    let batches = execute_all(
-                        KernelContext::with_fees(
-                            TEST_NETWORK,
-                            BlockHeight::new(height),
-                            parent,
-                            KERNEL_FEES,
-                        ),
-                        &ChainVerifier::new(),
-                        &fresh,
-                        &allocations,
-                        batches,
-                    )
-                    .await
-                    .expect("the block executes");
+                    let batches =
+                        execute_all(kernel, &ChainVerifier::new(), &fresh, &allocations, batches)
+                            .await
+                            .expect("the block executes");
                     let owners = crate::execution::owner_tree::root(&batches).await.unwrap();
                     let merkleized = batches.merkleize().await.expect("state merkleizes");
                     (owners, merkleized)
@@ -1029,66 +1020,66 @@ impl Sealer {
 
         let block = HellasBlock::new(
             Context {
-                round: Round::new(Epoch::zero(), View::new(tip.height)),
+                round: Round::new(Epoch::zero(), View::new(height)),
                 leader: self.fixture.leaders[0].clone(),
                 parent: (tip.head.context().round.view(), tip.head.digest()),
             },
             tip.head.digest(),
-            Height::new(tip.height),
+            Height::new(height),
             timestamp,
             root,
             target.unwrap(),
             fresh,
         )
         .with_owner_root(owner_root.unwrap());
-        let certificate = finalization(&self.fixture, &block);
-        // Marshal publishes certification before Stateful commits execution.
-        for ((validator, executed), writer) in self
+        let certificate = finalization(&self.fixture, &block).encode();
+        let proof = crate::finality_proof::FinalityProof::encode(&certificate, &[]).unwrap();
+        // Publish before applying on each validator. Their durable writes are independent.
+        let commits = self
             .validators
             .iter()
             .zip(executed)
             .zip(std::mem::take(&mut tip.writers))
-        {
-            validator
-                .indexer
-                .publish_proof(
-                    block.clone(),
-                    &crate::finality_proof::FinalityProof::encode(
-                        &certificate.clone().encode(),
-                        &[],
-                    )
-                    .unwrap(),
-                )
-                .await
-                .expect("a certified block is ingested");
-            let (writer, snapshot, barrier) = writer.apply(executed).await.finalize().await;
-            assert!(barrier.durable().await);
-            validator.snapshots.send_replace(Some(snapshot));
-            tip.writers.push(writer);
-            assert_eq!(
-                validator.index.apply_finalized(&block),
-                Ok(ApplyOutcome::Applied),
-            );
-        }
+            .map(async |((validator, executed), writer)| {
+                validator
+                    .indexer
+                    .publish_proof(block.clone(), &proof)
+                    .await
+                    .expect("a certified block is ingested");
+                let (writer, snapshot, barrier) = writer.apply(executed).await.finalize().await;
+                assert!(barrier.durable().await);
+                validator.snapshots.send_replace(Some(snapshot));
+                assert_eq!(
+                    validator.index.apply_finalized(&block),
+                    Ok(ApplyOutcome::Applied),
+                );
+                if !processed.is_empty() {
+                    validator.mempool.remove(&processed).await;
+                }
+                writer
+            });
+        tip.writers = futures::future::join_all(commits).await;
+        tip.included
+            .extend(block.txs().iter().map(transaction_digest));
         tip.head = block.clone();
         *self.head.lock().unwrap() = block.clone();
         for events in &self.activity {
             let _ = events.send(crate::ConsensusActivity::Finalization {
                 proposal: crate::ProposalInfo {
                     epoch: 0,
-                    view: tip.height,
-                    parent_view: tip.height - 1,
+                    view: height,
+                    parent_view: height - 1,
                     parent_payload: block.parent(),
                     payload: block.digest(),
                 },
                 signers: vec![],
-                certificate: certificate.encode().to_vec(),
+                certificate: certificate.to_vec(),
             });
         }
         for node in &self.full_nodes {
             let mut progress = node.finalized();
             let caught_up = async {
-                while progress.borrow_and_update().executed_height() < tip.height {
+                while progress.borrow_and_update().executed_height() < height {
                     progress.changed().await.unwrap();
                 }
                 node.wait_ready().await.unwrap();
@@ -1098,7 +1089,7 @@ impl Sealer {
                 () = context.sleep(crate::node::RECOVERY_TIMEOUT) => panic!(
                     "full node at {:?} did not reach {} within one recovery cycle; {:?}",
                     *node.finalized().borrow(),
-                    tip.height,
+                    height,
                     node.peer_registry()
                 ),
             }

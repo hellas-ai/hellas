@@ -243,20 +243,15 @@ fn main() {
     }
 
     platform_hardening::install_fatal_panic_hook();
+    let cli = Cli::parse();
     let workers = std::thread::available_parallelism().unwrap_or(std::num::NonZeroUsize::MIN);
     commonware_runtime::tokio::Runner::new(
         commonware_runtime::tokio::Config::new().with_worker_threads(workers),
     )
-    .start(async_main);
+    .start(|context| async_main(context, cli));
 }
 
-async fn async_main(context: Context) {
-    // Parse the CLI first so we can honour the global `--log-file`
-    // flag in the subscriber setup. clap's parser is cheap; doing it
-    // before tracing init means very early subscriber-internal failures
-    // (which print to stderr regardless) are the only thing that
-    // bypasses the requested log file.
-    let cli = Cli::parse();
+async fn async_main(context: Context, cli: Cli) {
     let home = match identity::resolve_home(cli.home.as_deref()) {
         Ok(home) => StoreLocation::from_home(&home, cli.durability),
         Err(error) => {

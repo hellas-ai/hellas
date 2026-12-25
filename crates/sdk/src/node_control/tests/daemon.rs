@@ -906,7 +906,20 @@ async fn committed_backend_activation_failure_is_published_and_reported() {
 
 #[tokio::test]
 async fn unavailable_paid_provider_does_not_prevent_startup() {
+    use hellas_chain::test_support::devnet::{Devnet, DevnetConfig};
+
     let f = fixture().await;
+    let mut options = options(&f);
+    let mut devnet = Devnet::start(
+        hellas_channel::test_support::context(),
+        DevnetConfig {
+            name: "unavailable_provider",
+            owners: vec![],
+            full_nodes: 0,
+        },
+    )
+    .await;
+    options.chain = devnet.chain_dir(options.home.as_ref(), 0);
     let provider = Endpoint::builder(::iroh::endpoint::presets::Minimal)
         .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
         .unwrap()
@@ -917,7 +930,7 @@ async fn unavailable_paid_provider_does_not_prevent_startup() {
         "listeners": {},
         "backends": {"paid": {"kind": "paid", "provider": crate::test_support::address(provider.id()).to_string(), "addresses": provider.bound_sockets(), "max_price": 1, "max_in_flight": 2}}
     })).unwrap();
-    let core = Core::open(options(&f), document.clone()).await.unwrap();
+    let core = Core::open(options, document.clone()).await.unwrap();
     assert!(!core.jobs.is_closed());
     use hellas_gateway::WorkExecutionBackend;
     let (_, mut events) = core.watch();
@@ -929,6 +942,8 @@ async fn unavailable_paid_provider_does_not_prevent_startup() {
             path: "/v1/responses".into(),
         })
         .unwrap();
+    // Paid quotes require a recent certified tip before dialing the provider.
+    devnet.seal().await;
     let mut output = core
         .execution()
         .fetch(
@@ -941,6 +956,10 @@ async fn unavailable_paid_provider_does_not_prevent_startup() {
             },
         )
         .unwrap();
+    tokio::select! {
+        incoming = provider.accept() => incoming.unwrap().refuse(),
+        _ = output.next() => panic!("paid fetch ended before contacting the provider"),
+    }
     assert!(matches!(
         output.next().await,
         Some(Err(hellas_gateway::WorkGatewayError::PreProposal(_)))
@@ -981,6 +1000,7 @@ async fn unavailable_paid_provider_does_not_prevent_startup() {
     provider.close().await;
     connection.close(0u32.into(), b"test complete");
     let _ = served.await.unwrap();
+    devnet.shutdown().await;
 }
 
 #[tokio::test]

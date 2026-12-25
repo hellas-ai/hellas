@@ -148,6 +148,10 @@ pub(crate) struct MempoolState {
 
 #[cfg(feature = "full-node")]
 impl MempoolState {
+    pub(crate) fn entries(&self) -> impl Iterator<Item = &MempoolEntry> {
+        self.channel_moves.values().chain(self.general.iter())
+    }
+
     /// Insert a general-lane entry, displacing the oldest resident that
     /// reconciliation has already retained if the lane is full.
     ///
@@ -190,25 +194,18 @@ impl Mempool {
         self.inner.lock().await.admit_general(MempoolEntry::new(tx))
     }
 
-    #[cfg(all(any(test, feature = "test-support"), feature = "validator"))]
+    #[cfg(all(test, feature = "validator"))]
     pub(crate) async fn test_transactions(&self) -> Vec<Transaction> {
-        let mempool = self.inner.lock().await;
-        mempool
-            .channel_moves
-            .values()
-            .chain(mempool.general.iter())
+        self.inner
+            .lock()
+            .await
+            .entries()
             .map(|entry| entry.transaction.clone())
             .collect()
     }
 
     async fn snapshot(&self) -> Vec<MempoolEntry> {
-        let mempool = self.inner.lock().await;
-        mempool
-            .channel_moves
-            .values()
-            .chain(mempool.general.iter())
-            .cloned()
-            .collect()
+        self.inner.lock().await.entries().cloned().collect()
     }
 
     /// Count one finalized-state reconciliation that retained each resident.
@@ -245,7 +242,7 @@ impl Mempool {
             .retain(|entry| entry.strikes < GENERAL_MEMPOOL_MAX_STRIKES);
     }
 
-    async fn remove(&self, digests: &BTreeSet<Digest>) {
+    pub(crate) async fn remove(&self, digests: &BTreeSet<Digest>) {
         let mut mempool = self.inner.lock().await;
         // Exact-digest removal cannot replace a newer response or reinsert an
         // entry removed while validation was in flight.
@@ -343,7 +340,7 @@ impl<S: commonware_cryptography::certificate::Verifier> ApplicationFor<S> {
 }
 
 #[cfg(feature = "full-node")]
-fn kernel_context(
+pub(crate) fn kernel_context(
     network: NetworkId,
     height: Height,
     previous_hash: Digest,

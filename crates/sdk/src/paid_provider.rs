@@ -1849,7 +1849,6 @@ mod tests {
         use hellas_channel::model::work::{PrivateRecord as _, WorkAuthorization, work_id};
         use hellas_channel::work::ClientChannel as _;
         let fixture = PaidFixture::new();
-        let service = fixture.provider().await;
         let mut client = fixture.client().await;
         let request = client
             .propose(
@@ -1860,8 +1859,9 @@ mod tests {
             .await
             .unwrap();
         let authorization = WorkAuthorization::decode(&request.authorization).unwrap();
-        let id = work_id(fixture.ready.channel(), &authorization);
-        service.observe_ready(fixture.ready.clone()).await.unwrap();
+        let id = work_id(fixture.descriptor.channel(), &authorization);
+        let service = fixture.provider().await;
+        let ready = service.readiness().await.unwrap();
         service.suspend().await.unwrap();
         let (wire, _upload) =
             crate::test_support::upload_paid_input(&fixture, &service, &client, &request).await;
@@ -1891,7 +1891,7 @@ mod tests {
             "stale observation must not abandon the signed proposal"
         );
         assert!(matches!(
-            service.observe_ready(fixture.ready.clone()).await,
+            service.observe_ready(ready).await,
             Err(hellas_channel::work::EndpointError::ObservationStale)
         ));
         assert!(!acceptance.is_finished());
@@ -2029,7 +2029,6 @@ mod tests {
 
         for disconnect_connection in [true, false] {
             let fixture = PaidFixture::new();
-            let service = fixture.provider().await;
             let mut client = fixture.client().await;
             let request = client
                 .propose(
@@ -2039,7 +2038,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            service.observe_ready(fixture.ready.clone()).await.unwrap();
+            let service = fixture.provider().await;
             service.suspend().await.unwrap();
             let mounted = MountedWorkService {
                 anchors: Default::default(),
@@ -2120,7 +2119,6 @@ mod tests {
     async fn waiting_proposals_end_on_denial_shutdown_or_expiry_without_acceptance() {
         for end in ["denied", "stopped", "quiesced", "closed", "expired"] {
             let fixture = PaidFixture::new();
-            let service = fixture.provider().await;
             let mut client = fixture.client().await;
             let request = client
                 .propose(
@@ -2130,7 +2128,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            service.observe_ready(fixture.ready.clone()).await.unwrap();
+            let service = fixture.provider().await;
             service.suspend().await.unwrap();
             let mounted = MountedWorkService {
                 anchors: Default::default(),
@@ -2187,9 +2185,8 @@ mod tests {
     #[tokio::test]
     async fn restart_dispatches_every_accepted_job() {
         let fixture = PaidFixture::new();
-        let service = fixture.provider().await;
         use hellas_channel::work::ClientChannel as _;
-        let mut client = fixture.client().await;
+        let (mut client, service) = fixture.services().await;
         let mut accepted = Vec::new();
         for _ in 0..2 {
             let request = client

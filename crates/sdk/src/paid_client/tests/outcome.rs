@@ -124,14 +124,13 @@ async fn credited(provider: &hellas_channel::work::WorkService) -> u64 {
 async fn a_completed_fetch_pays_only_when_its_outcome_row_pays() {
     for (status, paid) in ANSWERS {
         let fixture = PaidFixture::new();
-        let provider = fixture.provider().await;
+        let (mut client, provider) = fixture.services().await;
         let endpoint = bind_paid_endpoint(SecretKey::from_bytes(&[1; 32]))
             .await
             .unwrap();
         let mount = crate::paid_provider::MountedWork::with_backend(Answer(status));
         let (server, dialer, serving) =
             super::concurrency::serve_channel(&fixture, &endpoint, mount, &provider).await;
-        let mut client = fixture.client().await;
         let content = client
             .client()
             .await
@@ -182,7 +181,7 @@ async fn a_completed_fetch_pays_only_when_its_outcome_row_pays() {
         drop(session);
         endpoint.close().await;
         server.close().await;
-        serving.await.unwrap();
+        assert!(serving.await.unwrap());
     }
 }
 
@@ -194,8 +193,7 @@ async fn a_completed_fetch_pays_only_when_its_outcome_row_pays() {
 async fn a_restarted_buyer_settles_a_delivered_fetch_by_its_outcome_row() {
     for (status, paid) in ANSWERS {
         let fixture = PaidFixture::new();
-        let provider = fixture.provider().await;
-        let mut client = fixture.client().await;
+        let (mut client, provider) = fixture.services().await;
         let proposal = fixture.proposal();
         let request = client
             .propose(
@@ -214,15 +212,10 @@ async fn a_restarted_buyer_settles_a_delivered_fetch_by_its_outcome_row() {
             .accepted(&response)
             .await
             .unwrap();
-        hellas_channel::work::run_accepted_work(
-            &provider,
-            &fixture.ready,
-            &Answer(status),
-            work,
-            None,
-        )
-        .await
-        .unwrap();
+        let ready = provider.readiness().await.unwrap();
+        hellas_channel::work::run_accepted_work(&provider, &ready, &Answer(status), work, None)
+            .await
+            .unwrap();
         let (transport, server) =
             hellas_channel::test_support::transport::transport_pair_without_write_authority(
                 hellas_wire::TransportContext {
@@ -235,15 +228,9 @@ async fn a_restarted_buyer_settles_a_delivered_fetch_by_its_outcome_row() {
                 },
             );
         let serving = hellas_channel::test_support::channel::serve_work(server, provider.clone());
-        hellas_channel::work::fetch_result_stream(
-            transport,
-            &mut client,
-            &fixture.ready,
-            work,
-            |_| Ok(()),
-        )
-        .await
-        .unwrap();
+        hellas_channel::work::fetch_result_stream(transport, &mut client, &ready, work, |_| Ok(()))
+            .await
+            .unwrap();
         serving.abort();
         // The journal refuses to verify an unpayable result for payment.
         let verified = client
@@ -317,10 +304,6 @@ async fn a_restarted_buyer_settles_a_delivered_fetch_by_its_outcome_row() {
         endpoint.close().await;
         server.close().await;
         // Retiring an unpaid result needs no provider exchange.
-        if paid.is_some() {
-            serving.await.unwrap();
-        } else {
-            serving.abort();
-        }
+        assert_eq!(serving.await.unwrap(), paid.is_some(), "{status}");
     }
 }

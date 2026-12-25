@@ -823,18 +823,17 @@ values for the positive fields are rejected when the document is loaded.
 
 ## HTTP gateway authority
 
-A stateless `gateway` creates an ephemeral authority and a bearer restricted to
-`gateway.invoke`. It writes the bearer privately with `--bearer-file PATH`, prints it to the terminal, or passes it to its
-wrapped child, and does not save it. A stateful or embedded HTTP listener uses
-its node's authority and explicitly issued bearer credentials.
+A stateless `gateway` creates an ephemeral authority and issues a bearer for
+`gateway.invoke`. Stateful listeners check bearers against the node's authority.
+See [HTTP access](http-gateway.md#upstreams-and-http-access) for loopback
+rules and how to require a bearer.
 
 Provision a grant for `gateway.invoke` on the authority's host resource. Issue
 a bearer credential containing only that permission, with no issuance ceiling
 or delegation, for the same subject. Its selected grant must remain current.
 Device-held and administrator credentials are rejected as HTTP credentials.
-Every new request authenticates against current authority state; revocation or
-expiry refuses subsequent requests. Accepted Work retains its independent
-execution authority and settlement obligations.
+Revocation or expiry blocks subsequent use of the bearer. Accepted Work
+retains its independent execution authority and settlement obligations.
 
 ### Inspecting and reconciling administration
 

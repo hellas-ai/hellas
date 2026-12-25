@@ -62,11 +62,29 @@ use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent, OutputEvent};
 use hellas_rpc::protocol::invocation::{self as invocation, InvocationPolicy, PreparedInvocation};
 use hellas_rpc::{Assurance, ContentId, Retention};
 use hellas_sdk::paid_client::{
-    PaidWorkOptions, PaidWorkSession, SessionFundingOptions, SessionOpenMode, bind_paid_endpoint,
+    PaidWorkOptions, PaidWorkSession, SessionFundingOptions, SessionOpenMode,
 };
 use hellas_sdk::work_config::WorkConfig;
 use hellas_sdk::{FetchRoute, FetchRouteEntry, FetchRouteRegistry, NodeIdentity, RootProver};
 use hellas_store::content::{LocalStore, MemoryStore, Reservations, Scope};
+
+// Paid fixtures dial explicit addresses, including the reserved provider
+// that advertises Work before its daemon starts.
+async fn bind_paid_endpoint(
+    key: iroh::SecretKey,
+) -> Result<iroh::Endpoint, iroh::endpoint::BindError> {
+    use hellas_rpc::services::{work::Work, work_setup::WorkSetup};
+    use hellas_wire::ServiceMarker as _;
+
+    iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .secret_key(key)
+        .alpns(vec![
+            WorkSetup::ALPN.as_bytes().to_vec(),
+            Work::ALPN.as_bytes().to_vec(),
+        ])
+        .bind()
+        .await
+}
 
 async fn fresh_client_content(root: &std::path::Path) -> hellas_store::content::DiskStore {
     assert!(
@@ -550,10 +568,14 @@ async fn start_provider_for(
     };
     let configuration = hellas_sdk::daemon::testing::configuration(&document).await;
     let (echo, secrets) = document.redacted();
+    let endpoint = match endpoint {
+        Some(endpoint) => endpoint,
+        None => bind_paid_endpoint(identity.transport_key()).await.unwrap(),
+    };
     let provider = hellas_sdk::daemon::testing::Daemon::open(
         hellas_sdk::daemon::Options {
             discovery: false,
-            endpoint,
+            endpoint: Some(endpoint),
             remote_control: Default::default(),
             request_timeouts: Default::default(),
             context: hellas_channel::test_support::context(),
@@ -644,7 +666,6 @@ impl hellas_executor::FetchProvider for PausedFetch {
             if self.pause.load(std::sync::atomic::Ordering::SeqCst) {
                 self.started.notify_one();
                 self.release.notified().await;
-                eprintln!("h6: gated upstream released");
             }
             Ok(response)
         })
@@ -737,8 +758,7 @@ impl RootProver for SoftwareRoot {
 }
 
 /// Drives `work` to completion while sealing a block every `period`, as
-/// a live proposer would. Unbounded: `run` guards the whole fixture against
-/// a hang, and a per-phase deadline would drop a seal mid-commit.
+/// a live proposer would.
 async fn sealing_while<T>(
     devnet: &mut Devnet,
     period: Duration,
@@ -766,8 +786,7 @@ async fn sealing_while<T>(
     }
 }
 
-// The devnet heartbeat certifies idle heights. Opening only needs additional blocks
-// when a funding or Open transaction is waiting for inclusion.
+// The devnet heartbeat certifies idle heights. Seal extra blocks only for pending transactions.
 async fn include_submissions<T>(
     devnet: &mut Devnet,
     work: impl std::future::Future<Output = T>,
@@ -796,14 +815,6 @@ async fn include_submissions<T>(
             _ = &mut seal => {},
         }
     }
-}
-
-async fn sealing_through_close<T>(
-    devnet: &mut Devnet,
-    _query: hellas_chain::WorkChannelQuery,
-    work: impl std::future::Future<Output = T>,
-) -> T {
-    sealing_while(devnet, Duration::from_millis(100), work).await
 }
 
 fn signed_start(
@@ -1161,6 +1172,7 @@ struct PaidScenario<S = PaidWorkSession, Q = hellas_sdk::paid_client::PaidQuote>
     /// the provider itself reads by proof.
     provider_node: hellas_chain::node::FullNode,
     provider: hellas_sdk::daemon::testing::Daemon,
+    upstream: PausedFetch,
     provider_content: hellas_store::content::DiskStore,
     relays: remote::Relays,
     approvals: Arc<Approvals>,
@@ -1325,7 +1337,7 @@ async fn paid_fixture_with<Q>(
     drop(store);
     let config = work_config(&devnet, root.path().join("provider-journal"));
     let relays = remote::Relays::start(&devnet).await;
-    let (provider, _, provider_content) =
+    let (provider, upstream, provider_content) =
         start_provider_for(root.path(), config.clone(), &identity, http.clone(), None).await;
     let authority = provider.administration().unwrap().node();
     let caller = hellas_authority::test_support::session(&authority, &secret).await;
@@ -1452,6 +1464,7 @@ async fn paid_fixture_with<Q>(
         devnet,
         provider_node,
         provider,
+        upstream,
         provider_content,
         relays,
         approvals,
@@ -1477,6 +1490,7 @@ async fn paid_setup(
         mut devnet,
         provider_node,
         provider,
+        upstream,
         provider_content,
         mut relays,
         approvals,
@@ -1617,6 +1631,7 @@ async fn paid_setup(
         devnet,
         provider_node,
         provider,
+        upstream,
         provider_content,
         relays,
         approvals,
@@ -1633,13 +1648,13 @@ async fn paid_setup(
 }
 
 async fn paid_finish(case: PaidScenario) {
-    eprintln!("H4 setup complete; checking transport recovery");
     let PaidScenario {
         identity,
         root,
         mut devnet,
         provider_node: _,
         provider,
+        upstream: _,
         provider_content,
         mut relays,
         approvals,
@@ -1731,7 +1746,6 @@ async fn paid_finish(case: PaidScenario) {
     let mut options = options;
     options.provider_addrs = addresses(&provider);
     let endpoint = bind_paid_endpoint(client_transport.clone()).await.unwrap();
-    eprintln!("H4 transport recovered; testing offline/stale-root recovery");
     let old_cursor = resumed_height;
     Box::pin(advance_offline(&mut devnet, &relays)).await;
     let offline_tip = devnet.height();
@@ -1837,7 +1851,6 @@ async fn paid_finish(case: PaidScenario) {
     ))
     .await;
     endpoint.close().await;
-    eprintln!("H4 offline recovery complete; running paid job");
     let client_producer = ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap();
     let job = hellas_sdk::job::Job::fetch(
         shared_http_target(),
@@ -1941,12 +1954,10 @@ async fn paid_finish(case: PaidScenario) {
         session.needs_recovery(),
         "cancellation keeps recovery armed for the next request"
     );
-    eprintln!("h6: first attempt interrupted after backend dispatch");
     let interrupted = session
         .with_state(|state| {
             let jobs = state.jobs().collect::<Vec<_>>();
             assert_eq!(jobs.len(), 1);
-            eprintln!("h6: interrupted client phase {:?}", jobs[0].phase());
             (jobs[0].work_id(), jobs[0].authorization().proposal_nonce)
         })
         .await
@@ -1985,7 +1996,6 @@ async fn paid_finish(case: PaidScenario) {
     )
     .await
     .unwrap();
-    eprintln!("h6: accepted retry paid once");
     assert!(
         !session.needs_recovery(),
         "the completed payment clears recovery"
@@ -2002,7 +2012,6 @@ async fn paid_finish(case: PaidScenario) {
         interrupted.1,
         "retry creates no second proposal"
     );
-    eprintln!("H4 paid job complete; settling");
     session.shutdown().await;
     drop(session);
     let settled_provider_payout = sealing_while(
@@ -2057,7 +2066,6 @@ async fn paid_finish(case: PaidScenario) {
 
     assert_eq!(earnings.len(), 2);
     assert!(earnings.contains(&principal[0]));
-    eprintln!("H4 settlement complete; opening second channel");
     // A kept quote is used only if it can still fund a channel. A session
     // opened with one that cannot asks for a fresh quote instead, which a
     // zero funding limit refuses and the real limits fund.
@@ -2145,6 +2153,35 @@ async fn paid_finish(case: PaidScenario) {
     devnet.shutdown().await;
 }
 
+// Include submissions as they arrive. Let the heartbeat advance idle heights.
+async fn wait_for_channel(
+    devnet: &mut Devnet,
+    edge: hellas_kernel::EdgeId,
+    ready: impl Fn(&hellas_chain::WorkChannelSnapshot) -> bool,
+) -> hellas_chain::Verified<hellas_chain::WorkChannelSnapshot> {
+    let source = hellas_chain::WorkBlocks::new(devnet.validator_light_client(0));
+    let node = devnet.full_node(0).clone();
+    include_submissions(devnet, async {
+        let mut finalized = node.finalized();
+        loop {
+            finalized.borrow_and_update();
+            let snapshot = source
+                .work_channel_snapshot(hellas_chain::WorkChannelQuery {
+                    edge,
+                    funding: Default::default(),
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            if ready(&snapshot) {
+                break snapshot;
+            }
+            finalized.changed().await.expect("the node keeps running");
+        }
+    })
+    .await
+}
+
 async fn provider_close_offline(
     devnet: &mut Devnet,
     mut session: PaidWorkSession,
@@ -2186,11 +2223,7 @@ async fn provider_close_offline(
         edge: channel.edge(),
         funding: Default::default(),
     };
-    let snapshot = source
-        .work_channel_snapshot(query.clone())
-        .await
-        .unwrap()
-        .unwrap();
+    let snapshot = source.work_channel_snapshot(query).await.unwrap().unwrap();
     let Some(pending) = snapshot.record() else {
         panic!("provider start opens an actual contest")
     };
@@ -2198,37 +2231,10 @@ async fn provider_close_offline(
         pending.lanes[0], PRICE,
         "A can settle only B's certified cumulative while B is absent"
     );
-    while devnet.height() < pending.start_height + channel.payment_terms().timing.response {
-        devnet.seal().await;
-    }
-    let node = devnet.full_node(0).clone();
-    sealing_while(devnet, Duration::from_millis(100), async {
-        let mut finalized = node.finalized();
-        loop {
-            finalized.borrow_and_update();
-            if source
-                .work_channel_snapshot(query.clone())
-                .await
-                .unwrap()
-                .unwrap()
-                .edge()
-                .is_none()
-            {
-                break;
-            }
-            finalized.changed().await.expect("provider remains running");
-        }
-    })
-    .await;
-    assert!(
-        source
-            .work_channel_snapshot(query)
-            .await
-            .unwrap()
-            .unwrap()
-            .edge()
-            .is_none()
-    );
+    devnet
+        .seal_through(pending.start_height + channel.payment_terms().timing.response)
+        .await;
+    wait_for_channel(devnet, channel.edge(), |snapshot| snapshot.edge().is_none()).await;
     assert_eq!(
         holdings(devnet, CLIENT_OWNER.key())
             .await

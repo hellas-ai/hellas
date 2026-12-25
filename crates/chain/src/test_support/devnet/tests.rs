@@ -31,8 +31,26 @@ fn a_passkey_spends_on_all_six_validators() {
             &[(recipient.key(), None, 42), (sender.key(), None, 9_958)],
             |hash| sender.authorize(hash),
         );
+        // The queue can contain a permanent rejection and a spend of
+        // an output the parent transaction has yet to create.
+        let (overspend, _) = reshape_authorized(
+            &[coin_object_id(input)],
+            &[(recipient.key(), None, sender.balance + 1)],
+            |hash| sender.authorize(hash),
+        );
+        let (child, change) =
+            reshape_authorized(&[outputs[0]], &[(sender.key(), None, 42)], |hash| {
+                recipient.authorize(hash)
+            });
+        let local = devnet.validator_light_client(0);
+        for candidate in [overspend, child] {
+            assert_eq!(
+                local.submit_tx(candidate).await.unwrap(),
+                crate::SubmitTxOutcome::Enqueued
+            );
+        }
         assert_eq!(
-            devnet.light_client(0).submit_tx(tx).await.unwrap(),
+            devnet.light_client(0).submit_tx(tx.clone()).await.unwrap(),
             crate::SubmitTxOutcome::Enqueued
         );
         let block = devnet.seal().await;
@@ -75,6 +93,20 @@ fn a_passkey_spends_on_all_six_validators() {
                 .sum::<u64>(),
             10_042
         );
+        assert!(devnet.has_pending_transactions().await);
+        assert_eq!(devnet.seal().await.txs().len(), 1);
+        assert!(
+            coin(&local, CoinId::from_bytes(change[0].0))
+                .await
+                .is_some()
+        );
+        assert!(!devnet.has_pending_transactions().await);
+        assert_eq!(
+            local.submit_tx(tx).await.unwrap(),
+            crate::SubmitTxOutcome::Enqueued
+        );
+        assert!(!devnet.has_pending_transactions().await);
+        assert!(devnet.seal().await.txs().is_empty());
         devnet.shutdown().await;
     });
 }

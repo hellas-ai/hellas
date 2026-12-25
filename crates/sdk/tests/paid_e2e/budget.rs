@@ -90,9 +90,8 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                         approval: Some(budget.clone()),
                     },
                 );
-                // Only the first opening funds a channel. Reconnecting to it
-                // needs no blocks: sealing on a wall-clock timer here would
-                // age the channel according to the CI runner's network speed.
+                // Only the first open submits funding. On reconnect the
+                // heartbeat supplies the next certified height.
                 let opened = if n == 0 {
                     sealing_while(&mut case.devnet, Duration::from_millis(100), open).await
                 } else {
