@@ -2478,12 +2478,12 @@ impl WorkService {
     {
         let proposal = match self.endpoint().await {
             Ok(endpoint) => endpoint.authenticate_proposal(request).map(|proposal| {
-                let reservation = endpoint.store.content_reservation(proposal.2);
-                (proposal, reservation)
+                let upload_generation = endpoint.store.upload_generation(proposal.2);
+                (proposal, upload_generation)
             }),
             Err(error) => Err(Refusal::new(endpoint_refusal(error), error.to_string())),
         };
-        let (proposal, reservation) = match proposal {
+        let (proposal, upload_generation) = match proposal {
             Ok(proposal) => proposal,
             Err(refusal) => return Ok(acceptance_response(Err(refusal))),
         };
@@ -2522,9 +2522,12 @@ impl WorkService {
                         AnchorCertification::Certified => {}
                         AnchorCertification::TimedOut => return Err(anchor_timeout()),
                         AnchorCertification::NotCertified => {
-                            return Ok(acceptance_response(Err(Refusal::invalid(
-                                "proposal anchor is not a certified block",
-                            ))));
+                            // Recheck under the writer so a concurrent acceptance wins
+                            // and any completed upload for this opening is freed.
+                            break (
+                                self.endpoint.lock_owned().await,
+                                Err(Refusal::invalid("proposal anchor is not a certified block")),
+                            );
                         }
                         AnchorCertification::Unavailable => {
                             // Another call may have committed while the lookup ran.
@@ -2542,10 +2545,10 @@ impl WorkService {
                             Ok(true) => {}
                             Ok(false) => return Err(anchor_timeout()),
                             Err(error) => {
-                                return Ok(acceptance_response(Err(Refusal::new(
-                                    endpoint_refusal(error),
-                                    error.to_string(),
-                                ))));
+                                break (
+                                    self.endpoint.lock_owned().await,
+                                    Err(Refusal::new(endpoint_refusal(error), error.to_string())),
+                                );
                             }
                         }
                     }
@@ -2569,12 +2572,10 @@ impl WorkService {
                     // observer suspension nor task scheduling can split admission.
                     let work = proposal.2;
                     let result = endpoint.decide(&request, execution, ready, proposal).await;
-                    if result.as_ref().is_err_and(|r| {
-                        r.code == WorkRefusal::Declined
-                            || (r.code == WorkRefusal::NotReady
-                                && reservation
-                                    .is_some_and(|id| endpoint.store.has_content_scope(work, id)))
-                    }) && let Some((_, _, Some(upload))) = endpoint.store.contents.get_mut(&work)
+                    if let Err(ref refused) = result
+                        && let Some((_, _, Some(upload))) = endpoint.store.contents.get_mut(&work)
+                        && upload_generation == Some(upload.generation)
+                        && (!upload.active || refused.code == WorkRefusal::Declined)
                     {
                         upload.refused = true;
                     }
