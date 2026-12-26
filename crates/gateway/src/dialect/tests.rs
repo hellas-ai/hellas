@@ -2265,7 +2265,17 @@ async fn a_messages_refusal_after_an_answer_keeps_both_apart() {
     let partial = hello(dialect);
     let silent = partial.replace("\"end_turn\"", "\"refusal\"");
     assert_ne!(silent, partial);
-    for (reply, words) in [(declined(&partial), "I decline"), (silent, "")] {
+    // A vendor may stop more than once, and explain only later.
+    let told = declined(&partial);
+    let stop = |reply: &str| {
+        let mut frames = reply.split_inclusive("\n\n");
+        frames
+            .find(|frame| frame.contains("stop_reason"))
+            .unwrap()
+            .to_owned()
+    };
+    let late = silent.replace(&stop(&silent), &(stop(&silent) + &stop(&told).repeat(2)));
+    for (reply, words) in [(told, "I decline"), (late, "I decline"), (silent, "")] {
         for (path, request) in clients() {
             let (router, _) = app(seller(dialect), reply.clone()).await;
             let (status, body) = post(router, path, request).await;
@@ -2467,6 +2477,25 @@ async fn a_cut_tool_call_ends_as_a_length_stop() {
                 }
             }
         }
+    }
+}
+
+/// A Messages client could not send back a call whose input is no object.
+#[tokio::test]
+async fn a_messages_client_gets_only_calls_it_can_replay() {
+    let call = json!({"index": 0, "id": "c", "function": {"name": "f", "arguments": "[1]"}});
+    let chat = sse(&[
+        json!({"choices": [{"index": 0, "delta": {"tool_calls": [call]},
+                                         "finish_reason": "tool_calls"}]}),
+    ]) + "data: [DONE]\n\n";
+    for stream in [false, true] {
+        let request = json!({"model": "m", "max_tokens": 8, "stream": stream,
+                             "messages": [{"role": "user", "content": "hi"}]});
+        let (router, _) = app(seller(Dialect::OpenaiChat), chat.clone()).await;
+        let (status, body) = post(router, "/v1/messages", request).await;
+        assert_eq!(status, if stream { 200 } else { 502 }, "{body}");
+        assert!(body.contains("not a JSON object"), "{body}");
+        assert!(!body.contains("message_stop"), "{body}");
     }
 }
 

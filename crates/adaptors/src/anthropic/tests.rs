@@ -1445,10 +1445,14 @@ fn a_messages_call_ends_with_one_whole_input_or_is_cut() {
         (json!({}), &["[1]"], None),
         (json!({}), &["3"], None),
         (json!("text"), &[], None),
+        (JsonValue::Null, &[], None),
     ] {
         let events = call(0, input.clone(), deltas);
         assert_eq!(ended(&events, "tool_use"), expected, "{input} {deltas:?}");
     }
+    let mut events = call(0, json!({}), &["{}"]);
+    events[1]["delta"]["partial_json"] = json!({"x": 1});
+    assert_eq!(ended(&events, "tool_use"), None);
     for reason in ["max_tokens", "refusal"] {
         for deltas in [&[][..], &["{\"x\":"], &["3"]] {
             let (ends, _) = ended(&call(0, json!({}), deltas), reason).unwrap();

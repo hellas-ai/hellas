@@ -158,7 +158,7 @@ impl WireAdaptor for AnthropicMessagesAdaptor {
             "id": context.response_id,
             "type": "message",
             "role": "assistant",
-            "content": output_blocks_json(&result.output),
+            "content": output_blocks_json(&result.output)?,
             "model": request.model,
         });
         for (field, value) in stop {
@@ -656,7 +656,17 @@ fn validate_context_management(value: &JsonValue) -> AdaptorResult<()> {
     Ok(())
 }
 
-fn output_blocks_json(output: &[OutputItem]) -> Vec<JsonValue> {
+/// A finished call's input is an object here; other protocols take any JSON.
+fn tool_input(arguments: &JsonValue) -> AdaptorResult<&JsonValue> {
+    match arguments {
+        JsonValue::Object(_) => Ok(arguments),
+        _ => Err(AdaptorError::invalid_response(
+            "tool arguments that are not a JSON object, as Messages needs",
+        )),
+    }
+}
+
+fn output_blocks_json(output: &[OutputItem]) -> AdaptorResult<Vec<JsonValue>> {
     let mut blocks: Vec<JsonValue> = Vec::new();
     let mut before = None;
     for (at, item) in output.iter().enumerate() {
@@ -710,7 +720,7 @@ fn output_blocks_json(output: &[OutputItem]) -> Vec<JsonValue> {
                 "type": "tool_use",
                 "id": id,
                 "name": name,
-                "input": arguments,
+                "input": tool_input(arguments)?,
             })),
             OutputItem::Raw(value) => match value {
                 JsonValue::Array(values) => blocks.extend(values.clone()),
@@ -737,7 +747,7 @@ fn output_blocks_json(output: &[OutputItem]) -> Vec<JsonValue> {
     if blocks.is_empty() {
         blocks.push(json!({"type": "text", "text": ""}));
     }
-    blocks
+    Ok(blocks)
 }
 
 impl AnthropicMessagesStreamState {
@@ -862,6 +872,9 @@ impl AnthropicMessagesStreamState {
             }
             OutputEvent::ToolCallEnd(end) => {
                 self.require_tool(end.index)?;
+                if !end.incomplete {
+                    tool_input(&end.arguments)?;
+                }
                 self.unfinished_call |= end.incomplete;
                 self.close();
             }

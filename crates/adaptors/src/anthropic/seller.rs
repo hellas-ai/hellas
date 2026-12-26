@@ -276,6 +276,8 @@ pub(crate) struct Decoder {
     /// one is told by whether the response went on after it or was cut there.
     unsettled: Option<u64>,
     stop: Option<StopReason>,
+    /// Whether a refusal's explanation came: any one of its stops may have it.
+    explained: bool,
     stopped: bool,
     usage: Usage,
 }
@@ -331,9 +333,9 @@ impl Decoder {
             }
             "redacted_thinking" => Block::Redacted(block.clone()),
             "tool_use" => {
-                let input = match &block["input"] {
-                    JsonValue::Null => None,
-                    JsonValue::Object(fields) => {
+                let input = match block.get("input") {
+                    None => None,
+                    Some(JsonValue::Object(fields)) => {
                         (!fields.is_empty()).then(|| block["input"].clone())
                     }
                     _ => return Err(not_an_object()),
@@ -382,7 +384,10 @@ impl Decoder {
                 signature.push_str(text("signature"))
             }
             (Some(Block::Tool(_)), "input_json_delta") => {
-                self.calls.arguments(index, text("partial_json"), events)
+                let json = delta["partial_json"].as_str().ok_or_else(|| {
+                    AdaptorError::invalid_response("a Messages input delta that is not a string")
+                })?;
+                self.calls.arguments(index, json, events)
             }
             (Some(_), kind)
                 if !matches!(
@@ -472,17 +477,20 @@ impl Decoder {
                 "Messages stop reason `{reason}` within a block or after another"
             )));
         }
-        if self.stop.replace(stop).is_some() {
-            return Ok(());
-        }
-        self.settle(crate::seller::cuts(stop), events)?;
-        if let Some(sequence) = delta["stop_sequence"].as_str() {
-            events.push(OutputEvent::StopSequence(sequence.into()));
+        if self.stop.replace(stop).is_none() {
+            self.settle(crate::seller::cuts(stop), events)?;
+            if let Some(sequence) = delta["stop_sequence"].as_str() {
+                events.push(OutputEvent::StopSequence(sequence.into()));
+            }
         }
         // The vendor's words for declining are not the answer it broke off.
-        if stop == StopReason::ContentFilter {
+        let words = &delta["stop_details"]["explanation"];
+        if stop == StopReason::ContentFilter
+            && !self.explained
+            && words.as_str().is_some_and(|words| !words.is_empty())
+        {
+            self.explained = true;
             let after = self.last.map_or(0, |last| last.saturating_add(1));
-            let words = &delta["stop_details"]["explanation"];
             push_text(events, item(after), words, TextChannel::Refusal);
         }
         Ok(())
