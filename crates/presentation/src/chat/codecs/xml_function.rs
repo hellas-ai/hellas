@@ -89,7 +89,7 @@ fn parse_function_block_with_tools(
         let (value, tail) = value_text.split_once(PARAMETER_CLOSE).ok_or_else(|| {
             ParserError::Malformed("missing </parameter> in tool-call payload".into())
         })?;
-        text_arguments.insert(key, JsonValue::String(value.trim().to_string()));
+        text_arguments.insert(key, JsonValue::String(unframed(value).to_owned()));
         rest = tail.trim();
     }
     let mut arguments = JsonValue::Object(
@@ -157,9 +157,20 @@ fn rejects_parameter(
     }
 }
 
+/// A parameter's own text. The chat templates write a value between one line
+/// feed after the opening tag and one before the closing tag; only that pair
+/// is framing. A value written inline that itself begins and ends with a line
+/// feed looks the same, and loses the pair.
+fn unframed(value: &str) -> &str {
+    value
+        .strip_prefix('\n')
+        .and_then(|value| value.strip_suffix('\n'))
+        .unwrap_or(value)
+}
+
+/// The JSON value `text` spells, or `text` itself, unaltered.
 fn parse_scalar(text: &str) -> JsonValue {
-    let trimmed = text.trim();
-    serde_json::from_str(trimmed).unwrap_or_else(|_| JsonValue::String(trimmed.to_string()))
+    serde_json::from_str(text.trim()).unwrap_or_else(|_| JsonValue::String(text.to_owned()))
 }
 
 #[cfg(test)]
@@ -185,7 +196,9 @@ mod tests {
     #[test]
     fn parse_scalar_falls_back_to_string() {
         assert_eq!(parse_scalar("div"), json!("div"));
-        assert_eq!(parse_scalar("  hello world  "), json!("hello world"));
+        // Space around a scalar is not part of it; around text, it is.
+        assert_eq!(parse_scalar(" 42\n"), json!(42));
+        assert_eq!(parse_scalar("  hello world  "), json!("  hello world  "));
         assert_eq!(parse_scalar("not json"), json!("not json"));
     }
 
@@ -256,6 +269,25 @@ mod tests {
     }
 
     #[test]
+    fn only_one_paired_line_feed_frames_a_value() {
+        for (written, value) in [
+            ("", ""),
+            ("\n", "\n"),
+            ("\n\n", ""),
+            ("\n\n\n", "\n"),
+            ("\nx", "\nx"),
+            ("x\n", "x\n"),
+            ("\n  a\n\tb  \n", "  a\n\tb  "),
+            ("\n\u{a0}é \n", "\u{a0}é "),
+        ] {
+            let (_, args) = decode_one(&format!(
+                "<function=f><parameter=x>{written}</parameter></function>"
+            ));
+            assert_eq!(args["x"], json!(value), "{written:?}");
+        }
+    }
+
+    #[test]
     fn duplicate_parameters_and_unconsumed_content_are_rejected() {
         for payload in [
             "<function=f><parameter=x>1</parameter><parameter=x>2</parameter></function>",
@@ -300,4 +332,14 @@ mod tests {
         let err = decode_err("<parameter=k>v</parameter>");
         assert!(matches!(err, ParserError::Malformed(m) if m.contains("<function=")));
     }
+}
+
+#[test]
+fn integrity_xml_preserves_spaces_and_newline() {
+    let (_, args) = parse_function_block_with_tools(
+        "<function=Write><parameter=content>    return 42\n</parameter></function>",
+        None,
+    )
+    .unwrap();
+    assert_eq!(args["content"], "    return 42\n");
 }

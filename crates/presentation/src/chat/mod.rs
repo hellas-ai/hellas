@@ -415,7 +415,7 @@ mod tests {
             let mut presentation = presentation();
             presentation.chat_template = crate::tests::template(true);
             presentation.architecture = ModelArchitecture::Qwen35Dense;
-            for text in ["123", "true", "null"] {
+            for text in ["123", "true", "null", "    echo hello\n"] {
                 let mut turn = presentation.prepare(&request).unwrap().turn;
                 let events = turn.feed(&format!("<tool_call><function=bash><parameter=command>{text}</parameter><parameter=count>2</parameter></function></tool_call>")).unwrap();
                 let args = events
@@ -495,6 +495,29 @@ mod tests {
                 .feed(output)
                 .and_then(|_| turn.finish(hellas_adaptors::StopReason::MaxOutputTokens));
             assert!(result.is_err(), "invalid output was accepted: {output}");
+        }
+    }
+
+    #[test]
+    fn integrity_xml_keeps_whitespace_inside_string_arguments() {
+        let mut presentation = presentation();
+        presentation.chat_template = crate::tests::template(true);
+        presentation.architecture = ModelArchitecture::Qwen35Dense;
+        for command in ["    pass\n", "x ", "\t"] {
+            let mut turn = presentation.prepare(&request()).unwrap().turn;
+            let output = format!(
+                "<tool_call>\n<function=bash>\n<parameter=command>\n{command}\n</parameter>\n</function>\n</tool_call>"
+            );
+            let mut events = Vec::new();
+            for c in output.chars() {
+                events.extend(turn.feed(&c.to_string()).unwrap());
+            }
+            events.extend(turn.finish(hellas_adaptors::StopReason::EndOfText).unwrap());
+            let args = events.iter().find_map(|event| match event {
+                OutputEvent::ToolCallEnd(call) => Some(&call.arguments),
+                _ => None,
+            });
+            assert_eq!(args.unwrap()["command"], command);
         }
     }
 }
