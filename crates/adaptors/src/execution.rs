@@ -259,6 +259,8 @@ pub struct ExecutionResult {
     pub output: Vec<OutputItem>,
     pub usage: Option<Usage>,
     pub stop_reason: StopReason,
+    /// The stop sequence the vendor matched, if it said.
+    pub stop_sequence: Option<String>,
     pub provenance: Option<Provenance>,
     pub error: Option<ExecutionErrorInfo>,
 }

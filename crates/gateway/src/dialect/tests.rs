@@ -2256,3 +2256,79 @@ async fn integrity_hoisted_write_preserves_error_flag() {
         assert_eq!(block["is_error"], true, "hoist={hoist}: {block}");
     }
 }
+
+#[tokio::test]
+async fn qa_messages_without_message_stop_cannot_complete_a_response() {
+    let dialect = Dialect::AnthropicMessages;
+    let reply = hello(dialect)
+        .split_once("event: message_stop")
+        .unwrap()
+        .0
+        .to_owned();
+    let (app, _) = app(seller(dialect), reply).await;
+    let (status, body) = post(app, "/v1/responses", json!({"model":"m","input":"hi"})).await;
+    assert!(
+        status >= 400,
+        "accepted an incomplete Messages stream with {status} {body}"
+    );
+}
+
+#[tokio::test]
+async fn qa_messages_start_keeps_the_sellers_prompt_and_cache_counts() {
+    let d = Dialect::AnthropicMessages;
+    let reply = sse(&[json!({"type":"message_start","message":{"usage":{
+        "input_tokens":3,"output_tokens":1,"cache_read_input_tokens":2,
+        "cache_creation_input_tokens":1
+    }}})])
+        + hello(d).split_once("\n\n").unwrap().1;
+    let (router, _) = app(seller(d), reply).await;
+    let (status, body) = post(
+        router,
+        "/v1/messages",
+        json!({
+            "model":"m","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let start: Value = serde_json::from_str(
+        body.lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(start["type"], "message_start");
+    let u = &start["message"]["usage"];
+    assert_eq!(
+        json!([
+            u["input_tokens"],
+            u["cache_read_input_tokens"],
+            u["cache_creation_input_tokens"]
+        ]),
+        json!([3, 2, 1]),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn qa_chat_disabling_tools_and_parallel_calls_encodes_valid_messages() {
+    use hellas_adaptors::{RawRequest, WireAdaptor, anthropic::AnthropicMessagesAdaptor};
+    let d = Dialect::AnthropicMessages;
+    let (router, vendor) = app(seller(d), hello(d)).await;
+    let (status, _) = post(
+        router,
+        "/v1/chat/completions",
+        json!({
+            "model":"m","max_tokens":16,"messages":[{"role":"user","content":"hi"}],
+            "tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}],
+            "tool_choice":"none","parallel_tool_calls":false
+        }),
+    )
+    .await;
+    if status == 200 {
+        let upstream = sent(&vendor, d);
+        AnthropicMessagesAdaptor
+            .parse(RawRequest::from_value(upstream).unwrap())
+            .unwrap();
+    }
+}

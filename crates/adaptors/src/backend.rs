@@ -66,6 +66,7 @@ impl BackendStream {
     pub async fn collect(mut self) -> BackendResult<ExecutionResult> {
         let mut output = CollectedOutput::default();
         let mut usage = None;
+        let mut stop_sequence = None;
         let mut provenance = self.initial_provenance.take();
 
         while let Some(event) = self.events.next().await {
@@ -116,12 +117,14 @@ impl BackendStream {
                     ));
                 }
                 OutputEvent::Usage(next) => usage = Some(next),
+                OutputEvent::StopSequence(text) => stop_sequence = Some(text),
                 OutputEvent::Provenance(next) => merge_provenance(&mut provenance, next.into()),
                 OutputEvent::Error { message, code } => {
                     return Ok(ExecutionResult {
                         output: output.finish(),
                         usage,
                         stop_reason: crate::StopReason::Cancelled,
+                        stop_sequence,
                         provenance,
                         error: Some(ExecutionErrorInfo { message, code }),
                     });
@@ -134,6 +137,7 @@ impl BackendStream {
                         output: output.finish(),
                         usage: final_usage.or(usage),
                         stop_reason,
+                        stop_sequence,
                         provenance,
                         error: None,
                     });

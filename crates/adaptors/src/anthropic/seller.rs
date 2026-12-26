@@ -145,7 +145,8 @@ pub(crate) fn encode(
         ToolChoice::Tool { name } => json!({"type": "tool", "name": name}),
         ToolChoice::Raw(_) => return Err(refused("another protocol's tool choice")),
     };
-    if sampling.parallel_tool_calls == Some(false) {
+    // A request that turns tools off has no calls to keep apart.
+    if sampling.parallel_tool_calls == Some(false) && canonical.tool_choice != ToolChoice::None {
         choice["disable_parallel_tool_use"] = json!(true);
     }
     let mut body = JsonMap::new();
@@ -255,7 +256,11 @@ fn tool_use(id: &str, name: &str, arguments: &JsonValue) -> AdaptorResult<JsonVa
 }
 
 enum Block {
-    Text,
+    /// Whether it had any text, and what the text cites.
+    Text {
+        spoke: bool,
+        citations: Vec<JsonValue>,
+    },
     Thinking {
         thinking: String,
         signature: String,
@@ -265,13 +270,15 @@ enum Block {
     Tool(JsonValue),
 }
 
-/// Decodes a Messages stream. The terminal needs a stop reason.
+/// Decodes a Messages stream. It must end each block, give a stop reason and
+/// end with `message_stop`: a stream cut short is not an answer.
 #[derive(Default)]
 pub(crate) struct Decoder {
     sse: crate::SseDecoder,
     blocks: BTreeMap<u64, Block>,
     calls: ToolCalls,
     stop: Option<StopReason>,
+    stopped: bool,
     usage: Usage,
 }
 
@@ -295,6 +302,33 @@ impl Decoder {
             }
         }
     }
+
+    /// The counts so far, cache included in the input as OpenAI counts it.
+    fn total(&self) -> AdaptorResult<Usage> {
+        let mut usage = self.usage;
+        let cache = [usage.cached_input_tokens, usage.cache_write_input_tokens];
+        let Some(input) = usage.input_tokens else {
+            if cache.iter().any(Option::is_some) {
+                return Err(AdaptorError::invalid_response(
+                    "Messages cache usage without input tokens",
+                ));
+            }
+            return Ok(usage);
+        };
+        let input = cache
+            .into_iter()
+            .flatten()
+            .try_fold(input, u64::checked_add)
+            .ok_or_else(|| AdaptorError::invalid_response("Messages input usage overflow"))?;
+        usage.input_tokens = Some(input);
+        if let Some(output) = usage.output_tokens {
+            usage.total_tokens =
+                Some(input.checked_add(output).ok_or_else(|| {
+                    AdaptorError::invalid_response("Messages total usage overflow")
+                })?);
+        }
+        Ok(usage)
+    }
 }
 
 impl StreamDecoder for Decoder {
@@ -310,14 +344,29 @@ impl StreamDecoder for Decoder {
         let Some(event) = event else { return Ok(()) };
         let index = event["index"].as_u64().unwrap_or(0);
         let item = usize::try_from(index).unwrap_or(usize::MAX);
-        match event["type"].as_str().unwrap_or_default() {
-            "message_start" => self.usage(&event["message"]["usage"]),
+        let kind = event["type"].as_str().unwrap_or_default();
+        if self.stopped && (kind.starts_with("message_") || kind.starts_with("content_block_")) {
+            return Err(AdaptorError::invalid_response(
+                "Messages stream continued after message_stop",
+            ));
+        }
+        match kind {
+            "message_start" => {
+                self.usage(&event["message"]["usage"]);
+                if self.usage.input_tokens.is_some() {
+                    events.push(OutputEvent::Usage(self.total()?));
+                }
+            }
+            "message_stop" => self.stopped = true,
             "content_block_start" => {
                 let block = &event["content_block"];
                 let decoded = match block["type"].as_str().unwrap_or_default() {
                     "text" => {
                         push_text(events, item, &block["text"], TextChannel::Output);
-                        Block::Text
+                        Block::Text {
+                            spoke: block["text"].as_str().is_some_and(|text| !text.is_empty()),
+                            citations: block["citations"].as_array().cloned().unwrap_or_default(),
+                        }
                     }
                     "thinking" => {
                         push_text(events, item, &block["thinking"], TextChannel::Reasoning);
@@ -346,8 +395,12 @@ impl StreamDecoder for Decoder {
                 let delta = &event["delta"];
                 let text = |key: &str| delta[key].as_str().unwrap_or_default();
                 match (self.blocks.get_mut(&index), delta["type"].as_str()) {
-                    (Some(Block::Text), Some("text_delta")) => {
+                    (Some(Block::Text { spoke, .. }), Some("text_delta")) => {
+                        *spoke |= !text("text").is_empty();
                         push_text(events, item, &delta["text"], TextChannel::Output)
+                    }
+                    (Some(Block::Text { citations, .. }), Some("citations_delta")) => {
+                        citations.push(delta["citation"].clone())
                     }
                     (Some(Block::Thinking { thinking, .. }), Some("thinking_delta")) => {
                         thinking.push_str(text("thinking"));
@@ -378,7 +431,11 @@ impl StreamDecoder for Decoder {
                     self.calls.end(index, input, false, events)
                 }
                 Some(Block::Tool(_)) => {}
-                Some(Block::Text) | None => {}
+                // After the text they describe, whichever came first.
+                Some(Block::Text { spoke, citations }) if spoke => {
+                    events.extend(citations.into_iter().map(OutputEvent::TextAnnotation))
+                }
+                Some(Block::Text { .. }) | None => {}
             },
             "message_delta" => {
                 self.usage(&event["usage"]);
@@ -388,6 +445,9 @@ impl StreamDecoder for Decoder {
                         reason => crate::seller::stop_reason(reason, super::stop_reason_json)?,
                     };
                     self.calls.end_all(stop, events);
+                    if let Some(sequence) = event["delta"]["stop_sequence"].as_str() {
+                        events.push(OutputEvent::StopSequence(sequence.into()));
+                    }
                     self.stop = Some(stop);
                 }
             }
@@ -406,26 +466,12 @@ impl StreamDecoder for Decoder {
         let stop_reason = self.stop.ok_or_else(|| {
             AdaptorError::invalid_response("Messages stream ended without a stop")
         })?;
-        let mut usage = self.usage;
-        if usage.input_tokens.is_none()
-            && (usage.cached_input_tokens.is_some() || usage.cache_write_input_tokens.is_some())
-        {
+        if !self.stopped || !self.blocks.is_empty() {
             return Err(AdaptorError::invalid_response(
-                "Messages cache usage without input tokens",
+                "Messages stream ended before its message did",
             ));
         }
-        if let Some(input) = usage.input_tokens {
-            let input = input
-                .checked_add(usage.cached_input_tokens.unwrap_or(0))
-                .and_then(|n| n.checked_add(usage.cache_write_input_tokens.unwrap_or(0)))
-                .ok_or_else(|| AdaptorError::invalid_response("Messages input usage overflow"))?;
-            usage.input_tokens = Some(input);
-            if let Some(output) = usage.output_tokens {
-                usage.total_tokens = Some(input.checked_add(output).ok_or_else(|| {
-                    AdaptorError::invalid_response("Messages total usage overflow")
-                })?);
-            }
-        }
+        let usage = self.total()?;
         events.push(OutputEvent::Finished {
             stop_reason,
             usage: Some(usage),

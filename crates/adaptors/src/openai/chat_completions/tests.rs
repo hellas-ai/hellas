@@ -128,6 +128,7 @@ fn render_response_accepts_raw_assistant_message() {
             ..Default::default()
         }),
         stop_reason: StopReason::EndOfText,
+        stop_sequence: None,
         provenance: Some(Provenance {
             commitment: Some("aa".repeat(32)),
             provider: Some("secp256k1:02".into()),
@@ -172,6 +173,7 @@ fn parse_project_render_uses_projected_request() {
                 }],
                 usage: None,
                 stop_reason: StopReason::EndOfText,
+                stop_sequence: None,
                 provenance: None,
                 error: None,
             },
@@ -363,6 +365,7 @@ fn logprobs_are_requested_and_rendered() {
                 ],
                 usage: None,
                 stop_reason: StopReason::EndOfText,
+                stop_sequence: None,
                 provenance: None,
                 error: None,
             },

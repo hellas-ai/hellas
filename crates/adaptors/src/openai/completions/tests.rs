@@ -63,6 +63,7 @@ fn render_response_uses_completion_shape() {
             ..Default::default()
         }),
         stop_reason: StopReason::EndOfText,
+        stop_sequence: None,
         provenance: Some(Provenance {
             commitment: Some("aa".repeat(32)),
             provider: Some("secp256k1:02".into()),
@@ -114,6 +115,7 @@ fn parse_project_render_uses_projected_request() {
                 }],
                 usage: None,
                 stop_reason: StopReason::EndOfText,
+                stop_sequence: None,
                 provenance: None,
                 error: None,
             },

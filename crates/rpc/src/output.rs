@@ -39,6 +39,10 @@ pub enum OutputEvent {
     /// yet described.
     Logprobs(Vec<TokenLogprob>),
     Usage(Usage),
+    /// The stop sequence the vendor matched. Gateway-only detail decoded from
+    /// signed HTTP bytes: it has no signed encoding.
+    #[serde(skip)]
+    StopSequence(String),
     Finished {
         stop_reason: StopReason,
         usage: Option<Usage>,

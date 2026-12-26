@@ -255,7 +255,8 @@ impl WireAdaptor for OpenAiResponsesAdaptor {
             OutputEvent::ReasoningItem(ReasoningItem::Responses(item)) => state.reasoning(item),
             // Its thinking text arrived as reasoning deltas; the signed block
             // itself only a Messages client can send back.
-            OutputEvent::ReasoningItem(ReasoningItem::Messages(_)) => {}
+            OutputEvent::ReasoningItem(ReasoningItem::Messages(_))
+            | OutputEvent::StopSequence(_) => {}
             OutputEvent::Logprobs(tokens) => state.logprobs(tokens),
             OutputEvent::Adaptor(_) => {
                 return Err(AdaptorError::unsupported(
@@ -732,6 +733,11 @@ impl ResponsesStreamState {
     }
 
     fn annotation(&mut self, annotation: JsonValue) {
+        // A Messages citation names a place in the client's documents, which
+        // no Responses annotation does.
+        if crate::anthropic::is_citation(&annotation) {
+            return;
+        }
         let (output_index, index) = self.answer();
         let mut position = 0;
         if let JsonValue::Array(annotations) =
@@ -1309,6 +1315,7 @@ mod tests {
                         ..Default::default()
                     }),
                     stop_reason: StopReason::EndOfText,
+                    stop_sequence: None,
                     provenance: Some(Provenance {
                         commitment: Some("aa".repeat(32)),
                         provider: Some("secp256k1:02".into()),
@@ -1348,6 +1355,7 @@ mod tests {
                     }],
                     usage: None,
                     stop_reason: StopReason::Cancelled,
+                    stop_sequence: None,
                     provenance: Some(Provenance {
                         commitment: Some("aa".repeat(32)),
                         provider: Some("secp256k1:02".into()),
@@ -1395,6 +1403,7 @@ mod tests {
                     }],
                     usage: None,
                     stop_reason: StopReason::ToolCall,
+                    stop_sequence: None,
                     provenance: None,
                     error: None,
                 },
@@ -2081,6 +2090,7 @@ mod tests {
                     ],
                     usage: None,
                     stop_reason: StopReason::EndOfText,
+                    stop_sequence: None,
                     provenance: None,
                     error: None,
                 },

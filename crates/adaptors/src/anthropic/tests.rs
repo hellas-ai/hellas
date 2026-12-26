@@ -27,6 +27,32 @@ fn sample_request() -> ParsedAnthropicMessageRequest {
         .unwrap()
 }
 
+/// The first event brings `message_start` with it.
+fn begin(request: &ParsedAnthropicMessageRequest, state: &mut AnthropicMessagesStreamState) {
+    let events = render(request, state, OutputEvent::Usage(Usage::default()));
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["type"], "message_start");
+}
+
+fn render(
+    request: &ParsedAnthropicMessageRequest,
+    state: &mut AnthropicMessagesStreamState,
+    event: OutputEvent,
+) -> Vec<JsonValue> {
+    adaptor()
+        .render_stream_event(request, state, event)
+        .unwrap()
+        .into_iter()
+        .map(|event| match event.data {
+            WireEventData::Json(data) => {
+                assert_eq!(event.name.as_deref(), data["type"].as_str());
+                data
+            }
+            other => panic!("expected JSON: {other:?}"),
+        })
+        .collect()
+}
+
 #[test]
 fn parse_preserves_raw_request() {
     let request = sample_request();
@@ -64,6 +90,7 @@ fn render_response_accepts_raw_blocks() {
             ..Default::default()
         }),
         stop_reason: StopReason::EndOfText,
+        stop_sequence: None,
         provenance: Some(Provenance {
             commitment: Some("aa".repeat(32)),
             provider: Some("secp256k1:02".into()),
@@ -109,6 +136,7 @@ fn parse_project_render_uses_projected_request() {
                 }],
                 usage: None,
                 stop_reason: StopReason::EndOfText,
+                stop_sequence: None,
                 provenance: None,
                 error: None,
             },
@@ -141,6 +169,7 @@ fn unsigned_reasoning_renders_as_a_thinking_block() {
                 ],
                 usage: None,
                 stop_reason: StopReason::EndOfText,
+                stop_sequence: None,
                 provenance: None,
                 error: None,
             },
@@ -164,6 +193,7 @@ fn stream_finish_renders_delta_and_stop() {
     let request = sample_request();
     let mut state =
         adaptor().initial_state(&request, RenderContext::new("msg-test", "msg-test", 0));
+    begin(&request, &mut state);
     let events = adaptor()
         .render_stream_event(
             &request,
@@ -195,6 +225,7 @@ fn stream_text_delta_opens_and_finish_closes_content_block() {
     let request = sample_request();
     let mut state =
         adaptor().initial_state(&request, RenderContext::new("msg-test", "msg-test", 0));
+    begin(&request, &mut state);
 
     let text = adaptor()
         .render_stream_event(
@@ -241,6 +272,7 @@ fn stream_tool_call_events_render_anthropic_blocks() {
     let request = sample_request();
     let mut state =
         adaptor().initial_state(&request, RenderContext::new("msg-test", "msg-test", 0));
+    begin(&request, &mut state);
 
     let start = adaptor()
         .render_stream_event(
@@ -394,6 +426,7 @@ fn tools_and_tool_history_reach_canonical_execution() {
                 }],
                 usage: None,
                 stop_reason: StopReason::ToolCall,
+                stop_sequence: None,
                 provenance: None,
                 error: None,
             },
@@ -920,4 +953,206 @@ fn integrity_failed_write_is_distinct_from_success() {
             .input
     };
     assert_ne!(project(false), project(true));
+}
+
+/// Two calls whose pieces alternate, with text among them: each block is
+/// whole before the next begins, and nothing is lost or reordered within one.
+#[test]
+fn interleaved_calls_and_text_render_as_whole_blocks() {
+    let request = sample_request();
+    let mut state = adaptor().initial_state(&request, RenderContext::new("m", "m", 0));
+    let start = |index: usize| {
+        OutputEvent::ToolCallStart(crate::ToolCallStart {
+            index,
+            id: Some(format!("id{index}")),
+            name: format!("f{index}"),
+        })
+    };
+    let piece = |index: usize, delta: &str| {
+        OutputEvent::ToolCallArgumentsDelta(crate::ToolCallArgumentsDelta {
+            index,
+            delta: delta.into(),
+        })
+    };
+    let end = |index: usize| {
+        OutputEvent::ToolCallEnd(crate::ToolCallEnd {
+            index,
+            arguments: json!({}),
+            namespace: None,
+            incomplete: false,
+        })
+    };
+    let text = OutputEvent::TextDelta {
+        index: 0,
+        delta: "note".into(),
+        channel: TextChannel::Output,
+    };
+    let finished = OutputEvent::Finished {
+        stop_reason: StopReason::ToolCall,
+        usage: None,
+    };
+    let mut events = Vec::new();
+    for event in [
+        start(0),
+        start(1),
+        piece(1, "{\"b\":"),
+        text,
+        piece(0, "{\"a\":"),
+        start(2),
+        piece(1, "2}"),
+        piece(0, "1}"),
+        piece(2, "{}"),
+        end(2),
+        end(1),
+        end(0),
+        finished,
+    ] {
+        events.extend(render(&request, &mut state, event));
+    }
+    let mut blocks: Vec<(String, String)> = Vec::new();
+    let mut open = None;
+    for event in &events {
+        match event["type"].as_str().unwrap() {
+            "content_block_start" => {
+                assert_eq!(open, None, "{events:?}");
+                assert_eq!(event["index"], blocks.len());
+                open = Some(event["index"].clone());
+                let block = &event["content_block"];
+                let name = block["name"].as_str().unwrap_or("text");
+                blocks.push((name.into(), String::new()));
+            }
+            "content_block_delta" => {
+                assert_eq!(open.as_ref(), Some(&event["index"]));
+                let delta = &event["delta"];
+                let piece = delta["partial_json"].as_str().or(delta["text"].as_str());
+                blocks.last_mut().unwrap().1.push_str(piece.unwrap());
+            }
+            "content_block_stop" => assert_eq!(open.take().as_ref(), Some(&event["index"])),
+            _ => assert_eq!(open, None),
+        }
+    }
+    let expected = [
+        ("f0", "{\"a\":1}"),
+        ("f1", "{\"b\":2}"),
+        ("text", "note"),
+        ("f2", "{}"),
+    ];
+    let blocks: Vec<_> = blocks
+        .iter()
+        .map(|(n, t)| (n.as_str(), t.as_str()))
+        .collect();
+    assert_eq!(blocks, expected);
+    assert_eq!(events.last().unwrap()["type"], "message_stop");
+}
+
+fn decode(events: &[JsonValue]) -> AdaptorResult<Vec<OutputEvent>> {
+    use crate::seller::{Decoder, Dialect};
+    let mut decoder = Decoder::for_dialect(Dialect::AnthropicMessages);
+    let wire: String = events
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect();
+    let mut decoded = decoder.push(wire.as_bytes())?;
+    decoded.extend(decoder.finish()?);
+    decoder.failure().map_or(Ok(decoded), Err)
+}
+
+#[test]
+fn a_messages_stream_must_end_its_blocks_and_its_message() {
+    let start = json!({"type": "content_block_start", "index": 0,
+                       "content_block": {"type": "text", "text": "hi"}});
+    let block = json!({"type": "content_block_stop", "index": 0});
+    let delta = json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                       "usage": {"output_tokens": 1}});
+    let stop = json!({"type": "message_stop"});
+    let ping = json!({"type": "ping"});
+    let whole = [&start, &block, &delta, &stop, &ping].map(Clone::clone);
+    decode(&whole).unwrap();
+    for (label, events) in [
+        ("no message_stop", vec![&start, &block, &delta]),
+        ("an open block", vec![&start, &delta, &stop]),
+        ("no stop reason", vec![&start, &block, &stop]),
+        (
+            "more after the end",
+            vec![&start, &block, &delta, &stop, &start],
+        ),
+    ] {
+        let events: Vec<_> = events.into_iter().cloned().collect();
+        assert!(decode(&events).is_err(), "{label}");
+    }
+}
+
+/// A citation belongs to its block's text, even when it arrives first.
+#[test]
+fn citations_stay_with_the_text_they_describe() {
+    let cite = |title: &str| {
+        json!({"type": "char_location", "document_index": 0, "document_title": title,
+               "cited_text": "x", "start_char_index": 0, "end_char_index": 1})
+    };
+    let block = |index: usize, text: &str, title: &str| {
+        [
+            json!({"type": "content_block_start", "index": index,
+                   "content_block": {"type": "text", "text": "", "citations": []}}),
+            json!({"type": "content_block_delta", "index": index,
+                   "delta": {"type": "citations_delta", "citation": cite(title)}}),
+            json!({"type": "content_block_delta", "index": index,
+                   "delta": {"type": "text_delta", "text": text}}),
+            json!({"type": "content_block_stop", "index": index}),
+        ]
+    };
+    let mut wire = block(0, "one", "A").to_vec();
+    wire.extend(block(1, "two", "B"));
+    wire.push(
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                     "usage": {"output_tokens": 1}}),
+    );
+    wire.push(json!({"type": "message_stop"}));
+    let decoded = decode(&wire).unwrap();
+
+    let request = sample_request();
+    let mut state = adaptor().initial_state(&request, RenderContext::new("m", "m", 0));
+    let mut cited: Vec<(JsonValue, JsonValue)> = Vec::new();
+    for event in decoded.clone() {
+        for event in render(&request, &mut state, event) {
+            if event["delta"]["type"] == "citations_delta" {
+                let title = event["delta"]["citation"]["document_title"].clone();
+                cited.push((event["index"].clone(), title));
+            }
+        }
+    }
+    assert_eq!(cited, [(json!(0), json!("A")), (json!(1), json!("B"))]);
+
+    let stream = || {
+        let events = decoded.clone().into_iter().map(|event| Ok(event.into()));
+        crate::BackendStream::new(futures_util::stream::iter(events), None)
+    };
+    let context = || RenderContext::new("m", "m", 0);
+    let result = futures_executor::block_on(stream().collect()).unwrap();
+    let WireBody::Json(body) = adaptor()
+        .render_response(&request, result.clone(), context())
+        .unwrap()
+        .body
+    else {
+        panic!("expected JSON")
+    };
+    assert_eq!(
+        body["content"],
+        json!([{"type": "text", "text": "one", "citations": [cite("A")]},
+               {"type": "text", "text": "two", "citations": [cite("B")]}])
+    );
+
+    // Responses has no such annotation, so its client gets the text alone.
+    let responses = crate::openai::responses::OpenAiResponsesAdaptor;
+    let request = responses
+        .parse(raw(json!({"model": "m", "input": "hi"})))
+        .unwrap();
+    let WireBody::Json(body) = responses
+        .render_response(&request, result, context())
+        .unwrap()
+        .body
+    else {
+        panic!("expected JSON")
+    };
+    assert_eq!(body["output"][1]["content"][0]["text"], "two");
+    assert_eq!(body["output"][1]["content"][0]["annotations"], json!([]));
 }

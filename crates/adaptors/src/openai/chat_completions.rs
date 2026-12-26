@@ -196,9 +196,10 @@ impl WireAdaptor for OpenAiChatCompletionsAdaptor {
                 state,
                 json!({"delta": {}, "logprobs": {"content": logprobs_json(&tokens)}}),
             )]),
-            // Responses items, citations and replayable reasoning have no
-            // place in this format.
+            // Responses items, citations, replayable reasoning and the text of
+            // a matched stop sequence have no place in this format.
             OutputEvent::ProviderItem(_)
+            | OutputEvent::StopSequence(_)
             | OutputEvent::TextAnnotation(_)
             | OutputEvent::ReasoningItem(_) => Ok(Vec::new()),
             OutputEvent::Adaptor(_) => Err(AdaptorError::unsupported(

@@ -103,3 +103,70 @@ mod dialect_qa_controls {
         );
     }
 }
+
+#[cfg(test)]
+mod dialect_qa_messages {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn render_messages(dialect: seller::Dialect, wire: &str) -> Vec<Value> {
+        let adaptor = anthropic::AnthropicMessagesAdaptor;
+        let parsed = adaptor.parse(RawRequest::from_value(json!({
+            "model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":16,"stream":true
+        })).unwrap()).unwrap();
+        let mut state = adaptor.initial_state(&parsed, RenderContext::new("r", "m", 0));
+        adaptor.render_stream_start(&parsed, &mut state).unwrap();
+        let mut decoder = seller::Decoder::for_dialect(dialect);
+        let mut events = decoder.push(wire.as_bytes()).unwrap();
+        events.extend(decoder.finish().unwrap());
+        let mut result = Vec::new();
+        for event in events {
+            for frame in adaptor
+                .render_stream_event(&parsed, &mut state, event)
+                .unwrap()
+            {
+                if let WireEventData::Json(json) = frame.data {
+                    result.push(json);
+                }
+            }
+        }
+        result
+    }
+
+    #[test]
+    fn qa_messages_stream_accepts_two_chat_tool_calls() {
+        let calls = ["a", "b"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, id)| {
+                json!({
+                    "index":index,"type":"function","id":id,"function":{"name":id,"arguments":"{}"}
+                })
+            })
+            .collect::<Vec<_>>();
+        let chunk = json!({"choices":[{"index":0,"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
+        let wire = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+        let frames = render_messages(seller::Dialect::OpenaiChat, &wire);
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| f["type"] == "content_block_stop")
+                .count(),
+            2
+        );
+        assert_eq!(frames.last().unwrap()["type"], "message_stop");
+    }
+
+    #[test]
+    fn qa_messages_preserves_matched_stop_sequence() {
+        let delta = json!({"type":"message_delta","delta":{"stop_reason":"stop_sequence","stop_sequence":"END"},"usage":{"output_tokens":1}});
+        let stop = json!({"type":"message_stop"});
+        let wire = format!("data: {delta}\n\ndata: {stop}\n\n");
+        let frames = render_messages(seller::Dialect::AnthropicMessages, &wire);
+        let rendered = frames
+            .iter()
+            .find(|f| f["type"] == "message_delta")
+            .unwrap();
+        assert_eq!(rendered["delta"], delta["delta"]);
+    }
+}

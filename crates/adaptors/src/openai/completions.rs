@@ -132,6 +132,7 @@ impl WireAdaptor for OpenAiCompletionsAdaptor {
             // a refusal.
             OutputEvent::TextDelta { .. }
             | OutputEvent::ProviderItem(_)
+            | OutputEvent::StopSequence(_)
             | OutputEvent::TextAnnotation(_)
             | OutputEvent::ReasoningItem(_)
             | OutputEvent::Logprobs(_) => Ok(Vec::new()),
