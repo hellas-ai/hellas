@@ -195,7 +195,7 @@ fn raw_text_chat_message(value: &serde_json::Value) -> anyhow::Result<ChatMessag
         "unsupported chat role {role:?}"
     );
     let value = hellas_adaptors::openai::chat_completions::message_content(message)?;
-    let content = if value.is_null() {
+    let mut content = if value.is_null() {
         String::new()
     } else if let Some(text) = value.as_str() {
         text.to_string()
@@ -205,21 +205,22 @@ fn raw_text_chat_message(value: &serde_json::Value) -> anyhow::Result<ChatMessag
             .context("chat message content must be text or text parts")?;
         let mut text = String::new();
         for part in parts {
-            anyhow::ensure!(
-                matches!(
-                    part.get("type").and_then(serde_json::Value::as_str),
-                    Some("text" | "input_text" | "output_text")
-                ),
-                "text chat requires text content parts"
-            );
+            let field = match part.get("type").and_then(serde_json::Value::as_str) {
+                Some("text" | "input_text" | "output_text") => "text",
+                Some("refusal") => "refusal",
+                _ => anyhow::bail!("text chat requires text content parts"),
+            };
             text.push_str(
-                part.get("text")
+                part.get(field)
                     .and_then(serde_json::Value::as_str)
                     .context("chat text part requires a text string")?,
             );
         }
         text
     };
+    if let Some(refusal) = hellas_adaptors::openai::chat_completions::message_refusal(message)? {
+        content.push_str(&refusal);
+    }
     let mut tool_calls = message
         .get("tool_calls")
         .filter(|value| !value.is_null())
@@ -326,6 +327,33 @@ mod tests {
             assert!(prompt.contains("<tool_call>\n{\"name\": \"read\", \"arguments\": {}}"));
             assert!(prompt.contains("<tool_response>\ndone\n</tool_response>"));
             assert!(prompt.contains("<|im_start|>user\nWhat next?"));
+        }
+    }
+
+    #[test]
+    fn an_earlier_refusal_is_rendered_and_audio_is_refused() {
+        let history = |turn: serde_json::Value| {
+            Input::Items(vec![
+                InputItem::Raw(json!({"role": "user", "content": "Do it"})),
+                InputItem::Raw(turn),
+                InputItem::Raw(json!({"role": "user", "content": "Why?"})),
+            ])
+        };
+        for turn in [
+            json!({"role": "assistant", "content": null, "refusal": "I decline", "audio": null}),
+            json!({"role": "assistant", "content": "", "refusal": "I decline"}),
+            json!({"role": "assistant", "content": [{"type": "refusal", "refusal": "I decline"}]}),
+        ] {
+            let messages = text_chat_messages(&history(turn), None, false).unwrap();
+            for template in [crate::tests::template(false), crate::tests::template(true)] {
+                let prompt = template.render(&messages, &[]).unwrap();
+                assert!(prompt.contains("I decline<|im_end|>"), "{prompt}");
+            }
+        }
+        for field in ["audio", "function_call"] {
+            let mut turn = json!({"role": "assistant", "content": "hi"});
+            turn[field] = json!({"id": "audio_1", "name": "f", "arguments": "{}"});
+            assert!(text_chat_messages(&history(turn), None, false).is_err());
         }
     }
 

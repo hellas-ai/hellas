@@ -351,6 +351,20 @@ pub fn message_content(message: &JsonMap<String, JsonValue>) -> AdaptorResult<&J
     content.ok_or_else(|| AdaptorError::invalid_request("chat message requires text content"))
 }
 
+/// The text of an earlier turn's refusal, which is part of the conversation.
+/// Fields of an earlier turn that nothing but Chat itself can replay are
+/// refused rather than dropped.
+pub fn message_refusal(message: &JsonMap<String, JsonValue>) -> AdaptorResult<Option<String>> {
+    for field in ["audio", "function_call"] {
+        if crate::json::present(message, field).is_some() {
+            return Err(crate::seller::refused(&format!(
+                "a Chat message's `{field}`"
+            )));
+        }
+    }
+    optional_string(message, "refusal")
+}
+
 fn validate_message(value: &JsonValue) -> AdaptorResult<()> {
     let object = value
         .as_object()
@@ -500,19 +514,10 @@ pub(crate) fn project_raw_messages(input: Input) -> AdaptorResult<Input> {
             JsonValue::Null => Vec::new(),
             content => super::responses::project_content(content)?,
         };
-        if let Some(refusal) = optional_string(object, "refusal")? {
-            content.push(crate::ContentPart::Refusal(refusal));
-        }
         // An assistant turn's `reasoning_content` stays behind: it is this
         // gateway's and some vendors' own output, which clients echo, and
         // Chat vendors themselves leave earlier reasoning out of the prompt.
-        for field in ["audio", "function_call"] {
-            if crate::json::present(object, field).is_some() {
-                return Err(crate::seller::refused(&format!(
-                    "a Chat message's `{field}`"
-                )));
-            }
-        }
+        content.extend(message_refusal(object)?.map(crate::ContentPart::Refusal));
         if role == "tool" {
             projected.push(InputItem::ToolResult {
                 call_id: required_string(object, "tool_call_id")?,
