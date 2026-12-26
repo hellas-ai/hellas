@@ -214,32 +214,27 @@ impl ParsedCompletionRequest {
 }
 
 /// Controls that would change the answer and that no execution honours. One
-/// set to its own default asks for nothing.
+/// set to its own default, in its own type, asks for nothing.
 fn refuse_unsupported(object: &serde_json::Map<String, JsonValue>) -> AdaptorResult<()> {
-    for field in [
-        "n",
-        "best_of",
-        "presence_penalty",
-        "frequency_penalty",
-        "echo",
-        "logprobs",
-        "suffix",
-        "logit_bias",
-    ] {
-        let Some(value) = present(object, field) else {
-            continue;
-        };
-        let idle = match value {
-            JsonValue::Number(number) if field.ends_with("_penalty") => {
-                number.as_f64() == Some(0.0)
-            }
-            JsonValue::Number(number) => field != "logprobs" && number.as_u64() == Some(1),
-            JsonValue::Bool(on) => !on,
-            JsonValue::String(text) => text.is_empty(),
-            JsonValue::Object(fields) => fields.is_empty(),
-            _ => false,
-        };
-        if !idle {
+    let one = |value: &JsonValue| value.as_u64() == Some(1);
+    let zero = |value: &JsonValue| value.as_f64() == Some(0.0);
+    let off = |value: &JsonValue| value.as_bool() == Some(false);
+    let empty = |value: &JsonValue| value.as_str() == Some("");
+    let none = |value: &JsonValue| value.as_object().is_some_and(|bias| bias.is_empty());
+    let never = |_: &JsonValue| false;
+    let controls: [(&str, &dyn Fn(&JsonValue) -> bool); 9] = [
+        ("n", &one),
+        ("best_of", &one),
+        ("presence_penalty", &zero),
+        ("frequency_penalty", &zero),
+        ("echo", &off),
+        ("suffix", &empty),
+        ("logit_bias", &none),
+        ("logprobs", &never),
+        ("seed", &never),
+    ];
+    for (field, is_default) in controls {
+        if present(object, field).is_some_and(|value| !is_default(value)) {
             return Err(AdaptorError::unsupported(format!(
                 "text completions do not support this `{field}`"
             )));
