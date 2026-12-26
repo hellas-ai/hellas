@@ -256,6 +256,52 @@ mod tests {
         }
     }
 
+    /// A file's text beside a number: the number is read as one, and the text
+    /// keeps every byte, even where it looks like a JSON string itself.
+    #[test]
+    fn mixed_xml_arguments_keep_literal_text() {
+        let mut presentation = presentation();
+        presentation.chat_template = crate::tests::template(true);
+        presentation.architecture = ModelArchitecture::Qwen35Dense;
+        let mut request = request();
+        let write = |mode: serde_json::Value| {
+            json!({"type": "object", "properties": {"content": {"type": "string"},
+                "count": {"type": "integer"}, "mode": mode}, "required": ["content", "count"]})
+        };
+        request.tools[0].parameters = write(json!({"enum": ["w", "a"]}));
+        for content in ["    \"hello\"\n", "  \"hello\"", "\"\"", " 7 ", "null\n"] {
+            let call = json!({"name": "bash", "arguments": {"content": content, "count": 2}});
+            let messages = [
+                crate::ChatMessage {
+                    role: "user".into(),
+                    content: "Write it".into(),
+                    ..Default::default()
+                },
+                crate::ChatMessage {
+                    role: "assistant".into(),
+                    tool_calls: vec![call],
+                    ..Default::default()
+                },
+            ];
+            let rendered = presentation.chat_template.render(&messages, &[]).unwrap();
+            let start = rendered.rfind("<tool_call>").unwrap();
+            let end = rendered.rfind("</tool_call>").unwrap() + "</tool_call>".len();
+            let mut turn = presentation.prepare(&request).unwrap().turn;
+            let mut events = turn.feed(&rendered[start..end]).unwrap();
+            events.extend(turn.finish(StopReason::EndOfText).unwrap());
+            let arguments = events.iter().find_map(|event| match event {
+                OutputEvent::ToolCallEnd(call) => Some(&call.arguments),
+                _ => None,
+            });
+            assert_eq!(arguments, Some(&json!({"content": content, "count": 2})));
+        }
+        // Where only the value read out of the text fits, it is still read.
+        let mut turn = presentation.prepare(&request).unwrap().turn;
+        let events = turn.feed("<tool_call><function=bash><parameter=content>x</parameter><parameter=count>2</parameter><parameter=mode>\"w\"</parameter></function></tool_call>").unwrap();
+        assert!(events.iter().any(|event| matches!(event,
+            OutputEvent::ToolCallEnd(call) if call.arguments == json!({"content": "x", "count": 2, "mode": "w"}))));
+    }
+
     /// Anthropic expresses "at most one tool call" as
     /// `disable_parallel_tool_use`; dropping it let the turn emit a second call.
     #[test]

@@ -112,15 +112,22 @@ fn parse_function_block_with_tools(
             // Once the full object satisfies the schema, keep that solution.
             // An optional substitution could otherwise select a different
             // oneOf branch whose constraints conflict with earlier fields.
-            if validator.is_valid(&arguments) {
-                break;
+            // Text read as other text is no such choice: where the schema
+            // takes both, only the text as written is the model's own.
+            let valid = validator.is_valid(&arguments);
+            if valid && !(arguments[&key].is_string() && arguments[&key] != text) {
+                continue;
             }
             let parsed = std::mem::replace(&mut arguments[&key], text);
             let pointer = format!("/{}", key.replace('~', "~0").replace('/', "~1"));
             let descendants = format!("{pointer}/");
-            let invalid = validator
-                .iter_errors(&arguments)
-                .any(|error| rejects_parameter(&error, &pointer, &descendants));
+            let invalid = if valid {
+                !validator.is_valid(&arguments)
+            } else {
+                validator
+                    .iter_errors(&arguments)
+                    .any(|error| rejects_parameter(&error, &pointer, &descendants))
+            };
             if invalid {
                 arguments[&key] = parsed;
             }
