@@ -1423,7 +1423,7 @@ async fn developer_instructions_reach_a_chat_seller_as_system() {
 struct Held {
     release: Arc<tokio::sync::Notify>,
     dropped: Arc<std::sync::atomic::AtomicBool>,
-    reply: String,
+    reply: Vec<u8>,
 }
 
 struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
@@ -1494,7 +1494,7 @@ async fn a_streamed_response_is_committed_at_the_sellers_head() {
             let held = Arc::new(Held {
                 release: Arc::new(tokio::sync::Notify::new()),
                 dropped: Default::default(),
-                reply: hello(dialect),
+                reply: hello(dialect).into_bytes(),
             });
             let app = serve(held.clone(), vec![seller(dialect)], |_, _| {}).await;
             let response = tokio::select! {
@@ -1540,7 +1540,7 @@ async fn an_unstreamed_response_waits_for_the_body() {
     let held = Arc::new(Held {
         release: Arc::new(tokio::sync::Notify::new()),
         dropped: Default::default(),
-        reply: hello(dialect),
+        reply: hello(dialect).into_bytes(),
     });
     let app = serve(held.clone(), vec![seller(dialect)], |_, _| {}).await;
     let pending = post_response(app, "/v1/responses", json!({"model": "m", "input": "hi"}));
@@ -1711,6 +1711,31 @@ async fn chat_translation_rejects_reasoning_without_an_assistant_turn() {
         assert_eq!(status, 400);
         assert!(vendor.requests.lock().unwrap().is_empty());
     }
+}
+
+#[tokio::test]
+async fn a_frame_that_is_not_utf8_keeps_the_frames_before_it() {
+    let good = sse(&[json!({"choices":[{"index":0,"delta":{"content":"retained-prefix"}}]})]);
+    let bytes = [good.as_bytes(), b"data: \xff\n\n"].concat();
+    let mut decoder = hellas_adaptors::seller::Decoder::for_dialect(Dialect::OpenaiChat);
+    let before = decoder.push(&bytes).unwrap();
+    assert!(
+        matches!(&before[..], [OutputEvent::TextDelta {delta, ..}] if delta == "retained-prefix"),
+        "{before:?}"
+    );
+    assert!(decoder.failure().unwrap().to_string().contains("UTF-8"));
+    let held = Arc::new(Held {
+        release: Arc::new(tokio::sync::Notify::new()),
+        dropped: Default::default(),
+        reply: bytes,
+    });
+    held.release.notify_one();
+    let router = serve(held, vec![seller(Dialect::OpenaiChat)], |_, _| {}).await;
+    let request = json!({"model":"m","input":"hi","stream":true});
+    let (status, body) = post(router, "/v1/responses", request).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("retained-prefix"), "{body}");
+    assert!(body.contains("response.failed"), "{body}");
 }
 
 #[tokio::test]

@@ -140,12 +140,8 @@ pub(crate) trait StreamDecoder: Send {
     /// Read `bytes`, or the end of the stream. `events` keeps what the frames
     /// before a failure gave.
     fn read(&mut self, bytes: Option<&[u8]>, events: &mut Vec<OutputEvent>) -> AdaptorResult<()> {
-        let frames = match bytes {
-            Some(bytes) => self.sse().push(bytes)?,
-            None => self.sse().finish()?,
-        };
-        for frame in frames {
-            self.frame(sse_json(frame)?, events)?;
+        for frame in self.sse().read(bytes) {
+            self.frame(sse_json(frame?)?, events)?;
         }
         match bytes {
             Some(_) => Ok(()),

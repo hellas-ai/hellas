@@ -120,57 +120,57 @@ impl SseDecoder {
     }
 
     pub fn push(&mut self, bytes: &[u8]) -> AdaptorResult<Vec<WireStreamEvent>> {
-        self.received_bytes = self
-            .received_bytes
-            .checked_add(bytes.len())
-            .filter(|total| *total <= MAX_SSE_RESPONSE_BYTES)
-            .ok_or_else(|| {
-                AdaptorError::invalid_response(format!(
-                    "SSE response exceeds the {MAX_SSE_RESPONSE_BYTES}-byte limit"
-                ))
-            })?;
-        let events = self.frames.push(bytes);
-        if self.frames.buffered() > MAX_SSE_FRAME_BYTES {
-            return Err(sse_frame_limit_error());
-        }
-        self.wire(events)
+        self.read(Some(bytes)).into_iter().collect()
     }
 
     pub fn finish(&mut self) -> AdaptorResult<Vec<WireStreamEvent>> {
-        if self.frames.buffered() > MAX_SSE_FRAME_BYTES {
-            return Err(sse_frame_limit_error());
-        }
-        let events = self.frames.finish();
-        self.wire(events)
+        self.read(None).into_iter().collect()
     }
 
-    fn wire(
-        &mut self,
-        events: Vec<hellas_fetch::sse::SseEvent>,
-    ) -> AdaptorResult<Vec<WireStreamEvent>> {
+    /// The frames `bytes`, or the end of the stream, completes. Each is read
+    /// alone, so one that is invalid, or a limit passed after it, does not
+    /// take the frames before it along.
+    pub(crate) fn read(&mut self, bytes: Option<&[u8]>) -> Vec<AdaptorResult<WireStreamEvent>> {
+        let (frames, limit) = match bytes {
+            Some(bytes) => {
+                let room = MAX_SSE_RESPONSE_BYTES - self.received_bytes;
+                let within = &bytes[..bytes.len().min(room)];
+                self.received_bytes += within.len();
+                let over = (bytes.len() > room).then(|| {
+                    AdaptorError::invalid_response(format!(
+                        "SSE response exceeds the {MAX_SSE_RESPONSE_BYTES}-byte limit"
+                    ))
+                });
+                let frames = self.frames.push(within);
+                let long = self.frames.buffered() > MAX_SSE_FRAME_BYTES;
+                (frames, over.or(long.then(sse_frame_limit_error)))
+            }
+            None => {
+                let long = self.frames.buffered() > MAX_SSE_FRAME_BYTES;
+                (self.frames.finish(), long.then(sse_frame_limit_error))
+            }
+        };
+        let mut read: Vec<_> = frames.into_iter().map(|frame| self.wire(frame)).collect();
+        read.extend(limit.map(Err));
+        read
+    }
+
+    fn wire(&mut self, event: hellas_fetch::sse::SseEvent) -> AdaptorResult<WireStreamEvent> {
         let text = |bytes: Vec<u8>| {
             String::from_utf8(bytes).map_err(|source| {
                 AdaptorError::invalid_response(format!("invalid UTF-8 in SSE stream: {source}"))
             })
         };
-        events
-            .into_iter()
-            .map(|event| {
-                self.events = self
-                    .events
-                    .checked_add(1)
-                    .filter(|events| *events <= MAX_SSE_EVENTS)
-                    .ok_or_else(|| {
-                        AdaptorError::invalid_response(format!(
-                            "SSE response exceeds the {MAX_SSE_EVENTS}-event limit"
-                        ))
-                    })?;
-                Ok(WireStreamEvent::text(
-                    event.event.map(text).transpose()?,
-                    text(event.data)?,
-                ))
-            })
-            .collect()
+        if self.events == MAX_SSE_EVENTS {
+            return Err(AdaptorError::invalid_response(format!(
+                "SSE response exceeds the {MAX_SSE_EVENTS}-event limit"
+            )));
+        }
+        self.events += 1;
+        Ok(WireStreamEvent::text(
+            event.event.map(text).transpose()?,
+            text(event.data)?,
+        ))
     }
 }
 

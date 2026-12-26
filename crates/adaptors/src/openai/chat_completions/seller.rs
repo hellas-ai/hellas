@@ -327,6 +327,29 @@ impl StreamDecoder for Decoder {
             ));
         }
         let delta = &choice["delta"];
+        // Some vendors repeat an empty choice beside the closing usage. A
+        // finished answer takes nothing more.
+        if let Some(stop) = self.stop {
+            let texts = ["reasoning_content", "content", "refusal"].map(|key| &delta[key]);
+            let lists = [&delta["tool_calls"], &choice["logprobs"]["content"]];
+            let restated = match choice["finish_reason"].as_str() {
+                Some(reason) => super::super::finish_reason_json(stop) == reason,
+                None => true,
+            };
+            if !restated
+                || texts
+                    .iter()
+                    .any(|v| v.as_str().is_some_and(|v| !v.is_empty()))
+                || lists
+                    .iter()
+                    .any(|v| v.as_array().is_some_and(|v| !v.is_empty()))
+            {
+                return Err(AdaptorError::invalid_response(
+                    "Chat choice continued after its finish",
+                ));
+            }
+            return Ok(());
+        }
         for (key, channel) in [
             ("reasoning_content", TextChannel::Reasoning),
             ("content", TextChannel::Output),
@@ -382,6 +405,64 @@ impl StreamDecoder for Decoder {
             usage: self.usage.map(consistent_usage),
         });
         Ok(())
+    }
+}
+
+/// Only usage, an empty choice beside it and `[DONE]` may follow a finish.
+#[test]
+fn a_finished_choice_takes_no_more_output() {
+    let finished = r#"data: {"choices":[{"index":0,"delta":{"content":"a"},"finish_reason":"length"}]}
+
+"#;
+    let tail = |chunk: JsonValue| {
+        let mut decoder = Decoder::default();
+        let mut events = decoder.push(finished.as_bytes())?;
+        let rest = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+        events.extend(decoder.push(rest.as_bytes())?);
+        events.extend(decoder.finish()?);
+        Ok::<_, AdaptorError>(events)
+    };
+    let choice = |delta: JsonValue, reason: JsonValue| {
+        json!({"choices": [{"index": 0, "delta": delta, "finish_reason": reason}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 2}})
+    };
+    for chunk in [
+        json!({"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 2}}),
+        choice(json!({}), json!(null)),
+        choice(json!({"role": "assistant", "content": ""}), json!("length")),
+    ] {
+        let events = tail(chunk.clone()).unwrap_or_else(|error| panic!("{error}: {chunk}"));
+        assert!(
+            matches!(
+                &events[..],
+                [
+                    OutputEvent::TextDelta { .. },
+                    OutputEvent::Finished {
+                        stop_reason: StopReason::MaxOutputTokens,
+                        usage: Some(Usage {
+                            output_tokens: Some(2),
+                            ..
+                        }),
+                    },
+                ]
+            ),
+            "{events:?}"
+        );
+    }
+    let call = json!([{"index": 0, "id": "c", "function": {"name": "f", "arguments": "{}"}}]);
+    let mut probable = choice(json!({}), json!(null));
+    probable["choices"][0]["logprobs"] = json!({"content": [{"token": "b", "logprob": -1.0}]});
+    for chunk in [
+        choice(json!({"content": "b"}), json!("stop")),
+        choice(json!({"content": "b"}), json!(null)),
+        choice(json!({"reasoning_content": "b"}), json!(null)),
+        choice(json!({"refusal": "b"}), json!(null)),
+        choice(json!({"tool_calls": call}), json!(null)),
+        choice(json!({}), json!("stop")),
+        probable,
+    ] {
+        let error = tail(chunk.clone()).unwrap_err().to_string();
+        assert!(error.contains("after its finish"), "{error}: {chunk}");
     }
 }
 
