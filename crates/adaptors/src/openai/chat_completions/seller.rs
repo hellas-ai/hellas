@@ -44,7 +44,7 @@ pub(crate) fn encode(
             InputItem::Message(message) => {
                 let next = message_json(message, own)?;
                 match messages.last_mut() {
-                    Some(last) if !own && one_turn(last, &next) => join(last, next),
+                    Some(last) if !own && one_turn(last, &next) => join(last, next)?,
                     _ => messages.push(next),
                 }
             }
@@ -183,7 +183,13 @@ fn one_turn(last: &JsonValue, next: &JsonValue) -> bool {
 
 /// Adds the text and calls of `next` to those of `last`. A Chat message has
 /// its text before its calls, so only the order within each is kept.
-fn join(last: &mut JsonValue, mut next: JsonValue) {
+fn join(last: &mut JsonValue, mut next: JsonValue) -> AdaptorResult<()> {
+    if let Some(name) = next.get("name") {
+        if last.get("name").is_some_and(|before| before != name) {
+            return Err(refused("an assistant turn with two names"));
+        }
+        last["name"] = name.clone();
+    }
     for field in ["content", "tool_calls"] {
         let more = match next[field].take() {
             JsonValue::Null => continue,
@@ -210,6 +216,7 @@ fn join(last: &mut JsonValue, mut next: JsonValue) {
             other => other,
         };
     }
+    Ok(())
 }
 
 fn message_json(message: &Message, own: bool) -> AdaptorResult<JsonValue> {

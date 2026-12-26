@@ -200,6 +200,29 @@ fn chat_history_is_translated_whole_or_refused() {
         let body = translate(OpenaiResponses, seller, replay.clone()).unwrap();
         assert!(json!(body).to_string().contains("I decline"), "{body}");
     }
+    // Notes beside a call join its turn, with the one name they may have.
+    let noted = |names: &[&str]| {
+        let mut input = vec![
+            json!({"role": "user", "content": "hi"}),
+            json!({"type": "function_call", "call_id": "c", "name": "f", "arguments": "{}"}),
+        ];
+        input.extend(
+            names
+                .iter()
+                .map(|name| json!({"role": "assistant", "name": name, "content": "note"})),
+        );
+        input.push(json!({"type": "function_call_output", "call_id": "c", "output": "done"}));
+        translate(
+            OpenaiResponses,
+            OpenaiChat,
+            json!({"model": "m", "input": input}),
+        )
+    };
+    let body = noted(&["helper", "helper"]).unwrap();
+    assert_eq!(body["messages"][1]["name"], "helper");
+    assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "c");
+    assert_eq!(body["messages"][2]["role"], "tool");
+    refusal(noted(&["helper", "other"]));
 }
 
 #[test]
