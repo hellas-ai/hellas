@@ -2357,3 +2357,87 @@ async fn qa_unsupported_assistant_audio_is_not_dropped_before_dispatch() {
         );
     }
 }
+
+/// However a refusal's body fails to arrive, that failure is the answer.
+#[tokio::test]
+async fn a_refusal_that_does_not_arrive_whole_is_not_the_vendors() {
+    use crate::WorkGatewayError;
+    use hellas_adaptors::BackendError;
+    let http = |base64: &str| {
+        let base64 = base64.into();
+        Ok(WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
+            HttpResponseEvent::Body { base64 },
+        ))))
+    };
+    let finished = |stop_reason| {
+        Ok(WorkEvent::Output(OutputEvent::Finished {
+            stop_reason,
+            usage: None,
+        }))
+    };
+    let end = || finished(StopReason::EndOfText);
+    // {"error":{"message":"slow down"}}
+    let body = || http("eyJlcnJvciI6eyJtZXNzYWdlIjoic2xvdyBkb3duIn19");
+    let refused = async |events: Vec<Result<WorkEvent<OutputEvent>, WorkGatewayError>>| {
+        let events: crate::WorkFetchStream = Box::pin(futures::stream::iter(events));
+        super::refusal(429, Vec::new(), events, 4096, Dialect::OpenaiChat, false).await
+    };
+    let whole = refused(vec![body(), end()]).await;
+    assert!(
+        matches!(&whole, BackendError::Busy(m) if m.contains("slow down")),
+        "{whole}"
+    );
+    for events in [
+        vec![],
+        vec![body()],
+        vec![http("!"), end()],
+        vec![body(), finished(StopReason::Cancelled)],
+    ] {
+        let error = refused(events).await;
+        assert!(matches!(error, BackendError::Failed(_)), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn qa_translated_rate_limit_classification_is_independent_of_error_body() {
+    let mut statuses = Vec::new();
+    for reply in [r#"{"error":{"message":"slow down"}}"#, ""] {
+        let (app, _) = answered(
+            vec![seller(Dialect::OpenaiChat)],
+            429,
+            "application/json",
+            reply.into(),
+            |_, _| {},
+        )
+        .await;
+        let (status, _) = post(app, "/v1/responses", json!({"model":"m","input":"hi"})).await;
+        statuses.push(status);
+    }
+    assert_eq!(statuses[0], statuses[1]);
+}
+
+#[tokio::test]
+async fn qa_translated_refusal_keeps_work_timeout() {
+    let events: crate::WorkFetchStream = Box::pin(futures::stream::iter([Err(
+        crate::WorkGatewayError::Timeout("response stalled".into()),
+    )]));
+    let error = super::refusal(400, b"{".to_vec(), events, 4096, Dialect::OpenaiChat, false).await;
+    assert!(
+        matches!(error, hellas_adaptors::BackendError::Timeout(_)),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn qa_buffered_seller_json_requires_verified_completion_before_commit() {
+    // EOF after a Body and before Finished is how a cancelled requester ends.
+    let opened = crate::http_fetch::Opened {
+        accepted: None,
+        status: 200,
+        headers: vec![("content-type".into(), "application/json".into())],
+        dropped_non_ascii: false,
+        first: crate::http_fetch::First::Chunk(br#"{"id":"a","choices":[]}"#.to_vec()),
+        events: Box::pin(futures::stream::empty()),
+    };
+    assert!(crate::http_fetch::buffered(opened).await.is_err());
+}

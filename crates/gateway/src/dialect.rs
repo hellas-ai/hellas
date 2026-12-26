@@ -385,6 +385,9 @@ where
             let (first, early) = match first {
                 First::Chunk(first) => (Some(first), false),
                 First::Pending => (None, true),
+                First::End(_) if !(200..300).contains(&status) => {
+                    return rejected(refused(status, None));
+                }
                 First::End(_) => {
                     return rejected(BackendError::failed("seller response has no body"));
                 }
@@ -399,8 +402,8 @@ where
                     .and_then(|op| op.profile.as_ref())
                     .map_or(candidate.dialect, |profile| profile.error_dialect());
                 let first = first.unwrap_or_default();
-                let refused = refusal(status, first, events, limit, errors, is_vendor_stream);
-                return rejected(refused.await);
+                let refusal = refusal(status, first, events, limit, errors, is_vendor_stream);
+                return rejected(refusal.await);
             }
             let initial = accepted
                 .as_ref()
@@ -445,8 +448,40 @@ fn source_version(client: Option<Dialect>, headers: &HeaderMap) -> Result<(), &'
     }
 }
 
+/// The next of a seller's response after its head.
+enum Next {
+    Body(Vec<u8>),
+    Transcript(Vec<u8>),
+    /// The verified end.
+    End,
+}
+
+/// Reads on, or tells why the response cannot be trusted to be whole.
+async fn next(events: &mut crate::WorkFetchStream) -> Result<Next, BackendError> {
+    loop {
+        return match events.next().await.transpose()? {
+            Some(WorkEvent::Accepted(_)) => continue,
+            Some(WorkEvent::Transcript(transcript)) => Ok(Next::Transcript(transcript)),
+            Some(WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
+                HttpResponseEvent::Body { base64 },
+            )))) => hellas_fetch::http::decode_base64(&base64)
+                .map(Next::Body)
+                .map_err(|_| BackendError::failed("invalid HTTP response encoding")),
+            Some(WorkEvent::Output(OutputEvent::Finished {
+                stop_reason: StopReason::EndOfText,
+                usage: None,
+            })) => Ok(Next::End),
+            Some(WorkEvent::Output(_)) => Err(BackendError::failed("unexpected HTTP Fetch event")),
+            None => Err(BackendError::failed(
+                "HTTP Fetch ended without verified completion",
+            )),
+        };
+    }
+}
+
 /// A vendor's refusal or failure, with the vendor's message as the outcome
-/// classifier finds it in a body of `errors`' shapes.
+/// classifier finds it in a body of `errors`' shapes. A body that fails to
+/// arrive is that failure: a timeout is not the vendor's refusal.
 async fn refusal(
     status: u16,
     mut body: Vec<u8>,
@@ -455,14 +490,23 @@ async fn refusal(
     errors: Dialect,
     sse: bool,
 ) -> BackendError {
-    while body.len() <= limit
-        && let Some(Ok(WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
-            HttpResponseEvent::Body { base64 },
-        ))))) = events.next().await
-    {
-        body.extend(hellas_fetch::http::decode_base64(&base64).unwrap_or_default());
+    while body.len() <= limit {
+        match next(&mut events).await {
+            Ok(Next::Body(bytes)) => body.extend(bytes),
+            Ok(Next::Transcript(_)) => {}
+            Ok(Next::End) => break,
+            Err(error) => return error,
+        }
     }
-    let message = hellas_fetch::usage::refusal_message(errors, sse, &body);
+    refused(
+        status,
+        hellas_fetch::usage::refusal_message(errors, sse, &body),
+    )
+}
+
+/// The vendor's status decides what a client may do next, with or without
+/// words of its own.
+fn refused(status: u16, message: Option<String>) -> BackendError {
     let message = format!(
         "seller refused: {}",
         message.as_deref().unwrap_or("no reason given")
@@ -489,15 +533,9 @@ fn decode(
         loop {
             let bytes = match body.take() {
                 Some(bytes) => bytes,
-                None => match events.next().await.transpose().map_err(BackendError::from)? {
-                    Some(WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
-                        HttpResponseEvent::Body { base64 },
-                    )))) => hellas_fetch::http::decode_base64(&base64)
-                        .map_err(|_| BackendError::failed("invalid HTTP response encoding"))?,
-                    Some(WorkEvent::Output(OutputEvent::Finished {
-                        stop_reason: StopReason::EndOfText,
-                        usage: None,
-                    })) => {
+                None => match next(&mut events).await? {
+                    Next::Body(bytes) => bytes,
+                    Next::End => {
                         observed.complete();
                         for event in decoder.finish().map_err(failed)? {
                             yield BackendEvent::Output(event);
@@ -505,20 +543,13 @@ fn decode(
                         decoder.failure().map_or(Ok(()), Err).map_err(failed)?;
                         return;
                     }
-                    Some(WorkEvent::Transcript(transcript)) => {
+                    Next::Transcript(transcript) => {
                         yield BackendEvent::Provenance(completed_provenance(
                             accepted.as_ref(),
                             &transcript,
                         ));
                         continue;
                     }
-                    Some(WorkEvent::Accepted(_)) => continue,
-                    Some(WorkEvent::Output(_)) => {
-                        Err(BackendError::failed("unexpected HTTP Fetch event"))?
-                    }
-                    None => Err(BackendError::failed(
-                        "HTTP Fetch ended without verified completion",
-                    ))?,
                 },
             };
             size = size.saturating_add(bytes.len());

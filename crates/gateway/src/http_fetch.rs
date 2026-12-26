@@ -353,18 +353,32 @@ pub(super) fn mark_dropped_fields(headers: &mut HeaderMap, dropped_non_ascii: bo
 }
 
 /// Reads a whole response before its status is sent, so a response the
-/// caller's cap cuts is answered with the cut's error, not a broken body.
+/// caller's cap cuts, or that ends before its verified completion, is answered
+/// with that error, not a broken body.
 pub(crate) async fn buffered(mut opened: Opened) -> Result<Opened, super::WorkGatewayError> {
+    let failed = |reason: &str| super::WorkGatewayError::Execution(reason.into());
     let mut events = Vec::new();
-    if let First::Chunk(_) = opened.first {
-        while let Some(event) = opened.events.next().await {
-            let event = event?;
-            let end = matches!(event, WorkEvent::Output(OutputEvent::Finished { .. }));
-            events.push(Ok(event));
-            if end {
-                break;
-            }
-        }
+    let mut ended = matches!(opened.first, First::End(_));
+    while !ended {
+        let event = opened
+            .events
+            .next()
+            .await
+            .transpose()?
+            .ok_or_else(|| failed("HTTP Fetch ended without verified completion"))?;
+        ended = match &event {
+            WorkEvent::Output(OutputEvent::Finished {
+                stop_reason: StopReason::EndOfText,
+                usage: None,
+            }) => true,
+            WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
+                HttpResponseEvent::Body { .. },
+            )))
+            | WorkEvent::Transcript(_)
+            | WorkEvent::Accepted(_) => false,
+            WorkEvent::Output(_) => return Err(failed("unexpected HTTP Fetch event")),
+        };
+        events.push(Ok(event));
     }
     opened.events = Box::pin(futures::stream::iter(events));
     Ok(opened)
