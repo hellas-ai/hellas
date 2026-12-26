@@ -21,7 +21,11 @@ struct Vendor {
 impl crate::WorkExecutionBackend for Vendor {
     crate::test_support::no_run!();
     fn backends(&self) -> Vec<crate::BackendInfo> {
-        crate::test_support::backend(None)
+        let mut backends = [(); 2]
+            .map(|()| crate::test_support::backend(None))
+            .concat();
+        backends[1].id = "other".into();
+        backends
     }
     fn drain(&self) -> futures::future::BoxFuture<'_, Result<(), crate::WorkShutdownError>> {
         Box::pin(async { Ok(()) })
@@ -162,6 +166,10 @@ async fn serve(
     sellers: Vec<Seller>,
     configure: impl Fn(usize, &mut HttpRoute),
 ) -> axum::Router {
+    serve_targets(backend, vec![("test", target(sellers, configure))]).await
+}
+
+fn target(sellers: Vec<Seller>, configure: impl Fn(usize, &mut HttpRoute)) -> HttpTarget {
     let route = |index, dialect| {
         let upstream = path(dialect);
         let mut route = HttpRoute {
@@ -177,25 +185,34 @@ async fn serve(
         configure(index, &mut route);
         route
     };
-    let route = crate::test_support::route(Presentation::Http {
-        targets: [(
-            "test".into(),
-            HttpTarget {
-                service: "http".into(),
-                method: "request".into(),
-                route: route(0, sellers[0].dialect),
-                formats: sellers
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, seller)| crate::Format {
-                        route: route(index, seller.dialect),
-                        seller,
-                    })
-                    .collect(),
-            },
-        )]
-        .into(),
-    });
+    HttpTarget {
+        service: "http".into(),
+        method: "request".into(),
+        route: route(0, sellers[0].dialect),
+        formats: sellers
+            .into_iter()
+            .enumerate()
+            .map(|(index, seller)| crate::Format {
+                route: route(index, seller.dialect),
+                seller,
+            })
+            .collect(),
+    }
+}
+
+async fn serve_targets(
+    backend: Arc<dyn crate::WorkExecutionBackend>,
+    targets: Vec<(&str, HttpTarget)>,
+) -> axum::Router {
+    let route = crate::Route {
+        backends: targets.iter().map(|(id, _)| (*id).into()).collect(),
+        presentation: Presentation::Http {
+            targets: targets
+                .into_iter()
+                .map(|(id, target)| (id.into(), target))
+                .collect(),
+        },
+    };
     crate::router::router(
         vec![route],
         backend,
@@ -437,6 +454,40 @@ async fn a_request_without_a_cap_reaches_messages_only_with_the_operations() {
         let (status, body) = post(router, client, request).await;
         assert_eq!(status, 200, "{client}: {body}");
         sent(&vendor, chat);
+    }
+
+    // An operation's cap is its profile's, not that of its other formats: this
+    // request fits only Messages, and gets no cap from Responses.
+    let request = json!({"model": "m", "stop": ["END"],
+                         "messages": [{"role": "user", "content": "hi"}]});
+    let mixed = |_: usize, route: &mut HttpRoute| {
+        production(Dialect::OpenaiResponses, route);
+        let formats = &mut route.operation.as_mut().unwrap().formats;
+        *formats = [Dialect::OpenaiResponses, messages].into();
+    };
+    let sellers = || vec![seller(Dialect::OpenaiResponses), seller(messages)];
+    let (router, vendor) = formats_with(sellers(), hello(messages), mixed).await;
+    let (status, body) = post(router, path(Dialect::OpenaiChat), request.clone()).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("output token limit"), "{body}");
+    assert!(vendor.requests.lock().unwrap().is_empty());
+
+    // Another backend's operation may have one, whichever is asked first.
+    for ids in [["test", "other"], ["other", "test"]] {
+        let vendor = Arc::new(Vendor {
+            status: 200,
+            content_type: "text/event-stream",
+            reply: hello(messages),
+            requests: Mutex::default(),
+        });
+        let capped = target(vec![seller(messages)], |_, route| {
+            production(messages, route)
+        });
+        let targets = vec![(ids[0], target(sellers(), mixed)), (ids[1], capped)];
+        let router = serve_targets(vendor.clone(), targets).await;
+        let (status, body) = post(router, path(Dialect::OpenaiChat), request.clone()).await;
+        assert_eq!(status, 200, "{ids:?}: {body}");
+        assert_eq!(sent(&vendor, messages)["max_tokens"], 16);
     }
 }
 

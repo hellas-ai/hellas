@@ -199,15 +199,18 @@ fn candidate<'a>(
                 )
             };
             // Messages requires a cap. One the client left out is the
-            // operation's own, which its preparation fills in; without either
-            // there is no number to send that the vendor surely takes.
-            let cap = |op: &hellas_fetch::resource::Operation| {
-                op.profile.as_ref().and_then(|p| p.max_output_tokens())
-            };
+            // operation's own, which the preparation of a Messages profile
+            // fills in: another's goes in its own protocol's field. Without
+            // either there is no number to send that the vendor surely takes.
+            let capped = route
+                .operation
+                .as_ref()
+                .and_then(|op| op.profile.as_ref()?.dialect())
+                == Some(Dialect::AnthropicMessages);
             if encoded.is_some()
                 && format.seller.dialect == Dialect::AnthropicMessages
                 && canonical.sampling.max_output_tokens.is_none()
-                && route.operation.as_ref().and_then(cap).is_none()
+                && !capped
             {
                 return Err(encoding(
                     "this seller's protocol needs an output token limit".into(),
@@ -333,7 +336,11 @@ where
                     uri.path(),
                     uri.query(),
                 )
-                .map_err(|e| crate::WorkGatewayError::Rejected(e.into()))?;
+                // Another backend may offer an operation that accepts it.
+                .map_err(|e| {
+                    let refused = crate::WorkGatewayError::Rejected(e.into());
+                    crate::WorkGatewayError::PreProposal(Box::new(refused))
+                })?;
                 selected_candidate = Some(selected);
                 Ok(work)
             })
