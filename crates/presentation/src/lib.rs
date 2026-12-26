@@ -124,8 +124,22 @@ impl TextPresentation {
     }
 
     pub fn decode(&self, tokens: &[u32]) -> Result<String> {
+        for token in tokens {
+            self.check_token(*token)?;
+        }
         let tokens = tokens.iter().copied().map(u64::from).collect::<Vec<_>>();
         self.tokenizer.decode(&tokens, true)
+    }
+
+    /// The tokenizer skips an ID outside its vocabulary, as it skips a special
+    /// token, but such an ID shows that the model and the tokenizer disagree:
+    /// only it decodes to nothing when special tokens are kept.
+    fn check_token(&self, token: u32) -> Result<()> {
+        anyhow::ensure!(
+            !self.tokenizer.decode(&[token.into()], false)?.is_empty(),
+            "token {token} is not in the model's vocabulary"
+        );
+        Ok(())
     }
 }
 
@@ -148,13 +162,15 @@ impl<'a> TextOutputDecoder<'a> {
     }
 
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Result<String> {
-        let tokens = hellas_rpc::decode_token_ids(bytes)?;
-        if tokens.is_empty() {
-            return Ok(String::new());
-        }
-        self.token_ids.extend(&tokens);
+        self.push(&hellas_rpc::decode_token_ids(bytes)?)
+    }
+
+    /// The text `tokens` complete.
+    pub fn push(&mut self, tokens: &[u32]) -> Result<String> {
         let mut delta = String::new();
-        for token in tokens {
+        for &token in tokens {
+            self.presentation.check_token(token)?;
+            self.token_ids.push(token);
             if let Some(text) = self
                 .stream
                 .step(token)
@@ -332,5 +348,19 @@ mod tests {
         let mut decoder = TextOutputDecoder::new(&presentation);
         assert_eq!(decoder.push_bytes(&first).unwrap(), "");
         assert_eq!(decoder.finish().unwrap(), "�");
+    }
+
+    #[test]
+    fn qa_missing_vocabulary_id_is_not_silently_omitted() {
+        let display = presentation(); // hello=0, world=1, <unk>=2
+        let ids = [0, 99, 1];
+        let mut streamed = TextOutputDecoder::new(&display);
+        let delta = streamed.push_bytes(&hellas_rpc::encode_token_ids(&ids));
+        let end = streamed.finish();
+        let decoded = display.decode(&ids);
+        assert!(
+            decoded.is_err() && (delta.is_err() || end.is_err()),
+            "unknown ID 99 disappeared: full={decoded:?}, stream={delta:?}+{end:?}"
+        );
     }
 }
