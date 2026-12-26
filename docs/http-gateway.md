@@ -364,7 +364,9 @@ refused, since it would read as a success. A Chat client's earlier
 `reasoning_content` is left out, as Chat vendors do. `n` above 1 works only
 for an unstreamed response a Chat seller answers as it is. `include` selectors
 other than encrypted reasoning and log probabilities reach only a Responses
-seller. A model's refusal to answer arrives in the client's own form: Chat's
+seller. Messages requires an output token limit: a translated request without
+one takes the operation's `max_output_tokens`, and an operation that states none
+is passed over before anything is sent. A model's refusal to answer arrives in the client's own form: Chat's
 `refusal`, a Responses `refusal` part, or a Messages text block with stop
 reason `refusal`. Responses
 `developer` instructions reach a Chat seller as `system`, the role every Chat

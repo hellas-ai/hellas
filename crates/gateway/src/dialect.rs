@@ -198,6 +198,21 @@ fn candidate<'a>(
                         .map_err(|e| encoding(e.to_string()))?,
                 )
             };
+            // Messages requires a cap. One the client left out is the
+            // operation's own, which its preparation fills in; without either
+            // there is no number to send that the vendor surely takes.
+            let cap = |op: &hellas_fetch::resource::Operation| {
+                op.profile.as_ref().and_then(|p| p.max_output_tokens())
+            };
+            if encoded.is_some()
+                && format.seller.dialect == Dialect::AnthropicMessages
+                && canonical.sampling.max_output_tokens.is_none()
+                && route.operation.as_ref().and_then(cap).is_none()
+            {
+                return Err(encoding(
+                    "this seller's protocol needs an output token limit".into(),
+                ));
+            }
             let body = match &encoded {
                 None => raw.bytes().to_vec(),
                 Some(e) => serde_json::to_vec(&e.body).map_err(|e| encoding(e.to_string()))?,
@@ -343,7 +358,8 @@ where
                 let opened = if is_vendor_stream {
                     opened
                 } else {
-                    match crate::http_fetch::buffered(opened).await {
+                    let limit = candidate.route.max_response_bytes as usize;
+                    match crate::http_fetch::buffered(opened, limit).await {
                         Ok(opened) => opened,
                         Err(e) => {
                             return crate::dispatch::backend_error(&adaptor, surface, e.into());
@@ -481,7 +497,8 @@ async fn next(events: &mut crate::WorkFetchStream) -> Result<Next, BackendError>
 
 /// A vendor's refusal or failure, with the vendor's message as the outcome
 /// classifier finds it in a body of `errors`' shapes. A body that fails to
-/// arrive is that failure: a timeout is not the vendor's refusal.
+/// arrive is that failure: neither a timeout nor a body over `limit`, whose
+/// end is never seen, is the vendor's refusal.
 async fn refusal(
     status: u16,
     mut body: Vec<u8>,
@@ -490,7 +507,10 @@ async fn refusal(
     errors: Dialect,
     sse: bool,
 ) -> BackendError {
-    while body.len() <= limit {
+    loop {
+        if body.len() > limit {
+            return BackendError::failed("HTTP response exceeds Fetch limit");
+        }
         match next(&mut events).await {
             Ok(Next::Body(bytes)) => body.extend(bytes),
             Ok(Next::Transcript(_)) => {}

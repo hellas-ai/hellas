@@ -353,13 +353,27 @@ pub(super) fn mark_dropped_fields(headers: &mut HeaderMap, dropped_non_ascii: bo
 }
 
 /// Reads a whole response before its status is sent, so a response the
-/// caller's cap cuts, or that ends before its verified completion, is answered
-/// with that error, not a broken body.
-pub(crate) async fn buffered(mut opened: Opened) -> Result<Opened, super::WorkGatewayError> {
+/// caller's cap cuts, that exceeds `limit`, that cannot be read or that ends
+/// before its verified completion is answered with that error, not a broken
+/// body.
+pub(crate) async fn buffered(
+    mut opened: Opened,
+    limit: usize,
+) -> Result<Opened, super::WorkGatewayError> {
     let failed = |reason: &str| super::WorkGatewayError::Execution(reason.into());
     let mut events = Vec::new();
     let mut ended = matches!(opened.first, First::End(_));
-    while !ended {
+    let mut size = match &opened.first {
+        First::Chunk(bytes) => bytes.len(),
+        First::End(_) | First::Pending => 0,
+    };
+    loop {
+        if size > limit {
+            return Err(failed("HTTP response exceeds Fetch limit"));
+        }
+        if ended {
+            break;
+        }
         let event = opened
             .events
             .next()
@@ -372,10 +386,14 @@ pub(crate) async fn buffered(mut opened: Opened) -> Result<Opened, super::WorkGa
                 usage: None,
             }) => true,
             WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
-                HttpResponseEvent::Body { .. },
-            )))
-            | WorkEvent::Transcript(_)
-            | WorkEvent::Accepted(_) => false,
+                HttpResponseEvent::Body { base64 },
+            ))) => {
+                let bytes = hellas_fetch::http::decode_base64(base64)
+                    .map_err(|_| failed("invalid HTTP response encoding"))?;
+                size = size.saturating_add(bytes.len());
+                false
+            }
+            WorkEvent::Transcript(_) | WorkEvent::Accepted(_) => false,
             WorkEvent::Output(_) => return Err(failed("unexpected HTTP Fetch event")),
         };
         events.push(Ok(event));

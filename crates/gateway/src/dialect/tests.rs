@@ -221,7 +221,8 @@ async fn post_response(app: axum::Router, path: &str, body: Value) -> axum::resp
 async fn translated_responses_carry_the_signed_header_drop_marker() {
     let dialect = Dialect::AnthropicMessages;
     let (app, _) = app(seller(dialect), hello(dialect)).await;
-    let response = post_response(app, "/v1/responses", json!({"model": "m", "input": "hi"})).await;
+    let request = json!({"model": "m", "max_output_tokens": 16, "input": "hi"});
+    let response = post_response(app, "/v1/responses", request).await;
     assert_eq!(response.status(), 200);
     assert_eq!(response.headers()["x-hellas-dropped-non-ascii"], "true");
 }
@@ -261,19 +262,47 @@ const DIALECTS: [Dialect; 3] = [
     Dialect::AnthropicMessages,
 ];
 
+/// The adaptor's reading of a request in `dialect`, which it must be able to
+/// read.
+fn read(dialect: Dialect, request: Value) -> hellas_adaptors::CanonicalExecution {
+    use hellas_adaptors::{RawRequest, WireAdaptor, anthropic, openai};
+    fn parse<A: WireAdaptor>(adaptor: A, request: Value) -> hellas_adaptors::CanonicalExecution {
+        let raw = RawRequest::from_value(request.clone()).unwrap();
+        let parsed = adaptor
+            .parse(raw)
+            .unwrap_or_else(|e| panic!("{e}: {request}"));
+        adaptor.to_execution_request(&parsed).unwrap().canonical
+    }
+    match dialect {
+        Dialect::OpenaiChat => parse(
+            openai::chat_completions::OpenAiChatCompletionsAdaptor,
+            request,
+        ),
+        Dialect::OpenaiResponses => parse(openai::responses::OpenAiResponsesAdaptor, request),
+        Dialect::AnthropicMessages => parse(anthropic::AnthropicMessagesAdaptor, request),
+    }
+}
+
 fn clients() -> [(&'static str, Value); 4] {
     [
         (
             "/v1/chat/completions",
-            json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}),
+            json!({"model": "m", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}]}),
         ),
-        ("/v1/responses", json!({"model": "m", "input": "hi"})),
+        (
+            "/v1/responses",
+            json!({"model": "m", "max_output_tokens": 16, "input": "hi"}),
+        ),
         (
             "/v1/messages",
             json!({"model": "m", "max_tokens": 16,
                 "messages": [{"role": "user", "content": "hi"}]}),
         ),
-        ("/v1/completions", json!({"model": "m", "prompt": "hi"})),
+        (
+            "/v1/completions",
+            json!({"model": "m", "max_tokens": 16, "prompt": "hi"}),
+        ),
     ]
 }
 
@@ -361,6 +390,8 @@ async fn every_client_protocol_reaches_every_seller_protocol() {
                 continue;
             }
             assert_eq!(sent["stream"], true);
+            let read = read(dialect, sent.clone());
+            assert_eq!(read.sampling.max_output_tokens, Some(16));
             match dialect {
                 Dialect::OpenaiChat => {
                     assert_eq!(sent["stream_options"], json!({"include_usage": true}))
@@ -369,6 +400,43 @@ async fn every_client_protocol_reaches_every_seller_protocol() {
                 Dialect::AnthropicMessages => {}
             }
         }
+    }
+}
+
+/// Messages needs an output cap. A client that names none gets the signed
+/// operation's, and an operation without one is passed over before it is sent
+/// a request its vendor would refuse.
+#[tokio::test]
+async fn a_request_without_a_cap_reaches_messages_only_with_the_operations() {
+    let messages = Dialect::AnthropicMessages;
+    for (client, mut request) in clients() {
+        if client == path(messages) {
+            continue;
+        }
+        let fields = request.as_object_mut().unwrap();
+        fields.retain(|name, _| !name.starts_with("max_"));
+        let (router, vendor) = formats_with(vec![seller(messages)], hello(messages), |_, route| {
+            production(messages, route)
+        })
+        .await;
+        let (status, body) = post(router, client, request.clone()).await;
+        assert_eq!(status, 200, "{client}: {body}");
+        let sent_body = sent(&vendor, messages);
+        let cap = read(messages, sent_body).sampling.max_output_tokens;
+        assert_eq!(cap, Some(16), "{client}");
+
+        let (router, vendor) = app(seller(messages), hello(messages)).await;
+        let (status, body) = post(router, client, request.clone()).await;
+        assert_eq!(status, 400, "{client}: {body}");
+        assert!(body.contains("output token limit"), "{client}: {body}");
+        assert!(vendor.requests.lock().unwrap().is_empty());
+
+        // Legacy Completions has no format of its own, so the order decides.
+        let chat = Dialect::OpenaiChat;
+        let (router, vendor) = formats(vec![seller(messages), seller(chat)], hello(chat)).await;
+        let (status, body) = post(router, client, request).await;
+        assert_eq!(status, 200, "{client}: {body}");
+        sent(&vendor, chat);
     }
 }
 
@@ -637,7 +705,8 @@ async fn prompt_cache_hints_reach_the_seller() {
         hello(Dialect::AnthropicMessages),
     )
     .await;
-    let request = json!({"model": "m", "input": "hi", "prompt_cache_key": "s1"});
+    let request = json!({"model": "m", "max_output_tokens": 16, "input": "hi",
+        "prompt_cache_key": "s1"});
     assert_eq!(post(app, "/v1/responses", request).await.0, 200);
     assert!(
         sent(&vendor, Dialect::AnthropicMessages)
@@ -729,7 +798,7 @@ async fn failed_translation_tries_the_next_signed_format_before_proposing() {
     let (status, body) = post(
         app,
         "/v1/chat/completions",
-        json!({"model":"m","stop":["END"],"messages":[{"role":"user","content":"hi"}]}),
+        json!({"model":"m","max_tokens":16,"stop":["END"],"messages":[{"role":"user","content":"hi"}]}),
     )
     .await;
     assert_eq!(status, 200, "{body}");
@@ -1129,8 +1198,10 @@ async fn a_vendor_refusal_is_quoted_from_the_classifiers_evidence() {
             _ => "/v1/chat/completions",
         };
         let request = match client {
-            "/v1/responses" => json!({"model": "m", "input": "hi"}),
-            _ => json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}),
+            "/v1/responses" => json!({"model": "m", "max_output_tokens": 16, "input": "hi"}),
+            _ => {
+                json!({"model": "m", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]})
+            }
         };
         let (got, body) = post(app, client, request).await;
         assert!((400..600).contains(&got), "{dialect:?}: {got} {body}");
@@ -1406,11 +1477,11 @@ async fn a_streamed_response_is_committed_at_the_sellers_head() {
     let clients = [
         (
             "/v1/chat/completions",
-            json!({"model": "m", "stream": true, "messages": [{"role": "user", "content": "hi"}]}),
+            json!({"model": "m", "max_tokens": 16, "stream": true, "messages": [{"role": "user", "content": "hi"}]}),
         ),
         (
             "/v1/responses",
-            json!({"model": "m", "stream": true, "input": "hi"}),
+            json!({"model": "m", "max_output_tokens": 16, "stream": true, "input": "hi"}),
         ),
         (
             "/v1/messages",
@@ -2413,7 +2484,7 @@ async fn qa_translated_rate_limit_classification_is_independent_of_error_body() 
         let (status, _) = post(app, "/v1/responses", json!({"model":"m","input":"hi"})).await;
         statuses.push(status);
     }
-    assert_eq!(statuses[0], statuses[1]);
+    assert_eq!(statuses, [503, 503]);
 }
 
 #[tokio::test]
@@ -2439,5 +2510,84 @@ async fn qa_buffered_seller_json_requires_verified_completion_before_commit() {
         first: crate::http_fetch::First::Chunk(br#"{"id":"a","choices":[]}"#.to_vec()),
         events: Box::pin(futures::stream::empty()),
     };
-    assert!(crate::http_fetch::buffered(opened).await.is_err());
+    assert!(crate::http_fetch::buffered(opened, 4096).await.is_err());
+}
+
+/// A refusal longer than the limit is never read to its end, so what would
+/// have followed is not hidden behind the vendor's status.
+#[tokio::test]
+async fn an_over_limit_refusal_is_not_the_vendors() {
+    use hellas_adaptors::BackendError;
+    let body = |text: &str| {
+        let base64 = base64::engine::general_purpose::STANDARD.encode(text);
+        Ok(WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
+            HttpResponseEvent::Body { base64 },
+        ))))
+    };
+    let end = || {
+        Ok(WorkEvent::Output(OutputEvent::Finished {
+            stop_reason: StopReason::EndOfText,
+            usage: None,
+        }))
+    };
+    let stalled = || Err(crate::WorkGatewayError::Timeout("response stalled".into()));
+    let refused = async |first: &str, events| {
+        let events: crate::WorkFetchStream = Box::pin(futures::stream::iter::<
+            Vec<Result<WorkEvent<OutputEvent>, crate::WorkGatewayError>>,
+        >(events));
+        super::refusal(429, first.into(), events, 8, Dialect::OpenaiChat, false).await
+    };
+    let fits = refused("1234", vec![body("5678"), end()]).await;
+    assert!(matches!(fits, BackendError::Busy(_)), "{fits}");
+    for (first, events) in [
+        ("1234", vec![body("56789"), stalled()]),
+        ("1234", vec![body("56789"), end()]),
+        ("123456789", vec![stalled()]),
+    ] {
+        let error = refused(first, events).await;
+        assert!(
+            matches!(&error, BackendError::Failed(m) if m.contains("exceeds")),
+            "{error}"
+        );
+    }
+    let late = refused("1234", vec![body("5678"), stalled()]).await;
+    assert!(matches!(late, BackendError::Timeout(_)), "{late}");
+}
+
+/// Each later chunk of a buffered body is read before the status is chosen.
+#[tokio::test]
+async fn a_buffered_body_is_checked_whole_before_its_status() {
+    let opened = |chunks: &[&str]| {
+        let body = |base64: &str| {
+            Ok(WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
+                HttpResponseEvent::Body {
+                    base64: base64.into(),
+                },
+            ))))
+        };
+        let mut events: Vec<_> = chunks.iter().map(|chunk| body(chunk)).collect();
+        events.push(Ok(WorkEvent::Output(OutputEvent::Finished {
+            stop_reason: StopReason::EndOfText,
+            usage: None,
+        })));
+        crate::http_fetch::Opened {
+            accepted: None,
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+            dropped_non_ascii: false,
+            first: crate::http_fetch::First::Chunk(b"1234".to_vec()),
+            events: Box::pin(futures::stream::iter(events)),
+        }
+    };
+    // "NTY3OA==" is "5678".
+    for (chunks, limit, whole) in [
+        (&["NTY3OA=="][..], 8, true),
+        (&["NTY3OA=="], 7, false),
+        (&["!"], 8, false),
+        (&["NTY3OA==", "!"], 100, false),
+        (&[], 3, false),
+    ] {
+        let read = crate::http_fetch::buffered(opened(chunks), limit).await;
+        assert_eq!(read.is_ok(), whole, "{chunks:?} within {limit}");
+    }
 }
