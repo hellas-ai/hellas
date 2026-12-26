@@ -11,7 +11,7 @@ pub(crate) mod telemetry;
 mod text;
 
 use self::text::text_events;
-use super::state::{PreparedGeneration, TextState};
+use super::state::TextState;
 
 #[derive(Clone)]
 pub(super) struct GatewayBackend {
@@ -43,7 +43,7 @@ impl ExecutionBackend for GatewayBackend {
                 }
                 Err(error) => Err(error),
             };
-            let prepared = match prepared {
+            let mut prepared = match prepared {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     inference.fail(&error);
@@ -51,18 +51,13 @@ impl ExecutionBackend for GatewayBackend {
                 }
             };
             inference.response_model(&request.execution.canonical.model.name);
-            Ok(
-                crate::pipeline::streaming(prepared.prepared, move |events, accepted| {
-                    inference.stream(text_events(
-                        PreparedGeneration {
-                            prepared: events,
-                            ..prepared
-                        },
-                        accepted,
-                    ))
-                })
-                .await,
-            )
+            // The same accepted identity heads a streamed and a buffered response.
+            let accepted = crate::accepted(&mut prepared.prepared).await;
+            let initial = accepted.as_ref().map(provenance::provenance_from_execution);
+            Ok(BackendStream::new(
+                inference.stream(text_events(prepared, accepted)),
+                initial,
+            ))
         })
     }
 }

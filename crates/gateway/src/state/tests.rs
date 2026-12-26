@@ -568,7 +568,7 @@ async fn generation_controls_are_honoured_or_rejected() {
     })))
     .await
     .unwrap();
-    let mut turn = prepared.chat.expect("tool request prepares a chat turn");
+    let mut turn = prepared.chat;
     let call = "<tool_call>\n{\"name\":\"bash\",\"arguments\":{}}\n</tool_call>";
     turn.feed(call).unwrap();
     let error = turn.feed(call).unwrap_err();

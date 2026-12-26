@@ -129,24 +129,3 @@ fn plain_text(body: String, transcript: Option<&[u8]>) -> Response {
 pub(super) fn rejected(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Response {
     crate::work_error(WorkGatewayError::Rejected(error.into()))
 }
-
-/// Open a streaming response with the same accepted identity as a buffered one.
-pub(super) async fn streaming<E, S>(
-    mut events: crate::WorkOutputStream<E>,
-    project: impl FnOnce(
-        crate::WorkOutputStream<E>,
-        Option<hellas_rpc::provenance::ExecutionProvenance>,
-    ) -> S,
-) -> hellas_adaptors::BackendStream
-where
-    E: Send + 'static,
-    S: futures::Stream<Item = Result<hellas_adaptors::BackendEvent, hellas_adaptors::BackendError>>
-        + Send
-        + 'static,
-{
-    let accepted = crate::accepted(&mut events).await;
-    let initial = accepted
-        .as_ref()
-        .map(crate::backend::provenance::provenance_from_execution);
-    hellas_adaptors::BackendStream::new(project(events, accepted), initial)
-}

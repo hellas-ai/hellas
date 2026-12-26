@@ -10,8 +10,8 @@ use hellas_adaptors::openai::{
     responses::OpenAiResponsesAdaptor,
 };
 use hellas_adaptors::{
-    BackendError, CanonicalExecution, ExecutionBackend, ExecutionRequest as WireExecutionRequest,
-    ResponseFormat, WireAdaptor, seller::Dialect,
+    BackendError, CanonicalExecution, ExecutionRequest as WireExecutionRequest, ResponseFormat,
+    WireAdaptor,
 };
 use hellas_presentation::TextPresentation;
 use std::sync::Arc;
@@ -70,22 +70,8 @@ pub(super) const PATHS: [&str; 4] = [
 /// The path served in the Anthropic Messages wire format.
 pub(super) const ANTHROPIC_PATH: &str = "/v1/messages";
 
+/// Serve every text protocol on the native backend.
 pub(super) fn router(state: Arc<TextState>) -> Router {
-    text_router(state, |state, selection, _| {
-        super::backend::GatewayBackend::new(state, selection)
-    })
-}
-
-/// Serve every text protocol on the backend `backend` makes for each request,
-/// given the dialect the request arrived in, if it is a seller's dialect.
-pub(super) fn text_router<S, B>(
-    state: Arc<S>,
-    backend: fn(Arc<S>, crate::routing::Selection, Option<Dialect>) -> B,
-) -> Router
-where
-    S: Send + Sync + 'static,
-    B: ExecutionBackend + Send + 'static,
-{
     Router::new()
         .route(
             PATHS[0],
@@ -93,64 +79,36 @@ where
                 OpenAiChatCompletionsAdaptor,
                 "OpenAI Chat Completions",
                 "chatcmpl",
-                Some(Dialect::OpenaiChat),
-                backend,
             ),
         )
         .route(
             PATHS[1],
-            text(
-                OpenAiResponsesAdaptor,
-                "OpenAI Responses",
-                "resp",
-                Some(Dialect::OpenaiResponses),
-                backend,
-            ),
+            text(OpenAiResponsesAdaptor, "OpenAI Responses", "resp"),
         )
         .route(
             PATHS[2],
-            text(
-                AnthropicMessagesAdaptor,
-                "Anthropic Messages",
-                "msg",
-                Some(Dialect::AnthropicMessages),
-                backend,
-            ),
+            text(AnthropicMessagesAdaptor, "Anthropic Messages", "msg"),
         )
         .route(
             PATHS[3],
-            text(
-                OpenAiCompletionsAdaptor,
-                "OpenAI Completions",
-                "cmpl",
-                None,
-                backend,
-            ),
+            text(OpenAiCompletionsAdaptor, "OpenAI Completions", "cmpl"),
         )
         .with_state(state)
 }
 
-/// Serve `adaptor`'s wire format on the backend made for each request.
-fn text<A, S, B>(
-    adaptor: A,
-    surface: &'static str,
-    id: &'static str,
-    dialect: Option<Dialect>,
-    backend: fn(Arc<S>, crate::routing::Selection, Option<Dialect>) -> B,
-) -> MethodRouter<Arc<S>>
+/// Serve `adaptor`'s wire format.
+fn text<A>(adaptor: A, surface: &'static str, id: &'static str) -> MethodRouter<Arc<TextState>>
 where
     A: WireAdaptor + Copy + Send + Sync + 'static,
     A::ParsedRequest: Send + 'static,
     A::StreamState: Send + 'static,
-    S: Send + Sync + 'static,
-    B: ExecutionBackend + Send + 'static,
 {
     post(
-        move |State(state): State<Arc<S>>,
+        move |State(state): State<Arc<TextState>>,
               axum::Extension(selection): axum::Extension<crate::routing::Selection>,
               axum::Extension(body): axum::Extension<serde_json::Value>| async move {
             let context = super::dispatch::render_context(id, selection.job.now());
-            let backend = backend(state, selection, dialect);
+            let backend = super::backend::GatewayBackend::new(state, selection);
             super::dispatch::serve(adaptor, surface, context, backend, body).await
         },
     )
@@ -166,7 +124,7 @@ pub(super) struct TextState {
 pub(super) type TextEvents = crate::WorkOutputStream<ComputeEvent>;
 
 pub(super) struct PreparedGeneration {
-    pub(super) chat: Option<hellas_presentation::chat::ChatTurn>,
+    pub(super) chat: hellas_presentation::chat::ChatTurn,
     pub(super) prepared: TextEvents,
     pub(super) prompt_tokens: u32,
     pub(super) presentation: Arc<TextPresentation>,
@@ -232,7 +190,7 @@ impl TextState {
             })
             .await?;
         Ok(PreparedGeneration {
-            chat: Some(chat.turn),
+            chat: chat.turn,
             prepared,
             prompt_tokens,
             presentation: self.presentation.clone(),
