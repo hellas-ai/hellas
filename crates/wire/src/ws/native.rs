@@ -7,6 +7,7 @@
 //! WebSocket layer itself, and we don't emit text.
 
 use std::error::Error as StdError;
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
@@ -29,6 +30,11 @@ const NATIVE_MUX_N: usize = 128;
 /// requests. The relay-facing transport gets 1,024 client-owned (even) slots.
 const RELAY_MUX_N: usize = 2048;
 
+/// How long one dial may take: name lookup, TCP, TLS and the WebSocket upgrade
+/// together. TCP resends a lost SYN after 1, 3 and 7 seconds, so a slow, lossy
+/// link still has time to connect.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Errors surfaced by the WS adapter. Wrap tungstenite's error type
 /// (which is not `Send + Sync + 'static` by accident — it is) so the
 /// `MessagePipe` associated-error bounds are satisfied.
@@ -38,6 +44,8 @@ pub enum WsError {
     Ws(#[from] tokio_tungstenite::tungstenite::Error),
     #[error("connect: {0}")]
     Connect(String),
+    #[error("connect: the WebSocket did not open within {0:?}")]
+    ConnectTimeout(Duration),
 }
 
 /// Configure both complete messages and individual fragments before any reads.
@@ -128,6 +136,9 @@ where
 /// Dial a WebSocket URL and bring up a `WsTransport` (== `MuxTransport`)
 /// in client role. The caller polls `transport.open(...)` / `accept()`
 /// as usual; the mux's spawned I/O loop drives the WebSocket.
+///
+/// A peer that stalls before the upgrade completes fails the dial after ten
+/// seconds, which also closes its socket.
 pub async fn connect(url: &str) -> Result<WsTransport, WsError> {
     connect_with_role::<NATIVE_MUX_N>(
         url,
@@ -144,7 +155,7 @@ pub async fn connect(url: &str) -> Result<WsTransport, WsError> {
 /// validator connecting out to a relay is the HTTP/WebSocket client, but the
 /// relay opens RPC streams toward it, so the validator must own the mux server
 /// role. The request form lets callers add authenticated-upgrade headers before
-/// dialing.
+/// dialing. The dial is bounded as in [`connect`].
 pub async fn connect_server(request: Request<()>) -> Result<WsTransport, WsError> {
     connect_with_role::<RELAY_MUX_N>(
         request,
@@ -156,6 +167,34 @@ pub async fn connect_server(request: Request<()>) -> Result<WsTransport, WsError
 }
 
 async fn connect_with_role<const N: usize>(
+    request: impl IntoClientRequest + Unpin,
+    role: Role,
+    #[cfg(feature = "ws-rustls")] tls_config: std::sync::Arc<rustls::ClientConfig>,
+) -> Result<WsTransport, WsError> {
+    let dial = dial::<N>(
+        request,
+        role,
+        #[cfg(feature = "ws-rustls")]
+        tls_config,
+    );
+    connected_within(CONNECT_TIMEOUT, dial).await
+}
+
+/// Dropping the late dial drops its socket. The mux task starts only once the
+/// dial has succeeded, so none is left behind.
+async fn connected_within(
+    limit: Duration,
+    dial: impl Future<Output = Result<WsTransport, WsError>>,
+) -> Result<WsTransport, WsError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "native WebSocket dials carry no runtime clock"
+    )]
+    let dialled = tokio::time::timeout(limit, dial).await;
+    dialled.unwrap_or(Err(WsError::ConnectTimeout(limit)))
+}
+
+async fn dial<const N: usize>(
     request: impl IntoClientRequest + Unpin,
     role: Role,
     #[cfg(feature = "ws-rustls")] tls_config: std::sync::Arc<rustls::ClientConfig>,
@@ -405,6 +444,41 @@ mod tests {
         let second = websocket_tls_config().unwrap();
         assert!(std::sync::Arc::ptr_eq(&first, &second));
         assert!(first.alpn_protocols.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_never_upgrades_is_given_up_and_its_socket_closed() {
+        use tokio::io::AsyncReadExt as _;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "wire tests have no runtime clock"
+        )]
+        async fn guard<T>(s: u64, p: &str, f: impl Future<Output = T>) -> T {
+            tokio::time::timeout(Duration::from_secs(s), f)
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for {p}"))
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let limit = Duration::from_millis(300);
+        for role in [Role::Client, Role::Server] {
+            guard(10, "role sequence", async {
+                #[cfg(feature = "ws-rustls")]
+                let d = dial::<NATIVE_MUX_N>(url.as_str(), role, websocket_tls_config().unwrap());
+                #[cfg(not(feature = "ws-rustls"))]
+                let d = dial::<NATIVE_MUX_N>(url.as_str(), role);
+                let acc = guard(5, "accept", listener.accept());
+                let (dialled, acc) = tokio::join!(connected_within(limit, d), acc);
+                assert!(matches!(dialled.err(), Some(WsError::ConnectTimeout(t)) if t == limit));
+                let mut req = Vec::new();
+                let (mut sock, _) = acc.unwrap();
+                guard(5, "EOF", sock.read_to_end(&mut req)).await.unwrap();
+                assert!(req.starts_with(b"GET / HTTP/1.1"));
+            })
+            .await;
+        }
+        drop(listener);
+        assert!(matches!(connect(&url).await, Err(WsError::Connect(_))));
     }
 
     #[tokio::test]
