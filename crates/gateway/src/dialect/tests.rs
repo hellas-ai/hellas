@@ -2375,10 +2375,25 @@ async fn a_cut_tool_call_ends_as_a_length_stop() {
         json!({"type": "content_block_stop", "index": 0}),
     ])
     .replace("end_turn", "max_tokens");
+    let call = json!({"type": "function_call", "call_id": "c", "name": "f", "arguments": ""});
+    let limited = |events: Vec<Value>| {
+        responses(events)
+            .replace("response.completed", "response.incomplete")
+            .replace(
+                "\"response\":{",
+                "\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"},",
+            )
+    };
+    let unstated = limited(vec![
+        json!({"type": "response.output_item.added", "output_index": 0, "item": call}),
+        json!({"type": "response.output_item.done", "output_index": 0, "item": call}),
+    ]);
+    assert!(unstated.contains("incomplete_details"));
     for (dialect, reply) in [
         (Dialect::OpenaiChat, chat),
         (Dialect::AnthropicMessages, cut),
         (Dialect::AnthropicMessages, unsaid),
+        (Dialect::OpenaiResponses, unstated),
     ] {
         for (path, request) in clients().into_iter().filter(|c| c.0 != "/v1/completions") {
             let (router, _) = app(seller(dialect), reply.clone()).await;
@@ -2400,6 +2415,478 @@ async fn a_cut_tool_call_ends_as_a_length_stop() {
                     assert_eq!(body["output"][0]["status"], "incomplete");
                 }
             }
+        }
+    }
+}
+
+/// A call the response went on after was whole, though it had no arguments:
+/// the client gets that one, and the cut one only as unfinished.
+#[tokio::test]
+async fn a_whole_call_before_a_cut_one_is_kept() {
+    let tool = |index: usize| {
+        [
+            json!({"type": "content_block_start", "index": index, "content_block":
+                {"type": "tool_use", "id": format!("c{index}"), "name": "f", "input": {}}}),
+            json!({"type": "content_block_stop", "index": index}),
+        ]
+    };
+    let anthropic = messages(&[tool(0), tool(1)].concat());
+    let item = |index: usize, kind: &str| {
+        json!({"type": format!("response.output_item.{kind}"), "output_index": index, "item":
+            {"type": "function_call", "call_id": format!("c{index}"), "name": "f", "arguments": ""}})
+    };
+    let openai = responses(vec![
+        item(0, "added"),
+        item(0, "done"),
+        item(1, "added"),
+        item(1, "done"),
+    ]);
+    for (dialect, whole, cut) in [
+        (
+            Dialect::AnthropicMessages,
+            anthropic.replace("end_turn", "tool_use"),
+            anthropic.replace("end_turn", "max_tokens"),
+        ),
+        (
+            Dialect::OpenaiResponses,
+            openai.clone(),
+            openai
+                .replace("response.completed", "response.incomplete")
+                .replace(
+                    "\"response\":{",
+                    "\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"},",
+                ),
+        ),
+    ] {
+        for (reply, calls, reason) in [(whole, 2, "tool_calls"), (cut, 1, "length")] {
+            let (router, _) = app(seller(dialect), reply).await;
+            let (path, request) = clients()[0].clone();
+            let (status, body) = post(router, path, request).await;
+            assert_eq!(status, 200, "{body}");
+            let body: Value = serde_json::from_str(&body).unwrap();
+            let choice = &body["choices"][0];
+            assert_eq!(choice["finish_reason"], reason, "{dialect:?}: {body}");
+            let given = choice["message"]["tool_calls"].as_array().unwrap();
+            assert_eq!(given.len(), calls, "{dialect:?}: {body}");
+            assert!(
+                given
+                    .iter()
+                    .all(|call| call["function"]["arguments"] == "{}")
+            );
+        }
+    }
+}
+
+/// `reply`, from a Responses seller, as a Responses client gets it: the whole
+/// response, and the events of a stream.
+async fn answers(reply: &str) -> (Value, Vec<Value>) {
+    let mut request = json!({"model": "m", "input": "hi"});
+    let ask = async |request: Value| {
+        let (router, _) = app(seller(Dialect::OpenaiResponses), reply.to_owned()).await;
+        let (status, body) = post(router, "/v1/responses", request).await;
+        assert_eq!(status, 200, "{body}");
+        body
+    };
+    let whole = serde_json::from_str(&ask(request.clone()).await).unwrap();
+    request["stream"] = json!(true);
+    let events = ask(request).await;
+    let events = events
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "));
+    (
+        whole,
+        events
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect(),
+    )
+}
+
+fn of_type<'a>(events: &'a [Value], kind: &str) -> Vec<&'a Value> {
+    events
+        .iter()
+        .filter(|event| event["type"] == kind)
+        .collect()
+}
+
+fn done_item(index: usize, item: &Value) -> Value {
+    json!({"type": "response.output_item.done", "output_index": index, "item": item})
+}
+
+/// Parts keep their order and what describes each: an answer, a refusal and
+/// an answer again are three parts of one message, however they arrive.
+#[tokio::test]
+async fn message_parts_keep_their_order_and_their_annotations() {
+    let citation = |title: &str| {
+        json!({"type": "url_citation", "start_index": 0, "end_index": 1,
+               "url": "https://example.com/", "title": title})
+    };
+    let text = |text: &str, annotations: Value| json!({"type": "output_text", "text": text, "annotations": annotations});
+    let refusal = json!({"type": "refusal", "refusal": "R"});
+    let delta = |part: usize, kind: &str, delta: &str| {
+        json!({"type": format!("response.{kind}.delta"), "output_index": 0,
+               "content_index": part, "delta": delta})
+    };
+    let cited = |part: usize, title: &str| {
+        json!({"type": "response.output_text.annotation.added", "output_index": 0,
+               "content_index": part, "annotation_index": 0, "annotation": citation(title)})
+    };
+    let message = |parts: &[Value]| {
+        json!({"type": "message", "id": "m", "role": "assistant", "status": "completed",
+               "content": parts})
+    };
+    let none = || json!([]);
+    let mixed = [
+        text("A", none()),
+        refusal,
+        text("B", json!([citation("b")])),
+    ];
+    let twins = [
+        text("A", none()),
+        text("B", json!([citation("b"), citation("b")])),
+    ];
+    let bare = [text("A", none()), text("B", none())];
+    let deltas = || vec![delta(0, "output_text", "A"), delta(1, "output_text", "B")];
+    let twice = || vec![cited(1, "b"), cited(1, "b")];
+    for (label, expected, events) in [
+        (
+            "only the item",
+            &mixed[..],
+            vec![done_item(0, &message(&mixed))],
+        ),
+        (
+            "deltas",
+            &mixed,
+            vec![
+                delta(0, "output_text", "A"),
+                delta(1, "refusal", "R"),
+                delta(2, "output_text", "B"),
+                cited(2, "b"),
+            ],
+        ),
+        (
+            "a missing middle",
+            &mixed[..2],
+            vec![
+                delta(0, "output_text", "A"),
+                done_item(0, &message(&mixed[..2])),
+            ],
+        ),
+        (
+            "inline",
+            &twins,
+            [deltas(), vec![done_item(0, &message(&twins))]].concat(),
+        ),
+        (
+            "events",
+            &twins,
+            [deltas(), twice(), vec![done_item(0, &message(&bare))]].concat(),
+        ),
+        (
+            "both",
+            &twins,
+            [deltas(), twice(), vec![done_item(0, &message(&twins))]].concat(),
+        ),
+        (
+            "both, the item first",
+            &twins,
+            [deltas(), vec![done_item(0, &message(&twins))], twice()].concat(),
+        ),
+        (
+            "one of two in an event",
+            &twins,
+            [
+                deltas(),
+                vec![cited(1, "b"), done_item(0, &message(&twins))],
+            ]
+            .concat(),
+        ),
+        (
+            "between the texts",
+            &twins,
+            vec![
+                delta(0, "output_text", "A"),
+                cited(1, "b"),
+                cited(1, "b"),
+                delta(1, "output_text", "B"),
+            ],
+        ),
+    ] {
+        let (whole, events) = answers(&responses(events)).await;
+        let last = &events.last().unwrap()["response"];
+        for response in [&whole, last] {
+            let output = response["output"].as_array().unwrap();
+            assert_eq!(output.len(), 1, "{label}: {response}");
+            assert_eq!(output[0]["content"], json!(expected), "{label}: {response}");
+        }
+        for event in of_type(&events, "response.output_text.annotation.added") {
+            let part = event["content_index"].as_u64().unwrap() as usize;
+            assert_eq!(part, expected.len() - 1, "{label}: {event}");
+        }
+    }
+    // An annotation of a part that has ended still names it.
+    let late = [deltas(), vec![cited(0, "a")]].concat();
+    let (whole, events) = answers(&responses(late)).await;
+    let [event] = of_type(&events, "response.output_text.annotation.added")[..] else {
+        panic!("{events:?}");
+    };
+    assert_eq!(event["content_index"], 0);
+    let parts = &whole["output"][0]["content"];
+    assert_eq!(parts[0]["annotations"], json!([citation("a")]));
+    assert_eq!(
+        parts,
+        &events.last().unwrap()["response"]["output"][0]["content"]
+    );
+}
+
+/// The reasoning a client was streamed is the reasoning its final item has,
+/// under one id, whatever the vendor's sealed item says again.
+#[tokio::test]
+async fn sealed_reasoning_keeps_the_summary_and_id_already_sent() {
+    let summary = |texts: &[&str]| -> Value {
+        let parts = texts
+            .iter()
+            .map(|text| json!({"type": "summary_text", "text": text}));
+        parts.collect()
+    };
+    let sealed = |texts: &[&str]| {
+        json!({"type": "reasoning", "id": "rs_1", "encrypted_content": "SEALED",
+               "summary": summary(texts)})
+    };
+    let delta = |part: usize, delta: &str| {
+        json!({"type": "response.reasoning_summary_text.delta", "item_id": "rs_1",
+               "output_index": 0, "summary_index": part, "delta": delta})
+    };
+    let added = json!({"type": "response.output_item.added", "output_index": 0,
+                       "item": {"type": "reasoning", "id": "rs_1", "summary": []}});
+    for (label, events, expected) in [
+        (
+            "empty",
+            vec![added.clone(), delta(0, "why"), done_item(0, &sealed(&[]))],
+            &["why"][..],
+        ),
+        (
+            "conflicting",
+            vec![
+                added.clone(),
+                delta(0, "why"),
+                done_item(0, &sealed(&["not"])),
+            ],
+            &["why"],
+        ),
+        (
+            "longer",
+            vec![
+                added.clone(),
+                delta(0, "why"),
+                done_item(0, &sealed(&["why so"])),
+            ],
+            &["why so"],
+        ),
+        (
+            "two parts",
+            vec![
+                added.clone(),
+                delta(0, "why"),
+                delta(1, "how"),
+                done_item(0, &sealed(&["why", "how"])),
+            ],
+            &["why", "how"],
+        ),
+        (
+            "not added",
+            vec![delta(0, "why"), done_item(0, &sealed(&["why"]))],
+            &["why"],
+        ),
+        (
+            "only the item",
+            vec![done_item(0, &sealed(&["why"]))],
+            &["why"],
+        ),
+        ("no text", vec![done_item(0, &sealed(&[]))], &[]),
+        (
+            "after the answer began",
+            vec![
+                added.clone(),
+                delta(0, "why"),
+                message(1, "so"),
+                done_item(0, &sealed(&[])),
+            ],
+            &["why"],
+        ),
+    ] {
+        let (whole, events) = answers(&responses(events)).await;
+        let done = of_type(&events, "response.output_item.done");
+        let last = done
+            .iter()
+            .rfind(|event| event["item"]["type"] == "reasoning")
+            .unwrap();
+        let end = events.last().unwrap();
+        for item in [
+            &whole["output"][0],
+            &end["response"]["output"][0],
+            &last["item"],
+        ] {
+            assert_eq!(item["summary"], summary(expected), "{label}: {item}");
+            assert_eq!(item["encrypted_content"], "SEALED", "{label}");
+        }
+        assert_eq!(whole["output"][0]["id"], "rs_1", "{label}");
+        let said = of_type(&events, "response.reasoning_summary_text.done");
+        let said: Vec<_> = said
+            .iter()
+            .map(|event| event["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(said, expected, "{label}");
+        for event in events.iter().filter(|event| event["output_index"] == 0) {
+            let id = event.get("item_id").unwrap_or(&event["item"]["id"]);
+            assert_eq!(id, "rs_1", "{label}: {event}");
+        }
+    }
+}
+
+/// The log probabilities of a text go out with it, all of them again when it
+/// is done, and each once however often the vendor repeats them.
+#[tokio::test]
+async fn text_events_carry_their_log_probabilities() {
+    let token = |text: &str| json!({"token": text, "logprob": -0.5, "bytes": text.as_bytes(), "top_logprobs": []});
+    let delta = |part: usize, text: &str, logprobs: Option<Value>| {
+        let mut event = json!({"type": "response.output_text.delta", "output_index": 0,
+                               "content_index": part, "delta": text});
+        if let Some(logprobs) = logprobs {
+            event["logprobs"] = logprobs;
+        }
+        event
+    };
+    let done = |text: &str, logprobs: Value| {
+        json!({"type": "response.output_text.done", "output_index": 0, "content_index": 0,
+               "text": text, "logprobs": logprobs})
+    };
+    let item = |logprobs: Value| {
+        done_item(
+            0,
+            &json!({"type": "message", "role": "assistant", "content": [
+            {"type": "output_text", "text": "ab", "annotations": [], "logprobs": logprobs}]}),
+        )
+    };
+    let both = || json!([token("a"), token("b")]);
+    let streamed = || {
+        vec![
+            delta(0, "a", Some(json!([token("a")]))),
+            delta(0, "b", Some(json!([token("b")]))),
+        ]
+    };
+    let silent = || vec![delta(0, "a", None), delta(0, "b", Some(json!([])))];
+    let paired = || vec![json!([token("a")]), json!([token("b")])];
+    for (label, events, deltas, aggregate) in [
+        ("none", silent(), vec![json!([]), json!([])], json!([])),
+        ("deltas", streamed(), paired(), both()),
+        (
+            "repeated",
+            [streamed(), vec![done("ab", both()), item(both())]].concat(),
+            paired(),
+            both(),
+        ),
+        (
+            "only when done",
+            [silent(), vec![done("ab", both())]].concat(),
+            vec![json!([]), json!([])],
+            both(),
+        ),
+        (
+            "only in the item",
+            [silent(), vec![item(both())]].concat(),
+            vec![json!([]), json!([])],
+            both(),
+        ),
+        ("no deltas", vec![item(both())], vec![both()], both()),
+        (
+            "the rest when done",
+            vec![delta(0, "a", Some(json!([token("a")]))), done("ab", both())],
+            paired(),
+            both(),
+        ),
+    ] {
+        let (whole, events) = answers(&responses(events)).await;
+        let sent = of_type(&events, "response.output_text.delta");
+        let sent: Vec<_> = sent.iter().map(|event| event["logprobs"].clone()).collect();
+        assert_eq!(sent, deltas, "{label}");
+        let [done] = of_type(&events, "response.output_text.done")[..] else {
+            panic!("{label}: {events:?}");
+        };
+        assert_eq!(done["logprobs"], aggregate, "{label}");
+        let end = &events.last().unwrap()["response"];
+        for response in [&whole, end] {
+            let given = response["output"][0]["content"][0].get("logprobs");
+            let given = given.cloned().unwrap_or_else(|| json!([]));
+            assert_eq!(given, aggregate, "{label}: {response}");
+        }
+    }
+    // Two parts: each has its own.
+    let two = vec![
+        delta(0, "a", Some(json!([token("a")]))),
+        delta(1, "b", Some(json!([token("b")]))),
+    ];
+    let (whole, events) = answers(&responses(two)).await;
+    let done = of_type(&events, "response.output_text.done");
+    for (part, text) in ["a", "b"].into_iter().enumerate() {
+        assert_eq!(done[part]["logprobs"], json!([token(text)]));
+        assert_eq!(
+            whole["output"][0]["content"][part]["logprobs"],
+            json!([token(text)])
+        );
+    }
+    // A Chat seller's come beside their text.
+    let chat = sse(&[
+        json!({"choices": [{"index": 0, "delta": {"content": "a"},
+            "logprobs": {"content": [token("a")]}}]}),
+        json!({"choices": [{"index": 0, "delta": {"content": "b"},
+            "logprobs": {"content": [token("b")]}, "finish_reason": "stop"}]}),
+    ]) + "data: [DONE]\n\n";
+    let (router, _) = app(seller(Dialect::OpenaiChat), chat).await;
+    let request = json!({"model": "m", "input": "hi", "stream": true});
+    let (_, body) = post(router, "/v1/responses", request).await;
+    let events: Vec<Value> = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect();
+    let sent = of_type(&events, "response.output_text.delta");
+    let sent: Vec<_> = sent.iter().map(|event| event["logprobs"].clone()).collect();
+    assert_eq!(sent, paired());
+}
+
+/// A built-in tool's item is no part of the answer: only a Responses client
+/// gets it, whole or streamed.
+#[tokio::test]
+async fn a_built_in_item_reaches_only_a_responses_client() {
+    let search = json!({"id": "ws_1", "type": "web_search_call", "status": "completed",
+                        "action": {"type": "search", "query": "weather"}});
+    let reply = responses(vec![
+        json!({"type": "response.output_item.added", "output_index": 0, "item": search}),
+        done_item(0, &search),
+        message(1, "Sunny"),
+    ]);
+    for (path, mut request) in clients() {
+        let (router, _) = app(seller(Dialect::OpenaiResponses), reply.clone()).await;
+        let (status, whole) = post(router.clone(), path, request.clone()).await;
+        assert_eq!(status, 200, "{path}: {whole}");
+        request["stream"] = json!(true);
+        let (status, streamed) = post(router, path, request).await;
+        assert_eq!(status, 200, "{path}: {streamed}");
+        for body in [&whole, &streamed] {
+            let shown = body.contains("web_search_call") || body.contains("ws_1");
+            assert_eq!(shown, path == "/v1/responses", "{path}: {body}");
+            assert!(body.contains("Sunny"), "{path}: {body}");
+        }
+        let whole: Value = serde_json::from_str(&whole).unwrap();
+        match path {
+            "/v1/chat/completions" => {
+                assert_eq!(whole["choices"][0]["message"]["content"], "Sunny")
+            }
+            "/v1/completions" => assert_eq!(whole["choices"][0]["text"], "Sunny"),
+            "/v1/messages" => {
+                assert_eq!(whole["content"], json!([{"type": "text", "text": "Sunny"}]))
+            }
+            _ => assert_eq!(whole["output"][0], search),
         }
     }
 }

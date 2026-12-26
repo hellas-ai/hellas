@@ -35,8 +35,8 @@ pub enum OutputEvent {
     TextAnnotation(JsonValue),
     /// A complete reasoning item, replayable to the protocol that made it.
     ReasoningItem(ReasoningItem),
-    /// Token log probabilities of the output text delivered so far and not
-    /// yet described.
+    /// Token log probabilities of the output text that follows, or, if no more
+    /// follows, of that delivered and not yet described.
     Logprobs(Vec<TokenLogprob>),
     Usage(Usage),
     /// The stop sequence the vendor matched. Gateway-only detail decoded from
@@ -52,6 +52,15 @@ pub enum OutputEvent {
         code: Option<String>,
     },
     Provenance(Provenance),
+    /// What follows (text, its log probabilities, its annotations, or the
+    /// whole of a Responses reasoning item) is of this part of the item `index`. Text of another item than the last is of its
+    /// part 0 without being told. Gateway-only detail decoded from signed HTTP
+    /// bytes: it has no signed encoding.
+    #[serde(skip)]
+    TextPart {
+        index: usize,
+        part: usize,
+    },
 }
 
 impl OutputEvent {

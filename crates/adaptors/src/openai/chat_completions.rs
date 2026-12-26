@@ -199,6 +199,7 @@ impl WireAdaptor for OpenAiChatCompletionsAdaptor {
             // Responses items, citations, replayable reasoning and the text of
             // a matched stop sequence have no place in this format.
             OutputEvent::ProviderItem(_)
+            | OutputEvent::TextPart { .. }
             | OutputEvent::StopSequence(_)
             | OutputEvent::TextAnnotation(_)
             | OutputEvent::ReasoningItem(_) => Ok(Vec::new()),
@@ -438,6 +439,8 @@ fn output_message_json(output: &[OutputItem]) -> AdaptorResult<JsonValue> {
             }
             // The finish reason tells of an unfinished call.
             OutputItem::ToolCall { .. }
+            | OutputItem::SameItem
+            | OutputItem::ProviderItem(_)
             | OutputItem::Annotation(_)
             | OutputItem::Reasoning(_)
             | OutputItem::Logprobs(_) => {}

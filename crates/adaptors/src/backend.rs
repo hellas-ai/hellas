@@ -10,7 +10,7 @@ use thiserror::Error;
 use crate::execution::merge_provenance;
 use crate::{
     ExecutionErrorInfo, ExecutionRequest, ExecutionResult, OutputEvent, OutputItem, Provenance,
-    RawRequest, StructuredDelta, TextChannel, ToolCallStart,
+    RawRequest, ReasoningItem, StructuredDelta, TextChannel, ToolCallStart,
 };
 
 pub type BackendResult<T> = Result<T, BackendError>;
@@ -104,14 +104,15 @@ impl BackendStream {
                     output.push(OutputItem::StructuredJson(value))
                 }
                 OutputEvent::ProviderItem(crate::ProviderItem::Done(item)) => {
-                    output.push(OutputItem::Raw(item))
+                    output.push(OutputItem::ProviderItem(item))
                 }
                 OutputEvent::ProviderItem(_) => {}
+                OutputEvent::TextPart { index, part } => output.cursor = (index, part),
                 OutputEvent::TextAnnotation(annotation) => {
-                    output.push(OutputItem::Annotation(annotation))
+                    output.answer().annotations.push(annotation)
                 }
-                OutputEvent::ReasoningItem(item) => output.push(OutputItem::Reasoning(item)),
-                OutputEvent::Logprobs(tokens) => output.push_logprobs(tokens),
+                OutputEvent::ReasoningItem(item) => output.reasoning(item),
+                OutputEvent::Logprobs(tokens) => output.logprobs(tokens),
                 OutputEvent::Adaptor(_) => {
                     return Err(BackendError::failed(
                         "adaptor-specific streams cannot be collected as generic output",
@@ -158,14 +159,18 @@ struct CollectedOutput {
     items: Vec<Collected>,
     /// Where each tool call is, by its index.
     tools: HashMap<usize, usize>,
+    /// The item and part that text and what describes it belong to.
+    cursor: (usize, usize),
+    /// Where the answer text of each part is.
+    answers: HashMap<(usize, usize), usize>,
+    /// Where the last reasoning text of each item is.
+    reasonings: HashMap<usize, usize>,
+    /// Log probabilities of answer text still to come.
+    pending: Vec<crate::TokenLogprob>,
 }
 
 enum Collected {
-    Text {
-        index: usize,
-        channel: TextChannel,
-        text: String,
-    },
+    Text(CollectedText),
     Tool(CollectedToolCall),
     Item(OutputItem),
 }
@@ -175,32 +180,78 @@ impl CollectedOutput {
         self.items.push(Collected::Item(item));
     }
 
-    /// Text continues the text before it, whatever describes that in between.
+    /// Text continues the text just before it if that is of the same part.
     fn push_text(&mut self, index: usize, channel: TextChannel, delta: String) {
-        let last = self.items.iter_mut().rev().find(|item| {
-            !matches!(
-                item,
-                Collected::Item(OutputItem::Annotation(_) | OutputItem::Logprobs(_))
-            )
-        });
-        match last {
-            Some(Collected::Text {
-                index: i,
-                channel: c,
-                text,
-            }) if (*i, &*c) == (index, &channel) => text.push_str(&delta),
-            _ => self.items.push(Collected::Text {
-                index,
-                channel,
-                text: delta,
-            }),
+        if self.cursor.0 != index {
+            self.cursor = (index, 0);
+        }
+        let logprobs = match channel {
+            TextChannel::Output => std::mem::take(&mut self.pending),
+            _ => Vec::new(),
+        };
+        let text = match self.items.last_mut() {
+            Some(Collected::Text(text)) if text.part == self.cursor && text.channel == channel => {
+                text
+            }
+            _ => self.begin_text(channel),
+        };
+        text.text.push_str(&delta);
+        text.logprobs.extend(logprobs);
+    }
+
+    fn begin_text(&mut self, channel: TextChannel) -> &mut CollectedText {
+        match channel {
+            TextChannel::Output => {
+                self.answers.insert(self.cursor, self.items.len());
+            }
+            TextChannel::Reasoning => {
+                self.reasonings.insert(self.cursor.0, self.items.len());
+            }
+            TextChannel::Refusal => {}
+        }
+        self.items.push(Collected::Text(CollectedText {
+            part: self.cursor,
+            channel,
+            text: String::new(),
+            logprobs: Vec::new(),
+            annotations: Vec::new(),
+            item: None,
+        }));
+        match self.items.last_mut() {
+            Some(Collected::Text(text)) => text,
+            _ => unreachable!("just pushed"),
         }
     }
 
-    fn push_logprobs(&mut self, tokens: Vec<crate::TokenLogprob>) {
-        match self.items.last_mut() {
-            Some(Collected::Item(OutputItem::Logprobs(before))) => before.extend(tokens),
-            _ => self.push(OutputItem::Logprobs(tokens)),
+    /// A Responses reasoning item goes with its own text, which other output
+    /// may have followed by now.
+    fn reasoning(&mut self, item: ReasoningItem) {
+        if let ReasoningItem::Responses(_) = &item
+            && let Some(position) = self.reasonings.get(&self.cursor.0)
+            && let Collected::Text(text) = &mut self.items[*position]
+            && text.item.is_none()
+        {
+            text.item = Some(item);
+        } else {
+            self.push(OutputItem::Reasoning(item));
+        }
+    }
+
+    /// The answer text of the current part.
+    fn answer(&mut self) -> &mut CollectedText {
+        let Some(position) = self.answers.get(&self.cursor).copied() else {
+            return self.begin_text(TextChannel::Output);
+        };
+        match &mut self.items[position] {
+            Collected::Text(text) => text,
+            _ => unreachable!("found as a text"),
+        }
+    }
+
+    fn logprobs(&mut self, tokens: Vec<crate::TokenLogprob>) {
+        match self.answers.contains_key(&self.cursor) {
+            true => self.answer().logprobs.extend(tokens),
+            false => self.pending.extend(tokens),
         }
     }
 
@@ -211,11 +262,31 @@ impl CollectedOutput {
     }
 
     fn finish(self) -> Vec<OutputItem> {
-        self.items
-            .into_iter()
-            .map(|item| match item {
+        let mut output = Vec::new();
+        // The item of the text just before, and whether that is reasoning.
+        let mut before = None;
+        for item in self.items {
+            let item = match item {
                 Collected::Item(item) => item,
-                Collected::Text { channel, text, .. } => OutputItem::Text { text, channel },
+                Collected::Text(text) => {
+                    let of = (text.part.0, text.channel == TextChannel::Reasoning);
+                    if before.replace(of) == Some(of) {
+                        output.push(OutputItem::SameItem);
+                    }
+                    output.push(OutputItem::Text {
+                        text: text.text,
+                        channel: text.channel,
+                    });
+                    output.extend(text.annotations.into_iter().map(OutputItem::Annotation));
+                    if !text.logprobs.is_empty() {
+                        output.push(OutputItem::Logprobs(text.logprobs));
+                    }
+                    if let Some(item) = text.item {
+                        output.push(OutputItem::Reasoning(item));
+                        before = None;
+                    }
+                    continue;
+                }
                 Collected::Tool(tool) => OutputItem::ToolCall {
                     id: tool.id.unwrap_or_default(),
                     name: tool.name,
@@ -226,8 +297,11 @@ impl CollectedOutput {
                             .unwrap_or(JsonValue::String(tool.arguments_delta))
                     }),
                 },
-            })
-            .collect()
+            };
+            before = None;
+            output.push(item);
+        }
+        output
     }
 
     fn tool_mut(&mut self, index: usize) -> &mut CollectedToolCall {
@@ -241,6 +315,17 @@ impl CollectedOutput {
             _ => unreachable!("found by its tool index"),
         }
     }
+}
+
+/// The text of one part, and what describes it.
+struct CollectedText {
+    part: (usize, usize),
+    channel: TextChannel,
+    text: String,
+    logprobs: Vec<crate::TokenLogprob>,
+    annotations: Vec<JsonValue>,
+    /// The whole reasoning item that this text ends.
+    item: Option<ReasoningItem>,
 }
 
 #[derive(Default)]

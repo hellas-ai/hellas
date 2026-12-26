@@ -735,7 +735,9 @@ impl TryFrom<&OutputEvent> for FetchEventPayload {
             OutputEvent::Logprobs(tokens) => Ok(Self::Logprobs(tokens.clone())),
             OutputEvent::Usage(usage) => Ok(Self::Usage(*usage)),
             OutputEvent::Provenance(provenance) => Ok(Self::Provenance(provenance.clone())),
-            OutputEvent::StopSequence(_) => Err(FetchPayloadError::Unsigned),
+            OutputEvent::StopSequence(_) | OutputEvent::TextPart { .. } => {
+                Err(FetchPayloadError::Unsigned)
+            }
             OutputEvent::Finished { .. } | OutputEvent::Error { .. } => {
                 Err(FetchPayloadError::TerminalAsEvent)
             }
@@ -968,10 +970,15 @@ mod payload_tests {
 
     #[test]
     fn gateway_only_detail_has_no_signed_encoding() {
-        assert!(matches!(
-            encode_fetch_event_payload(&OutputEvent::StopSequence("END".into())).unwrap_err(),
-            FetchPayloadError::Unsigned
-        ));
+        for event in [
+            OutputEvent::StopSequence("END".into()),
+            OutputEvent::TextPart { index: 1, part: 2 },
+        ] {
+            assert!(matches!(
+                encode_fetch_event_payload(&event).unwrap_err(),
+                FetchPayloadError::Unsigned
+            ));
+        }
         let event = OutputEvent::TextDelta {
             index: 0,
             delta: "no".to_string(),

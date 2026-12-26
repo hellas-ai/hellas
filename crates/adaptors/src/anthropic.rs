@@ -658,7 +658,25 @@ fn validate_context_management(value: &JsonValue) -> AdaptorResult<()> {
 
 fn output_blocks_json(output: &[OutputItem]) -> Vec<JsonValue> {
     let mut blocks: Vec<JsonValue> = Vec::new();
-    for item in output {
+    let mut before = None;
+    for (at, item) in output.iter().enumerate() {
+        // Parts of one item on one channel are one block, as when streamed.
+        let joins = at > 0 && output[at - 1] == OutputItem::SameItem;
+        if let OutputItem::Text { text, channel } = item
+            && let same = before.replace(channel) == Some(channel)
+            && joins
+            && same
+            && let Some(last) = blocks.last_mut()
+        {
+            let field = match channel {
+                TextChannel::Reasoning => "thinking",
+                TextChannel::Output | TextChannel::Refusal => "text",
+            };
+            if let JsonValue::String(before) = &mut last[field] {
+                before.push_str(text);
+            }
+            continue;
+        }
         match item {
             // Unsigned reasoning becomes a thinking block, as it does when
             // streamed, rather than running into the answer text.
@@ -709,6 +727,8 @@ fn output_blocks_json(output: &[OutputItem]) -> Vec<JsonValue> {
             }
             // The stop reason tells of an unfinished call.
             OutputItem::ToolCall { .. }
+            | OutputItem::SameItem
+            | OutputItem::ProviderItem(_)
             | OutputItem::Annotation(_)
             | OutputItem::Reasoning(_)
             | OutputItem::Logprobs(_) => {}
@@ -816,6 +836,7 @@ impl AnthropicMessagesStreamState {
             // Responses items and annotations, Responses reasoning and log
             // probabilities have no place in this format.
             OutputEvent::ProviderItem(_)
+            | OutputEvent::TextPart { .. }
             | OutputEvent::TextAnnotation(_)
             | OutputEvent::ReasoningItem(ReasoningItem::Responses(_))
             | OutputEvent::Logprobs(_) => {}

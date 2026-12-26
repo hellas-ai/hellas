@@ -373,6 +373,8 @@ pub enum OutputItem {
         text: String,
         channel: TextChannel,
     },
+    /// The next text is another part of the same item as the text before.
+    SameItem,
     ToolCall {
         id: String,
         name: String,
@@ -386,7 +388,11 @@ pub enum OutputItem {
     Reasoning(ReasoningItem),
     Logprobs(Vec<TokenLogprob>),
     Raw(JsonValue),
-    /// A provider annotation on the output text, such as a URL citation.
+    /// An item only its own protocol has, such as a built-in tool call. It is
+    /// no part of the answer in another.
+    ProviderItem(JsonValue),
+    /// A provider annotation on the output text before it, such as a URL
+    /// citation.
     Annotation(JsonValue),
 }
 

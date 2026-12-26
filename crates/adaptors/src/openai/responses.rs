@@ -3,7 +3,7 @@ pub(crate) mod seller;
 
 use serde::Deserialize;
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use super::{logprobs_json, project_response_format, project_tool, project_tool_choice};
 
@@ -63,6 +63,12 @@ pub struct ResponsesStreamState {
     output: Vec<JsonValue>,
     /// The item that takes text.
     open: Option<OpenItem>,
+    /// The seller's item and part that text and what describes it belong to.
+    cursor: (usize, usize),
+    /// Where each of those parts is, by its type: output index and position.
+    parts: HashMap<(usize, &'static str, usize), (usize, usize)>,
+    /// Log probabilities that wait for their text, and the part it is of.
+    logprobs: ((usize, usize), Vec<JsonValue>),
     /// The output index of each tool call, by its event index.
     calls: BTreeMap<usize, usize>,
     refused: bool,
@@ -109,6 +115,9 @@ impl WireAdaptor for OpenAiResponsesAdaptor {
             provenance: None,
             output: Vec::new(),
             open: None,
+            cursor: (0, 0),
+            parts: HashMap::new(),
+            logprobs: Default::default(),
             calls: BTreeMap::new(),
             refused: false,
             sequence_number: 0,
@@ -125,41 +134,26 @@ impl WireAdaptor for OpenAiResponsesAdaptor {
         let mut state = self.initial_state(request, context);
         state.usage = result.usage;
         state.provenance = result.provenance;
-        // Each text is an item of its own, except that a message can hold an
-        // answer and a refusal.
+        // Each text begins an item, unless it is told to be of the same.
         let mut source = 0;
-        let mut message = None;
+        let mut same = false;
         for item in result.output {
-            let answer = matches!(
-                &item,
-                OutputItem::Text {
-                    channel: TextChannel::Output,
-                    ..
-                }
-            );
             match item {
-                OutputItem::Text { text, channel } => {
-                    let same = channel != TextChannel::Reasoning
-                        && message
-                            .replace(answer)
-                            .is_some_and(|before| before != answer);
-                    source += usize::from(!same);
-                    state.text(source, channel, text);
+                OutputItem::SameItem => {
+                    same = true;
                     continue;
+                }
+                OutputItem::Text { text, channel } => {
+                    let part = if same { state.cursor.1 + 1 } else { 0 };
+                    source += usize::from(!same);
+                    state.cursor = (source, part);
+                    state.text(source, channel, text);
                 }
                 OutputItem::StructuredJson(value) => {
-                    state.text(source, TextChannel::Output, json_to_wire_string(&value));
-                    message = Some(true);
-                    continue;
+                    state.text(source, TextChannel::Output, json_to_wire_string(&value))
                 }
-                OutputItem::Annotation(annotation) => {
-                    state.annotation(annotation);
-                    continue;
-                }
-                OutputItem::Logprobs(tokens) => {
-                    state.logprobs(tokens);
-                    continue;
-                }
+                OutputItem::Annotation(annotation) => state.annotation(annotation),
+                OutputItem::Logprobs(tokens) => state.logprobs(tokens),
                 OutputItem::ToolCall {
                     id,
                     name,
@@ -182,9 +176,11 @@ impl WireAdaptor for OpenAiResponsesAdaptor {
                 }
                 OutputItem::Reasoning(ReasoningItem::Responses(item)) => state.reasoning(item),
                 OutputItem::Reasoning(ReasoningItem::Messages(_)) => {}
-                OutputItem::Raw(item) => state.provider_item(ProviderItem::Done(item))?,
+                OutputItem::Raw(item) | OutputItem::ProviderItem(item) => {
+                    state.provider_item(ProviderItem::Done(item))?
+                }
             }
-            message = None;
+            same = false;
         }
         if state.output.is_empty() {
             state.text(source, TextChannel::Output, String::new());
@@ -251,6 +247,7 @@ impl WireAdaptor for OpenAiResponsesAdaptor {
             }
             OutputEvent::ToolCallEnd(end) => state.end_call(end)?,
             OutputEvent::ProviderItem(item) => state.provider_item(item)?,
+            OutputEvent::TextPart { index, part } => state.cursor = (index, part),
             OutputEvent::TextAnnotation(annotation) => state.annotation(annotation),
             OutputEvent::ReasoningItem(ReasoningItem::Responses(item)) => state.reasoning(item),
             // Its thinking text arrived as reasoning deltas; the signed block
@@ -621,12 +618,8 @@ impl ResponsesStreamState {
         Some((parts.len() - 1, last))
     }
 
-    /// The position of the part that takes text of this type, begun if the
-    /// item's last part is of another.
-    fn part(&mut self, output_index: usize, part: &Part) -> usize {
-        if let Some((index, _)) = self.last_part(output_index, part) {
-            return index;
-        }
+    /// Begin a part, which ends the item's last. Returns its position.
+    fn begin_part(&mut self, output_index: usize, part: &Part) -> usize {
         self.close_part(output_index);
         let count = self.output[output_index][part.list]
             .as_array()
@@ -646,36 +639,61 @@ impl ResponsesStreamState {
         count
     }
 
+    /// The output index and position where text of the seller's current part
+    /// goes. A part that ended takes no more text, so a new one is begun.
+    fn part(&mut self, part: &Part) -> (usize, usize) {
+        let (source, number) = self.cursor;
+        let output_index = self.open(source, part.kind == SUMMARY.kind);
+        let last = self.last_part(output_index, part);
+        let last = last.map(|(position, _)| (output_index, position));
+        let key = (source, part.kind, number);
+        match self.parts.get(&key) {
+            Some(place) if last == Some(*place) => *place,
+            _ => {
+                let place = (output_index, self.begin_part(output_index, part));
+                self.parts.insert(key, place);
+                place
+            }
+        }
+    }
+
     fn text(&mut self, source: usize, channel: TextChannel, delta: String) {
+        if self.cursor.0 != source {
+            self.cursor = (source, 0);
+        }
         self.refused |= channel == TextChannel::Refusal;
         let part = match channel {
             TextChannel::Output => &OUTPUT_TEXT,
             TextChannel::Refusal => &REFUSAL,
             TextChannel::Reasoning => &SUMMARY,
         };
-        let output_index = self.open(source, channel == TextChannel::Reasoning);
-        let index = self.part(output_index, part);
+        let logprobs = match &mut self.logprobs {
+            (of, tokens) if *of == self.cursor && channel == TextChannel::Output => {
+                std::mem::take(tokens)
+            }
+            _ => Vec::new(),
+        };
+        let place @ (output_index, index) = self.part(part);
         if let JsonValue::String(text) =
             &mut self.output[output_index][part.list][index][part.field]
         {
             text.push_str(&delta);
         }
+        let mut event = json!({part.index: index, "delta": delta});
+        if channel == TextChannel::Output {
+            event["logprobs"] = json!(logprobs);
+            self.describe(place, logprobs);
+        }
         self.item_event(
             &format!("response.{}.delta", part.text_event),
             output_index,
-            json!({part.index: index, "delta": delta}),
+            event,
         );
     }
 
-    /// The answer text that annotations and log probabilities describe.
-    fn answer(&mut self) -> (usize, usize) {
-        let source = self
-            .open
-            .filter(|open| !open.reasoning)
-            .and_then(|open| open.source)
-            .unwrap_or(0);
-        let output_index = self.open(source, false);
-        (output_index, self.part(output_index, &OUTPUT_TEXT))
+    /// Where the seller's current part of the answer is, if it began.
+    fn answer(&self, (source, part): (usize, usize)) -> Option<(usize, usize)> {
+        self.parts.get(&(source, OUTPUT_TEXT.kind, part)).copied()
     }
 
     fn annotation(&mut self, annotation: JsonValue) {
@@ -684,7 +702,8 @@ impl ResponsesStreamState {
         if crate::anthropic::is_citation(&annotation) {
             return;
         }
-        let (output_index, index) = self.answer();
+        let place = self.answer(self.cursor);
+        let (output_index, index) = place.unwrap_or_else(|| self.part(&OUTPUT_TEXT));
         let mut position = 0;
         if let JsonValue::Array(annotations) =
             &mut self.output[output_index]["content"][index]["annotations"]
@@ -699,17 +718,39 @@ impl ResponsesStreamState {
         );
     }
 
+    /// Log probabilities go out with the text they describe. Those that come
+    /// after it are told when its part ends, or with the whole response.
     fn logprobs(&mut self, tokens: Vec<crate::TokenLogprob>) {
-        // They describe text already sent, so without any they say nothing.
-        if self.open.is_none_or(|open| open.reasoning) {
-            return;
-        }
-        let (output_index, index) = self.answer();
-        let part = &mut self.output[output_index]["content"][index];
         let JsonValue::Array(tokens) = logprobs_json(&tokens) else {
             return;
         };
-        match &mut part["logprobs"] {
+        if self.logprobs.0 != self.cursor {
+            self.settle_logprobs();
+            self.logprobs.0 = self.cursor;
+        }
+        self.logprobs.1.extend(tokens);
+        let place = self.answer(self.cursor);
+        let open = self.open.map(|open| open.output_index);
+        let takes = open.and_then(|open| Some((open, self.last_part(open, &OUTPUT_TEXT)?.0)));
+        if place.is_some() && place != takes {
+            self.settle_logprobs();
+        }
+    }
+
+    /// Give waiting log probabilities to the part they describe. Without any
+    /// text they say nothing.
+    fn settle_logprobs(&mut self) {
+        let tokens = std::mem::take(&mut self.logprobs.1);
+        if let Some(place) = self.answer(self.logprobs.0) {
+            self.describe(place, tokens);
+        }
+    }
+
+    fn describe(&mut self, (output_index, index): (usize, usize), tokens: Vec<JsonValue>) {
+        if tokens.is_empty() {
+            return;
+        }
+        match &mut self.output[output_index]["content"][index]["logprobs"] {
             JsonValue::Array(before) => before.extend(tokens),
             none => *none = JsonValue::Array(tokens),
         }
@@ -718,14 +759,25 @@ impl ResponsesStreamState {
     /// End the open item's last part, if it has one.
     fn close_part(&mut self, output_index: usize) {
         for part in [&OUTPUT_TEXT, &REFUSAL, &SUMMARY] {
-            let Some((index, value)) = self.last_part(output_index, part) else {
+            let Some((index, _)) = self.last_part(output_index, part) else {
                 continue;
             };
-            let value = value.clone();
+            let mut event = json!({part.index: index});
+            if part.kind == OUTPUT_TEXT.kind {
+                if self.answer(self.logprobs.0) == Some((output_index, index)) {
+                    self.settle_logprobs();
+                }
+                event["logprobs"] = match &self.output[output_index][part.list][index]["logprobs"] {
+                    JsonValue::Null => json!([]),
+                    tokens => tokens.clone(),
+                };
+            }
+            let value = self.output[output_index][part.list][index].clone();
+            event[part.field] = value[part.field].clone();
             self.item_event(
                 &format!("response.{}.done", part.text_event),
                 output_index,
-                json!({part.index: index, part.field: value[part.field]}),
+                event,
             );
             self.item_event(
                 &format!("response.{}.done", part.event),
@@ -744,18 +796,46 @@ impl ResponsesStreamState {
         }
     }
 
+    /// The output index of the item with the vendor's id.
+    fn known(&self, id: &JsonValue) -> Option<usize> {
+        let same = |item: &JsonValue| id.is_string() && item["id"] == *id;
+        self.output.iter().position(same)
+    }
+
     /// A complete reasoning item ends the reasoning streamed so far, or stands
-    /// alone. It keeps the vendor's own id and fields, `encrypted_content`
-    /// included, so the client can send it back.
-    fn reasoning(&mut self, item: JsonValue) {
-        let output_index = match self.open.take_if(|open| open.reasoning) {
-            Some(open) => {
-                self.close_part(open.output_index);
-                self.output[open.output_index] = item;
-                open.output_index
-            }
-            None => self.add(item),
+    /// alone. It brings the vendor's own fields, `encrypted_content` included,
+    /// so the client can send it back. Text and an id the client already has
+    /// from events stay as they were.
+    fn reasoning(&mut self, mut item: JsonValue) {
+        let known = self.known(&item["id"]);
+        let streamed = self
+            .open
+            .filter(|open| open.reasoning)
+            .map(|open| open.output_index);
+        let Some(output_index) = known.or(streamed) else {
+            let output_index = self.add(item);
+            self.done(output_index);
+            return;
         };
+        if streamed == Some(output_index) {
+            self.close_part(output_index);
+            self.open = None;
+        }
+        let before = &mut self.output[output_index];
+        let texts = |item: &JsonValue| -> Vec<String> {
+            let parts = item["summary"].as_array().into_iter().flatten();
+            parts
+                .filter_map(|part| part["text"].as_str().map(str::to_owned))
+                .collect()
+        };
+        let summary = texts(before);
+        if !summary.concat().is_empty() && summary != texts(&item) {
+            item["summary"] = before["summary"].take();
+        }
+        if self.started {
+            item["id"] = before["id"].take();
+        }
+        *before = item;
         self.done(output_index);
     }
 
@@ -831,14 +911,9 @@ impl ResponsesStreamState {
     /// A provider item keeps its own id and JSON; only its output index and its
     /// events' stream positions are this response's.
     fn provider_item(&mut self, item: ProviderItem) -> AdaptorResult<()> {
-        let known = |id: &JsonValue| {
-            self.output
-                .iter()
-                .position(|item| id.is_string() && item["id"] == *id)
-        };
         match item {
             ProviderItem::Added(item) => {
-                if known(&item["id"]).is_some() {
+                if self.known(&item["id"]).is_some() {
                     return Err(AdaptorError::render("provider item added twice"));
                 }
                 if item["type"] != "reasoning" {
@@ -857,7 +932,7 @@ impl ResponsesStreamState {
                 });
             }
             ProviderItem::Done(item) => {
-                let output_index = match known(&item["id"]) {
+                let output_index = match self.known(&item["id"]) {
                     Some(output_index) => {
                         self.output[output_index] = item;
                         output_index
@@ -867,7 +942,8 @@ impl ResponsesStreamState {
                 self.done(output_index);
             }
             ProviderItem::Event(event) => {
-                let output_index = known(&event["item_id"])
+                let output_index = self
+                    .known(&event["item_id"])
                     .ok_or_else(|| AdaptorError::render("provider event for an unknown item"))?;
                 let name = event["type"]
                     .as_str()
@@ -1955,6 +2031,9 @@ mod tests {
             }],
         }];
         let events = vec![
+            OutputEvent::ProviderItem(ProviderItem::Added(
+                json!({"type": "reasoning", "id": "rs_1", "summary": []}),
+            )),
             OutputEvent::TextDelta {
                 index: 0,
                 delta: "plan".into(),

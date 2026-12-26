@@ -368,7 +368,14 @@ seller. Messages requires an output token limit: a translated request without
 one takes the operation's `max_output_tokens`, and an operation that states none
 is passed over before anything is sent. A model's refusal to answer arrives in the client's own form: Chat's
 `refusal`, a Responses `refusal` part, or a Messages text block with stop
-reason `refusal`. Responses
+reason `refusal`. That holds for the explanation a Messages seller gives, and
+for a refusal the output limit cut short. A tool call the limit cut short is
+never offered as a whole one: one without arguments counts as whole only when
+the seller says so or went on after it, and a seller that contradicts itself
+about a call fails the response. Built-in tool items reach only a Responses
+client. A Messages turn with text after a tool call keeps its order for a
+Messages or Responses seller and becomes one message for a Chat seller; a
+local model's chat template refuses it. Responses
 `developer` instructions reach a Chat seller as `system`, the role every Chat
 implementation takes; a Chat client's own role is sent as written. A streamed
 request (`"stream": true`) gets its 200 and SSE headers as soon as the seller's

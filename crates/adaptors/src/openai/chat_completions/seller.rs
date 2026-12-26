@@ -408,16 +408,8 @@ impl StreamDecoder for Decoder {
             }
             return Ok(());
         }
-        for (key, channel) in [
-            ("reasoning_content", TextChannel::Reasoning),
-            ("content", TextChannel::Output),
-            ("refusal", TextChannel::Refusal),
-        ] {
-            push_text(events, 0, &delta[key], channel);
-        }
-        self.refused |= delta["refusal"]
-            .as_str()
-            .is_some_and(|text| !text.is_empty());
+        let reasoning = &delta["reasoning_content"];
+        push_text(events, 0, reasoning, TextChannel::Reasoning);
         if let Some(tokens) = choice
             .pointer("/logprobs/content")
             .and_then(JsonValue::as_array)
@@ -425,6 +417,11 @@ impl StreamDecoder for Decoder {
         {
             events.push(OutputEvent::Logprobs(super::super::parse_logprobs(tokens)));
         }
+        push_text(events, 0, &delta["content"], TextChannel::Output);
+        push_text(events, 0, &delta["refusal"], TextChannel::Refusal);
+        self.refused |= delta["refusal"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty());
         for call in delta["tool_calls"].as_array().into_iter().flatten() {
             let key = call["index"].as_u64().unwrap_or(0);
             if !self.calls.contains(key) {
