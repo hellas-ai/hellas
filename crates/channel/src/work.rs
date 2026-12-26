@@ -3720,12 +3720,14 @@ impl PaidEndpoint {
         work_id: Digest,
         response: &AdmitCertificateResponse,
     ) -> Result<u64, PaymentError> {
-        let certificate = self
-            .state()
-            .payment(work_id)
-            .ok_or(PaymentError::NoSuchJob)?
-            .certificate;
+        let Some(terminal) = self.state().terminal_by_id(work_id) else {
+            return Err(PaymentError::NoSuchJob);
+        };
+        let TerminalOutcome::Certified { certificate, .. } = &terminal.outcome else {
+            return Err(PaymentError::NoSuchJob);
+        };
         let signed = certificate.cumulative;
+        let price = terminal.proposal.authorization.price;
         let outcome = response
             .outcome
             .as_ref()
@@ -3758,22 +3760,8 @@ impl PaidEndpoint {
                 Err(PaymentError::CooperativeOnly { cumulative: signed })
             }
             AdmitOutcome::SettledShort(settled) => {
-                let previous = self
-                    .state()
-                    .terminals()
-                    .filter_map(|terminal| match &terminal.outcome {
-                        TerminalOutcome::Certified {
-                            certificate: earlier,
-                            ..
-                        } if earlier.payer == certificate.payer && earlier.cumulative < signed => {
-                            Some(earlier.cumulative)
-                        }
-                        _ => None,
-                    })
-                    .max()
-                    .unwrap_or(0);
                 if settled.shortfall == 0
-                    || settled.paid.checked_add(settled.shortfall) != Some(signed - previous)
+                    || settled.paid.checked_add(settled.shortfall) != Some(price)
                 {
                     return Err(PaymentError::Malformed("settled receipt amounts"));
                 }
