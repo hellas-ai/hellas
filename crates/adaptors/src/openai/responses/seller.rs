@@ -1,9 +1,11 @@
 //! OpenAI Responses as a seller's protocol. Its stream decoder is
 //! [`super::decoder::ResponsesDecoder`].
-use crate::seller::{arguments_text, forwarded, image_url, insert_some, plain_text, refused};
+use super::super::file_fields;
+use crate::json::json_to_wire_string;
+use crate::seller::{forwarded, image_url, insert_some, items, plain_text, refused};
 use crate::{
-    AdaptorResult, CanonicalExecution, ContentPart, Input, InputItem, Message, ReasoningItem,
-    ToolChoice, ToolKind, ToolSpec,
+    AdaptorResult, CanonicalExecution, ContentPart, InputItem, Message, ReasoningItem, ToolChoice,
+    ToolKind, ToolSpec,
 };
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
@@ -19,13 +21,8 @@ pub(crate) fn encode(
     if reasoning.budget_tokens.is_some() {
         return Err(refused("a reasoning token budget"));
     }
-    let items = match &canonical.input {
-        Input::Text(text) => vec![InputItem::Message(Message::text("user", text.clone()))],
-        Input::Messages(input) => input.iter().cloned().map(InputItem::Message).collect(),
-        Input::Items(items) => items.clone(),
-    };
     let mut input = Vec::new();
-    for item in &items {
+    for item in items(canonical).iter() {
         match item {
             InputItem::Message(message) => message_items(message, own, &mut input)?,
             InputItem::ToolCall {
@@ -55,7 +52,13 @@ pub(crate) fn encode(
         }
     }
     let choice = match &canonical.tool_choice {
-        ToolChoice::Tool { name } => Some(json!({"type": "function", "name": name})),
+        ToolChoice::Tool { name, namespace } => {
+            let mut choice = json!({"type": "function", "name": name});
+            if let Some(namespace) = namespace {
+                choice["namespace"] = json!(namespace);
+            }
+            Some(choice)
+        }
         choice => super::super::tool_choice_json(choice, own)?,
     };
     let sampling = &canonical.sampling;
@@ -81,6 +84,7 @@ pub(crate) fn encode(
     if sampling.logprobs {
         include.push("message.output_text.logprobs");
     }
+    include.extend(canonical.include.iter().map(String::as_str));
     let mut options = JsonMap::new();
     insert_some(
         &mut options,
@@ -154,6 +158,9 @@ fn tools(tools: &[ToolSpec], own: bool) -> AdaptorResult<JsonValue> {
                 if let Some(description) = &tool.description {
                     value["description"] = json!(description);
                 }
+                if let Some(strict) = tool.strict {
+                    value["strict"] = json!(strict);
+                }
                 value
             }
             ToolKind::BuiltIn(_) if own => forwarded(&tool.raw),
@@ -183,6 +190,9 @@ fn tools(tools: &[ToolSpec], own: bool) -> AdaptorResult<JsonValue> {
 }
 
 fn message_items(message: &Message, own: bool, items: &mut Vec<JsonValue>) -> AdaptorResult<()> {
+    if message.name.is_some() {
+        return Err(refused("a named message"));
+    }
     let text_type = if message.role == "assistant" {
         "output_text"
     } else {
@@ -198,26 +208,30 @@ fn message_items(message: &Message, own: bool, items: &mut Vec<JsonValue>) -> Ad
                     uri,
                     media_type,
                     data,
-                } => Ok(json!({
-                    "type": "input_image", "image_url": image_url(uri, media_type, data)?,
-                })),
+                    detail,
+                } => {
+                    let mut image = json!({
+                        "type": "input_image", "image_url": image_url(uri, media_type, data)?,
+                    });
+                    if let Some(detail) = detail {
+                        image["detail"] = json!(detail);
+                    }
+                    Ok(image)
+                }
                 ContentPart::File {
                     file_id,
                     filename,
                     data,
+                    uri,
                 } => {
-                    let mut file = json!({"type": "input_file"});
-                    for (key, value) in [
-                        ("file_id", file_id),
-                        ("filename", filename),
-                        ("file_data", data),
-                    ] {
-                        if let Some(value) = value {
-                            file[key] = json!(value);
-                        }
+                    let mut file = file_fields(file_id, filename, data);
+                    file.insert("type".into(), json!("input_file"));
+                    if let Some(uri) = uri {
+                        file.insert("file_url".into(), json!(uri));
                     }
-                    Ok(file)
+                    Ok(JsonValue::Object(file))
                 }
+                ContentPart::Refusal(text) => Ok(json!({"type": "refusal", "refusal": text})),
                 ContentPart::Json(part) if own => Ok(forwarded(part)),
                 ContentPart::Json(_) => Err(refused("another protocol's content part")),
             })
@@ -233,6 +247,6 @@ fn message_items(message: &Message, own: bool, items: &mut Vec<JsonValue>) -> Ad
 fn function_call(id: &str, name: &str, arguments: &JsonValue) -> JsonValue {
     json!({
         "type": "function_call", "call_id": id, "name": name,
-        "arguments": arguments_text(arguments),
+        "arguments": json_to_wire_string(arguments),
     })
 }

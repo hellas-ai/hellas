@@ -2332,3 +2332,28 @@ async fn qa_chat_disabling_tools_and_parallel_calls_encodes_valid_messages() {
             .unwrap();
     }
 }
+
+#[tokio::test]
+async fn qa_unsupported_assistant_audio_is_not_dropped_before_dispatch() {
+    let d = Dialect::OpenaiResponses;
+    let (router, vendor) = app(seller(d), hello(d)).await;
+    let (status, _) = post(
+        router,
+        "/v1/chat/completions",
+        json!({
+            "model":"m","messages":[
+                {"role":"user","content":"say hi"},
+                {"role":"assistant","content":"hi","audio":{"id":"audio_1"}},
+                {"role":"user","content":"continue"}
+            ]
+        }),
+    )
+    .await;
+    if status == 200 {
+        let upstream = sent(&vendor, d);
+        assert!(
+            upstream["input"].to_string().contains("audio_1"),
+            "{upstream}"
+        );
+    }
+}

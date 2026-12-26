@@ -25,6 +25,7 @@ fn validate_native_text_request(canonical: &CanonicalExecution) -> Result<(), Ba
     }
     hellas_adaptors::seller::refuse_choices(canonical)
         .and_then(|()| hellas_adaptors::seller::refuse_silent_failures(canonical))
+        .and_then(|()| hellas_adaptors::seller::refuse_includes(canonical))
         .map_err(|error| BackendError::rejected(error.to_string()))?;
     // Native execution always takes the most likely token: temperature 0.
     if let Some(temperature) = canonical.sampling.temperature

@@ -360,7 +360,13 @@ Messages client's `anthropic-beta` tokens (Claude Code sends
 the seller's protocol cannot express is still refused. Only Messages marks a
 tool result as failed; every other protocol, and a local model, gets the
 failure's message as the result, and a failed result with no message is
-refused, since it would read as a success. Responses
+refused, since it would read as a success. A Chat client's earlier
+`reasoning_content` is left out, as Chat vendors do. `n` above 1 works only
+for an unstreamed response a Chat seller answers as it is. `include` selectors
+other than encrypted reasoning and log probabilities reach only a Responses
+seller. A model's refusal to answer arrives in the client's own form: Chat's
+`refusal`, a Responses `refusal` part, or a Messages text block with stop
+reason `refusal`. Responses
 `developer` instructions reach a Chat seller as `system`, the role every Chat
 implementation takes; a Chat client's own role is sent as written. A streamed
 request (`"stream": true`) gets its 200 and SSE headers as soon as the seller's

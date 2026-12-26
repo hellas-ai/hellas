@@ -3,13 +3,13 @@ use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
 use super::{
     done_event, error_event, failed_response, finish_reason_json, logprobs_json,
-    project_response_format, stop_strings, usage_json,
+    project_response_format, project_tool, project_tool_choice, stop_strings, usage_json,
 };
 
 use crate::{
     AdaptorError, AdaptorResult, CanonicalExecution, ExecutionRequest, ExecutionResult, Input,
     InputItem, ModelRef, OutputEvent, OutputItem, RawRequest, ReasoningOptions, RenderContext,
-    TextChannel, ToolChoice, ToolKind, ToolSpec, Usage, WireAdaptor, WireResponse, WireStreamEvent,
+    SamplingOptions, TextChannel, Usage, WireAdaptor, WireResponse, WireStreamEvent,
     execution::{delivered_stop, unfinished_call},
     json::{
         attach_hellas, json_to_wire_string, optional_array, optional_bool, optional_f32,
@@ -300,12 +300,22 @@ impl ParsedChatCompletionRequest {
                     .collect::<Vec<_>>(),
             ),
         );
-        apply_sampling(&mut canonical, self);
-
+        canonical.sampling = SamplingOptions {
+            max_output_tokens: self.max_tokens,
+            temperature: self.sampling.temperature,
+            top_p: self.sampling.top_p,
+            logprobs: self.sampling.logprobs,
+            top_logprobs: self.sampling.top_logprobs,
+            parallel_tool_calls: self.sampling.parallel_tool_calls,
+            truncation: None,
+            stop: self.sampling.stop.clone(),
+            choices: self.sampling.choices,
+            verbosity: super::text_field(self.raw.value(), "/verbosity")?,
+        };
         canonical.tools = self
             .tools
             .iter()
-            .map(project_tool)
+            .map(|tool| project_tool(tool, None))
             .collect::<AdaptorResult<Vec<_>>>()?;
 
         if let Some(tool_choice) = &self.tool_choice {
@@ -314,9 +324,7 @@ impl ParsedChatCompletionRequest {
         if let Some(response_format) = &self.response_format {
             canonical.response_format = Some(project_response_format(response_format));
         }
-        let object = self.raw.value();
-        canonical.cache_key = super::text_field(object, "/prompt_cache_key")?;
-        canonical.sampling.verbosity = super::text_field(object, "/verbosity")?;
+        canonical.cache_key = super::text_field(self.raw.value(), "/prompt_cache_key")?;
         if let Some(effort) = self.reasoning_effort {
             canonical.reasoning = Some(ReasoningOptions {
                 effort: Some(effort),
@@ -325,29 +333,6 @@ impl ParsedChatCompletionRequest {
         }
 
         Ok(ExecutionRequest::new(canonical))
-    }
-}
-
-fn apply_sampling(canonical: &mut CanonicalExecution, request: &ParsedChatCompletionRequest) {
-    if let Some(max_tokens) = request.max_tokens {
-        canonical.sampling.max_output_tokens = Some(max_tokens);
-    }
-    if let Some(temperature) = request.sampling.temperature {
-        canonical.sampling.temperature = Some(temperature);
-    }
-    if let Some(top_p) = request.sampling.top_p {
-        canonical.sampling.top_p = Some(top_p);
-    }
-    canonical.sampling.logprobs = request.sampling.logprobs;
-    canonical.sampling.choices = request.sampling.choices;
-    if let Some(top_logprobs) = request.sampling.top_logprobs {
-        canonical.sampling.top_logprobs = Some(top_logprobs);
-    }
-    if let Some(parallel_tool_calls) = request.sampling.parallel_tool_calls {
-        canonical.sampling.parallel_tool_calls = Some(parallel_tool_calls);
-    }
-    if !request.sampling.stop.is_empty() {
-        canonical.sampling.stop = request.sampling.stop.clone();
     }
 }
 
@@ -400,61 +385,6 @@ fn validate_message_content(value: &JsonValue) -> AdaptorResult<()> {
         _ => Err(AdaptorError::invalid_request(
             "chat message `content` must be null, a string, or an array",
         )),
-    }
-}
-
-fn project_tool(value: &JsonValue) -> AdaptorResult<ToolSpec> {
-    let object = value
-        .as_object()
-        .ok_or_else(|| AdaptorError::invalid_request("tool must be a JSON object"))?;
-    let tool_type = required_string(object, "type")?;
-    match tool_type.as_str() {
-        "function" => {
-            let function = object.get("function").and_then(JsonValue::as_object);
-            let source = function.unwrap_or(object);
-            Ok(ToolSpec {
-                name: required_string(source, "name")?,
-                description: optional_string(source, "description")?,
-                parameters: source
-                    .get("parameters")
-                    .cloned()
-                    .unwrap_or_else(|| json!({"type": "object"})),
-                kind: ToolKind::Function,
-                namespace: None,
-                cache: None,
-                raw: value.clone(),
-            })
-        }
-        other => Ok(ToolSpec {
-            name: object
-                .get("name")
-                .and_then(JsonValue::as_str)
-                .unwrap_or(other)
-                .to_string(),
-            description: optional_string(object, "description")?,
-            parameters: JsonValue::Object(object.clone()),
-            kind: ToolKind::BuiltIn(other.to_string()),
-            namespace: None,
-            cache: None,
-            raw: value.clone(),
-        }),
-    }
-}
-
-fn project_tool_choice(value: &JsonValue) -> ToolChoice {
-    match value.as_str() {
-        Some("auto") => ToolChoice::Auto,
-        Some("none") => ToolChoice::None,
-        Some("required") => ToolChoice::Required,
-        _ => value
-            .get("function")
-            .and_then(|function| function.get("name"))
-            .or_else(|| value.get("name"))
-            .and_then(JsonValue::as_str)
-            .map(|name| ToolChoice::Tool {
-                name: name.to_string(),
-            })
-            .unwrap_or_else(|| ToolChoice::Raw(value.clone())),
     }
 }
 
@@ -566,10 +496,23 @@ pub(crate) fn project_raw_messages(input: Input) -> AdaptorResult<Input> {
             .as_object()
             .ok_or_else(|| AdaptorError::invalid_request("chat message must be a JSON object"))?;
         let role = required_string(object, "role")?;
-        let content = match message_content(object)? {
+        let mut content = match message_content(object)? {
             JsonValue::Null => Vec::new(),
             content => super::responses::project_content(content)?,
         };
+        if let Some(refusal) = optional_string(object, "refusal")? {
+            content.push(crate::ContentPart::Refusal(refusal));
+        }
+        // An assistant turn's `reasoning_content` stays behind: it is this
+        // gateway's and some vendors' own output, which clients echo, and
+        // Chat vendors themselves leave earlier reasoning out of the prompt.
+        for field in ["audio", "function_call"] {
+            if crate::json::present(object, field).is_some() {
+                return Err(crate::seller::refused(&format!(
+                    "a Chat message's `{field}`"
+                )));
+            }
+        }
         if role == "tool" {
             projected.push(InputItem::ToolResult {
                 call_id: required_string(object, "tool_call_id")?,

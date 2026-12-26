@@ -15,8 +15,11 @@ pub(super) fn chat_tools(
     }
     let mut tools = Vec::new();
     for tool in &request.tools {
-        if let ToolChoice::Tool { name } = &request.tool_choice
-            && tool.name != *name
+        if let ToolChoice::Tool { name, namespace } = &request.tool_choice
+            && (
+                &tool.name,
+                tool.namespace.as_ref().map(|within| &within.name),
+            ) != (name, namespace.as_ref())
         {
             continue;
         }
@@ -144,7 +147,7 @@ fn text_chat_message(message: &Message) -> anyhow::Result<ChatMessage> {
     let mut content = String::new();
     for part in &message.content {
         match part {
-            ContentPart::Text { text, .. } => content.push_str(text),
+            ContentPart::Text { text, .. } | ContentPart::Refusal(text) => content.push_str(text),
             _ => anyhow::bail!("text chat requires text content parts"),
         }
     }

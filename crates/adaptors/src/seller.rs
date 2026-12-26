@@ -59,6 +59,9 @@ impl Seller {
         if dialect != Dialect::AnthropicMessages {
             refuse_silent_failures(canonical)?;
         }
+        if dialect != Dialect::OpenaiResponses {
+            refuse_includes(canonical)?;
+        }
         let mut canonical = canonical.clone();
         if client == Some(Dialect::OpenaiChat) && dialect != Dialect::OpenaiChat {
             canonical.input =
@@ -246,10 +249,29 @@ fn flatten_namespaces(
             "a flattened tool name that another tool already has",
         ));
     }
-    if let ToolChoice::Tool { name } = &mut canonical.tool_choice
-        && let Some((flat_name, _)) = names.iter().find(|(_, (_, original))| original == name)
-    {
-        *name = flat_name.clone();
+    if let ToolChoice::Tool { name, namespace } = &mut canonical.tool_choice {
+        let namespace = namespace.take();
+        // An unqualified name means the tool outside every namespace, if there
+        // is one, and never picks between namespaces.
+        let root = |tool: &crate::ToolSpec| tool.name == *name && !names.contains_key(name);
+        if namespace.is_some() || !canonical.tools.iter().any(root) {
+            let mut matching = names.iter().filter(|(_, (within, original))| {
+                original == name
+                    && namespace
+                        .as_ref()
+                        .is_none_or(|namespace| namespace == within)
+            });
+            match (matching.next(), matching.next()) {
+                (Some((flat_name, _)), None) => *name = flat_name.clone(),
+                (Some(_), Some(_)) => {
+                    return Err(refused("a tool choice that several namespaces match"));
+                }
+                (None, _) if namespace.is_some() => {
+                    return Err(refused("a tool choice outside the offered namespaces"));
+                }
+                (None, _) => {}
+            }
+        }
     }
     if let crate::Input::Items(items) = &mut canonical.input {
         for item in items {
@@ -279,6 +301,27 @@ pub fn refuse_choices(canonical: &CanonicalExecution) -> AdaptorResult<()> {
     }
 }
 
+/// Only a Responses seller knows the details its selectors name.
+pub fn refuse_includes(canonical: &CanonicalExecution) -> AdaptorResult<()> {
+    match canonical.include.first() {
+        None => Ok(()),
+        Some(selector) => Err(refused(&format!("`include` of `{selector}`"))),
+    }
+}
+
+/// The canonical input as items.
+pub(crate) fn items(canonical: &CanonicalExecution) -> std::borrow::Cow<'_, [InputItem]> {
+    use crate::{Input, Message};
+    match &canonical.input {
+        Input::Text(text) => vec![InputItem::Message(Message::text("user", text.clone()))].into(),
+        Input::Messages(messages) => {
+            let items = messages.iter().cloned().map(InputItem::Message);
+            items.collect::<Vec<_>>().into()
+        }
+        Input::Items(items) => items.into(),
+    }
+}
+
 /// A failed tool call is told by its message where a protocol has no flag for
 /// it, as Chat, Responses and chat templates have none. A failure without a
 /// message would reach the model as a success.
@@ -288,12 +331,12 @@ pub fn refuse_silent_failures(canonical: &CanonicalExecution) -> AdaptorResult<(
             if output.iter().all(|part|
                 matches!(part, ContentPart::Text { text, .. } if text.trim().is_empty())))
     };
-    match &canonical.input {
-        crate::Input::Items(items) if items.iter().any(silent) => Err(AdaptorError::unsupported(
+    if items(canonical).iter().any(silent) {
+        return Err(AdaptorError::unsupported(
             "a failed tool result needs a message: this model's protocol has no error flag",
-        )),
-        _ => Ok(()),
+        ));
     }
+    Ok(())
 }
 
 /// Usage without cache counts its input cannot contain. The answer was paid
@@ -309,14 +352,6 @@ pub(crate) fn consistent_usage(mut usage: crate::Usage) -> crate::Usage {
         usage.cache_write_input_tokens = None;
     }
     usage
-}
-
-/// Tool arguments as the JSON text OpenAI protocols carry.
-pub(crate) fn arguments_text(arguments: &JsonValue) -> String {
-    match arguments {
-        JsonValue::String(text) => text.clone(),
-        other => other.to_string(),
-    }
 }
 
 /// The text of content that must be text only, such as a tool result.
@@ -499,3 +534,6 @@ fn sse_json(frame: crate::WireStreamEvent) -> AdaptorResult<Option<JsonValue>> {
     }
     .map_err(|_| AdaptorError::invalid_response("invalid SSE JSON"))
 }
+
+#[cfg(test)]
+mod tests;

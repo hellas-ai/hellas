@@ -91,7 +91,7 @@ fn projection_sets_chat_execution_fields() {
     assert_eq!(execution.canonical.tools[0].name, "add");
     assert!(matches!(
         execution.canonical.tool_choice,
-        ToolChoice::Tool { .. }
+        crate::ToolChoice::Tool { .. }
     ));
     assert!(matches!(
         execution.canonical.response_format,

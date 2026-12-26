@@ -170,3 +170,89 @@ mod dialect_qa_messages {
         assert_eq!(rendered["delta"], delta["delta"]);
     }
 }
+
+#[cfg(test)]
+mod dialect_qa_translation {
+    use super::*;
+    use seller::{Dialect, Seller};
+    use serde_json::{Value, json};
+
+    fn translate<A: WireAdaptor>(
+        adaptor: A,
+        source: Dialect,
+        target: Dialect,
+        request: Value,
+    ) -> AdaptorResult<Value> {
+        let parsed = adaptor.parse(RawRequest::from_value(request)?)?;
+        let execution = adaptor.to_execution_request(&parsed)?;
+        let seller = Seller {
+            dialect: target,
+            quirks: Default::default(),
+        };
+        Ok(Value::Object(
+            seller.encode(&execution.canonical, Some(source))?.body,
+        ))
+    }
+
+    fn chat_to_responses(request: Value) -> AdaptorResult<Value> {
+        translate(
+            openai::chat_completions::OpenAiChatCompletionsAdaptor,
+            Dialect::OpenaiChat,
+            Dialect::OpenaiResponses,
+            request,
+        )
+    }
+
+    #[test]
+    fn qa_chat_multiple_choices_are_not_silently_reduced_by_translation() {
+        let result = chat_to_responses(json!({
+            "model":"m","messages":[{"role":"user","content":"hi"}],"n":2
+        }));
+        assert!(result.is_err(), "unsupported n=2 became {result:?}");
+    }
+
+    #[test]
+    fn qa_chat_file_payload_reaches_responses() {
+        let encoded = chat_to_responses(json!({
+            "model":"m","messages":[{"role":"user","content":[
+                {"type":"file","file":{"filename":"a.pdf","file_data":"data:application/pdf;base64,JVBERi0="}}
+            ]}]
+        })).unwrap();
+        assert_eq!(
+            encoded["input"][0]["content"][0],
+            json!({
+                "type":"input_file","filename":"a.pdf","file_data":"data:application/pdf;base64,JVBERi0="
+            })
+        );
+    }
+
+    #[test]
+    fn qa_chat_strict_function_contract_reaches_responses() {
+        let encoded = chat_to_responses(json!({
+            "model":"m","messages":[{"role":"user","content":"hi"}],
+            "tools":[{"type":"function","function":{
+                "name":"read","strict":true,
+                "parameters":{"type":"object","properties":{},"additionalProperties":false}
+            }}]
+        }))
+        .unwrap();
+        assert_eq!(encoded["tools"][0]["strict"], true);
+    }
+
+    #[test]
+    fn qa_unqualified_tool_choice_does_not_switch_to_a_namespace() {
+        let request = json!({
+            "model":"m","input":"hi","tool_choice":{"type":"function","name":"read"},
+            "tools":[{"type":"function","name":"read"},
+                     {"type":"namespace","name":"files","tools":[{"type":"function","name":"read"}]}]
+        });
+        if let Ok(encoded) = translate(
+            openai::responses::OpenAiResponsesAdaptor,
+            Dialect::OpenaiResponses,
+            Dialect::OpenaiChat,
+            request,
+        ) {
+            assert_eq!(encoded["tool_choice"]["function"]["name"], "read");
+        }
+    }
+}

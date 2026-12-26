@@ -412,6 +412,7 @@ fn project_tool(value: &JsonValue) -> AdaptorResult<(ToolSpec, bool)> {
         name: required_string(object, "name")?,
         description: optional_string(object, "description")?,
         parameters: required_object(object, "input_schema", "tool")?,
+        strict: None,
         kind: ToolKind::Function,
         namespace: None,
         cache: CacheBreakpoint::of(object),
@@ -489,6 +490,7 @@ fn project_tool_choice(value: &JsonValue) -> AdaptorResult<ProjectedToolChoice> 
         }
         "tool" => ToolChoice::Tool {
             name: required_string(object, "name")?,
+            namespace: None,
         },
         tool_type => {
             return Err(AdaptorError::invalid_request(format!(

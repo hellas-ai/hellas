@@ -1,11 +1,13 @@
 //! Chat Completions as a seller's protocol.
+use super::super::file_fields;
+use crate::json::json_to_wire_string;
 use crate::seller::{
-    StreamDecoder, ToolCalls, arguments_text, consistent_usage, forwarded, image_url, insert_some,
+    StreamDecoder, ToolCalls, consistent_usage, forwarded, image_url, insert_some, items,
     plain_text, push_text, refused, stop_reason,
 };
 use crate::{
-    AdaptorError, AdaptorResult, CanonicalExecution, ContentPart, Input, InputItem, Message,
-    OutputEvent, ReasoningItem, StopReason, TextChannel, ToolChoice, ToolKind, Usage,
+    AdaptorError, AdaptorResult, CanonicalExecution, ContentPart, InputItem, Message, OutputEvent,
+    ReasoningItem, StopReason, TextChannel, ToolChoice, ToolKind, Usage,
 };
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
@@ -25,16 +27,11 @@ pub(crate) fn encode(
     if let Some(instructions) = &canonical.instructions {
         messages.push(json!({"role": "system", "content": instructions}));
     }
-    let items = match &canonical.input {
-        Input::Text(text) => vec![InputItem::Message(Message::text("user", text.clone()))],
-        Input::Messages(input) => input.iter().cloned().map(InputItem::Message).collect(),
-        Input::Items(items) => items.clone(),
-    };
     // Replayed reasoning goes back as the `reasoning_content` of the assistant
     // turn it preceded, the field the seller streamed it in.
     let mut reasoning_text = String::new();
     let unattached = || refused("reasoning without an assistant turn");
-    for item in &items {
+    for item in items(canonical).iter() {
         match item {
             InputItem::Message(message) => messages.push(message_json(message, own)?),
             InputItem::ToolCall {
@@ -98,6 +95,9 @@ pub(crate) fn encode(
                 if let Some(description) = &tool.description {
                     function["description"] = json!(description);
                 }
+                if let Some(strict) = tool.strict {
+                    function["strict"] = json!(strict);
+                }
                 Ok(value)
             }
             ToolKind::BuiltIn(_) if own => Ok(forwarded(&tool.raw)),
@@ -106,7 +106,9 @@ pub(crate) fn encode(
         .collect::<AdaptorResult<Vec<_>>>()?;
     let choice = match &canonical.tool_choice {
         ToolChoice::Auto => None,
-        ToolChoice::Tool { name } => Some(json!({"type": "function", "function": {"name": name}})),
+        ToolChoice::Tool { name, .. } => {
+            Some(json!({"type": "function", "function": {"name": name}}))
+        }
         choice => super::super::tool_choice_json(choice, own)?,
     };
     let format = canonical
@@ -174,10 +176,22 @@ fn message_json(message: &Message, own: bool) -> AdaptorResult<JsonValue> {
                     uri,
                     media_type,
                     data,
-                } => Ok(json!({"type": "image_url", "image_url": {
-                    "url": image_url(uri, media_type, data)?,
-                }})),
-                ContentPart::File { .. } => Err(refused("a file")),
+                    detail,
+                } => {
+                    let mut image = json!({"url": image_url(uri, media_type, data)?});
+                    if let Some(detail) = detail {
+                        image["detail"] = json!(detail);
+                    }
+                    Ok(json!({"type": "image_url", "image_url": image}))
+                }
+                ContentPart::File { uri: Some(_), .. } => Err(refused("a file by its URL")),
+                ContentPart::File {
+                    file_id,
+                    filename,
+                    data,
+                    uri: None,
+                } => Ok(json!({"type": "file", "file": file_fields(file_id, filename, data)})),
+                ContentPart::Refusal(text) => Ok(json!({"type": "refusal", "refusal": text})),
                 ContentPart::Json(part) if own => Ok(forwarded(part)),
                 ContentPart::Json(_) => Err(refused("another protocol's content part")),
             })
@@ -234,7 +248,7 @@ fn replayed_reasoning(item: &ReasoningItem) -> AdaptorResult<String> {
 
 fn tool_call_json(id: &str, name: &str, arguments: &JsonValue) -> JsonValue {
     json!({"id": id, "type": "function", "function": {
-        "name": name, "arguments": arguments_text(arguments),
+        "name": name, "arguments": json_to_wire_string(arguments),
     }})
 }
 

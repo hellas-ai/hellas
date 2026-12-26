@@ -1,21 +1,12 @@
 //! Anthropic Messages as a seller's protocol.
-use crate::seller::{StreamDecoder, ToolCalls, insert_some, push_text, refused};
+use crate::seller::{StreamDecoder, ToolCalls, insert_some, items, push_text, refused};
 use crate::{
-    AdaptorError, AdaptorResult, CacheBreakpoint, CanonicalExecution, ContentPart, Input,
-    InputItem, Message, OutputEvent, ReasoningItem, ResponseFormat, StopReason, TextChannel,
-    ToolChoice, ToolKind, Usage,
+    AdaptorError, AdaptorResult, CacheBreakpoint, CanonicalExecution, ContentPart, InputItem,
+    Message, OutputEvent, ReasoningItem, ResponseFormat, StopReason, TextChannel, ToolChoice,
+    ToolKind, Usage,
 };
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 use std::collections::BTreeMap;
-
-/// The canonical input as items.
-fn items(canonical: &CanonicalExecution) -> Vec<InputItem> {
-    match &canonical.input {
-        Input::Text(text) => vec![InputItem::Message(Message::text("user", text.clone()))],
-        Input::Messages(messages) => messages.iter().cloned().map(InputItem::Message).collect(),
-        Input::Items(items) => items.clone(),
-    }
-}
 
 fn is_system(item: &InputItem) -> bool {
     matches!(item, InputItem::Message(message) if matches!(message.role.as_str(), "system" | "developer"))
@@ -60,9 +51,12 @@ pub(crate) fn encode(
         .map(|text| json!({"type": "text", "text": text}))
         .collect();
     let mut leading = true;
-    for item in &items(canonical) {
+    for item in items(canonical).iter() {
         leading &= is_system(item);
         match item {
+            InputItem::Message(Message { name: Some(_), .. }) => {
+                return Err(refused("a named message"));
+            }
             InputItem::Message(message) if is_system(item) => {
                 let mut blocks = Vec::new();
                 for part in &message.content {
@@ -127,6 +121,7 @@ pub(crate) fn encode(
         .tools
         .iter()
         .map(|tool| match &tool.kind {
+            ToolKind::Function if tool.strict == Some(true) => Err(refused("a strict tool schema")),
             ToolKind::Function => {
                 let mut value = json!({"name": tool.name, "input_schema": tool.parameters});
                 if let Some(description) = &tool.description {
@@ -142,7 +137,7 @@ pub(crate) fn encode(
         ToolChoice::Auto => json!({"type": "auto"}),
         ToolChoice::None => json!({"type": "none"}),
         ToolChoice::Required => json!({"type": "any"}),
-        ToolChoice::Tool { name } => json!({"type": "tool", "name": name}),
+        ToolChoice::Tool { name, .. } => json!({"type": "tool", "name": name}),
         ToolChoice::Raw(_) => return Err(refused("another protocol's tool choice")),
     };
     // A request that turns tools off has no calls to keep apart.
@@ -228,6 +223,10 @@ fn content_block(part: &ContentPart) -> AdaptorResult<JsonValue> {
             Ok(block)
         }
         ContentPart::Image {
+            detail: Some(detail),
+            ..
+        } if detail == "low" => Err(refused("an image at low detail")),
+        ContentPart::Image {
             data: Some(data),
             media_type,
             ..
@@ -239,6 +238,8 @@ fn content_block(part: &ContentPart) -> AdaptorResult<JsonValue> {
             Ok(json!({"type": "image", "source": {"type": "url", "url": uri}}))
         }
         ContentPart::Image { .. } => Err(refused("an image without a source")),
+        // Messages has no refusal of its own: a reply's is text, so its replay is.
+        ContentPart::Refusal(text) => Ok(json!({"type": "text", "text": text})),
         ContentPart::File { .. } => Err(refused("a file")),
         ContentPart::Json(_) => Err(refused("another protocol's content part")),
     }

@@ -43,6 +43,10 @@ pub struct CanonicalExecution {
     /// Return reasoning items the client can send back on a later turn.
     pub replayable_reasoning: bool,
     pub previous_response_id: Option<String>,
+    /// Response details the client asked for, by their Responses selectors,
+    /// that no other field here names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
     /// Routes requests that share a prompt prefix to the same vendor cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_key: Option<String>,
@@ -61,6 +65,7 @@ impl CanonicalExecution {
             reasoning: None,
             replayable_reasoning: false,
             previous_response_id: None,
+            include: Vec::new(),
             cache_key: None,
         }
     }
@@ -136,12 +141,19 @@ pub enum ContentPart {
         uri: Option<String>,
         media_type: Option<String>,
         data: Option<String>,
+        /// How closely the model looks: `low`, `high` or `auto`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
     },
     File {
         file_id: Option<String>,
         filename: Option<String>,
         data: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uri: Option<String>,
     },
+    /// An earlier turn's refusal to answer, in the model's words.
+    Refusal(String),
     Json(JsonValue),
 }
 
@@ -186,6 +198,9 @@ pub struct ToolSpec {
     pub name: String,
     pub description: Option<String>,
     pub parameters: JsonValue,
+    /// Whether arguments must match `parameters` exactly, if the client said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
     pub kind: ToolKind,
     /// The namespace grouping this tool, as the client declared it.
     pub namespace: Option<ToolNamespace>,
@@ -212,7 +227,11 @@ pub enum ToolChoice {
     Auto,
     None,
     Required,
-    Tool { name: String },
+    Tool {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        namespace: Option<String>,
+    },
     Raw(JsonValue),
 }
 

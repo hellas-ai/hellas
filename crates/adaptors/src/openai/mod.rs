@@ -5,6 +5,7 @@ pub mod completions;
 pub mod images;
 pub mod responses;
 
+use crate::json::{optional_bool, optional_string, required_string};
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
 
@@ -100,6 +101,88 @@ pub(super) fn project_response_format(value: &JsonValue) -> crate::ResponseForma
     }
 }
 
+/// The fields a file has in both OpenAI protocols.
+fn file_fields(
+    file_id: &Option<String>,
+    filename: &Option<String>,
+    data: &Option<String>,
+) -> serde_json::Map<String, JsonValue> {
+    [
+        ("file_id", file_id),
+        ("filename", filename),
+        ("file_data", data),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| Some((key.to_owned(), json!(value.as_ref()?))))
+    .collect()
+}
+
+/// A tool in either OpenAI protocol; Chat nests a function's fields.
+fn project_tool(
+    value: &JsonValue,
+    namespace: Option<crate::ToolNamespace>,
+) -> crate::AdaptorResult<crate::ToolSpec> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| crate::AdaptorError::invalid_request("tool must be a JSON object"))?;
+    let kind = required_string(object, "type")?;
+    if kind != "function" {
+        return Ok(crate::ToolSpec {
+            name: object
+                .get("name")
+                .and_then(JsonValue::as_str)
+                .unwrap_or(&kind)
+                .to_string(),
+            description: optional_string(object, "description")?,
+            parameters: value.clone(),
+            strict: None,
+            kind: crate::ToolKind::BuiltIn(kind),
+            namespace,
+            cache: None,
+            raw: value.clone(),
+        });
+    }
+    let function = value["function"].as_object().unwrap_or(object);
+    Ok(crate::ToolSpec {
+        name: required_string(function, "name")?,
+        description: optional_string(function, "description")?,
+        parameters: function
+            .get("parameters")
+            .cloned()
+            .unwrap_or_else(|| json!({"type": "object"})),
+        strict: optional_bool(function, "strict")?,
+        kind: crate::ToolKind::Function,
+        namespace,
+        cache: None,
+        raw: value.clone(),
+    })
+}
+
+/// A tool choice in either OpenAI protocol. One that names anything but a
+/// function keeps its vendor JSON.
+fn project_tool_choice(value: &JsonValue) -> crate::ToolChoice {
+    let field = |name: &str| {
+        [&value["function"][name], &value[name]]
+            .into_iter()
+            .find_map(JsonValue::as_str)
+            .map(str::to_owned)
+    };
+    match value.as_str() {
+        Some("auto") => crate::ToolChoice::Auto,
+        Some("none") => crate::ToolChoice::None,
+        Some("required") => crate::ToolChoice::Required,
+        _ => match field("name")
+            .filter(|_| matches!(value["type"].as_str(), None | Some("function")))
+        {
+            Some(name) => crate::ToolChoice::Tool {
+                name,
+                namespace: field("namespace"),
+            },
+            None => crate::ToolChoice::Raw(value.clone()),
+        },
+    }
+}
+
 /// An optional string field at `pointer`.
 pub(super) fn text_field(
     object: &JsonValue,
@@ -172,7 +255,7 @@ fn stream_include_usage(object: &serde_json::Map<String, JsonValue>) -> crate::A
     let options = value.as_object().ok_or_else(|| {
         crate::AdaptorError::invalid_request("`stream_options` must be a JSON object")
     })?;
-    crate::json::optional_bool(options, "include_usage").map(|value| value.unwrap_or(false))
+    optional_bool(options, "include_usage").map(|value| value.unwrap_or(false))
 }
 
 fn token_details(usage: crate::Usage) -> Option<JsonValue> {

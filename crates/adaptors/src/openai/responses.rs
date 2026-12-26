@@ -5,13 +5,13 @@ use serde::Deserialize;
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 use std::collections::BTreeMap;
 
-use super::{logprobs_json, project_response_format};
+use super::{logprobs_json, project_response_format, project_tool, project_tool_choice};
 
 use crate::{
     AdaptorError, AdaptorResult, CanonicalExecution, ContentPart, ExecutionRequest,
     ExecutionResult, Input, InputItem, Message, ModelRef, OutputEvent, OutputItem, ProviderItem,
-    RawRequest, ReasoningItem, ReasoningOptions, RenderContext, StopReason, TextChannel,
-    ToolCallEnd, ToolCallStart, ToolChoice, ToolKind, ToolSpec, Usage, WireAdaptor, WireResponse,
+    RawRequest, ReasoningItem, ReasoningOptions, RenderContext, SamplingOptions, StopReason,
+    TextChannel, ToolCallEnd, ToolCallStart, ToolSpec, Usage, WireAdaptor, WireResponse,
     WireStreamEvent,
     json::{
         attach_hellas, json_to_wire_string, optional_array, optional_bool, optional_f32,
@@ -36,7 +36,7 @@ pub struct ParsedResponseRequest {
     pub tool_choice: Option<JsonValue>,
     pub response_format: Option<JsonValue>,
     pub reasoning: Option<JsonValue>,
-    pub include: Vec<JsonValue>,
+    pub include: Vec<String>,
     pub previous_response_id: Option<String>,
 }
 
@@ -306,7 +306,12 @@ impl ParsedResponseRequest {
         let tool_choice = present(object, "tool_choice").cloned();
         let response_format = response_format_value(object);
         let reasoning = present(object, "reasoning").cloned();
-        let include = optional_array(object, "include")?.unwrap_or_default();
+        let include = optional_array(object, "include")?
+            .unwrap_or_default()
+            .iter()
+            .map(|selector| selector.as_str().map(str::to_owned))
+            .collect::<Option<_>>()
+            .ok_or_else(|| AdaptorError::invalid_request("`include` entries must be strings"))?;
         let previous_response_id = optional_string(object, "previous_response_id")?;
 
         Ok(Self {
@@ -332,27 +337,27 @@ impl ParsedResponseRequest {
             project_input(&self.input)?,
         );
 
-        if let Some(instructions) = &self.instructions {
-            canonical.instructions = Some(instructions.clone());
-        }
-        if let Some(max_output_tokens) = self.max_output_tokens {
-            canonical.sampling.max_output_tokens = Some(max_output_tokens);
-        }
-        if let Some(temperature) = self.sampling.temperature {
-            canonical.sampling.temperature = Some(temperature);
-        }
-        if let Some(top_p) = self.sampling.top_p {
-            canonical.sampling.top_p = Some(top_p);
-        }
-        if let Some(top_logprobs) = self.sampling.top_logprobs {
-            canonical.sampling.top_logprobs = Some(top_logprobs);
-        }
-        if let Some(parallel_tool_calls) = self.sampling.parallel_tool_calls {
-            canonical.sampling.parallel_tool_calls = Some(parallel_tool_calls);
-        }
-        if let Some(truncation) = &self.sampling.truncation {
-            canonical.sampling.truncation = Some(truncation.clone());
-        }
+        canonical.instructions = self.instructions.clone();
+        let mut include = self.include.clone();
+        let mut included = |name: &str| {
+            let asked = include.len();
+            include.retain(|selector| selector != name);
+            include.len() < asked
+        };
+        canonical.replayable_reasoning = included("reasoning.encrypted_content");
+        canonical.sampling = SamplingOptions {
+            max_output_tokens: self.max_output_tokens,
+            temperature: self.sampling.temperature,
+            top_p: self.sampling.top_p,
+            logprobs: included("message.output_text.logprobs"),
+            top_logprobs: self.sampling.top_logprobs,
+            parallel_tool_calls: self.sampling.parallel_tool_calls,
+            truncation: self.sampling.truncation.clone(),
+            stop: Vec::new(),
+            choices: None,
+            verbosity: super::text_field(self.raw.value(), "/text/verbosity")?,
+        };
+        canonical.include = include;
 
         for tool in &self.tools {
             project_tools(tool, &mut canonical.tools)?;
@@ -367,15 +372,8 @@ impl ParsedResponseRequest {
         if let Some(reasoning) = &self.reasoning {
             canonical.reasoning = Some(project_reasoning(reasoning)?);
         }
-        let included = |name: &str| self.include.iter().any(|value| value == name);
-        canonical.replayable_reasoning = included("reasoning.encrypted_content");
-        canonical.sampling.logprobs = included("message.output_text.logprobs");
-        if let Some(previous_response_id) = &self.previous_response_id {
-            canonical.previous_response_id = Some(previous_response_id.clone());
-        }
-        let object = self.raw.value();
-        canonical.cache_key = super::text_field(object, "/prompt_cache_key")?;
-        canonical.sampling.verbosity = super::text_field(object, "/text/verbosity")?;
+        canonical.previous_response_id = self.previous_response_id.clone();
+        canonical.cache_key = super::text_field(self.raw.value(), "/prompt_cache_key")?;
 
         Ok(ExecutionRequest::new(canonical))
     }
@@ -490,38 +488,38 @@ fn project_content_part(value: &JsonValue) -> AdaptorResult<ContentPart> {
             text: required_string(object, "text")?,
             cache: crate::CacheBreakpoint::of(object),
         }),
-        Some("input_image" | "image_url") => Ok(ContentPart::Image {
-            uri: image_url(object),
-            media_type: None,
-            data: None,
-        }),
-        Some("input_file" | "file") => Ok(ContentPart::File {
-            file_id: optional_string(object, "file_id")?,
-            filename: optional_string(object, "filename")?,
-            data: optional_string(object, "file_data")?
-                .or_else(|| optional_string(object, "data").ok().flatten()),
-        }),
+        Some("input_image" | "image_url") => {
+            let source = &value["image_url"];
+            let text = |fields: [&JsonValue; 3]| {
+                fields
+                    .into_iter()
+                    .find_map(JsonValue::as_str)
+                    .map(str::to_owned)
+            };
+            // One named otherwise, as by a file id, only its own protocol reads.
+            let Some(uri) = text([source, &source["url"], &value["url"]]) else {
+                return Ok(ContentPart::Json(value.clone()));
+            };
+            Ok(ContentPart::Image {
+                uri: Some(uri),
+                media_type: None,
+                data: None,
+                detail: text([&value["detail"], &source["detail"], &JsonValue::Null]),
+            })
+        }
+        // Chat nests a file's fields.
+        Some("input_file" | "file") => {
+            let file = value["file"].as_object().unwrap_or(object);
+            Ok(ContentPart::File {
+                file_id: optional_string(file, "file_id")?,
+                filename: optional_string(file, "filename")?,
+                data: optional_string(file, "file_data")?,
+                uri: optional_string(file, "file_url")?,
+            })
+        }
+        Some("refusal") => Ok(ContentPart::Refusal(required_string(object, "refusal")?)),
         _ => Ok(ContentPart::Json(value.clone())),
     }
-}
-
-fn image_url(object: &JsonMap<String, JsonValue>) -> Option<String> {
-    object
-        .get("image_url")
-        .and_then(|value| {
-            value.as_str().map(ToString::to_string).or_else(|| {
-                value
-                    .get("url")
-                    .and_then(JsonValue::as_str)
-                    .map(ToString::to_string)
-            })
-        })
-        .or_else(|| {
-            object
-                .get("url")
-                .and_then(JsonValue::as_str)
-                .map(ToString::to_string)
-        })
 }
 
 /// A `namespace` groups tools; each tool inside it names the namespace.
@@ -544,58 +542,6 @@ fn project_tools(value: &JsonValue, tools: &mut Vec<ToolSpec>) -> AdaptorResult<
         tools.push(project_tool(&tool, Some(namespace.clone()))?);
     }
     Ok(())
-}
-
-fn project_tool(
-    value: &JsonValue,
-    namespace: Option<crate::ToolNamespace>,
-) -> AdaptorResult<ToolSpec> {
-    let object = value
-        .as_object()
-        .ok_or_else(|| AdaptorError::invalid_request("tool must be a JSON object"))?;
-    let tool_type = required_string(object, "type")?;
-    match tool_type.as_str() {
-        "function" => Ok(ToolSpec {
-            name: required_string(object, "name")?,
-            description: optional_string(object, "description")?,
-            parameters: object
-                .get("parameters")
-                .cloned()
-                .unwrap_or_else(|| json!({"type": "object"})),
-            kind: ToolKind::Function,
-            namespace,
-            cache: None,
-            raw: value.clone(),
-        }),
-        other => Ok(ToolSpec {
-            name: object
-                .get("name")
-                .and_then(JsonValue::as_str)
-                .unwrap_or(other)
-                .to_string(),
-            description: optional_string(object, "description")?,
-            parameters: JsonValue::Object(object.clone()),
-            kind: ToolKind::BuiltIn(other.to_string()),
-            namespace,
-            cache: None,
-            raw: value.clone(),
-        }),
-    }
-}
-
-fn project_tool_choice(value: &JsonValue) -> ToolChoice {
-    match value.as_str() {
-        Some("auto") => ToolChoice::Auto,
-        Some("none") => ToolChoice::None,
-        Some("required") => ToolChoice::Required,
-        _ => value
-            .get("name")
-            .and_then(JsonValue::as_str)
-            .map(|name| ToolChoice::Tool {
-                name: name.to_string(),
-            })
-            .unwrap_or_else(|| ToolChoice::Raw(value.clone())),
-    }
 }
 
 impl ResponsesStreamState {
@@ -1051,7 +997,7 @@ fn usage_json(usage: Usage) -> JsonValue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Provenance, WireEventData, seller::StreamDecoder};
+    use crate::{Provenance, ToolChoice, ToolKind, WireEventData, seller::StreamDecoder};
 
     fn adaptor() -> OpenAiResponsesAdaptor {
         OpenAiResponsesAdaptor
