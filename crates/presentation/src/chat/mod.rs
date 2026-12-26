@@ -273,19 +273,31 @@ mod tests {
         }
     }
 
-    /// A file's text beside a number: the number is read as one, and the text
-    /// keeps every byte, even where it looks like a JSON string itself.
+    /// Text beside a number: the number is read as one, and the text keeps
+    /// every byte, even where it looks like a JSON string itself and the schema
+    /// takes only certain texts together.
     #[test]
     fn mixed_xml_arguments_keep_literal_text() {
         let mut presentation = presentation();
         presentation.chat_template = crate::tests::template(true);
         presentation.architecture = ModelArchitecture::Qwen35Dense;
         let mut request = request();
-        request.tools[0].parameters = json!({"type": "object", "properties": {
+        let schema = json!({"type": "object", "properties": {
             "content": {"type": "string"}, "count": {"type": "integer"},
             "mode": {"enum": ["w", "a"]}}, "required": ["content", "count"]});
-        for content in ["    \"hello\"\n", "  \"hello\"", "\"\"", " 7 ", "null\n"] {
-            let call = json!({"name": "bash", "arguments": {"content": content, "count": 2}});
+        let pair = |a: &str, b: &str| json!({"properties": {"a": {"const": a}, "b": {"const": b}}});
+        let coupled = json!({"type": "object", "properties": {"count": {"type": "integer"}},
+            "required": ["a", "b", "count"], "oneOf": [pair("x", "y"), pair("\"x\"", "\"y\"")]});
+        let texts = ["    \"hello\"\n", "  \"hello\"", "\"\"", " 7 ", "null\n"];
+        let mut cases: Vec<_> = texts
+            .iter()
+            .map(|text| (&schema, json!({"content": text, "count": 2})))
+            .collect();
+        cases.push((&coupled, json!({"a": "x", "b": "y", "count": 2})));
+        cases.push((&coupled, json!({"a": "\"x\"", "b": "\"y\"", "count": 2})));
+        for (parameters, written) in cases {
+            request.tools[0].parameters = parameters.clone();
+            let call = json!({"name": "bash", "arguments": written});
             let messages = [
                 crate::ChatMessage {
                     role: "user".into(),
@@ -308,8 +320,9 @@ mod tests {
                 OutputEvent::ToolCallEnd(call) => Some(&call.arguments),
                 _ => None,
             });
-            assert_eq!(arguments, Some(&json!({"content": content, "count": 2})));
+            assert_eq!(arguments, Some(&written));
         }
+        request.tools[0].parameters = schema;
         // Where only the value read out of the text fits, it is still read.
         let mut turn = presentation.prepare(&request).unwrap().turn;
         let events = turn.feed("<tool_call><function=bash><parameter=content>x</parameter><parameter=count>2</parameter><parameter=mode>\"w\"</parameter></function></tool_call>").unwrap();

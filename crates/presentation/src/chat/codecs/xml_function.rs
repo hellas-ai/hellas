@@ -108,29 +108,40 @@ fn parse_function_block_with_tools(
         // Let the compiled schema decide whether a value is text, including
         // references, allOf and union types. Ignore errors in other parameters
         // while considering this one; validate the complete object in the engine.
-        for (key, text) in text_arguments {
+        let mut valid = validator.is_valid(&arguments);
+        for (key, text) in &text_arguments {
             // Once the full object satisfies the schema, keep that solution.
             // An optional substitution could otherwise select a different
             // oneOf branch whose constraints conflict with earlier fields.
             // Text read as other text is no such choice: where the schema
             // takes both, only the text as written is the model's own.
-            let valid = validator.is_valid(&arguments);
-            if valid && !(arguments[&key].is_string() && arguments[&key] != text) {
+            if arguments[key] == *text || valid && !arguments[key].is_string() {
                 continue;
             }
-            let parsed = std::mem::replace(&mut arguments[&key], text);
+            let parsed = std::mem::replace(&mut arguments[key], text.clone());
             let pointer = format!("/{}", key.replace('~', "~0").replace('/', "~1"));
             let descendants = format!("{pointer}/");
-            let invalid = if valid {
-                !validator.is_valid(&arguments)
+            let now = validator.is_valid(&arguments);
+            if !now
+                && (valid
+                    || validator
+                        .iter_errors(&arguments)
+                        .any(|error| rejects_parameter(&error, &pointer, &descendants)))
+            {
+                arguments[key] = parsed;
             } else {
-                validator
-                    .iter_errors(&arguments)
-                    .any(|error| rejects_parameter(&error, &pointer, &descendants))
-            };
-            if invalid {
-                arguments[&key] = parsed;
+                valid = now;
             }
+        }
+        // Values that the schema couples are text only together.
+        let mut written = arguments.clone();
+        for (key, text) in &text_arguments {
+            if written[key].is_string() {
+                written[key] = text.clone();
+            }
+        }
+        if written != arguments && validator.is_valid(&written) {
+            arguments = written;
         }
     }
     Ok((name, arguments))
