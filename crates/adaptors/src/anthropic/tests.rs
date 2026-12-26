@@ -839,6 +839,32 @@ fn tool_search_loads_only_referenced_definitions() {
         panic!("{items:?}");
     };
     assert_eq!(text_of(output), "Found: Loaded tool: read\n");
+    // A failed lookup loads nothing, even one that holds only the reference.
+    let mut failed = request.clone();
+    let result = &mut failed["messages"][0]["content"][0];
+    result["is_error"] = json!(true);
+    result["content"].as_array_mut().unwrap().truncate(2);
+    result["content"].as_array_mut().unwrap().remove(0);
+    let canonical = adaptor()
+        .to_execution_request(&adaptor().parse(raw(failed)).unwrap())
+        .unwrap()
+        .canonical;
+    let offered: Vec<_> = canonical.tools.iter().map(|tool| &tool.name).collect();
+    assert_eq!(offered, ["ToolSearch"]);
+    let Input::Items(items) = &canonical.input else {
+        panic!();
+    };
+    let [
+        InputItem::ToolResult {
+            output,
+            is_error: Some(true),
+            ..
+        },
+    ] = &items[..]
+    else {
+        panic!("{items:?}");
+    };
+    assert_eq!(text_of(output), "Failed to load tool: read\n");
     for invalid in [json!("missing"), json!(null), json!(3)] {
         request["messages"][0]["content"][0]["content"][1]["tool_name"] = invalid;
         assert!(adaptor().parse(raw(request.clone())).is_err());

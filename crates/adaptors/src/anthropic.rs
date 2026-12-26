@@ -367,7 +367,9 @@ fn project_message(
                         "tool_result blocks must precede user text",
                     ));
                 }
-                let mut output = tool_result_content(block.get("content"), tools)?;
+                let is_error = optional_bool(block, "is_error")?;
+                let failed = is_error == Some(true);
+                let mut output = tool_result_content(block.get("content"), failed, tools)?;
                 // The result's breakpoint is its last part's.
                 if let Some(ContentPart::Text { cache, .. }) = output.last_mut() {
                     *cache = CacheBreakpoint::of(block).or(cache.take());
@@ -375,7 +377,7 @@ fn project_message(
                 items.push(InputItem::ToolResult {
                     call_id: required_string(block, "tool_use_id")?,
                     output,
-                    is_error: optional_bool(block, "is_error")?,
+                    is_error,
                 });
             }
             kind => {
@@ -422,9 +424,11 @@ fn project_tool(value: &JsonValue) -> AdaptorResult<(ToolSpec, bool)> {
 }
 
 /// Client-side ToolSearch returns references to definitions in this request.
-/// Load each discovered tool once and include its name in the search result.
+/// Load each discovered tool once and include its name in the search result. A
+/// search that `failed` loads nothing, and the result says so.
 fn tool_result_content(
     value: Option<&JsonValue>,
+    failed: bool,
     tools: &mut [(ToolSpec, bool)],
 ) -> AdaptorResult<Vec<ContentPart>> {
     let Some(JsonValue::Array(blocks)) = value else {
@@ -447,13 +451,14 @@ fn tool_result_content(
                             "tool_reference names unknown tool `{name}`"
                         ))
                     })?;
-                if !*loaded {
-                    *loaded = true;
-                    output.push(ContentPart::Text {
-                        text: format!("Loaded tool: {name}\n"),
-                        cache: None,
-                    });
-                }
+                let text = if failed {
+                    format!("Failed to load tool: {name}\n")
+                } else if !std::mem::replace(loaded, true) {
+                    format!("Loaded tool: {name}\n")
+                } else {
+                    continue;
+                };
+                output.push(ContentPart::Text { text, cache: None });
             }
             _ => {
                 return Err(AdaptorError::invalid_request(
