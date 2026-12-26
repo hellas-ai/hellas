@@ -154,6 +154,9 @@ pub struct SamplingOptions {
     pub parallel_tool_calls: Option<bool>,
     pub truncation: Option<String>,
     pub stop: Vec<String>,
+    /// How many alternative answers to return, if the client named a number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choices: Option<u32>,
     /// How long the answer should be: `low`, `medium` or `high`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verbosity: Option<String>,
@@ -315,6 +318,29 @@ pub(crate) fn merge_provenance(current: &mut Option<Provenance>, next: Provenanc
 pub struct ExecutionErrorInfo {
     pub message: String,
     pub code: Option<String>,
+}
+
+/// The stop reason for a format that cannot mark one call unfinished: a client
+/// must not run the calls it has as if the answer were whole.
+pub(crate) fn delivered_stop(stop: StopReason, unfinished_call: bool) -> StopReason {
+    match stop {
+        StopReason::EndOfText | StopReason::ToolCall if unfinished_call => {
+            StopReason::MaxOutputTokens
+        }
+        stop => stop,
+    }
+}
+
+pub(crate) fn unfinished_call(output: &[OutputItem]) -> bool {
+    output.iter().any(|item| {
+        matches!(
+            item,
+            OutputItem::ToolCall {
+                incomplete: true,
+                ..
+            }
+        )
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -55,3 +55,51 @@ pub use wire::{
     MAX_SSE_RESPONSE_BYTES, RenderContext, SseDecoder, WireBody, WireEventData, WireHeaders,
     WireResponse, WireStreamEvent,
 };
+
+#[cfg(test)]
+mod dialect_qa_controls {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn qa_chat_multiple_choices_are_not_silently_truncated() {
+        let mut decoder = seller::Decoder::for_dialect(seller::Dialect::OpenaiChat);
+        let chunk = json!({"choices": [
+            {"index":0,"delta":{"content":"one"},"finish_reason":"stop"},
+            {"index":1,"delta":{"content":"two"},"finish_reason":"stop"}
+        ]});
+        let stream = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+        let Ok(mut events) = decoder.push(stream.as_bytes()) else {
+            return;
+        };
+        let Ok(end) = decoder.finish() else { return };
+        events.extend(end);
+        let texts: Vec<_> = events
+            .into_iter()
+            .filter_map(|event| match event {
+                OutputEvent::TextDelta { index, delta, .. } => Some((index, delta)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec![(0, "one".into()), (1, "two".into())]);
+    }
+
+    #[test]
+    fn qa_legacy_completions_project_generation_controls() {
+        let adaptor = openai::completions::OpenAiCompletionsAdaptor;
+        let raw = RawRequest::from_value(json!({
+            "model":"m","prompt":"hi","stop":["END"],"temperature":0.5,"top_p":0.75
+        }))
+        .unwrap();
+        let parsed = adaptor.parse(raw).unwrap();
+        let sampling = adaptor
+            .to_execution_request(&parsed)
+            .unwrap()
+            .canonical
+            .sampling;
+        assert_eq!(
+            (sampling.stop, sampling.temperature, sampling.top_p),
+            (vec!["END".to_string()], Some(0.5), Some(0.75))
+        );
+    }
+}

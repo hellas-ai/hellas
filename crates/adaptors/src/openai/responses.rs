@@ -3,18 +3,20 @@ pub(crate) mod seller;
 
 use serde::Deserialize;
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
+use std::collections::BTreeMap;
 
-use super::{collected_logprobs, logprobs_json, project_response_format};
+use super::{logprobs_json, project_response_format};
 
 use crate::{
     AdaptorError, AdaptorResult, CanonicalExecution, ContentPart, ExecutionRequest,
     ExecutionResult, Input, InputItem, Message, ModelRef, OutputEvent, OutputItem, ProviderItem,
-    RawRequest, ReasoningItem, ReasoningOptions, RenderContext, StopReason, StructuredDelta,
-    TextChannel, ToolCallEnd, ToolCallStart, ToolChoice, ToolKind, ToolSpec, Usage, WireAdaptor,
-    WireResponse, WireStreamEvent,
+    RawRequest, ReasoningItem, ReasoningOptions, RenderContext, StopReason, TextChannel,
+    ToolCallEnd, ToolCallStart, ToolChoice, ToolKind, ToolSpec, Usage, WireAdaptor, WireResponse,
+    WireStreamEvent,
     json::{
-        optional_array, optional_bool, optional_f32, optional_string, optional_u32, present,
-        provenance_json, required_array, required_string,
+        attach_hellas, json_to_wire_string, optional_array, optional_bool, optional_f32,
+        optional_string, optional_u32, present, required_array, required_string,
+        structured_delta_string,
     },
 };
 
@@ -47,39 +49,35 @@ pub struct ResponseSampling {
     pub truncation: Option<String>,
 }
 
+/// A response as it is assembled. A buffered response is assembled the same
+/// way, and only its events are left out.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResponsesStreamState {
     response_id: String,
-    reasoning_id: String,
     message_id: String,
     created_at: i64,
-    sequence_number: u64,
-    reasoning_text: String,
-    text: String,
     started: bool,
-    next_output_index: usize,
-    reasoning_output_index: Option<usize>,
-    message_output_index: Option<usize>,
     usage: Option<Usage>,
     provenance: Option<crate::Provenance>,
-    tool_calls: Vec<ResponseToolCallState>,
-    /// Provider items carried whole, by output index, as last added or done.
-    provider_items: Vec<(usize, JsonValue)>,
-    /// Annotations on the message's output text.
-    annotations: Vec<JsonValue>,
-    /// Log probabilities of the message's output text.
-    logprobs: Vec<crate::TokenLogprob>,
+    /// The output items by output index, as the client last saw them.
+    output: Vec<JsonValue>,
+    /// The item that takes text.
+    open: Option<OpenItem>,
+    /// The output index of each tool call, by its event index.
+    calls: BTreeMap<usize, usize>,
+    refused: bool,
+    sequence_number: u64,
+    /// Events not yet returned.
+    events: Vec<WireStreamEvent>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ResponseToolCallState {
-    parser_index: usize,
+/// A message or reasoning item still receiving text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OpenItem {
     output_index: usize,
-    id: String,
-    name: String,
-    namespace: Option<String>,
-    incomplete: bool,
-    arguments: String,
+    /// The index its text events carry, once the first has come.
+    source: Option<usize>,
+    reasoning: bool,
 }
 
 impl WireAdaptor for OpenAiResponsesAdaptor {
@@ -103,23 +101,18 @@ impl WireAdaptor for OpenAiResponsesAdaptor {
         context: RenderContext,
     ) -> Self::StreamState {
         ResponsesStreamState {
-            reasoning_id: format!("{}_reasoning", context.response_id),
             response_id: context.response_id,
             message_id: context.message_id,
             created_at: context.created_at,
-            sequence_number: 0,
-            reasoning_text: String::new(),
-            text: String::new(),
             started: false,
-            next_output_index: 0,
-            reasoning_output_index: None,
-            message_output_index: None,
             usage: None,
             provenance: None,
-            tool_calls: Vec::new(),
-            provider_items: Vec::new(),
-            annotations: Vec::new(),
-            logprobs: Vec::new(),
+            output: Vec::new(),
+            open: None,
+            calls: BTreeMap::new(),
+            refused: false,
+            sequence_number: 0,
+            events: Vec::new(),
         }
     }
 
@@ -129,35 +122,78 @@ impl WireAdaptor for OpenAiResponsesAdaptor {
         result: ExecutionResult,
         context: RenderContext,
     ) -> AdaptorResult<WireResponse> {
-        let failed = result.error.as_ref();
-        let status = terminal_status(result.stop_reason);
-        let mut body = response_json(ResponseJsonParts {
-            response_id: &context.response_id,
-            created_at: context.created_at,
-            model: &request.model,
-            status: if failed.is_some() { "failed" } else { status },
-            output: output_items_json(
-                &context.message_id,
-                &result.output,
-                if failed.is_some() {
-                    "incomplete"
-                } else {
-                    status
-                },
-            )?,
-            usage: result.usage,
-            metadata: request_metadata(request),
-            provenance: result.provenance.as_ref(),
-        });
-        if let Some(error) = failed {
-            body["error"] = json!({
-                "code": error.code.clone().unwrap_or_else(|| "server_error".to_string()),
-                "message": error.message.clone(),
-            });
-        } else {
-            apply_terminal_details(&mut body, result.stop_reason);
+        let mut state = self.initial_state(request, context);
+        state.usage = result.usage;
+        state.provenance = result.provenance;
+        // Each text is an item of its own, except that a message can hold an
+        // answer and a refusal.
+        let mut source = 0;
+        let mut message = None;
+        for item in result.output {
+            let answer = matches!(
+                &item,
+                OutputItem::Text {
+                    channel: TextChannel::Output,
+                    ..
+                }
+            );
+            match item {
+                OutputItem::Text { text, channel } => {
+                    let same = channel != TextChannel::Reasoning
+                        && message
+                            .replace(answer)
+                            .is_some_and(|before| before != answer);
+                    source += usize::from(!same);
+                    state.text(source, channel, text);
+                    continue;
+                }
+                OutputItem::StructuredJson(value) => {
+                    state.text(source, TextChannel::Output, json_to_wire_string(&value));
+                    message = Some(true);
+                    continue;
+                }
+                OutputItem::Annotation(annotation) => {
+                    state.annotation(annotation);
+                    continue;
+                }
+                OutputItem::Logprobs(tokens) => {
+                    state.logprobs(tokens);
+                    continue;
+                }
+                OutputItem::ToolCall {
+                    id,
+                    name,
+                    namespace,
+                    incomplete,
+                    arguments,
+                } => {
+                    let index = state.calls.len();
+                    state.start_call(ToolCallStart {
+                        index,
+                        id: Some(id),
+                        name,
+                    })?;
+                    state.end_call(ToolCallEnd {
+                        index,
+                        arguments,
+                        namespace,
+                        incomplete,
+                    })?;
+                }
+                OutputItem::Reasoning(ReasoningItem::Responses(item)) => state.reasoning(item),
+                OutputItem::Reasoning(ReasoningItem::Messages(_)) => {}
+                OutputItem::Raw(item) => state.provider_item(ProviderItem::Done(item))?,
+            }
+            message = None;
         }
-        Ok(WireResponse::json(200, body))
+        if state.output.is_empty() {
+            state.text(source, TextChannel::Output, String::new());
+        }
+        let outcome = match result.error {
+            Some(error) => Err((error.message, error.code)),
+            None => Ok(result.stop_reason),
+        };
+        Ok(WireResponse::json(200, state.finish(request, outcome)))
     }
 
     fn render_stream_start(
@@ -169,19 +205,14 @@ impl WireAdaptor for OpenAiResponsesAdaptor {
             return Ok(Vec::new());
         }
         state.started = true;
-
-        let created = response_event(
-            "response.created",
-            response_status_payload(state, request, "queued", Vec::new(), None),
-            state,
-        );
-        let in_progress = response_event(
-            "response.in_progress",
-            response_status_payload(state, request, "in_progress", Vec::new(), None),
-            state,
-        );
-
-        Ok(vec![created, in_progress])
+        for (name, status) in [
+            ("response.created", "queued"),
+            ("response.in_progress", "in_progress"),
+        ] {
+            let response = state.response(request, status);
+            state.event(name, json!({"response": response}));
+        }
+        Ok(std::mem::take(&mut state.events))
     }
 
     fn attest(&self, state: &mut Self::StreamState, provenance: crate::Provenance) {
@@ -207,115 +238,41 @@ impl WireAdaptor for OpenAiResponsesAdaptor {
     ) -> AdaptorResult<Vec<WireStreamEvent>> {
         match event {
             OutputEvent::TextDelta {
+                index,
                 delta,
-                channel: TextChannel::Output,
-                ..
-            } => {
-                let mut events = ensure_message_item_started(state);
-                let output_index = state
-                    .message_output_index
-                    .expect("message item is started before text deltas");
-                state.text.push_str(&delta);
-                events.push(response_event(
-                    "response.output_text.delta",
-                    json!({
-                        "item_id": state.message_id,
-                        "output_index": output_index,
-                        "content_index": 0,
-                        "delta": delta,
-                    }),
-                    state,
-                ));
-                Ok(events)
+                channel,
+            } => state.text(index, channel, delta),
+            OutputEvent::StructuredOutputDelta(delta) => {
+                state.text(0, TextChannel::Output, structured_delta_string(delta))
             }
-            OutputEvent::TextDelta {
-                delta,
-                channel: TextChannel::Reasoning,
-                ..
-            } => Ok(render_reasoning_delta(state, delta)),
-            OutputEvent::ToolCallStart(start) => render_tool_call_start(state, start),
+            OutputEvent::ToolCallStart(start) => state.start_call(start)?,
             OutputEvent::ToolCallArgumentsDelta(delta) => {
-                render_tool_call_arguments_delta(state, delta.index, delta.delta)
+                state.arguments(delta.index, &delta.delta)?
             }
-            OutputEvent::ToolCallEnd(end) => render_tool_call_end(state, end),
-            OutputEvent::StructuredOutputDelta(delta) => render_structured_delta(state, delta),
-            OutputEvent::ProviderItem(item) => render_provider_item(state, item),
-            OutputEvent::TextAnnotation(annotation) => Ok(render_annotation(state, annotation)),
-            OutputEvent::ReasoningItem(ReasoningItem::Responses(item)) => {
-                Ok(render_reasoning_item(state, item))
-            }
+            OutputEvent::ToolCallEnd(end) => state.end_call(end)?,
+            OutputEvent::ProviderItem(item) => state.provider_item(item)?,
+            OutputEvent::TextAnnotation(annotation) => state.annotation(annotation),
+            OutputEvent::ReasoningItem(ReasoningItem::Responses(item)) => state.reasoning(item),
             // Its thinking text arrived as reasoning deltas; the signed block
             // itself only a Messages client can send back.
-            OutputEvent::ReasoningItem(ReasoningItem::Messages(_)) => Ok(Vec::new()),
-            OutputEvent::Logprobs(tokens) => {
-                state.logprobs.extend(tokens);
-                Ok(Vec::new())
-            }
-            OutputEvent::Adaptor(_) => Err(AdaptorError::unsupported(
-                "OpenAI Responses cannot render another adaptor's signed events",
-            )),
-            OutputEvent::Usage(usage) => {
-                state.usage = Some(usage);
-                Ok(Vec::new())
-            }
-            OutputEvent::Provenance(provenance) => {
-                self.attest(state, provenance.into());
-                Ok(Vec::new())
-            }
-            OutputEvent::Error { message, code } => {
-                let mut events = finish_open_items(state, "incomplete");
-                let mut response = response_json(ResponseJsonParts {
-                    response_id: &state.response_id,
-                    created_at: state.created_at,
-                    model: &request.model,
-                    status: "failed",
-                    output: completed_output_items(state, "incomplete"),
-                    usage: state.usage,
-                    metadata: request_metadata(request),
-                    provenance: state.provenance.as_ref(),
-                });
-                response["error"] = json!({
-                    "code": code.unwrap_or_else(|| "server_error".to_string()),
-                    "message": message,
-                });
-                events.push(response_event(
-                    "response.failed",
-                    json!({
-                        "response": response,
-                    }),
-                    state,
+            OutputEvent::ReasoningItem(ReasoningItem::Messages(_)) => {}
+            OutputEvent::Logprobs(tokens) => state.logprobs(tokens),
+            OutputEvent::Adaptor(_) => {
+                return Err(AdaptorError::unsupported(
+                    "OpenAI Responses cannot render another adaptor's signed events",
                 ));
-                Ok(events)
+            }
+            OutputEvent::Usage(usage) => state.usage = Some(usage),
+            OutputEvent::Provenance(provenance) => self.attest(state, provenance.into()),
+            OutputEvent::Error { message, code } => {
+                state.finish(request, Err((message, code)));
             }
             OutputEvent::Finished { usage, stop_reason } => {
-                if let Some(usage) = usage {
-                    state.usage = Some(usage);
-                }
-                let status = terminal_status(stop_reason);
-                let mut events = finish_open_items(state, status);
-                let output = completed_output_items(state, status);
-                let mut response = response_json(ResponseJsonParts {
-                    response_id: &state.response_id,
-                    created_at: state.created_at,
-                    model: &request.model,
-                    status,
-                    output,
-                    usage: state.usage,
-                    metadata: request_metadata(request),
-                    provenance: state.provenance.as_ref(),
-                });
-                apply_terminal_details(&mut response, stop_reason);
-                let completed = response_event(
-                    terminal_response_event(stop_reason),
-                    json!({
-                        "response": response,
-                    }),
-                    state,
-                );
-                events.push(completed);
-                Ok(events)
+                state.usage = usage.or(state.usage);
+                state.finish(request, Ok(stop_reason));
             }
         }
+        Ok(std::mem::take(&mut state.events))
     }
 
     fn render_error(&self, status: u16, message: String) -> WireResponse {
@@ -639,730 +596,436 @@ fn project_tool_choice(value: &JsonValue) -> ToolChoice {
     }
 }
 
-fn output_items_json(
-    message_id: &str,
-    output: &[OutputItem],
-    status: &str,
-) -> AdaptorResult<Vec<JsonValue>> {
-    let mut text = String::new();
-    let mut annotations = Vec::new();
-    let mut items = Vec::new();
-    // A complete reasoning item already holds its summary text.
-    let carried_reasoning = output
-        .iter()
-        .any(|item| matches!(item, OutputItem::Reasoning(ReasoningItem::Responses(_))));
-    for item in output {
-        match item {
-            OutputItem::Text {
-                text: part,
-                channel: TextChannel::Output,
-            } => text.push_str(part),
-            OutputItem::Text {
-                channel: TextChannel::Reasoning,
-                ..
-            } if carried_reasoning => {}
-            OutputItem::Text {
-                text: part,
-                channel: TextChannel::Reasoning,
-            } => items.push(json!({
-                "id": format!("{message_id}_reasoning"),
-                "type": "reasoning",
-                "summary": [],
-                "content": [{"type": "reasoning_text", "text": part}],
-            })),
-            OutputItem::ToolCall {
-                id,
-                name,
-                namespace,
-                arguments,
-                incomplete,
-            } => items.push(function_call_json(
-                id,
-                name,
-                namespace.as_deref(),
-                &json_to_output_string(arguments),
-                *incomplete,
-                status,
-            )),
-            OutputItem::Reasoning(ReasoningItem::Responses(item)) => items.push(item.clone()),
-            OutputItem::Reasoning(ReasoningItem::Messages(_)) => {}
-            OutputItem::Logprobs(_) => {}
-            OutputItem::StructuredJson(value) => text.push_str(&json_to_output_string(value)),
-            OutputItem::Raw(value) => items.push(value.clone()),
-            OutputItem::Annotation(value) => annotations.push(value.clone()),
-        }
+impl ResponsesStreamState {
+    fn event(&mut self, name: &str, mut data: JsonValue) {
+        data["type"] = json!(name);
+        data["sequence_number"] = json!(self.sequence_number);
+        self.sequence_number += 1;
+        self.events
+            .push(WireStreamEvent::json(Some(name.to_string()), data));
     }
-    if !text.is_empty() || items.is_empty() {
-        items.insert(
-            0,
-            message_item_json(
-                message_id,
-                status,
-                vec![output_text_json(
-                    &text,
-                    &annotations,
-                    &collected_logprobs(output),
-                )],
-            ),
+
+    /// An event about one output item.
+    fn item_event(&mut self, name: &str, output_index: usize, mut data: JsonValue) {
+        data["item_id"] = self.output[output_index]["id"].clone();
+        data["output_index"] = json!(output_index);
+        self.event(name, data);
+    }
+
+    /// Begin an item, which ends the one that was taking text.
+    fn add(&mut self, item: JsonValue) -> usize {
+        self.close("completed");
+        let output_index = self.output.len();
+        self.event(
+            "response.output_item.added",
+            json!({"output_index": output_index, "item": item}),
+        );
+        self.output.push(item);
+        output_index
+    }
+
+    fn done(&mut self, output_index: usize) {
+        let item = self.output[output_index].clone();
+        self.event(
+            "response.output_item.done",
+            json!({"output_index": output_index, "item": item}),
         );
     }
-    Ok(items)
-}
 
-fn render_tool_call_start(
-    state: &mut ResponsesStreamState,
-    start: ToolCallStart,
-) -> AdaptorResult<Vec<WireStreamEvent>> {
-    let id = start
-        .id
-        .ok_or_else(|| AdaptorError::render("Responses tool call start requires an id"))?;
-    if state
-        .tool_calls
-        .iter()
-        .any(|call| call.parser_index == start.index)
-    {
-        return Err(AdaptorError::render(format!(
-            "duplicate tool call start for index {}",
-            start.index
-        )));
-    }
-    let output_index = next_output_index(state);
-    state.tool_calls.push(ResponseToolCallState {
-        parser_index: start.index,
-        output_index,
-        id: id.clone(),
-        name: start.name.clone(),
-        namespace: None,
-        incomplete: false,
-        arguments: String::new(),
-    });
-
-    Ok(vec![response_event(
-        "response.output_item.added",
-        json!({
-            "output_index": output_index,
-            "item": {
-                "id": id,
-                "type": "function_call",
-                "call_id": id,
-                "name": start.name,
-                "arguments": "",
-                "status": "in_progress",
-            },
-        }),
-        state,
-    )])
-}
-
-fn ensure_message_item_started(state: &mut ResponsesStreamState) -> Vec<WireStreamEvent> {
-    if state.message_output_index.is_some() {
-        return Vec::new();
-    }
-    let output_index = next_output_index(state);
-    state.message_output_index = Some(output_index);
-    let item = message_item_json(&state.message_id, "in_progress", Vec::new());
-    let part = output_text_json("", &[], &[]);
-    vec![
-        response_event(
-            "response.output_item.added",
-            json!({
-                "output_index": output_index,
-                "item": item,
-            }),
-            state,
-        ),
-        response_event(
-            "response.content_part.added",
-            json!({
-                "item_id": state.message_id,
-                "output_index": output_index,
-                "content_index": 0,
-                "part": part,
-            }),
-            state,
-        ),
-    ]
-}
-
-fn render_reasoning_delta(state: &mut ResponsesStreamState, delta: String) -> Vec<WireStreamEvent> {
-    let mut events = ensure_reasoning_item_started(state);
-    let output_index = state
-        .reasoning_output_index
-        .expect("reasoning item is started before reasoning deltas");
-    state.reasoning_text.push_str(&delta);
-    events.push(response_event(
-        "response.reasoning_summary_text.delta",
-        json!({
-            "item_id": state.reasoning_id,
-            "output_index": output_index,
-            "summary_index": 0,
-            "delta": delta,
-        }),
-        state,
-    ));
-    events
-}
-
-/// A complete reasoning item ends the reasoning streamed so far, or stands
-/// alone. It keeps the vendor's own id and fields, `encrypted_content`
-/// included, so the client can send it back.
-fn render_reasoning_item(
-    state: &mut ResponsesStreamState,
-    item: JsonValue,
-) -> Vec<WireStreamEvent> {
-    let mut events = Vec::new();
-    let output_index = match state.reasoning_output_index {
-        Some(output_index) => {
-            events.extend(finish_reasoning_summary(state, output_index));
-            output_index
+    /// `first` for the response's first item of a type; a later one is told
+    /// apart by its output index.
+    fn item_id(&self, first: String, kind: &str) -> String {
+        match self.output.iter().any(|item| item["type"] == kind) {
+            false => first,
+            true => format!("{first}_{}", self.output.len()),
         }
-        None => {
-            let output_index = next_output_index(state);
-            events.push(response_event(
-                "response.output_item.added",
-                json!({"output_index": output_index, "item": item}),
-                state,
-            ));
-            output_index
-        }
-    };
-    // Later reasoning starts a new item.
-    state.reasoning_output_index = None;
-    state.reasoning_text.clear();
-    state.reasoning_id = format!("{}_reasoning_{output_index}", state.response_id);
-    state.provider_items.push((output_index, item.clone()));
-    events.push(response_event(
-        "response.output_item.done",
-        json!({"output_index": output_index, "item": item}),
-        state,
-    ));
-    events
-}
-
-fn ensure_reasoning_item_started(state: &mut ResponsesStreamState) -> Vec<WireStreamEvent> {
-    if state.reasoning_output_index.is_some() {
-        return Vec::new();
     }
-    let output_index = next_output_index(state);
-    state.reasoning_output_index = Some(output_index);
-    vec![
-        response_event(
-            "response.output_item.added",
-            json!({
-                "output_index": output_index,
-                "item": reasoning_item_json(&state.reasoning_id, "in_progress", &state.reasoning_text),
-            }),
-            state,
-        ),
-        response_event(
-            "response.reasoning_summary_part.added",
-            json!({
-                "item_id": state.reasoning_id,
-                "output_index": output_index,
-                "summary_index": 0,
-                "part": {
-                    "type": "summary_text",
-                    "text": "",
-                },
-            }),
-            state,
-        ),
-    ]
-}
 
-fn finish_open_items(state: &mut ResponsesStreamState, item_status: &str) -> Vec<WireStreamEvent> {
-    let mut events = finish_reasoning_item(state, item_status);
-    events.extend(finish_message_item(state, item_status));
-    events
-}
-
-fn finish_reasoning_item(
-    state: &mut ResponsesStreamState,
-    item_status: &str,
-) -> Vec<WireStreamEvent> {
-    let Some(output_index) = state.reasoning_output_index else {
-        return Vec::new();
-    };
-    let mut events = finish_reasoning_summary(state, output_index);
-    events.push(response_event(
-        "response.output_item.done",
-        json!({
-            "output_index": output_index,
-            "item": reasoning_item_json(&state.reasoning_id, item_status, &state.reasoning_text),
-        }),
-        state,
-    ));
-    events
-}
-
-fn finish_reasoning_summary(
-    state: &mut ResponsesStreamState,
-    output_index: usize,
-) -> Vec<WireStreamEvent> {
-    vec![
-        response_event(
-            "response.reasoning_summary_text.done",
-            json!({
-                "item_id": state.reasoning_id,
-                "output_index": output_index,
-                "summary_index": 0,
-                "text": state.reasoning_text,
-            }),
-            state,
-        ),
-        response_event(
-            "response.reasoning_summary_part.done",
-            json!({
-                "item_id": state.reasoning_id,
-                "output_index": output_index,
-                "summary_index": 0,
-                "part": {
-                    "type": "summary_text",
-                    "text": state.reasoning_text,
-                },
-            }),
-            state,
-        ),
-    ]
-}
-
-fn finish_message_item(
-    state: &mut ResponsesStreamState,
-    item_status: &str,
-) -> Vec<WireStreamEvent> {
-    let Some(output_index) = state.message_output_index else {
-        return Vec::new();
-    };
-    let completed_text = output_text_json(&state.text, &state.annotations, &state.logprobs);
-    let item = message_item_json(&state.message_id, item_status, vec![completed_text.clone()]);
-    vec![
-        response_event(
-            "response.output_text.done",
-            json!({
-                "item_id": state.message_id,
-                "output_index": output_index,
-                "content_index": 0,
-                "text": state.text,
-            }),
-            state,
-        ),
-        response_event(
-            "response.content_part.done",
-            json!({
-                "item_id": state.message_id,
-                "output_index": output_index,
-                "content_index": 0,
-                "part": completed_text,
-            }),
-            state,
-        ),
-        response_event(
-            "response.output_item.done",
-            json!({
-                "output_index": output_index,
-                "item": item,
-            }),
-            state,
-        ),
-    ]
-}
-
-fn completed_output_items(state: &ResponsesStreamState, item_status: &str) -> Vec<JsonValue> {
-    let mut items = Vec::with_capacity(state.tool_calls.len() + 2);
-    if let Some(output_index) = state.reasoning_output_index {
-        items.push((
+    /// The open item for text of one channel from `source`, begun if needed.
+    fn open(&mut self, source: usize, reasoning: bool) -> usize {
+        if let Some(open) = &mut self.open
+            && open.reasoning == reasoning
+            && *open.source.get_or_insert(source) == source
+        {
+            return open.output_index;
+        }
+        let item = if reasoning {
+            let id = self.item_id(format!("{}_reasoning", self.response_id), "reasoning");
+            json!({"id": id, "type": "reasoning", "status": "in_progress", "summary": []})
+        } else {
+            let id = self.item_id(self.message_id.clone(), "message");
+            json!({"id": id, "type": "message", "status": "in_progress", "role": "assistant",
+                   "content": [], "annotations": []})
+        };
+        let output_index = self.add(item);
+        self.open = Some(OpenItem {
             output_index,
-            reasoning_item_json(&state.reasoning_id, item_status, &state.reasoning_text),
-        ));
+            source: Some(source),
+            reasoning,
+        });
+        output_index
     }
-    if let Some(output_index) = state.message_output_index {
-        items.push((
+
+    /// The item's last part and its position, if it is of this type.
+    fn last_part(&self, output_index: usize, part: &Part) -> Option<(usize, &JsonValue)> {
+        let parts = self.output[output_index][part.list].as_array()?;
+        let last = parts.last().filter(|last| last["type"] == part.kind)?;
+        Some((parts.len() - 1, last))
+    }
+
+    /// The position of the part that takes text of this type, begun if the
+    /// item's last part is of another.
+    fn part(&mut self, output_index: usize, part: &Part) -> usize {
+        if let Some((index, _)) = self.last_part(output_index, part) {
+            return index;
+        }
+        self.close_part(output_index);
+        let count = self.output[output_index][part.list]
+            .as_array()
+            .map_or(0, Vec::len);
+        let mut value = json!({"type": part.kind, part.field: ""});
+        if part.kind == "output_text" {
+            value["annotations"] = json!([]);
+        }
+        self.item_event(
+            &format!("response.{}.added", part.event),
             output_index,
-            message_item_json(
-                &state.message_id,
-                item_status,
-                vec![output_text_json(
-                    &state.text,
-                    &state.annotations,
-                    &state.logprobs,
-                )],
-            ),
-        ));
-    }
-    items.extend(state.tool_calls.iter().map(|call| {
-        (
-            call.output_index,
-            response_tool_call_item(call, item_status),
-        )
-    }));
-    items.extend(state.provider_items.iter().cloned());
-    items.sort_by_key(|(output_index, _)| *output_index);
-    items.into_iter().map(|(_, item)| item).collect()
-}
-
-fn render_tool_call_arguments_delta(
-    state: &mut ResponsesStreamState,
-    index: usize,
-    delta: String,
-) -> AdaptorResult<Vec<WireStreamEvent>> {
-    let (id, output_index) = {
-        let call = response_tool_call_mut(state, index)?;
-        call.arguments.push_str(&delta);
-        (call.id.clone(), call.output_index)
-    };
-    Ok(vec![response_event(
-        "response.function_call_arguments.delta",
-        json!({
-            "item_id": id,
-            "output_index": output_index,
-            "delta": delta,
-        }),
-        state,
-    )])
-}
-
-fn render_tool_call_end(
-    state: &mut ResponsesStreamState,
-    end: ToolCallEnd,
-) -> AdaptorResult<Vec<WireStreamEvent>> {
-    let (id, output_index, item, arguments) = {
-        let call = response_tool_call_mut(state, end.index)?;
-        if !end.arguments.is_null() {
-            call.arguments = json_to_output_string(&end.arguments);
+            json!({part.index: count, "part": value}),
+        );
+        if let Some(parts) = self.output[output_index][part.list].as_array_mut() {
+            parts.push(value);
         }
-        call.namespace = end.namespace;
-        call.incomplete = end.incomplete;
-        (
-            call.id.clone(),
-            call.output_index,
-            response_tool_call_item(call, "completed"),
-            call.arguments.clone(),
-        )
-    };
-    Ok(vec![
-        response_event(
-            "response.function_call_arguments.done",
-            json!({
-                "item_id": id,
-                "output_index": output_index,
-                "arguments": arguments,
-            }),
-            state,
-        ),
-        response_event(
-            "response.output_item.done",
-            json!({
-                "output_index": output_index,
-                "item": item,
-            }),
-            state,
-        ),
-    ])
-}
-
-fn response_tool_call_mut(
-    state: &mut ResponsesStreamState,
-    parser_index: usize,
-) -> AdaptorResult<&mut ResponseToolCallState> {
-    state
-        .tool_calls
-        .iter_mut()
-        .find(|call| call.parser_index == parser_index)
-        .ok_or_else(|| AdaptorError::render(format!("unknown tool call index {parser_index}")))
-}
-
-fn response_tool_call_item(call: &ResponseToolCallState, status: &str) -> JsonValue {
-    function_call_json(
-        &call.id,
-        &call.name,
-        call.namespace.as_deref(),
-        &call.arguments,
-        call.incomplete,
-        status,
-    )
-}
-
-fn function_call_json(
-    id: &str,
-    name: &str,
-    namespace: Option<&str>,
-    arguments: &str,
-    incomplete: bool,
-    status: &str,
-) -> JsonValue {
-    let status = if incomplete { "incomplete" } else { status };
-    let mut item = json!({
-        "id": id,
-        "type": "function_call",
-        "call_id": id,
-        "name": name,
-        "arguments": arguments,
-        "status": status,
-    });
-    if let Some(namespace) = namespace {
-        item["namespace"] = json!(namespace);
+        count
     }
-    item
-}
 
-/// A provider item keeps its own id and JSON; only its output index and its
-/// events' stream positions are this response's.
-fn render_provider_item(
-    state: &mut ResponsesStreamState,
-    item: ProviderItem,
-) -> AdaptorResult<Vec<WireStreamEvent>> {
-    let text = |value: &JsonValue, key: &str| {
-        value
-            .get(key)
-            .and_then(JsonValue::as_str)
-            .map(str::to_owned)
-    };
-    let known = |state: &ResponsesStreamState, id: Option<String>| {
-        id.and_then(|id| {
-            state
-                .provider_items
-                .iter()
-                .position(|(_, item)| item.get("id").and_then(JsonValue::as_str) == Some(&id))
-        })
-    };
-    let mut events = Vec::new();
-    match item {
-        ProviderItem::Added(item) => {
-            if known(state, text(&item, "id")).is_some() {
-                return Err(AdaptorError::render("provider item added twice"));
-            }
-            events.push(add_provider_item(state, item));
+    fn text(&mut self, source: usize, channel: TextChannel, delta: String) {
+        self.refused |= channel == TextChannel::Refusal;
+        let part = match channel {
+            TextChannel::Output => &OUTPUT_TEXT,
+            TextChannel::Refusal => &REFUSAL,
+            TextChannel::Reasoning => &SUMMARY,
+        };
+        let output_index = self.open(source, channel == TextChannel::Reasoning);
+        let index = self.part(output_index, part);
+        if let JsonValue::String(text) =
+            &mut self.output[output_index][part.list][index][part.field]
+        {
+            text.push_str(&delta);
         }
-        ProviderItem::Done(item) => {
-            let position = match known(state, text(&item, "id")) {
-                Some(position) => position,
-                None => {
-                    events.push(add_provider_item(state, item.clone()));
-                    state.provider_items.len() - 1
-                }
+        self.item_event(
+            &format!("response.{}.delta", part.text_event),
+            output_index,
+            json!({part.index: index, "delta": delta}),
+        );
+    }
+
+    /// The answer text that annotations and log probabilities describe.
+    fn answer(&mut self) -> (usize, usize) {
+        let source = self
+            .open
+            .filter(|open| !open.reasoning)
+            .and_then(|open| open.source)
+            .unwrap_or(0);
+        let output_index = self.open(source, false);
+        (output_index, self.part(output_index, &OUTPUT_TEXT))
+    }
+
+    fn annotation(&mut self, annotation: JsonValue) {
+        let (output_index, index) = self.answer();
+        let mut position = 0;
+        if let JsonValue::Array(annotations) =
+            &mut self.output[output_index]["content"][index]["annotations"]
+        {
+            position = annotations.len();
+            annotations.push(annotation.clone());
+        }
+        self.item_event(
+            "response.output_text.annotation.added",
+            output_index,
+            json!({"content_index": index, "annotation_index": position, "annotation": annotation}),
+        );
+    }
+
+    fn logprobs(&mut self, tokens: Vec<crate::TokenLogprob>) {
+        // They describe text already sent, so without any they say nothing.
+        if self.open.is_none_or(|open| open.reasoning) {
+            return;
+        }
+        let (output_index, index) = self.answer();
+        let part = &mut self.output[output_index]["content"][index];
+        let JsonValue::Array(tokens) = logprobs_json(&tokens) else {
+            return;
+        };
+        match &mut part["logprobs"] {
+            JsonValue::Array(before) => before.extend(tokens),
+            none => *none = JsonValue::Array(tokens),
+        }
+    }
+
+    /// End the open item's last part, if it has one.
+    fn close_part(&mut self, output_index: usize) {
+        for part in [&OUTPUT_TEXT, &REFUSAL, &SUMMARY] {
+            let Some((index, value)) = self.last_part(output_index, part) else {
+                continue;
             };
-            state.provider_items[position].1 = item.clone();
-            let output_index = state.provider_items[position].0;
-            events.push(response_event(
-                "response.output_item.done",
-                json!({"output_index": output_index, "item": item}),
-                state,
-            ));
-        }
-        ProviderItem::Event(mut event) => {
-            let position = known(state, text(&event, "item_id"))
-                .ok_or_else(|| AdaptorError::render("provider event for an unknown item"))?;
-            let name = text(&event, "type")
-                .ok_or_else(|| AdaptorError::render("provider event without a type"))?;
-            let object = event
-                .as_object_mut()
-                .ok_or_else(|| AdaptorError::render("provider event is not an object"))?;
-            object.remove("sequence_number");
-            object.insert(
-                "output_index".into(),
-                json!(state.provider_items[position].0),
+            let value = value.clone();
+            self.item_event(
+                &format!("response.{}.done", part.text_event),
+                output_index,
+                json!({part.index: index, part.field: value[part.field]}),
             );
-            events.push(response_event(&name, event, state));
+            self.item_event(
+                &format!("response.{}.done", part.event),
+                output_index,
+                json!({part.index: index, "part": value}),
+            );
         }
     }
-    Ok(events)
-}
 
-fn add_provider_item(state: &mut ResponsesStreamState, item: JsonValue) -> WireStreamEvent {
-    let output_index = next_output_index(state);
-    state.provider_items.push((output_index, item.clone()));
-    response_event(
-        "response.output_item.added",
-        json!({"output_index": output_index, "item": item}),
-        state,
-    )
-}
-
-fn render_annotation(
-    state: &mut ResponsesStreamState,
-    annotation: JsonValue,
-) -> Vec<WireStreamEvent> {
-    let mut events = ensure_message_item_started(state);
-    let output_index = state
-        .message_output_index
-        .expect("message item is started before annotations");
-    let annotation_index = state.annotations.len();
-    state.annotations.push(annotation.clone());
-    events.push(response_event(
-        "response.output_text.annotation.added",
-        json!({
-            "item_id": state.message_id,
-            "output_index": output_index,
-            "content_index": 0,
-            "annotation_index": annotation_index,
-            "annotation": annotation,
-        }),
-        state,
-    ));
-    events
-}
-
-fn render_structured_delta(
-    state: &mut ResponsesStreamState,
-    delta: StructuredDelta,
-) -> AdaptorResult<Vec<WireStreamEvent>> {
-    let rendered = match delta {
-        StructuredDelta::Text(text) => text,
-        StructuredDelta::Json(value) => json_to_output_string(&value),
-    };
-    let mut events = ensure_message_item_started(state);
-    let output_index = state
-        .message_output_index
-        .expect("message item is started before structured deltas");
-    state.text.push_str(&rendered);
-    events.push(response_event(
-        "response.output_text.delta",
-        json!({
-            "item_id": state.message_id,
-            "output_index": output_index,
-            "content_index": 0,
-            "delta": rendered,
-        }),
-        state,
-    ));
-    Ok(events)
-}
-
-fn response_status_payload(
-    state: &ResponsesStreamState,
-    request: &ParsedResponseRequest,
-    status: &str,
-    output: Vec<JsonValue>,
-    usage: Option<Usage>,
-) -> JsonValue {
-    json!({
-        "response": response_json(ResponseJsonParts {
-            response_id: &state.response_id,
-            created_at: state.created_at,
-            model: &request.model,
-            status,
-            output,
-            usage,
-            metadata: request_metadata(request),
-            provenance: state.provenance.as_ref(),
-        }),
-    })
-}
-
-struct ResponseJsonParts<'a> {
-    response_id: &'a str,
-    created_at: i64,
-    model: &'a str,
-    status: &'a str,
-    output: Vec<JsonValue>,
-    usage: Option<Usage>,
-    metadata: Option<&'a JsonValue>,
-    provenance: Option<&'a crate::Provenance>,
-}
-
-fn response_json(parts: ResponseJsonParts<'_>) -> JsonValue {
-    let mut object = json!({
-        "id": parts.response_id,
-        "object": "response",
-        "created_at": parts.created_at,
-        "status": parts.status,
-        "model": parts.model,
-        "output": parts.output,
-    });
-    if let Some(usage) = parts.usage {
-        object["usage"] = usage_json(usage);
-    }
-    if let Some(metadata) = parts.metadata {
-        object["metadata"] = metadata.clone();
-    }
-    if let Some(provenance) = parts.provenance.and_then(provenance_json) {
-        object["hellas"] = provenance;
-    }
-    object
-}
-
-fn request_metadata(request: &ParsedResponseRequest) -> Option<&JsonValue> {
-    request.raw.value().get("metadata")
-}
-
-fn message_item_json(message_id: &str, status: &str, content: Vec<JsonValue>) -> JsonValue {
-    json!({
-        "id": message_id,
-        "type": "message",
-        "status": status,
-        "role": "assistant",
-        "content": content,
-        "annotations": [],
-    })
-}
-
-fn reasoning_item_json(reasoning_id: &str, status: &str, text: &str) -> JsonValue {
-    let summary = if text.is_empty() {
-        Vec::new()
-    } else {
-        vec![json!({
-            "type": "summary_text",
-            "text": text,
-        })]
-    };
-    json!({
-        "id": reasoning_id,
-        "type": "reasoning",
-        "status": status,
-        "summary": summary,
-    })
-}
-
-fn output_text_json(
-    text: &str,
-    annotations: &[JsonValue],
-    logprobs: &[crate::TokenLogprob],
-) -> JsonValue {
-    let mut part = json!({
-        "type": "output_text",
-        "text": text,
-        "annotations": annotations,
-    });
-    if !logprobs.is_empty() {
-        part["logprobs"] = logprobs_json(logprobs);
-    }
-    part
-}
-
-fn terminal_status(stop_reason: StopReason) -> &'static str {
-    match stop_reason {
-        StopReason::MaxOutputTokens | StopReason::ContentFilter | StopReason::Cancelled => {
-            "incomplete"
-        }
-        StopReason::EndOfText | StopReason::StopSequence | StopReason::ToolCall => "completed",
-    }
-}
-
-fn terminal_response_event(stop_reason: StopReason) -> &'static str {
-    match stop_reason {
-        StopReason::MaxOutputTokens | StopReason::ContentFilter | StopReason::Cancelled => {
-            "response.incomplete"
-        }
-        StopReason::EndOfText | StopReason::StopSequence | StopReason::ToolCall => {
-            "response.completed"
+    /// End the item that was taking text.
+    fn close(&mut self, status: &str) {
+        if let Some(open) = self.open.take() {
+            self.close_part(open.output_index);
+            self.output[open.output_index]["status"] = json!(status);
+            self.done(open.output_index);
         }
     }
-}
 
-fn apply_terminal_details(response: &mut JsonValue, stop_reason: StopReason) {
-    match stop_reason {
-        StopReason::MaxOutputTokens => {
-            response["incomplete_details"] = json!({"reason": "max_output_tokens"});
+    /// A complete reasoning item ends the reasoning streamed so far, or stands
+    /// alone. It keeps the vendor's own id and fields, `encrypted_content`
+    /// included, so the client can send it back.
+    fn reasoning(&mut self, item: JsonValue) {
+        let output_index = match self.open.take_if(|open| open.reasoning) {
+            Some(open) => {
+                self.close_part(open.output_index);
+                self.output[open.output_index] = item;
+                open.output_index
+            }
+            None => self.add(item),
+        };
+        self.done(output_index);
+    }
+
+    fn start_call(&mut self, start: ToolCallStart) -> AdaptorResult<()> {
+        let id = start
+            .id
+            .ok_or_else(|| AdaptorError::render("Responses tool call start requires an id"))?;
+        if self.calls.contains_key(&start.index) {
+            return Err(AdaptorError::render(format!(
+                "duplicate tool call start for index {}",
+                start.index
+            )));
         }
-        StopReason::Cancelled => {
-            response["incomplete_details"] = json!({"reason": "cancelled"});
+        let output_index = self.add(json!({
+            "id": id,
+            "type": "function_call",
+            "call_id": id,
+            "name": start.name,
+            "arguments": "",
+            "status": "in_progress",
+        }));
+        self.calls.insert(start.index, output_index);
+        Ok(())
+    }
+
+    fn call(&self, index: usize) -> AdaptorResult<usize> {
+        self.calls
+            .get(&index)
+            .copied()
+            .ok_or_else(|| AdaptorError::render(format!("unknown tool call index {index}")))
+    }
+
+    fn arguments(&mut self, index: usize, delta: &str) -> AdaptorResult<()> {
+        let output_index = self.call(index)?;
+        if let JsonValue::String(arguments) = &mut self.output[output_index]["arguments"] {
+            arguments.push_str(delta);
         }
-        StopReason::ContentFilter => {
-            response["incomplete_details"] = json!({"reason": "content_filter"});
+        self.item_event(
+            "response.function_call_arguments.delta",
+            output_index,
+            json!({"delta": delta}),
+        );
+        Ok(())
+    }
+
+    fn end_call(&mut self, end: ToolCallEnd) -> AdaptorResult<()> {
+        let output_index = self.call(end.index)?;
+        let call = &mut self.output[output_index];
+        // The deltas may have spelled the same arguments differently.
+        let sent = call["arguments"]
+            .as_str()
+            .and_then(|sent| serde_json::from_str::<JsonValue>(sent).ok());
+        if !end.arguments.is_null() && sent.as_ref() != Some(&end.arguments) {
+            call["arguments"] = json!(json_to_wire_string(&end.arguments));
         }
-        StopReason::EndOfText | StopReason::StopSequence | StopReason::ToolCall => {}
+        if let Some(namespace) = end.namespace {
+            call["namespace"] = json!(namespace);
+        }
+        call["status"] = json!(match end.incomplete {
+            true => "incomplete",
+            false => "completed",
+        });
+        let arguments = call["arguments"].clone();
+        self.item_event(
+            "response.function_call_arguments.done",
+            output_index,
+            json!({"arguments": arguments}),
+        );
+        self.done(output_index);
+        Ok(())
+    }
+
+    /// A provider item keeps its own id and JSON; only its output index and its
+    /// events' stream positions are this response's.
+    fn provider_item(&mut self, item: ProviderItem) -> AdaptorResult<()> {
+        let known = |id: &JsonValue| {
+            self.output
+                .iter()
+                .position(|item| id.is_string() && item["id"] == *id)
+        };
+        match item {
+            ProviderItem::Added(item) => {
+                if known(&item["id"]).is_some() {
+                    return Err(AdaptorError::render("provider item added twice"));
+                }
+                if item["type"] != "reasoning" {
+                    self.add(item);
+                    return Ok(());
+                }
+                // Its text follows as reasoning, and the item whole at its end.
+                let id = item["id"].clone();
+                let output_index = self.add(
+                    json!({"id": id, "type": "reasoning", "status": "in_progress", "summary": []}),
+                );
+                self.open = Some(OpenItem {
+                    output_index,
+                    source: None,
+                    reasoning: true,
+                });
+            }
+            ProviderItem::Done(item) => {
+                let output_index = match known(&item["id"]) {
+                    Some(output_index) => {
+                        self.output[output_index] = item;
+                        output_index
+                    }
+                    None => self.add(item),
+                };
+                self.done(output_index);
+            }
+            ProviderItem::Event(event) => {
+                let output_index = known(&event["item_id"])
+                    .ok_or_else(|| AdaptorError::render("provider event for an unknown item"))?;
+                let name = event["type"]
+                    .as_str()
+                    .ok_or_else(|| AdaptorError::render("provider event without a type"))?
+                    .to_owned();
+                self.item_event(&name, output_index, event);
+            }
+        }
+        Ok(())
+    }
+
+    /// End the response, as it stopped or as it failed.
+    fn finish(
+        &mut self,
+        request: &ParsedResponseRequest,
+        outcome: Result<StopReason, (String, Option<String>)>,
+    ) -> JsonValue {
+        let incomplete = match &outcome {
+            // Responses completes a response that declines to answer; an
+            // incomplete one is a client's cue to ask again.
+            Ok(StopReason::ContentFilter) if self.refused => None,
+            Ok(StopReason::EndOfText | StopReason::StopSequence | StopReason::ToolCall) => None,
+            Ok(StopReason::MaxOutputTokens) => Some("max_output_tokens"),
+            Ok(StopReason::ContentFilter) => Some("content_filter"),
+            Ok(StopReason::Cancelled) => Some("cancelled"),
+            Err(_) => Some("failed"),
+        };
+        let item_status = incomplete.map_or("completed", |_| "incomplete");
+        self.close(item_status);
+        for item in &mut self.output {
+            if item["type"] == "function_call" && item["status"] == "in_progress" {
+                item["status"] = json!(item_status);
+            }
+        }
+        let status = if outcome.is_err() {
+            "failed"
+        } else {
+            item_status
+        };
+        let mut response = self.response(request, status);
+        response["output"] = json!(self.output);
+        match (outcome, incomplete) {
+            (Err((message, code)), _) => {
+                response["error"] = json!({
+                    "code": code.unwrap_or_else(|| "server_error".to_string()),
+                    "message": message,
+                })
+            }
+            (Ok(_), Some(reason)) => response["incomplete_details"] = json!({"reason": reason}),
+            (Ok(_), None) => {}
+        }
+        self.event(&format!("response.{status}"), json!({"response": response}));
+        response
+    }
+
+    /// The response object, without its output.
+    fn response(&self, request: &ParsedResponseRequest, status: &str) -> JsonValue {
+        let mut object = json!({
+            "id": self.response_id,
+            "object": "response",
+            "created_at": self.created_at,
+            "status": status,
+            "model": request.model,
+            "output": [],
+        });
+        if let Some(usage) = self.usage {
+            object["usage"] = usage_json(usage);
+        }
+        if let Some(metadata) = request.raw.value().get("metadata") {
+            object["metadata"] = metadata.clone();
+        }
+        attach_hellas(object, self.provenance.as_ref())
     }
 }
+
+/// How one type of text part appears in its item and in events.
+struct Part {
+    kind: &'static str,
+    /// The item's list of parts, and the part's text.
+    list: &'static str,
+    field: &'static str,
+    index: &'static str,
+    /// The events of the part, and of its text.
+    event: &'static str,
+    text_event: &'static str,
+}
+
+const OUTPUT_TEXT: Part = Part {
+    kind: "output_text",
+    list: "content",
+    field: "text",
+    index: "content_index",
+    event: "content_part",
+    text_event: "output_text",
+};
+
+const REFUSAL: Part = Part {
+    kind: "refusal",
+    field: "refusal",
+    text_event: "refusal",
+    ..OUTPUT_TEXT
+};
+
+const SUMMARY: Part = Part {
+    kind: "summary_text",
+    list: "summary",
+    field: "text",
+    index: "summary_index",
+    event: "reasoning_summary_part",
+    text_event: "reasoning_summary_text",
+};
 
 fn usage_json(usage: Usage) -> JsonValue {
     let mut json = json!({
@@ -1378,34 +1041,10 @@ fn usage_json(usage: Usage) -> JsonValue {
     json
 }
 
-fn response_event(
-    name: &str,
-    mut data: JsonValue,
-    state: &mut ResponsesStreamState,
-) -> WireStreamEvent {
-    data["type"] = json!(name);
-    data["sequence_number"] = json!(state.sequence_number);
-    state.sequence_number = state.sequence_number.saturating_add(1);
-    WireStreamEvent::json(Some(name.to_string()), data)
-}
-
-fn next_output_index(state: &mut ResponsesStreamState) -> usize {
-    let current = state.next_output_index;
-    state.next_output_index = state.next_output_index.saturating_add(1);
-    current
-}
-
-fn json_to_output_string(value: &JsonValue) -> String {
-    match value {
-        JsonValue::String(value) => value.clone(),
-        _ => serde_json::to_string(value).expect("serializing JSON value cannot fail"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Provenance, StopReason, WireEventData};
+    use crate::{Provenance, WireEventData, seller::StreamDecoder};
 
     fn adaptor() -> OpenAiResponsesAdaptor {
         OpenAiResponsesAdaptor
@@ -2452,8 +2091,8 @@ mod tests {
         };
         let output = body["output"].as_array().unwrap();
         assert_eq!(output.len(), 2);
-        assert_eq!(output[0]["content"][0]["logprobs"], expected_logprobs);
-        assert_eq!(output[1], reasoning);
+        assert_eq!(output[0], reasoning);
+        assert_eq!(output[1]["content"][0]["logprobs"], expected_logprobs);
     }
 
     /// An explicit null is an absent field: the seller leaves it out of every

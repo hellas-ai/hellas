@@ -1641,3 +1641,590 @@ async fn chat_translation_rejects_reasoning_without_an_assistant_turn() {
         assert!(vendor.requests.lock().unwrap().is_empty());
     }
 }
+
+#[tokio::test]
+async fn qa_stream_keeps_a_whole_sse_frame_before_a_coalesced_error() {
+    let prefix = sse(&[json!({"choices":[{"index":0,"delta":{"content":"retained-prefix"}}]})]);
+    let error = sse(&[json!({"error":{"message":"late failure"}})]);
+    let mut separate = hellas_adaptors::seller::Decoder::for_dialect(Dialect::OpenaiChat);
+    let before = separate.push(prefix.as_bytes()).unwrap();
+    assert!(
+        matches!(&before[..], [OutputEvent::TextDelta {delta, ..}] if delta == "retained-prefix")
+    );
+    assert!(separate.push(error.as_bytes()).is_err());
+    let (router, _) = app(seller(Dialect::OpenaiChat), prefix + &error).await;
+    let (status, body) = post(
+        router,
+        "/v1/responses",
+        json!({"model":"m","input":"hi","stream":true}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("response.failed"), "{body}");
+    assert!(body.contains("retained-prefix"), "{body}");
+}
+
+#[tokio::test]
+async fn qa_buffered_responses_can_replay_their_own_reasoning_to_chat() {
+    let reply = sse(&[
+        json!({"choices":[{"index":0,"delta":{"reasoning_content":"think"}}]}),
+        json!({"choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":"stop"}]}),
+    ]) + "data: [DONE]\n\n";
+    let (router, _) = app(seller(Dialect::OpenaiChat), reply).await;
+    let (status, first) = post(
+        router.clone(),
+        "/v1/responses",
+        json!({"model":"m","input":"hi"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{first}");
+    let first: Value = serde_json::from_str(&first).unwrap();
+    let mut input = vec![json!({"role":"user","content":"hi"})];
+    input.extend(first["output"].as_array().unwrap().iter().cloned());
+    input.push(json!({"role":"user","content":"again"}));
+    let (status, second) = post(router, "/v1/responses", json!({"model":"m","input":input})).await;
+    assert_eq!(
+        status, 200,
+        "could not replay {}: {second}",
+        first["output"]
+    );
+}
+
+#[tokio::test]
+async fn qa_responses_keeps_parts_present_only_in_the_done_item() {
+    let reply = responses(vec![
+        json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"A"}),
+        json!({"type":"response.output_item.done","output_index":0,"item":{
+            "type":"message","content":[{"type":"output_text","text":"A"},{"type":"output_text","text":"B"}]
+        }}),
+    ]);
+    let (app, _) = app(seller(Dialect::OpenaiResponses), reply).await;
+    let (status, body) = post(
+        app,
+        "/v1/chat/completions",
+        json!({"model":"m","messages":[{"role":"user","content":"hi"}]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], "AB");
+}
+
+#[tokio::test]
+async fn qa_responses_tool_arguments_use_the_complete_value() {
+    let args = r#"{"x":1}"#;
+    let reply = responses(vec![
+        json!({"type":"response.output_item.added","output_index":0,"item":{
+            "type":"function_call","name":"f","call_id":"a","arguments":""
+        }}),
+        json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"x\":"}),
+        json!({"type":"response.function_call_arguments.done","output_index":0,"arguments":args}),
+        json!({"type":"response.output_item.done","output_index":0,"item":{
+            "type":"function_call","name":"f","call_id":"a","arguments":args,"status":"completed"
+        }}),
+    ]);
+    let (app, _) = app(seller(Dialect::OpenaiResponses), reply).await;
+    let (status, body) = post(
+        app,
+        "/v1/chat/completions",
+        json!({"model":"m","messages":[{"role":"user","content":"hi"}]}),
+    )
+    .await;
+    if status == 200 {
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            body["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            args
+        );
+    }
+}
+
+#[tokio::test]
+async fn qa_incomplete_function_call_is_not_reported_as_executable_to_chat() {
+    let reply = responses(vec![
+        json!({"type":"response.output_item.done","output_index":0,
+        "item":{"type":"function_call","call_id":"c","name":"f","arguments":"{}","status":"incomplete"}}),
+    ]);
+    let (router, _) = app(seller(Dialect::OpenaiResponses), reply).await;
+    let (status, body) = post(
+        router,
+        "/v1/chat/completions",
+        json!({
+            "model":"m","messages":[{"role":"user","content":"hi"}],
+            "tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]
+        }),
+    )
+    .await;
+    if status == 200 {
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_ne!(body["choices"][0]["finish_reason"], "tool_calls", "{body}");
+    }
+}
+
+#[tokio::test]
+async fn qa_later_partial_chat_usage_does_not_erase_known_input_counts() {
+    let reply = sse(&[
+        json!({"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}],
+               "usage":{"prompt_tokens":10,"completion_tokens":1,
+                        "prompt_tokens_details":{"cached_tokens":7,"cache_write_tokens":1}}}),
+        json!({"choices":[],"usage":{"completion_tokens":2}}),
+    ]) + "data: [DONE]\n\n";
+    let (router, _) = app(seller(Dialect::OpenaiChat), reply).await;
+    let (status, body) = post(router, "/v1/responses", json!({"model":"m","input":"hi"})).await;
+    if status == 200 {
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            body["usage"],
+            json!({"input_tokens":10,"output_tokens":2,"total_tokens":12,
+            "input_tokens_details":{"cached_tokens":7,"cache_write_tokens":1}})
+        );
+    }
+}
+
+#[tokio::test]
+async fn qa_encrypted_reasoning_id_is_stable_across_sse_events() {
+    let reply = responses(vec![
+        json!({"type":"response.output_item.added","output_index":0,
+            "item":{"type":"reasoning","id":"rs_1","summary":[]}}),
+        json!({"type":"response.reasoning_summary_text.delta","item_id":"rs_1",
+            "output_index":0,"summary_index":0,"delta":"why"}),
+        json!({"type":"response.output_item.done","output_index":0,
+            "item":{"type":"reasoning","id":"rs_1","encrypted_content":"SEALED",
+                    "summary":[{"type":"summary_text","text":"why"}]}}),
+    ]);
+    let (router, _) = app(seller(Dialect::OpenaiResponses), reply).await;
+    let (status, body) = post(
+        router,
+        "/v1/responses",
+        json!({
+            "model":"m","input":"hi","stream":true,"include":["reasoning.encrypted_content"]
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let events: Vec<Value> = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect();
+    let find = |kind: &str| events.iter().find(|event| event["type"] == kind).unwrap();
+    let id = &find("response.output_item.done")["item"]["id"];
+    assert_eq!(id, "rs_1");
+    assert_eq!(&find("response.output_item.added")["item"]["id"], id);
+    assert_eq!(
+        &find("response.reasoning_summary_text.delta")["item_id"],
+        id
+    );
+}
+
+#[tokio::test]
+async fn qa_responses_keeps_messages_on_opposite_sides_of_a_call_separate() {
+    let reply = responses(vec![
+        message(0, "before"),
+        json!({"type":"response.output_item.done","output_index":0,"item":{
+            "type":"message","role":"assistant","status":"completed",
+            "content":[{"type":"output_text","text":"before"}]}}),
+        json!({"type":"response.output_item.done","output_index":1,"item":{
+            "type":"function_call","name":"f","call_id":"c","arguments":"{}","status":"completed"}}),
+        message(2, "after"),
+        json!({"type":"response.output_item.done","output_index":2,"item":{
+            "type":"message","role":"assistant","status":"completed",
+            "content":[{"type":"output_text","text":"after"}]}}),
+    ]);
+    let (router, _) = app(seller(Dialect::OpenaiResponses), reply).await;
+    let (status, body) = post(
+        router,
+        "/v1/responses",
+        json!({"model":"m","input":"hi","stream":true}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let last: Value = serde_json::from_str(
+        body.lines()
+            .rev()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(last["type"], "response.completed");
+    let items = &last["response"]["output"];
+    assert_eq!(items[0]["content"][0]["text"], "before", "{items}");
+    assert_eq!(items[1]["type"], "function_call");
+    assert_eq!(items[2]["content"][0]["text"], "after");
+}
+
+#[tokio::test]
+async fn qa_zero_argument_messages_tool_call_streams_as_valid_json_to_chat() {
+    let reply = messages(&[
+        json!({"type":"content_block_start","index":0,
+            "content_block":{"type":"tool_use","id":"id1","name":"f","input":{}}}),
+        json!({"type":"content_block_stop","index":0}),
+    ])
+    .replace("end_turn", "tool_use");
+    let (router, _) = app(seller(Dialect::AnthropicMessages), reply).await;
+    let mut input = json!({"model":"m","max_tokens":16,"messages":[{"role":"user","content":"hi"}],
+        "tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]});
+    let (status, buffered) = post(router.clone(), "/v1/chat/completions", input.clone()).await;
+    assert_eq!(status, 200, "{buffered}");
+    let whole: Value = serde_json::from_str(&buffered).unwrap();
+    let expected = &whole["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"];
+    assert_eq!(expected, "{}");
+    input["stream"] = json!(true);
+    let (status, body) = post(router, "/v1/chat/completions", input).await;
+    assert_eq!(status, 200, "{body}");
+    let mut arguments = String::new();
+    for line in body.lines().filter_map(|line| line.strip_prefix("data: ")) {
+        if line == "[DONE]" {
+            break;
+        }
+        let event: Value = serde_json::from_str(line).unwrap();
+        if let Some(delta) =
+            event["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"].as_str()
+        {
+            arguments.push_str(delta);
+        }
+    }
+    assert_eq!(&json!(arguments), expected, "{body}");
+}
+
+#[tokio::test]
+async fn qa_inconsistent_cache_details_cannot_inflate_input_usage() {
+    let reply = sse(&[
+        json!({"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}),
+        json!({"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1,
+            "total_tokens":4,"prompt_tokens_details":{"cached_tokens":7}}}),
+    ]) + "data: [DONE]\n\n";
+    let (router, _) = app(seller(Dialect::OpenaiChat), reply).await;
+    let (status, body) = post(
+        router,
+        "/v1/messages",
+        json!({
+            "model":"m","max_tokens":16,"messages":[{"role":"user","content":"hi"}]
+        }),
+    )
+    .await;
+    if status == 200 {
+        let body: Value = serde_json::from_str(&body).unwrap();
+        let u = &body["usage"];
+        let total: u64 = [
+            "input_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+        ]
+        .iter()
+        .filter_map(|field| u[*field].as_u64())
+        .sum();
+        assert_eq!(total, 3, "{u}");
+    }
+}
+
+#[tokio::test]
+async fn integrity_gateway_chat_refusal_reaches_messages() {
+    let d = Dialect::OpenaiChat;
+    let reply = hello(d).replace("\"content\":\"Hello\"", "\"refusal\":\"declined\"");
+    assert!(reply.contains("declined"));
+    let (router, _) = app(seller(d), reply).await;
+    let (status, body) = post(
+        router,
+        "/v1/messages",
+        json!({
+            "model":"m","max_tokens":16,"messages":[{"role":"user","content":"hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("declined"), "{body}");
+}
+
+#[tokio::test]
+async fn integrity_gateway_chat_answer_excludes_reasoning() {
+    let d = Dialect::OpenaiChat;
+    let reply = hello(d).replace(
+        "\"content\":\"Hello\"",
+        "\"reasoning_content\":\"planning\",\"content\":\"Hello\"",
+    );
+    assert!(reply.contains("planning"));
+    let (router, _) = app(seller(d), reply).await;
+    let (status, body) = post(
+        router,
+        path(d),
+        json!({
+            "model":"m","messages":[{"role":"user","content":"hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let reply: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        reply["choices"][0]["message"]["content"], "Hello",
+        "{reply}"
+    );
+}
+
+/// Each client's answer and refusal texts, from a buffered response.
+fn said(path: &str, body: &str) -> (String, String) {
+    let body: Value = serde_json::from_str(body).unwrap();
+    let texts = |parts: &Value, kind: &str, field: &str| -> String {
+        parts
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|part| part["type"] == kind)
+            .map(|part| part[field].as_str().unwrap())
+            .collect()
+    };
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    match path {
+        "/v1/chat/completions" => {
+            let message = &body["choices"][0]["message"];
+            (text(&message["content"]), text(&message["refusal"]))
+        }
+        "/v1/responses" => {
+            let content = &body["output"][0]["content"];
+            (
+                texts(content, "output_text", "text"),
+                texts(content, "refusal", "refusal"),
+            )
+        }
+        // Messages has no refusal of its own: a separate block carries it.
+        "/v1/messages" if body["stop_reason"] == "refusal" => {
+            (String::new(), texts(&body["content"], "text", "text"))
+        }
+        "/v1/messages" => (texts(&body["content"], "text", "text"), String::new()),
+        _ => (text(&body["choices"][0]["text"]), String::new()),
+    }
+}
+
+/// The seller's refusal reaches each client once, as a refusal, however the
+/// seller spreads it over deltas, `done` events and the terminal.
+#[tokio::test]
+async fn a_refusal_reaches_every_client_once_and_apart_from_the_answer() {
+    let part = json!({"type": "refusal", "refusal": "I decline"});
+    let item = json!({"type": "message", "role": "assistant", "content": [part]});
+    let delta = |text: &str| {
+        json!({"type": "response.refusal.delta", "output_index": 0,
+               "content_index": 0, "delta": text})
+    };
+    let done = json!({"type": "response.refusal.done", "output_index": 0,
+                      "content_index": 0, "refusal": "I decline"});
+    let item_done =
+        json!({"type": "response.output_item.done", "output_index": 0, "item": item.clone()});
+    let mut terminal_only = responses(vec![]);
+    terminal_only = terminal_only.replace(
+        "\"response\":{",
+        &format!("\"response\":{{\"output\":[{item}],"),
+    );
+    assert!(terminal_only.contains("I decline"));
+    let chat = sse(&[
+        json!({"choices": [{"index": 0, "delta": {"refusal": "I "}}]}),
+        json!({"choices": [{"index": 0, "delta": {"refusal": "decline"}}]}),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+    ]) + "data: [DONE]\n\n";
+    for (label, dialect, reply) in [
+        ("chat", Dialect::OpenaiChat, chat),
+        (
+            "everything",
+            Dialect::OpenaiResponses,
+            responses(vec![
+                delta("I "),
+                delta("decline"),
+                done.clone(),
+                item_done.clone(),
+            ]),
+        ),
+        (
+            "a late suffix",
+            Dialect::OpenaiResponses,
+            responses(vec![delta("I "), done]),
+        ),
+        (
+            "only the item",
+            Dialect::OpenaiResponses,
+            responses(vec![item_done]),
+        ),
+        ("only the terminal", Dialect::OpenaiResponses, terminal_only),
+    ] {
+        for (path, mut request) in clients() {
+            let (router, _) = app(seller(dialect), reply.clone()).await;
+            let (status, body) = post(router.clone(), path, request.clone()).await;
+            assert_eq!(status, 200, "{label} {path}: {body}");
+            let (answer, refusal) = said(path, &body);
+            assert_eq!(answer, "", "{label} {path}: {body}");
+            let whole: Value = serde_json::from_str(&body).unwrap();
+            match path {
+                // One text and no field for a refusal: only the reason tells.
+                "/v1/completions" => {
+                    assert_eq!(whole["choices"][0]["finish_reason"], "content_filter")
+                }
+                _ => assert_eq!(refusal, "I decline", "{label} {path}: {body}"),
+            }
+            if path == "/v1/responses" {
+                assert_eq!(whole["status"], "completed", "{label}");
+            }
+            request["stream"] = json!(true);
+            let (status, body) = post(router, path, request).await;
+            assert_eq!(status, 200, "{label} {path}: {body}");
+            let deltas: String = body
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter(|data| *data != "[DONE]")
+                .map(|data| serde_json::from_str::<Value>(data).unwrap())
+                .filter_map(|event| {
+                    let delta = match path {
+                        "/v1/chat/completions" => &event["choices"][0]["delta"]["refusal"],
+                        "/v1/messages" => &event["delta"]["text"],
+                        _ if event["type"] == "response.refusal.delta" => &event["delta"],
+                        _ => &Value::Null,
+                    };
+                    delta.as_str().map(str::to_owned)
+                })
+                .collect();
+            let expected = if path == "/v1/completions" {
+                ""
+            } else {
+                "I decline"
+            };
+            assert_eq!(deltas, expected, "{label} {path}: {body}");
+        }
+    }
+}
+
+/// Text, calls and text again keep their order and their items, and the
+/// buffered response has the items the stream ends with.
+#[tokio::test]
+async fn buffered_and_streamed_responses_hold_the_same_items() {
+    let reply = responses(vec![
+        json!({"type": "response.output_item.added", "output_index": 0,
+            "item": {"type": "reasoning", "id": "rs_1", "summary": []}}),
+        json!({"type": "response.reasoning_summary_text.delta", "output_index": 0,
+            "summary_index": 0, "delta": "why"}),
+        message(1, "before"),
+        json!({"type": "response.output_item.done", "output_index": 2, "item": {
+            "type": "function_call", "call_id": "c", "name": "f", "arguments": "{}"}}),
+        message(3, "after"),
+        message(4, "last"),
+    ]);
+    let (router, _) = app(seller(Dialect::OpenaiResponses), reply).await;
+    let request = json!({"model": "m", "input": "hi"});
+    let shape = |output: &Value| -> Vec<Value> {
+        output
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                json!([
+                    item["type"],
+                    item["status"],
+                    item["content"][0]["text"],
+                    item["summary"][0]["text"],
+                    item["arguments"]
+                ])
+            })
+            .collect()
+    };
+    let ids = |output: &Value| {
+        let ids: Vec<_> = output
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["id"].to_string())
+            .collect();
+        ids.iter().collect::<std::collections::BTreeSet<_>>().len()
+    };
+    let (_, body) = post(router.clone(), "/v1/responses", request.clone()).await;
+    let buffered: Value = serde_json::from_str(&body).unwrap();
+    let mut streaming = request;
+    streaming["stream"] = json!(true);
+    let (_, body) = post(router, "/v1/responses", streaming).await;
+    let last = body
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("data: "))
+        .unwrap();
+    let streamed: Value = serde_json::from_str::<Value>(last).unwrap()["response"].take();
+    let expected = [
+        json!(["reasoning", "completed", null, "why", null]),
+        json!(["message", "completed", "before", null, null]),
+        json!(["function_call", "completed", null, null, "{}"]),
+        json!(["message", "completed", "after", null, null]),
+        json!(["message", "completed", "last", null, null]),
+    ];
+    for response in [&buffered, &streamed] {
+        assert_eq!(shape(&response["output"]), expected, "{response}");
+        assert_eq!(ids(&response["output"]), 5, "{response}");
+    }
+}
+
+#[tokio::test]
+async fn several_choices_reach_only_a_seller_that_answers_the_client_as_is() {
+    let chat = "/v1/chat/completions";
+    let request = |stream: bool| {
+        json!({"model": "m", "n": 2, "stream": stream,
+               "messages": [{"role": "user", "content": "hi"}]})
+    };
+    let two = r#"{"choices":[{"index":0},{"index":1}]}"#;
+    let (router, _) = answered(
+        vec![seller(Dialect::OpenaiChat)],
+        200,
+        "application/json",
+        two.into(),
+        |_, _| {},
+    )
+    .await;
+    assert_eq!(post(router, chat, request(false)).await, (200, two.into()));
+    for (dialect, stream) in [
+        (Dialect::OpenaiChat, true),
+        (Dialect::OpenaiResponses, false),
+        (Dialect::AnthropicMessages, false),
+    ] {
+        let (router, vendor) = app(seller(dialect), hello(dialect)).await;
+        let (status, body) = post(router, chat, request(stream)).await;
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("`n` must be 1"), "{body}");
+        assert!(vendor.requests.lock().unwrap().is_empty());
+    }
+}
+
+/// A call the output cap cut short is not offered to a client to run.
+#[tokio::test]
+async fn a_cut_tool_call_ends_as_a_length_stop() {
+    let start = json!({"index": 0, "id": "c", "function": {"name": "f", "arguments": "{\"x\":"}});
+    let chat = sse(&[
+        json!({"choices": [{"index": 0, "delta": {"tool_calls": [start]}}]}),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "length"}]}),
+    ]) + "data: [DONE]\n\n";
+    let cut = messages(&[
+        json!({"type": "content_block_start", "index": 0,
+            "content_block": {"type": "tool_use", "id": "c", "name": "f", "input": {}}}),
+        json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": "{\"x\":"}}),
+        json!({"type": "content_block_stop", "index": 0}),
+    ])
+    .replace("end_turn", "max_tokens");
+    for (dialect, reply) in [
+        (Dialect::OpenaiChat, chat),
+        (Dialect::AnthropicMessages, cut),
+    ] {
+        for (path, request) in clients().into_iter().filter(|c| c.0 != "/v1/completions") {
+            let (router, _) = app(seller(dialect), reply.clone()).await;
+            let (status, body) = post(router, path, request).await;
+            assert_eq!(status, 200, "{body}");
+            let body: Value = serde_json::from_str(&body).unwrap();
+            match path {
+                "/v1/chat/completions" => {
+                    assert_eq!(body["choices"][0]["finish_reason"], "length");
+                    assert!(body["choices"][0]["message"].get("tool_calls").is_none());
+                }
+                "/v1/messages" => {
+                    assert_eq!(body["stop_reason"], "max_tokens");
+                    assert_eq!(body["content"][0]["type"], "text", "{body}");
+                }
+                // Responses marks the call itself.
+                _ => {
+                    assert_eq!(body["status"], "incomplete");
+                    assert_eq!(body["output"][0]["status"], "incomplete");
+                }
+            }
+        }
+    }
+}

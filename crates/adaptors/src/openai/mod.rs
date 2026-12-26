@@ -18,6 +18,50 @@ pub fn error_json(message: impl Into<String>) -> JsonValue {
     json!({ "error": { "message": message.into() } })
 }
 
+/// A failed execution as the whole response.
+fn failed_response(
+    error: crate::ExecutionErrorInfo,
+    provenance: Option<&crate::Provenance>,
+) -> crate::WireResponse {
+    let body = json!({
+        "error": {
+            "message": error.message,
+            "type": "server_error",
+            "code": error.code.unwrap_or_else(|| "server_error".to_string()),
+        }
+    });
+    crate::WireResponse::json(500, crate::json::attach_hellas(body, provenance))
+}
+
+/// A failure inside a Chat or Completions stream.
+fn error_event(message: String, code: Option<String>) -> crate::WireStreamEvent {
+    crate::WireStreamEvent::json(None, json!({"error": {"message": message, "code": code}}))
+}
+
+/// What ends a Chat or Completions stream.
+fn done_event() -> crate::WireStreamEvent {
+    crate::WireStreamEvent::text(None, "[DONE]")
+}
+
+/// `stop`: one string or several.
+fn stop_strings(object: &serde_json::Map<String, JsonValue>) -> crate::AdaptorResult<Vec<String>> {
+    match crate::json::present(object, "stop") {
+        None => Ok(Vec::new()),
+        Some(JsonValue::String(value)) => Ok(vec![value.clone()]),
+        Some(JsonValue::Array(values)) => values
+            .iter()
+            .map(|value| {
+                value.as_str().map(ToString::to_string).ok_or_else(|| {
+                    crate::AdaptorError::invalid_request("`stop` array entries must be strings")
+                })
+            })
+            .collect(),
+        Some(_) => Err(crate::AdaptorError::invalid_request(
+            "`stop` must be a string or string array",
+        )),
+    }
+}
+
 /// A rejected request, with the HTTP status it is reported under.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestError {
@@ -180,17 +224,5 @@ pub(super) fn parse_logprobs(values: &[JsonValue]) -> Vec<crate::TokenLogprob> {
     values
         .iter()
         .filter_map(|value| crate::TokenLogprob::deserialize(value).ok())
-        .collect()
-}
-
-/// Every token log probability in collected output.
-pub(super) fn collected_logprobs(output: &[crate::OutputItem]) -> Vec<crate::TokenLogprob> {
-    output
-        .iter()
-        .filter_map(|item| match item {
-            crate::OutputItem::Logprobs(tokens) => Some(tokens.iter().cloned()),
-            _ => None,
-        })
-        .flatten()
         .collect()
 }

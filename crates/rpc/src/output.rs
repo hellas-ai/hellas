@@ -81,6 +81,10 @@ pub enum ProviderItem {
 pub enum TextChannel {
     Output,
     Reasoning,
+    /// The model declining to answer, in its own words. Gateway-only detail
+    /// decoded from signed HTTP bytes: it has no signed encoding.
+    #[serde(skip)]
+    Refusal,
 }
 
 /// A vendor's reasoning item as its own JSON, by the protocol that made it.

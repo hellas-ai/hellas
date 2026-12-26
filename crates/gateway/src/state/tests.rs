@@ -686,6 +686,11 @@ fn native_capabilities_reject_every_unimplemented_control() {
 
     let base = CanonicalExecution::new(ModelRef::new("m"), Input::Text("hello".into()));
     validate_native_text_request(&base).unwrap();
+    for (choices, accepted) in [(1, true), (0, false), (2, false)] {
+        let mut request = base.clone();
+        request.sampling.choices = Some(choices);
+        assert_eq!(validate_native_text_request(&request).is_ok(), accepted);
+    }
     for (key, value) in [
         ("temperature", json!(0.4)),
         ("top_p", json!(0.8)),

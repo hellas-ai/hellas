@@ -6,6 +6,7 @@ use crate::{
     OutputEvent, OutputItem, RawRequest, ReasoningItem, ReasoningOptions, RenderContext,
     StopReason, TextChannel, ToolChoice, ToolKind, ToolSpec, WireAdaptor, WireResponse,
     WireStreamEvent,
+    execution::{delivered_stop, unfinished_call},
     json::{
         attach_hellas, json_to_wire_string, optional_array, optional_bool, optional_f32,
         optional_string, required_array, required_string, structured_delta_string,
@@ -34,6 +35,7 @@ pub struct AnthropicMessagesStreamState {
     next_block_index: usize,
     open_block: Option<AnthropicOpenBlock>,
     tool_calls: Vec<AnthropicToolCallState>,
+    unfinished_call: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +47,8 @@ struct AnthropicOpenBlock {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AnthropicBlockKind {
     Text,
+    /// The model declining to answer, kept apart from any answer.
+    Refusal,
     Thinking,
     Tool,
 }
@@ -106,6 +110,7 @@ impl WireAdaptor for AnthropicMessagesAdaptor {
             next_block_index: 0,
             open_block: None,
             tool_calls: Vec::new(),
+            unfinished_call: false,
         }
     }
 
@@ -130,13 +135,14 @@ impl WireAdaptor for AnthropicMessagesAdaptor {
                 ),
             ));
         }
+        let stop_reason = delivered_stop(result.stop_reason, unfinished_call(&result.output));
         let mut body = json!({
             "id": context.response_id,
             "type": "message",
             "role": "assistant",
             "content": output_blocks_json(&result.output),
             "model": request.model,
-            "stop_reason": stop_reason_json(result.stop_reason),
+            "stop_reason": stop_reason_json(stop_reason),
         });
         if let Some(usage) = result.usage {
             body["usage"] = usage_json(usage);
@@ -194,16 +200,14 @@ impl WireAdaptor for AnthropicMessagesAdaptor {
         event: OutputEvent,
     ) -> AdaptorResult<Vec<WireStreamEvent>> {
         match event {
-            OutputEvent::TextDelta {
-                delta,
-                channel: TextChannel::Output,
-                ..
-            } => render_text_delta(state, AnthropicBlockKind::Text, delta),
-            OutputEvent::TextDelta {
-                delta,
-                channel: TextChannel::Reasoning,
-                ..
-            } => render_text_delta(state, AnthropicBlockKind::Thinking, delta),
+            OutputEvent::TextDelta { delta, channel, .. } => {
+                let kind = match channel {
+                    TextChannel::Output => AnthropicBlockKind::Text,
+                    TextChannel::Refusal => AnthropicBlockKind::Refusal,
+                    TextChannel::Reasoning => AnthropicBlockKind::Thinking,
+                };
+                render_text_delta(state, kind, delta)
+            }
             OutputEvent::StructuredOutputDelta(delta) => render_text_delta(
                 state,
                 AnthropicBlockKind::Text,
@@ -225,7 +229,10 @@ impl WireAdaptor for AnthropicMessagesAdaptor {
             OutputEvent::ToolCallArgumentsDelta(delta) => {
                 render_tool_call_arguments_delta(state, delta.index, delta.delta)
             }
-            OutputEvent::ToolCallEnd(end) => render_tool_call_end(state, end.index),
+            OutputEvent::ToolCallEnd(end) => {
+                state.unfinished_call |= end.incomplete;
+                render_tool_call_end(state, end.index)
+            }
             OutputEvent::Usage(usage) => {
                 state.usage = Some(usage);
                 Ok(Vec::new())
@@ -252,6 +259,7 @@ impl WireAdaptor for AnthropicMessagesAdaptor {
                 if let Some(usage) = usage {
                     state.usage = Some(usage);
                 }
+                let stop_reason = delivered_stop(stop_reason, state.unfinished_call);
                 let mut events = close_open_block(state);
                 events.push(WireStreamEvent::json(
                     Some("message_delta".to_string()),
@@ -692,38 +700,36 @@ fn validate_context_management(value: &JsonValue) -> AdaptorResult<()> {
 }
 
 fn output_blocks_json(output: &[OutputItem]) -> Vec<JsonValue> {
-    let mut text = String::new();
-    let mut reasoning = String::new();
-    let mut blocks = Vec::new();
-    // Signed thinking blocks hold the reasoning text and open the message.
-    let thinking: Vec<JsonValue> = output
-        .iter()
-        .filter_map(|item| match item {
-            OutputItem::Reasoning(ReasoningItem::Messages(block)) => Some(block.clone()),
-            _ => None,
-        })
-        .collect();
+    let mut blocks: Vec<JsonValue> = Vec::new();
     for item in output {
         match item {
-            OutputItem::Text {
-                channel: TextChannel::Reasoning,
-                ..
-            } if !thinking.is_empty() => {}
             // Unsigned reasoning becomes a thinking block, as it does when
             // streamed, rather than running into the answer text.
             OutputItem::Text {
-                text: part,
+                text,
                 channel: TextChannel::Reasoning,
-            } => reasoning.push_str(part),
+            } => blocks.push(json!({"type": "thinking", "thinking": text})),
             OutputItem::Text {
-                text: part,
-                channel: TextChannel::Output,
-            } => text.push_str(part),
-            OutputItem::StructuredJson(value) => text.push_str(&json_to_wire_string(value)),
+                text,
+                channel: TextChannel::Output | TextChannel::Refusal,
+            } => blocks.push(json!({"type": "text", "text": text})),
+            OutputItem::StructuredJson(value) => {
+                blocks.push(json!({"type": "text", "text": json_to_wire_string(value)}))
+            }
+            // A signed block holds the reasoning text before it.
+            OutputItem::Reasoning(ReasoningItem::Messages(block)) => {
+                blocks.pop_if(|last| {
+                    block["type"] == "thinking"
+                        && last["type"] == "thinking"
+                        && last.get("signature").is_none()
+                });
+                blocks.push(block.clone());
+            }
             OutputItem::ToolCall {
                 id,
                 name,
                 arguments,
+                incomplete: false,
                 ..
             } => blocks.push(json!({
                 "type": "tool_use",
@@ -734,17 +740,19 @@ fn output_blocks_json(output: &[OutputItem]) -> Vec<JsonValue> {
             OutputItem::Raw(value) => match value {
                 JsonValue::Array(values) => blocks.extend(values.clone()),
                 JsonValue::Object(_) => blocks.push(value.clone()),
-                _ => text.push_str(&json_to_wire_string(value)),
+                _ => blocks.push(json!({"type": "text", "text": json_to_wire_string(value)})),
             },
-            OutputItem::Annotation(_) | OutputItem::Reasoning(_) | OutputItem::Logprobs(_) => {}
+            // The stop reason tells of an unfinished call.
+            OutputItem::ToolCall { .. }
+            | OutputItem::Annotation(_)
+            | OutputItem::Reasoning(_)
+            | OutputItem::Logprobs(_) => {}
         }
     }
-    if !text.is_empty() || blocks.is_empty() && thinking.is_empty() && reasoning.is_empty() {
-        blocks.insert(0, json!({"type": "text", "text": text}));
+    if blocks.is_empty() {
+        blocks.push(json!({"type": "text", "text": ""}));
     }
-    let unsigned =
-        (!reasoning.is_empty()).then(|| json!({"type": "thinking", "thinking": reasoning}));
-    thinking.into_iter().chain(unsigned).chain(blocks).collect()
+    blocks
 }
 
 /// A signed thinking block ends the thinking streamed so far with its
@@ -795,7 +803,9 @@ fn render_text_delta(
         .expect("ensure_open_block leaves a block open")
         .index;
     let delta = match kind {
-        AnthropicBlockKind::Text => json!({"type": "text_delta", "text": delta}),
+        AnthropicBlockKind::Text | AnthropicBlockKind::Refusal => {
+            json!({"type": "text_delta", "text": delta})
+        }
         AnthropicBlockKind::Thinking => json!({"type": "thinking_delta", "thinking": delta}),
         AnthropicBlockKind::Tool => {
             return Err(AdaptorError::render(
@@ -842,7 +852,9 @@ fn ensure_open_block(
 
 fn block_start_json(kind: AnthropicBlockKind) -> JsonValue {
     match kind {
-        AnthropicBlockKind::Text => json!({"type": "text", "text": ""}),
+        AnthropicBlockKind::Text | AnthropicBlockKind::Refusal => {
+            json!({"type": "text", "text": ""})
+        }
         AnthropicBlockKind::Thinking => json!({"type": "thinking", "thinking": ""}),
         AnthropicBlockKind::Tool => unreachable!("tool block start requires tool metadata"),
     }

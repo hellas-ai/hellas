@@ -84,7 +84,10 @@ impl BackendStream {
                 } => output.push_text(index, channel, delta),
                 OutputEvent::ToolCallStart(start) => output.start_tool_call(start),
                 OutputEvent::ToolCallArgumentsDelta(delta) => {
-                    output.push_tool_arguments(delta.index, delta.delta)
+                    output
+                        .tool_mut(delta.index)
+                        .arguments_delta
+                        .push_str(&delta.delta);
                 }
                 OutputEvent::ToolCallEnd(end) => {
                     let tool = output.tool_mut(end.index);
@@ -92,20 +95,21 @@ impl BackendStream {
                     tool.namespace = end.namespace;
                     tool.incomplete = end.incomplete;
                 }
-                OutputEvent::StructuredOutputDelta(delta) => output.push_structured(delta),
+                OutputEvent::StructuredOutputDelta(StructuredDelta::Text(text)) => {
+                    output.push_text(0, TextChannel::Output, text)
+                }
+                OutputEvent::StructuredOutputDelta(StructuredDelta::Json(value)) => {
+                    output.push(OutputItem::StructuredJson(value))
+                }
                 OutputEvent::ProviderItem(crate::ProviderItem::Done(item)) => {
-                    output.structured.push(OutputItem::Raw(item))
+                    output.push(OutputItem::Raw(item))
                 }
                 OutputEvent::ProviderItem(_) => {}
                 OutputEvent::TextAnnotation(annotation) => {
-                    output.structured.push(OutputItem::Annotation(annotation))
+                    output.push(OutputItem::Annotation(annotation))
                 }
-                OutputEvent::ReasoningItem(item) => {
-                    output.structured.push(OutputItem::Reasoning(item))
-                }
-                OutputEvent::Logprobs(tokens) => {
-                    output.structured.push(OutputItem::Logprobs(tokens))
-                }
+                OutputEvent::ReasoningItem(item) => output.push(OutputItem::Reasoning(item)),
+                OutputEvent::Logprobs(tokens) => output.push_logprobs(tokens),
                 OutputEvent::Adaptor(_) => {
                     return Err(BackendError::failed(
                         "adaptor-specific streams cannot be collected as generic output",
@@ -143,107 +147,97 @@ impl BackendStream {
     }
 }
 
+/// The output in the order the stream began each part of it.
 #[derive(Default)]
-struct CollectedOutput {
-    text: Vec<CollectedText>,
-    tools: Vec<CollectedToolCall>,
-    structured: Vec<OutputItem>,
+struct CollectedOutput(Vec<Collected>);
+
+enum Collected {
+    Text {
+        index: usize,
+        channel: TextChannel,
+        text: String,
+    },
+    Tool(CollectedToolCall),
+    Item(OutputItem),
 }
 
 impl CollectedOutput {
+    fn push(&mut self, item: OutputItem) {
+        self.0.push(Collected::Item(item));
+    }
+
+    /// Text continues the text before it, whatever describes that in between.
     fn push_text(&mut self, index: usize, channel: TextChannel, delta: String) {
-        if let Some(text) = self
-            .text
-            .iter_mut()
-            .find(|text| text.index == index && text.channel == channel)
-        {
-            text.text.push_str(&delta);
-        } else {
-            self.text.push(CollectedText {
+        let last = self.0.iter_mut().rev().find(|item| {
+            !matches!(
+                item,
+                Collected::Item(OutputItem::Annotation(_) | OutputItem::Logprobs(_))
+            )
+        });
+        match last {
+            Some(Collected::Text {
+                index: i,
+                channel: c,
+                text,
+            }) if (*i, &*c) == (index, &channel) => text.push_str(&delta),
+            _ => self.0.push(Collected::Text {
                 index,
                 channel,
                 text: delta,
-            });
+            }),
+        }
+    }
+
+    fn push_logprobs(&mut self, tokens: Vec<crate::TokenLogprob>) {
+        match self.0.last_mut() {
+            Some(Collected::Item(OutputItem::Logprobs(before))) => before.extend(tokens),
+            _ => self.push(OutputItem::Logprobs(tokens)),
         }
     }
 
     fn start_tool_call(&mut self, start: ToolCallStart) {
-        *self.tool_mut(start.index) = CollectedToolCall {
-            index: start.index,
-            id: start.id,
-            name: start.name,
-            ..Default::default()
-        };
+        let tool = self.tool_mut(start.index);
+        tool.id = start.id;
+        tool.name = start.name;
     }
 
-    fn push_tool_arguments(&mut self, index: usize, delta: String) {
-        let tool = self.tool_mut(index);
-        tool.arguments_delta.push_str(&delta);
-    }
-
-    fn push_structured(&mut self, delta: StructuredDelta) {
-        match delta {
-            StructuredDelta::Text(text) => self.structured.push(OutputItem::Text {
-                text,
-                channel: TextChannel::Output,
-            }),
-            StructuredDelta::Json(value) => self.structured.push(OutputItem::StructuredJson(value)),
-        }
-    }
-
-    fn finish(mut self) -> Vec<OutputItem> {
-        let mut indexed = Vec::with_capacity(self.text.len() + self.tools.len());
-        for text in self.text {
-            indexed.push((
-                text.index,
-                OutputItem::Text {
-                    text: text.text,
-                    channel: text.channel,
-                },
-            ));
-        }
-        for tool in self.tools {
-            let arguments = tool.arguments.unwrap_or_else(|| {
-                serde_json::from_str(&tool.arguments_delta)
-                    .unwrap_or(JsonValue::String(tool.arguments_delta))
-            });
-            indexed.push((
-                tool.index,
-                OutputItem::ToolCall {
+    fn finish(self) -> Vec<OutputItem> {
+        self.0
+            .into_iter()
+            .map(|item| match item {
+                Collected::Item(item) => item,
+                Collected::Text { channel, text, .. } => OutputItem::Text { text, channel },
+                Collected::Tool(tool) => OutputItem::ToolCall {
                     id: tool.id.unwrap_or_default(),
                     name: tool.name,
                     namespace: tool.namespace,
                     incomplete: tool.incomplete,
-                    arguments,
+                    arguments: tool.arguments.unwrap_or_else(|| {
+                        serde_json::from_str(&tool.arguments_delta)
+                            .unwrap_or(JsonValue::String(tool.arguments_delta))
+                    }),
                 },
-            ));
-        }
-        indexed.sort_by_key(|(index, _)| *index);
-        let mut output = indexed
-            .into_iter()
-            .map(|(_, item)| item)
-            .collect::<Vec<_>>();
-        output.append(&mut self.structured);
-        output
+            })
+            .collect()
     }
 
     fn tool_mut(&mut self, index: usize) -> &mut CollectedToolCall {
-        if let Some(position) = self.tools.iter().position(|tool| tool.index == index) {
-            &mut self.tools[position]
-        } else {
-            self.tools.push(CollectedToolCall {
-                index,
-                ..Default::default()
+        let position = self
+            .0
+            .iter()
+            .position(|item| matches!(item, Collected::Tool(tool) if tool.index == index))
+            .unwrap_or_else(|| {
+                self.0.push(Collected::Tool(CollectedToolCall {
+                    index,
+                    ..Default::default()
+                }));
+                self.0.len() - 1
             });
-            self.tools.last_mut().expect("inserted tool call")
+        match &mut self.0[position] {
+            Collected::Tool(tool) => tool,
+            _ => unreachable!("found by its tool index"),
         }
     }
-}
-
-struct CollectedText {
-    index: usize,
-    channel: TextChannel,
-    text: String,
 }
 
 #[derive(Default)]

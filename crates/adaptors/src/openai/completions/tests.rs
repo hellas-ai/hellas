@@ -190,3 +190,49 @@ fn render_stream_events_carry_provenance_in_chunks() {
     assert_eq!(done_json["hellas"]["commitment"], "aa".repeat(32));
     assert!(matches!(finished[1].data, WireEventData::Text(ref text) if text == "[DONE]"));
 }
+
+#[test]
+fn controls_no_execution_honours_are_refused_unless_they_ask_for_nothing() {
+    let parse = |field: &str, value: &JsonValue| {
+        let mut request = json!({"model": "m", "prompt": "hi"});
+        request[field] = value.clone();
+        adaptor().parse(raw(request))
+    };
+    for (field, idle, active) in [
+        ("n", json!(1), json!(2)),
+        ("best_of", json!(1), json!(3)),
+        ("presence_penalty", json!(0), json!(0.5)),
+        ("frequency_penalty", json!(0.0), json!(-1)),
+        ("echo", json!(false), json!(true)),
+        ("logprobs", json!(null), json!(0)),
+        ("suffix", json!(""), json!("end")),
+        ("logit_bias", json!({}), json!({"50256": -100})),
+    ] {
+        parse(field, &idle).unwrap_or_else(|error| panic!("{field}={idle}: {error}"));
+        let error = parse(field, &active).unwrap_err().to_string();
+        assert!(error.contains(&format!("`{field}`")), "{error}");
+    }
+}
+
+#[test]
+fn only_the_answer_is_completion_text() {
+    let request = adaptor()
+        .parse(raw(json!({"model": "m", "prompt": "hi"})))
+        .unwrap();
+    let mut state = adaptor().initial_state(&request, RenderContext::new("c", "c", 0));
+    for (channel, frames) in [
+        (TextChannel::Reasoning, 0),
+        (TextChannel::Refusal, 0),
+        (TextChannel::Output, 1),
+    ] {
+        let event = OutputEvent::TextDelta {
+            index: 0,
+            delta: "x".into(),
+            channel: channel.clone(),
+        };
+        let rendered = adaptor()
+            .render_stream_event(&request, &mut state, event)
+            .unwrap();
+        assert_eq!(rendered.len(), frames, "{channel:?}");
+    }
+}

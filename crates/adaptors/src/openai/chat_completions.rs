@@ -2,14 +2,15 @@ use serde::Deserialize;
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
 use super::{
-    collected_logprobs, finish_reason_json, logprobs_json, project_response_format, usage_json,
+    done_event, error_event, failed_response, finish_reason_json, logprobs_json,
+    project_response_format, stop_strings, usage_json,
 };
 
 use crate::{
     AdaptorError, AdaptorResult, CanonicalExecution, ExecutionRequest, ExecutionResult, Input,
     InputItem, ModelRef, OutputEvent, OutputItem, RawRequest, ReasoningOptions, RenderContext,
-    TextChannel, ToolChoice, ToolKind, ToolSpec, Usage, WireAdaptor, WireEventData, WireResponse,
-    WireStreamEvent,
+    TextChannel, ToolChoice, ToolKind, ToolSpec, Usage, WireAdaptor, WireResponse, WireStreamEvent,
+    execution::{delivered_stop, unfinished_call},
     json::{
         attach_hellas, json_to_wire_string, optional_array, optional_bool, optional_f32,
         optional_string, optional_u32, required_array, required_string, structured_delta_string,
@@ -42,6 +43,8 @@ pub struct ChatSampling {
     pub top_logprobs: Option<u32>,
     pub parallel_tool_calls: Option<bool>,
     pub stop: Vec<String>,
+    /// `n`: how many answers to return.
+    pub choices: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +56,7 @@ pub struct ChatCompletionsStreamState {
     started: bool,
     usage: Option<Usage>,
     provenance: Option<crate::Provenance>,
+    unfinished_call: bool,
 }
 
 impl WireAdaptor for OpenAiChatCompletionsAdaptor {
@@ -83,6 +87,7 @@ impl WireAdaptor for OpenAiChatCompletionsAdaptor {
             started: false,
             usage: None,
             provenance: None,
+            unfinished_call: false,
         }
     }
 
@@ -93,22 +98,13 @@ impl WireAdaptor for OpenAiChatCompletionsAdaptor {
         context: RenderContext,
     ) -> AdaptorResult<WireResponse> {
         if let Some(error) = result.error {
-            return Ok(WireResponse::json(
-                500,
-                attach_hellas(
-                    json!({
-                        "error": {
-                            "message": error.message,
-                            "type": "server_error",
-                            "code": error.code.unwrap_or_else(|| "server_error".to_string()),
-                        }
-                    }),
-                    result.provenance.as_ref(),
-                ),
-            ));
+            return Ok(failed_response(error, result.provenance.as_ref()));
         }
         let message = output_message_json(&result.output)?;
-        let finish_reason = finish_reason_json(result.stop_reason);
+        let finish_reason = finish_reason_json(delivered_stop(
+            result.stop_reason,
+            unfinished_call(&result.output),
+        ));
         let mut body = json!({
             "id": context.response_id,
             "object": "chat.completion",
@@ -120,7 +116,16 @@ impl WireAdaptor for OpenAiChatCompletionsAdaptor {
                 "finish_reason": finish_reason,
             }],
         });
-        let logprobs = collected_logprobs(&result.output);
+        let logprobs: Vec<_> = result
+            .output
+            .iter()
+            .filter_map(|item| match item {
+                OutputItem::Logprobs(tokens) => Some(tokens),
+                _ => None,
+            })
+            .flatten()
+            .cloned()
+            .collect();
         if !logprobs.is_empty() {
             body["choices"][0]["logprobs"] = json!({"content": logprobs_json(&logprobs)});
         }
@@ -142,18 +147,7 @@ impl WireAdaptor for OpenAiChatCompletionsAdaptor {
             return Ok(Vec::new());
         }
         state.started = true;
-        Ok(vec![WireStreamEvent::json(
-            None,
-            chat_chunk_json(
-                state,
-                vec![json!({
-                    "index": 0,
-                    "delta": {"role": "assistant"},
-                    "finish_reason": null,
-                })],
-                None,
-            ),
-        )])
+        Ok(vec![delta_chunk(state, json!({"role": "assistant"}))])
     }
 
     fn attest(&self, state: &mut Self::StreamState, provenance: crate::Provenance) {
@@ -167,67 +161,40 @@ impl WireAdaptor for OpenAiChatCompletionsAdaptor {
         event: OutputEvent,
     ) -> AdaptorResult<Vec<WireStreamEvent>> {
         match event {
-            OutputEvent::TextDelta {
-                delta,
-                channel: TextChannel::Output,
-                ..
-            } => Ok(vec![WireStreamEvent::json(
-                None,
-                chat_chunk_json(
-                    state,
-                    vec![json!({
-                        "index": 0,
-                        "delta": {"content": delta},
-                        "finish_reason": null,
-                    })],
-                    None,
-                ),
-            )]),
-            OutputEvent::TextDelta {
-                delta,
-                channel: TextChannel::Reasoning,
-                ..
-            } => Ok(vec![WireStreamEvent::json(
-                None,
-                chat_chunk_json(
-                    state,
-                    vec![json!({
-                        "index": 0,
-                        "delta": {"reasoning_content": delta},
-                        "finish_reason": null,
-                    })],
-                    None,
-                ),
-            )]),
-            OutputEvent::ToolCallStart(start) => render_tool_call_start(state, start),
-            OutputEvent::ToolCallArgumentsDelta(delta) => {
-                render_tool_call_arguments_delta(state, delta.index, delta.delta)
+            OutputEvent::TextDelta { delta, channel, .. } => {
+                let field = match channel {
+                    TextChannel::Output => "content",
+                    TextChannel::Reasoning => "reasoning_content",
+                    TextChannel::Refusal => "refusal",
+                };
+                Ok(vec![delta_chunk(state, json!({field: delta}))])
             }
-            OutputEvent::ToolCallEnd(_) => Ok(Vec::new()),
-            OutputEvent::StructuredOutputDelta(delta) => Ok(vec![WireStreamEvent::json(
-                None,
-                chat_chunk_json(
-                    state,
-                    vec![json!({
-                        "index": 0,
-                        "delta": {"content": structured_delta_string(delta)},
-                        "finish_reason": null,
-                    })],
-                    None,
-                ),
+            OutputEvent::StructuredOutputDelta(delta) => Ok(vec![delta_chunk(
+                state,
+                json!({"content": structured_delta_string(delta)}),
             )]),
-            OutputEvent::Logprobs(tokens) => Ok(vec![WireStreamEvent::json(
-                None,
-                chat_chunk_json(
-                    state,
-                    vec![json!({
-                        "index": 0,
-                        "delta": {},
-                        "logprobs": {"content": logprobs_json(&tokens)},
-                        "finish_reason": null,
-                    })],
-                    None,
-                ),
+            OutputEvent::ToolCallStart(start) => {
+                let mut call = json!({
+                    "index": start.index,
+                    "type": "function",
+                    "function": {"name": start.name, "arguments": ""},
+                });
+                if let Some(id) = start.id {
+                    call["id"] = json!(id);
+                }
+                Ok(vec![delta_chunk(state, json!({"tool_calls": [call]}))])
+            }
+            OutputEvent::ToolCallArgumentsDelta(delta) => {
+                let call = json!({"index": delta.index, "function": {"arguments": delta.delta}});
+                Ok(vec![delta_chunk(state, json!({"tool_calls": [call]}))])
+            }
+            OutputEvent::ToolCallEnd(end) => {
+                state.unfinished_call |= end.incomplete;
+                Ok(Vec::new())
+            }
+            OutputEvent::Logprobs(tokens) => Ok(vec![choice_chunk(
+                state,
+                json!({"delta": {}, "logprobs": {"content": logprobs_json(&tokens)}}),
             )]),
             // Responses items, citations and replayable reasoning have no
             // place in this format.
@@ -245,42 +212,22 @@ impl WireAdaptor for OpenAiChatCompletionsAdaptor {
                 self.attest(state, provenance.into());
                 Ok(Vec::new())
             }
-            OutputEvent::Error { message, code } => Ok(vec![WireStreamEvent::json(
-                None,
-                json!({
-                    "error": {
-                        "message": message,
-                        "code": code,
-                    }
-                }),
-            )]),
+            OutputEvent::Error { message, code } => Ok(vec![error_event(message, code)]),
             OutputEvent::Finished { stop_reason, usage } => {
-                if let Some(usage) = usage {
-                    state.usage = Some(usage);
-                }
-                let mut events = Vec::new();
-                events.push(WireStreamEvent::json(
-                    None,
-                    chat_chunk_json(
-                        state,
-                        vec![json!({
-                            "index": 0,
-                            "delta": {},
-                            "finish_reason": finish_reason_json(stop_reason),
-                        })],
-                        None,
-                    ),
-                ));
+                state.usage = usage.or(state.usage);
+                let stop_reason = delivered_stop(stop_reason, state.unfinished_call);
+                let mut events = vec![choice_chunk(
+                    state,
+                    json!({"delta": {}, "finish_reason": finish_reason_json(stop_reason)}),
+                )];
                 if state.include_usage {
-                    events.push(WireStreamEvent::json(
-                        None,
-                        chat_chunk_json(state, Vec::new(), state.usage.map(usage_json)),
-                    ));
+                    let mut chunk = chunk(state, json!([]));
+                    if let Some(usage) = state.usage {
+                        chunk["usage"] = usage_json(usage);
+                    }
+                    events.push(WireStreamEvent::json(None, chunk));
                 }
-                events.push(WireStreamEvent {
-                    name: None,
-                    data: WireEventData::Text("[DONE]".to_string()),
-                });
+                events.push(done_event());
                 Ok(events)
             }
         }
@@ -324,6 +271,7 @@ impl ParsedChatCompletionRequest {
             top_logprobs: optional_u32(object, "top_logprobs")?,
             parallel_tool_calls: optional_bool(object, "parallel_tool_calls")?,
             stop: stop_strings(object)?,
+            choices: optional_u32(object, "n")?,
         };
         Ok(Self {
             raw,
@@ -390,6 +338,7 @@ fn apply_sampling(canonical: &mut CanonicalExecution, request: &ParsedChatComple
         canonical.sampling.top_p = Some(top_p);
     }
     canonical.sampling.logprobs = request.sampling.logprobs;
+    canonical.sampling.choices = request.sampling.choices;
     if let Some(top_logprobs) = request.sampling.top_logprobs {
         canonical.sampling.top_logprobs = Some(top_logprobs);
     }
@@ -515,22 +464,21 @@ fn output_message_json(output: &[OutputItem]) -> AdaptorResult<JsonValue> {
         return Ok(value.clone());
     }
 
-    let mut content = String::new();
+    let mut texts = [String::new(), String::new(), String::new()];
+    let [content, reasoning, refusal] = &mut texts;
     let mut tool_calls = Vec::new();
     for item in output {
         match item {
-            OutputItem::Text {
-                text,
-                channel: TextChannel::Output,
-            } => content.push_str(text),
-            OutputItem::Text {
-                text,
-                channel: TextChannel::Reasoning,
-            } => content.push_str(text),
+            OutputItem::Text { text, channel } => match channel {
+                TextChannel::Output => content.push_str(text),
+                TextChannel::Reasoning => reasoning.push_str(text),
+                TextChannel::Refusal => refusal.push_str(text),
+            },
             OutputItem::ToolCall {
                 id,
                 name,
                 arguments,
+                incomplete: false,
                 ..
             } => tool_calls.push(json!({
                 "id": id,
@@ -540,103 +488,53 @@ fn output_message_json(output: &[OutputItem]) -> AdaptorResult<JsonValue> {
                     "arguments": json_to_wire_string(arguments),
                 },
             })),
-            OutputItem::StructuredJson(value) => content.push_str(&json_to_wire_string(value)),
-            OutputItem::Raw(value) => content.push_str(&json_to_wire_string(value)),
-            OutputItem::Annotation(_) | OutputItem::Reasoning(_) | OutputItem::Logprobs(_) => {}
+            OutputItem::StructuredJson(value) | OutputItem::Raw(value) => {
+                content.push_str(&json_to_wire_string(value))
+            }
+            // The finish reason tells of an unfinished call.
+            OutputItem::ToolCall { .. }
+            | OutputItem::Annotation(_)
+            | OutputItem::Reasoning(_)
+            | OutputItem::Logprobs(_) => {}
         }
     }
 
-    let mut message = JsonMap::new();
-    message.insert(
-        "role".to_string(),
-        JsonValue::String("assistant".to_string()),
-    );
-    if content.is_empty() && !tool_calls.is_empty() {
-        message.insert("content".to_string(), JsonValue::Null);
-    } else {
-        message.insert("content".to_string(), JsonValue::String(content));
+    let mut message = json!({"role": "assistant", "content": content});
+    if content.is_empty() && !(tool_calls.is_empty() && refusal.is_empty()) {
+        message["content"] = JsonValue::Null;
+    }
+    for (field, text) in [("reasoning_content", reasoning), ("refusal", refusal)] {
+        if !text.is_empty() {
+            message[field] = json!(text);
+        }
     }
     if !tool_calls.is_empty() {
-        message.insert("tool_calls".to_string(), JsonValue::Array(tool_calls));
+        message["tool_calls"] = JsonValue::Array(tool_calls);
     }
-    Ok(JsonValue::Object(message))
+    Ok(message)
 }
 
-fn render_tool_call_start(
-    state: &mut ChatCompletionsStreamState,
-    start: crate::ToolCallStart,
-) -> AdaptorResult<Vec<WireStreamEvent>> {
-    let mut function = JsonMap::new();
-    function.insert("name".to_string(), JsonValue::String(start.name));
-    function.insert("arguments".to_string(), JsonValue::String(String::new()));
+fn delta_chunk(state: &ChatCompletionsStreamState, delta: JsonValue) -> WireStreamEvent {
+    choice_chunk(state, json!({"delta": delta}))
+}
 
-    let mut tool_call = JsonMap::new();
-    tool_call.insert(
-        "index".to_string(),
-        JsonValue::Number(serde_json::Number::from(start.index)),
-    );
-    if let Some(id) = start.id {
-        tool_call.insert("id".to_string(), JsonValue::String(id));
+/// A chunk of the one choice, unfinished unless it says otherwise.
+fn choice_chunk(state: &ChatCompletionsStreamState, mut choice: JsonValue) -> WireStreamEvent {
+    choice["index"] = json!(0);
+    if choice.get("finish_reason").is_none() {
+        choice["finish_reason"] = JsonValue::Null;
     }
-    tool_call.insert(
-        "type".to_string(),
-        JsonValue::String("function".to_string()),
-    );
-    tool_call.insert("function".to_string(), JsonValue::Object(function));
-
-    Ok(vec![WireStreamEvent::json(
-        None,
-        chat_chunk_json(
-            state,
-            vec![json!({
-                "index": 0,
-                "delta": {"tool_calls": [JsonValue::Object(tool_call)]},
-                "finish_reason": null,
-            })],
-            None,
-        ),
-    )])
+    WireStreamEvent::json(None, chunk(state, json!([choice])))
 }
 
-fn render_tool_call_arguments_delta(
-    state: &mut ChatCompletionsStreamState,
-    index: usize,
-    delta: String,
-) -> AdaptorResult<Vec<WireStreamEvent>> {
-    Ok(vec![WireStreamEvent::json(
-        None,
-        chat_chunk_json(
-            state,
-            vec![json!({
-                "index": 0,
-                "delta": {
-                    "tool_calls": [{
-                        "index": index,
-                        "function": { "arguments": delta },
-                    }],
-                },
-                "finish_reason": null,
-            })],
-            None,
-        ),
-    )])
-}
-
-fn chat_chunk_json(
-    state: &ChatCompletionsStreamState,
-    choices: Vec<JsonValue>,
-    usage: Option<JsonValue>,
-) -> JsonValue {
-    let mut body = json!({
+fn chunk(state: &ChatCompletionsStreamState, choices: JsonValue) -> JsonValue {
+    let body = json!({
         "id": state.id,
         "object": "chat.completion.chunk",
         "created": state.created,
         "model": state.model,
         "choices": choices,
     });
-    if let Some(usage) = usage {
-        body["usage"] = usage;
-    }
     attach_hellas(body, state.provenance.as_ref())
 }
 
@@ -649,24 +547,6 @@ fn max_tokens(object: &JsonMap<String, JsonValue>) -> AdaptorResult<Option<u32>>
         )),
         (Some(value), None) | (None, Some(value)) => Ok(Some(value)),
         (None, None) => Ok(None),
-    }
-}
-
-fn stop_strings(object: &JsonMap<String, JsonValue>) -> AdaptorResult<Vec<String>> {
-    match object.get("stop") {
-        None | Some(JsonValue::Null) => Ok(Vec::new()),
-        Some(JsonValue::String(value)) => Ok(vec![value.clone()]),
-        Some(JsonValue::Array(values)) => values
-            .iter()
-            .map(|value| {
-                value.as_str().map(ToString::to_string).ok_or_else(|| {
-                    AdaptorError::invalid_request("`stop` array entries must be strings")
-                })
-            })
-            .collect(),
-        Some(_) => Err(AdaptorError::invalid_request(
-            "`stop` must be a string or string array",
-        )),
     }
 }
 

@@ -176,6 +176,11 @@ fn candidate<'a>(
             }
             let encoding = |e: String| (Stage::Encoding, e);
             let encoded = if same && !format.seller.requires_rewrite(canonical) {
+                // A stream is decoded even for a client of its own protocol.
+                if raw.value()["stream"] == true {
+                    hellas_adaptors::seller::refuse_choices(canonical)
+                        .map_err(|e| encoding(e.to_string()))?;
+                }
                 None
             } else {
                 if client == Some(Dialect::AnthropicMessages)
@@ -497,6 +502,7 @@ fn decode(
                         for event in decoder.finish().map_err(failed)? {
                             yield BackendEvent::Output(event);
                         }
+                        decoder.failure().map_or(Ok(()), Err).map_err(failed)?;
                         return;
                     }
                     Some(WorkEvent::Transcript(transcript)) => {
@@ -523,6 +529,7 @@ fn decode(
             for event in decoder.push(&bytes).map_err(failed)? {
                 yield BackendEvent::Output(event);
             }
+            decoder.failure().map_or(Ok(()), Err).map_err(failed)?;
         }
     }
 }

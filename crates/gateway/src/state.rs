@@ -23,6 +23,8 @@ fn validate_native_text_request(canonical: &CanonicalExecution) -> Result<(), Ba
             "custom stop sequences are not supported by native text execution",
         ));
     }
+    hellas_adaptors::seller::refuse_choices(canonical)
+        .map_err(|error| BackendError::rejected(error.to_string()))?;
     // Native execution always takes the most likely token: temperature 0.
     if let Some(temperature) = canonical.sampling.temperature
         && temperature != 0.0

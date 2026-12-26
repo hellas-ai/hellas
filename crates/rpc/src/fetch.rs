@@ -964,6 +964,19 @@ mod payload_tests {
     }
 
     #[test]
+    fn a_refusal_has_no_signed_encoding() {
+        let event = OutputEvent::TextDelta {
+            index: 0,
+            delta: "no".to_string(),
+            channel: TextChannel::Refusal,
+        };
+        assert!(matches!(
+            encode_fetch_event_payload(&event).unwrap_err(),
+            FetchPayloadError::Encode(_)
+        ));
+    }
+
+    #[test]
     fn terminal_payload_is_not_event_payload() {
         let event = OutputEvent::Finished {
             stop_reason: StopReason::EndOfText,

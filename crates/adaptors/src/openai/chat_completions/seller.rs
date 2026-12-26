@@ -1,7 +1,7 @@
 //! Chat Completions as a seller's protocol.
 use crate::seller::{
-    StreamDecoder, ToolCalls, arguments_text, forwarded, image_url, insert_some, plain_text,
-    refused, sse_json, stop_reason,
+    StreamDecoder, ToolCalls, arguments_text, consistent_usage, forwarded, image_url, insert_some,
+    plain_text, push_text, refused, stop_reason,
 };
 use crate::{
     AdaptorError, AdaptorResult, CanonicalExecution, ContentPart, Input, InputItem, Message,
@@ -242,85 +242,114 @@ pub(crate) struct Decoder {
     sse: crate::SseDecoder,
     calls: ToolCalls,
     stop: Option<StopReason>,
+    /// The model declined to answer, which Chat reports as an ordinary stop.
+    refused: bool,
     done: bool,
     usage: Option<Usage>,
 }
 
 impl Decoder {
-    fn frames(&mut self, frames: Vec<crate::WireStreamEvent>) -> AdaptorResult<Vec<OutputEvent>> {
-        let mut events = Vec::new();
-        for (_, chunk) in sse_json(frames)? {
-            let Some(chunk) = chunk else {
-                self.done = true;
-                continue;
-            };
-            if self.done {
-                return Err(AdaptorError::invalid_response("Chat data after [DONE]"));
-            }
-            if let Some(error) = chunk.get("error") {
-                return Err(AdaptorError::invalid_response(format!(
-                    "seller error: {}",
-                    error["message"].as_str().unwrap_or("unknown")
-                )));
-            }
-            if let Some(usage) = chunk.get("usage").filter(|usage| !usage.is_null()) {
-                self.usage = Some(Usage {
-                    input_tokens: usage["prompt_tokens"].as_u64(),
-                    output_tokens: usage["completion_tokens"].as_u64(),
-                    total_tokens: usage["total_tokens"].as_u64(),
-                    cached_input_tokens: usage
-                        .pointer("/prompt_tokens_details/cached_tokens")
-                        .and_then(JsonValue::as_u64),
-                    cache_write_input_tokens: usage
-                        .pointer("/prompt_tokens_details/cache_write_tokens")
-                        .and_then(JsonValue::as_u64),
-                });
-            }
-            let Some(choice) = chunk["choices"].get(0) else {
-                continue;
-            };
-            let delta = &choice["delta"];
-            for (key, channel) in [
-                ("reasoning_content", TextChannel::Reasoning),
-                ("content", TextChannel::Output),
-            ] {
-                crate::seller::push_text(&mut events, &delta[key], channel);
-            }
-            if let Some(tokens) = choice
-                .pointer("/logprobs/content")
-                .and_then(JsonValue::as_array)
-                && !tokens.is_empty()
-            {
-                events.push(OutputEvent::Logprobs(super::super::parse_logprobs(tokens)));
-            }
-            for call in delta["tool_calls"].as_array().into_iter().flatten() {
-                let key = call["index"].as_u64().unwrap_or(0);
-                if !self.calls.contains(key) {
-                    let name = call.pointer("/function/name").and_then(JsonValue::as_str);
-                    self.calls
-                        .start(key, call["id"].as_str(), name, &mut events)?;
-                }
-                let delta = call.pointer("/function/arguments");
-                self.calls.arguments(key, delta, &mut events);
-            }
-            if let Some(reason) = choice["finish_reason"].as_str() {
-                self.stop = Some(stop_reason(reason, super::super::finish_reason_json)?);
-                self.calls.end_all(&mut events);
+    /// A chunk may restate any subset of the cumulative counts.
+    fn usage(&mut self, usage: &JsonValue) {
+        let counts = self.usage.get_or_insert_default();
+        for (pointer, field) in [
+            ("/prompt_tokens", &mut counts.input_tokens),
+            ("/completion_tokens", &mut counts.output_tokens),
+            (
+                "/prompt_tokens_details/cached_tokens",
+                &mut counts.cached_input_tokens,
+            ),
+            (
+                "/prompt_tokens_details/cache_write_tokens",
+                &mut counts.cache_write_input_tokens,
+            ),
+        ] {
+            if let Some(count) = usage.pointer(pointer).and_then(JsonValue::as_u64) {
+                *field = Some(count);
             }
         }
-        Ok(events)
+        // An earlier total does not cover the counts just restated.
+        counts.total_tokens = usage["total_tokens"]
+            .as_u64()
+            .or_else(|| counts.input_tokens?.checked_add(counts.output_tokens?));
     }
 }
 
 impl StreamDecoder for Decoder {
-    fn push(&mut self, bytes: &[u8]) -> AdaptorResult<Vec<OutputEvent>> {
-        let frames = self.sse.push(bytes)?;
-        self.frames(frames)
+    fn sse(&mut self) -> &mut crate::SseDecoder {
+        &mut self.sse
     }
 
-    fn finish(&mut self) -> AdaptorResult<Vec<OutputEvent>> {
-        let frames = self.sse.finish()?;
-        let mut events = self.frames(frames)?;
+    fn frame(
+        &mut self,
+        chunk: Option<JsonValue>,
+        events: &mut Vec<OutputEvent>,
+    ) -> AdaptorResult<()> {
+        let Some(chunk) = chunk else {
+            self.done = true;
+            return Ok(());
+        };
+        if self.done {
+            return Err(AdaptorError::invalid_response("Chat data after [DONE]"));
+        }
+        if let Some(error) = chunk.get("error") {
+            return Err(AdaptorError::invalid_response(format!(
+                "seller error: {}",
+                error["message"].as_str().unwrap_or("unknown")
+            )));
+        }
+        if let Some(usage) = chunk.get("usage").filter(|usage| !usage.is_null()) {
+            self.usage(usage);
+        }
+        let choices = chunk["choices"].as_array().map_or(&[][..], Vec::as_slice);
+        let Some(choice) = choices.first() else {
+            return Ok(());
+        };
+        if choices.len() > 1 || choice["index"].as_u64().unwrap_or(0) != 0 {
+            return Err(AdaptorError::invalid_response(
+                "Chat stream with more than one choice",
+            ));
+        }
+        let delta = &choice["delta"];
+        for (key, channel) in [
+            ("reasoning_content", TextChannel::Reasoning),
+            ("content", TextChannel::Output),
+            ("refusal", TextChannel::Refusal),
+        ] {
+            push_text(events, 0, &delta[key], channel);
+        }
+        self.refused |= delta["refusal"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty());
+        if let Some(tokens) = choice
+            .pointer("/logprobs/content")
+            .and_then(JsonValue::as_array)
+            && !tokens.is_empty()
+        {
+            events.push(OutputEvent::Logprobs(super::super::parse_logprobs(tokens)));
+        }
+        for call in delta["tool_calls"].as_array().into_iter().flatten() {
+            let key = call["index"].as_u64().unwrap_or(0);
+            if !self.calls.contains(key) {
+                let name = call.pointer("/function/name").and_then(JsonValue::as_str);
+                self.calls.start(key, call["id"].as_str(), name, events)?;
+            }
+            if let Some(delta) = call
+                .pointer("/function/arguments")
+                .and_then(JsonValue::as_str)
+            {
+                self.calls.arguments(key, delta, events);
+            }
+        }
+        if let Some(reason) = choice["finish_reason"].as_str() {
+            let stop = stop_reason(reason, super::super::finish_reason_json)?;
+            self.calls.end_all(stop, events);
+            self.stop = Some(stop);
+        }
+        Ok(())
+    }
+
+    fn end(&mut self, events: &mut Vec<OutputEvent>) -> AdaptorResult<()> {
         let stop_reason = self
             .stop
             .ok_or_else(|| AdaptorError::invalid_response("Chat stream ended without a finish"))?;
@@ -330,9 +359,25 @@ impl StreamDecoder for Decoder {
             ));
         }
         events.push(OutputEvent::Finished {
-            stop_reason,
-            usage: self.usage,
+            stop_reason: match stop_reason {
+                StopReason::EndOfText if self.refused => StopReason::ContentFilter,
+                stop => stop,
+            },
+            usage: self.usage.map(consistent_usage),
         });
-        Ok(events)
+        Ok(())
     }
+}
+
+#[test]
+fn integrity_chat_refusal_survives() {
+    let mut decoder = Decoder::default();
+    let mut events = decoder.push(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"declined\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n").unwrap();
+    events.extend(decoder.finish().unwrap());
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, OutputEvent::TextDelta {delta,..} if delta=="declined")),
+        "{events:?}"
+    );
 }

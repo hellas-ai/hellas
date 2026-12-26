@@ -409,3 +409,74 @@ fn seller_requires_done_after_finish() {
     early.push(b"data: [DONE]\n\n").unwrap();
     assert!(early.push(finish).is_err());
 }
+
+#[test]
+fn integrity_chat_answer_excludes_reasoning() {
+    let message = output_message_json(&[
+        OutputItem::Text {
+            channel: TextChannel::Reasoning,
+            text: "planning".into(),
+        },
+        OutputItem::Text {
+            channel: TextChannel::Output,
+            text: "answer".into(),
+        },
+    ])
+    .unwrap();
+    assert_eq!(message["content"], "answer");
+}
+
+#[test]
+fn integrity_chat_keeps_reasoning_out_of_answer_text() {
+    let message = output_message_json(&[
+        OutputItem::Text {
+            channel: TextChannel::Reasoning,
+            text: "reasoning-marker".into(),
+        },
+        OutputItem::Text {
+            channel: TextChannel::Output,
+            text: "answer-marker".into(),
+        },
+    ])
+    .unwrap();
+    assert_eq!(message["content"], "answer-marker");
+    assert_eq!(message["reasoning_content"], "reasoning-marker");
+}
+
+#[test]
+fn integrity_chat_refusal_is_not_an_empty_normal_stop() {
+    use crate::seller::StreamDecoder;
+    let mut decoder = super::seller::Decoder::default();
+    let wire = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"declined\"},",
+        "\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,",
+        "\"completion_tokens\":1,\"total_tokens\":2}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let mut events = decoder.push(wire.as_bytes()).unwrap();
+    events.extend(decoder.finish().unwrap());
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, OutputEvent::Finished { .. }))
+            .count(),
+        1
+    );
+    assert!(matches!(
+        events.last(),
+        Some(OutputEvent::Finished {
+            stop_reason: StopReason::ContentFilter,
+            usage: Some(Usage {
+                input_tokens: Some(1),
+                output_tokens: Some(1),
+                ..
+            }),
+        })
+    ));
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        OutputEvent::TextDelta { channel: TextChannel::Output, delta, .. } if !delta.is_empty()
+    )));
+}

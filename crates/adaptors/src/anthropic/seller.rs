@@ -1,5 +1,5 @@
 //! Anthropic Messages as a seller's protocol.
-use crate::seller::{StreamDecoder, ToolCalls, insert_some, push_text, refused, sse_json};
+use crate::seller::{StreamDecoder, ToolCalls, insert_some, push_text, refused};
 use crate::{
     AdaptorError, AdaptorResult, CacheBreakpoint, CanonicalExecution, ContentPart, Input,
     InputItem, Message, OutputEvent, ReasoningItem, ResponseFormat, StopReason, TextChannel,
@@ -249,9 +249,13 @@ fn tool_use(id: &str, name: &str, arguments: &JsonValue) -> AdaptorResult<JsonVa
 
 enum Block {
     Text,
-    Thinking { thinking: String, signature: String },
+    Thinking {
+        thinking: String,
+        signature: String,
+    },
     Redacted(JsonValue),
-    Tool,
+    /// The input its start gave.
+    Tool(JsonValue),
 }
 
 /// Decodes a Messages stream. The terminal needs a stop reason.
@@ -265,97 +269,6 @@ pub(crate) struct Decoder {
 }
 
 impl Decoder {
-    fn frames(&mut self, frames: Vec<crate::WireStreamEvent>) -> AdaptorResult<Vec<OutputEvent>> {
-        let mut events = Vec::new();
-        for (_, event) in sse_json(frames)? {
-            let Some(event) = event else { continue };
-            let index = event["index"].as_u64().unwrap_or(0);
-            match event["type"].as_str().unwrap_or_default() {
-                "message_start" => self.usage(&event["message"]["usage"]),
-                "content_block_start" => {
-                    let block = &event["content_block"];
-                    let decoded = match block["type"].as_str().unwrap_or_default() {
-                        "text" => {
-                            push_text(&mut events, &block["text"], TextChannel::Output);
-                            Block::Text
-                        }
-                        "thinking" => {
-                            push_text(&mut events, &block["thinking"], TextChannel::Reasoning);
-                            let text = |key: &str| block[key].as_str().unwrap_or_default().into();
-                            Block::Thinking {
-                                thinking: text("thinking"),
-                                signature: text("signature"),
-                            }
-                        }
-                        "redacted_thinking" => Block::Redacted(block.clone()),
-                        "tool_use" => {
-                            let (id, name) = (block["id"].as_str(), block["name"].as_str());
-                            self.calls.start(index, id, name, &mut events)?;
-                            Block::Tool
-                        }
-                        other => {
-                            return Err(AdaptorError::invalid_response(format!(
-                                "unsupported Messages block `{other}`"
-                            )));
-                        }
-                    };
-                    self.blocks.insert(index, decoded);
-                }
-                "content_block_delta" => {
-                    let delta = &event["delta"];
-                    let text = |key: &str| delta[key].as_str().unwrap_or_default();
-                    match (self.blocks.get_mut(&index), delta["type"].as_str()) {
-                        (Some(Block::Text), Some("text_delta")) => {
-                            push_text(&mut events, &delta["text"], TextChannel::Output)
-                        }
-                        (Some(Block::Thinking { thinking, .. }), Some("thinking_delta")) => {
-                            thinking.push_str(text("thinking"));
-                            push_text(&mut events, &delta["thinking"], TextChannel::Reasoning);
-                        }
-                        (Some(Block::Thinking { signature, .. }), Some("signature_delta")) => {
-                            signature.push_str(text("signature"))
-                        }
-                        (Some(Block::Tool), Some("input_json_delta")) => {
-                            self.calls
-                                .arguments(index, delta.get("partial_json"), &mut events)
-                        }
-                        _ => {}
-                    }
-                }
-                "content_block_stop" => match self.blocks.remove(&index) {
-                    Some(Block::Thinking {
-                        thinking,
-                        signature,
-                    }) => events.push(OutputEvent::ReasoningItem(ReasoningItem::Messages(
-                        json!({"type": "thinking", "thinking": thinking, "signature": signature}),
-                    ))),
-                    Some(Block::Redacted(block)) => {
-                        events.push(OutputEvent::ReasoningItem(ReasoningItem::Messages(block)))
-                    }
-                    Some(Block::Tool) => self.calls.end(index, &mut events),
-                    Some(Block::Text) | None => {}
-                },
-                "message_delta" => {
-                    self.usage(&event["usage"]);
-                    if let Some(reason) = event["delta"]["stop_reason"].as_str() {
-                        self.stop = Some(match reason {
-                            "stop_sequence" => StopReason::StopSequence,
-                            reason => crate::seller::stop_reason(reason, super::stop_reason_json)?,
-                        });
-                    }
-                }
-                "error" => {
-                    return Err(AdaptorError::invalid_response(format!(
-                        "seller error: {}",
-                        event["error"]["message"].as_str().unwrap_or("unknown")
-                    )));
-                }
-                _ => {}
-            }
-        }
-        Ok(events)
-    }
-
     fn usage(&mut self, usage: &JsonValue) {
         // message_delta can update any subset of the cumulative counts.
         for (key, field) in [
@@ -378,14 +291,111 @@ impl Decoder {
 }
 
 impl StreamDecoder for Decoder {
-    fn push(&mut self, bytes: &[u8]) -> AdaptorResult<Vec<OutputEvent>> {
-        let frames = self.sse.push(bytes)?;
-        self.frames(frames)
+    fn sse(&mut self) -> &mut crate::SseDecoder {
+        &mut self.sse
     }
 
-    fn finish(&mut self) -> AdaptorResult<Vec<OutputEvent>> {
-        let frames = self.sse.finish()?;
-        let mut events = self.frames(frames)?;
+    fn frame(
+        &mut self,
+        event: Option<JsonValue>,
+        events: &mut Vec<OutputEvent>,
+    ) -> AdaptorResult<()> {
+        let Some(event) = event else { return Ok(()) };
+        let index = event["index"].as_u64().unwrap_or(0);
+        let item = usize::try_from(index).unwrap_or(usize::MAX);
+        match event["type"].as_str().unwrap_or_default() {
+            "message_start" => self.usage(&event["message"]["usage"]),
+            "content_block_start" => {
+                let block = &event["content_block"];
+                let decoded = match block["type"].as_str().unwrap_or_default() {
+                    "text" => {
+                        push_text(events, item, &block["text"], TextChannel::Output);
+                        Block::Text
+                    }
+                    "thinking" => {
+                        push_text(events, item, &block["thinking"], TextChannel::Reasoning);
+                        let text = |key: &str| block[key].as_str().unwrap_or_default().into();
+                        Block::Thinking {
+                            thinking: text("thinking"),
+                            signature: text("signature"),
+                        }
+                    }
+                    "redacted_thinking" => Block::Redacted(block.clone()),
+                    "tool_use" => {
+                        let (id, name) = (block["id"].as_str(), block["name"].as_str());
+                        self.calls.start(index, id, name, events)?;
+                        // Usually empty: the input follows as deltas.
+                        Block::Tool(block["input"].clone())
+                    }
+                    other => {
+                        return Err(AdaptorError::invalid_response(format!(
+                            "unsupported Messages block `{other}`"
+                        )));
+                    }
+                };
+                self.blocks.insert(index, decoded);
+            }
+            "content_block_delta" => {
+                let delta = &event["delta"];
+                let text = |key: &str| delta[key].as_str().unwrap_or_default();
+                match (self.blocks.get_mut(&index), delta["type"].as_str()) {
+                    (Some(Block::Text), Some("text_delta")) => {
+                        push_text(events, item, &delta["text"], TextChannel::Output)
+                    }
+                    (Some(Block::Thinking { thinking, .. }), Some("thinking_delta")) => {
+                        thinking.push_str(text("thinking"));
+                        push_text(events, item, &delta["thinking"], TextChannel::Reasoning);
+                    }
+                    (Some(Block::Thinking { signature, .. }), Some("signature_delta")) => {
+                        signature.push_str(text("signature"))
+                    }
+                    (Some(Block::Tool(_)), Some("input_json_delta")) => {
+                        self.calls.arguments(index, text("partial_json"), events)
+                    }
+                    _ => {}
+                }
+            }
+            "content_block_stop" => match self.blocks.remove(&index) {
+                Some(Block::Thinking {
+                    thinking,
+                    signature,
+                }) => events.push(OutputEvent::ReasoningItem(ReasoningItem::Messages(
+                    json!({"type": "thinking", "thinking": thinking, "signature": signature}),
+                ))),
+                Some(Block::Redacted(block)) => {
+                    events.push(OutputEvent::ReasoningItem(ReasoningItem::Messages(block)))
+                }
+                // Unfinished input waits for the reason the response stopped.
+                Some(Block::Tool(input)) if self.calls.whole(index) => {
+                    let input = Some(&input).filter(|input| input.is_object());
+                    self.calls.end(index, input, false, events)
+                }
+                Some(Block::Tool(_)) => {}
+                Some(Block::Text) | None => {}
+            },
+            "message_delta" => {
+                self.usage(&event["usage"]);
+                if let Some(reason) = event["delta"]["stop_reason"].as_str() {
+                    let stop = match reason {
+                        "stop_sequence" => StopReason::StopSequence,
+                        reason => crate::seller::stop_reason(reason, super::stop_reason_json)?,
+                    };
+                    self.calls.end_all(stop, events);
+                    self.stop = Some(stop);
+                }
+            }
+            "error" => {
+                return Err(AdaptorError::invalid_response(format!(
+                    "seller error: {}",
+                    event["error"]["message"].as_str().unwrap_or("unknown")
+                )));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn end(&mut self, events: &mut Vec<OutputEvent>) -> AdaptorResult<()> {
         let stop_reason = self.stop.ok_or_else(|| {
             AdaptorError::invalid_response("Messages stream ended without a stop")
         })?;
@@ -413,6 +423,6 @@ impl StreamDecoder for Decoder {
             stop_reason,
             usage: Some(usage),
         });
-        Ok(events)
+        Ok(())
     }
 }
