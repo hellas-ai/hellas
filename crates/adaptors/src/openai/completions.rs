@@ -133,6 +133,7 @@ impl WireAdaptor for OpenAiCompletionsAdaptor {
             OutputEvent::TextDelta { .. }
             | OutputEvent::ProviderItem(_)
             | OutputEvent::StopSequence(_)
+            | OutputEvent::TextPart { .. }
             | OutputEvent::TextAnnotation(_)
             | OutputEvent::ReasoningItem(_)
             | OutputEvent::Logprobs(_) => Ok(Vec::new()),
@@ -222,16 +223,17 @@ fn refuse_unsupported(object: &serde_json::Map<String, JsonValue>) -> AdaptorRes
     let empty = |value: &JsonValue| value.as_str() == Some("");
     let none = |value: &JsonValue| value.as_object().is_some_and(|bias| bias.is_empty());
     let never = |_: &JsonValue| false;
-    let controls: [(&str, &dyn Fn(&JsonValue) -> bool); 9] = [
-        ("n", &one),
-        ("best_of", &one),
-        ("presence_penalty", &zero),
-        ("frequency_penalty", &zero),
-        ("echo", &off),
-        ("suffix", &empty),
-        ("logit_bias", &none),
-        ("logprobs", &never),
-        ("seed", &never),
+    type IsDefault = fn(&JsonValue) -> bool;
+    let controls: [(&str, IsDefault); 9] = [
+        ("n", one),
+        ("best_of", one),
+        ("presence_penalty", zero),
+        ("frequency_penalty", zero),
+        ("echo", off),
+        ("suffix", empty),
+        ("logit_bias", none),
+        ("logprobs", never),
+        ("seed", never),
     ];
     for (field, is_default) in controls {
         if present(object, field).is_some_and(|value| !is_default(value)) {
@@ -255,6 +257,8 @@ fn output_text(output: &[OutputItem]) -> String {
                 json_to_wire_string(value)
             }
             OutputItem::Text { .. }
+            | OutputItem::SameItem
+            | OutputItem::ProviderItem(_)
             | OutputItem::Annotation(_)
             | OutputItem::Reasoning(_)
             | OutputItem::Logprobs(_) => String::new(),

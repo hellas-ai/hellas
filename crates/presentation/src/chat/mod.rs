@@ -281,11 +281,9 @@ mod tests {
         presentation.chat_template = crate::tests::template(true);
         presentation.architecture = ModelArchitecture::Qwen35Dense;
         let mut request = request();
-        let write = |mode: serde_json::Value| {
-            json!({"type": "object", "properties": {"content": {"type": "string"},
-                "count": {"type": "integer"}, "mode": mode}, "required": ["content", "count"]})
-        };
-        request.tools[0].parameters = write(json!({"enum": ["w", "a"]}));
+        request.tools[0].parameters = json!({"type": "object", "properties": {
+            "content": {"type": "string"}, "count": {"type": "integer"},
+            "mode": {"enum": ["w", "a"]}}, "required": ["content", "count"]});
         for content in ["    \"hello\"\n", "  \"hello\"", "\"\"", " 7 ", "null\n"] {
             let call = json!({"name": "bash", "arguments": {"content": content, "count": 2}});
             let messages = [
