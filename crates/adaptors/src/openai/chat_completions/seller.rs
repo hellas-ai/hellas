@@ -28,12 +28,26 @@ pub(crate) fn encode(
         messages.push(json!({"role": "system", "content": instructions}));
     }
     // Replayed reasoning goes back as the `reasoning_content` of the assistant
-    // turn it preceded, the field the seller streamed it in.
+    // turn it preceded, the field the seller streamed it in, or else of the
+    // one it ended.
     let mut reasoning_text = String::new();
-    let unattached = || refused("reasoning without an assistant turn");
     for item in items(canonical).iter() {
+        let assistant = match item {
+            InputItem::Message(message) => message.role == "assistant",
+            InputItem::ToolCall { .. } | InputItem::Reasoning(_) => true,
+            InputItem::ToolResult { .. } | InputItem::Raw(_) => false,
+        };
+        if !assistant {
+            attach_reasoning(&mut messages, &mut reasoning_text)?;
+        }
         match item {
-            InputItem::Message(message) => messages.push(message_json(message, own)?),
+            InputItem::Message(message) => {
+                let next = message_json(message, own)?;
+                match messages.last_mut() {
+                    Some(last) if !own && one_turn(last, &next) => join(last, next),
+                    _ => messages.push(next),
+                }
+            }
             InputItem::ToolCall {
                 id,
                 name,
@@ -63,22 +77,9 @@ pub(crate) fn encode(
             InputItem::Raw(message) if own => messages.push(forwarded(message)),
             InputItem::Raw(_) => return Err(refused("another protocol's input item")),
         }
-        if !reasoning_text.is_empty() {
-            let turn = messages
-                .last_mut()
-                .filter(|m| m["role"] == "assistant")
-                .ok_or_else(unattached)?;
-            if let JsonValue::String(text) = &mut turn["reasoning_content"] {
-                text.push_str(&reasoning_text);
-                reasoning_text.clear();
-            } else {
-                turn["reasoning_content"] = JsonValue::String(std::mem::take(&mut reasoning_text));
-            }
-        }
+        attach_reasoning(&mut messages, &mut reasoning_text)?;
     }
-    if !reasoning_text.is_empty() {
-        return Err(unattached());
-    }
+    attach_reasoning(&mut messages, &mut reasoning_text)?;
     let tools = canonical
         .tools
         .iter()
@@ -153,6 +154,62 @@ pub(crate) fn encode(
         ],
     );
     Ok(body)
+}
+
+/// Adds `reasoning`, if there is any, to the last message, which must be an
+/// assistant's.
+fn attach_reasoning(messages: &mut [JsonValue], reasoning: &mut String) -> AdaptorResult<()> {
+    if reasoning.is_empty() {
+        return Ok(());
+    }
+    let turn = messages
+        .last_mut()
+        .filter(|message| message["role"] == "assistant")
+        .ok_or_else(|| refused("reasoning without an assistant turn"))?;
+    match &mut turn["reasoning_content"] {
+        JsonValue::String(text) => text.push_str(reasoning),
+        none => *none = json!(reasoning),
+    }
+    reasoning.clear();
+    Ok(())
+}
+
+/// Whether two assistant messages are pieces of one turn with calls. Chat
+/// takes a turn's results only after all of its calls, so it is one message.
+fn one_turn(last: &JsonValue, next: &JsonValue) -> bool {
+    [last, next].iter().all(|m| m["role"] == "assistant")
+        && [last, next].iter().any(|m| m["tool_calls"].is_array())
+}
+
+/// Adds the text and calls of `next` to those of `last`. A Chat message has
+/// its text before its calls, so only the order within each is kept.
+fn join(last: &mut JsonValue, mut next: JsonValue) {
+    for field in ["content", "tool_calls"] {
+        let more = match next[field].take() {
+            JsonValue::Null => continue,
+            JsonValue::String(text) => vec![json!({"type": "text", "text": text})],
+            JsonValue::Array(parts) => parts,
+            other => vec![other],
+        };
+        last[field] = match last[field].take() {
+            JsonValue::Null
+                if field == "content" && more.len() == 1 && more[0]["type"] == "text" =>
+            {
+                more[0]["text"].clone()
+            }
+            JsonValue::Null => JsonValue::Array(more),
+            JsonValue::String(text) => {
+                let mut parts = vec![json!({"type": "text", "text": text})];
+                parts.extend(more);
+                JsonValue::Array(parts)
+            }
+            JsonValue::Array(mut parts) => {
+                parts.extend(more);
+                JsonValue::Array(parts)
+            }
+            other => other,
+        };
+    }
 }
 
 fn message_json(message: &Message, own: bool) -> AdaptorResult<JsonValue> {

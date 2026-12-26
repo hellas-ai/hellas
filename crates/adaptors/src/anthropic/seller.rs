@@ -105,16 +105,13 @@ pub(crate) fn encode(
                 turns.push("user", vec![result])?
             }
             InputItem::Reasoning(ReasoningItem::Messages(block)) => {
-                turns.thinking.push(crate::seller::forwarded(block))
+                turns.push("assistant", vec![crate::seller::forwarded(block)])?
             }
             InputItem::Reasoning(ReasoningItem::Responses(_)) => {
                 return Err(refused("a Responses reasoning item"));
             }
             InputItem::Raw(_) => return Err(refused("another protocol's input item")),
         }
-    }
-    if !turns.thinking.is_empty() {
-        return Err(refused("thinking without an assistant turn after it"));
     }
     let tools = canonical
         .tools
@@ -192,17 +189,12 @@ fn cached(block: &mut JsonValue, cache: &Option<CacheBreakpoint>) {
 #[derive(Default)]
 struct Turns {
     messages: Vec<JsonValue>,
-    /// Thinking blocks that open the next assistant turn.
-    thinking: Vec<JsonValue>,
 }
 
 impl Turns {
-    fn push(&mut self, role: &str, mut blocks: Vec<JsonValue>) -> AdaptorResult<()> {
+    fn push(&mut self, role: &str, blocks: Vec<JsonValue>) -> AdaptorResult<()> {
         if !matches!(role, "user" | "assistant" | "system") {
             return Err(refused(&format!("the `{role}` role")));
-        }
-        if role == "assistant" && !self.thinking.is_empty() {
-            blocks.splice(0..0, std::mem::take(&mut self.thinking));
         }
         match self.messages.last_mut() {
             Some(last) if last["role"] == role => {

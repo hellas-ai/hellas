@@ -532,10 +532,6 @@ fn tool_results_keep_references_order_and_following_user_text() {
 fn unsupported_history_semantics_are_rejected_during_parse() {
     for (role, content) in [
         (
-            "assistant",
-            json!([{"type":"tool_use","id":"a","name":"f","input":{}},{"type":"text","text":"after"}]),
-        ),
-        (
             "user",
             json!([{"type":"text","text":"before"},{"type":"tool_result","tool_use_id":"a","content":"ok"}]),
         ),
@@ -1069,6 +1065,183 @@ fn interleaved_calls_and_text_render_as_whole_blocks() {
         .collect();
     assert_eq!(blocks, expected);
     assert_eq!(events.last().unwrap()["type"], "message_stop");
+    // The answer comes back in the next request, to a seller of any protocol.
+    let content: Vec<_> = blocks
+        .iter()
+        .map(|(name, text)| match *name {
+            "text" => json!({"type": "text", "text": text}),
+            name => json!({"type": "tool_use", "id": name.replace('f', "id"), "name": name,
+                "input": serde_json::from_str::<JsonValue>(text).unwrap()}),
+        })
+        .collect();
+    let results: Vec<_> = ["id0", "id1", "id2"]
+        .iter()
+        .map(|id| json!({"type": "tool_result", "tool_use_id": id, "content": "ok"}))
+        .collect();
+    let encode = |dialect, content: &[JsonValue]| {
+        use crate::seller::Dialect;
+        let turns = json!({"model": "m", "max_tokens": 8, "messages": [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": content},
+            {"role": "user", "content": results},
+        ]});
+        let parsed = adaptor().parse(raw(turns)).unwrap();
+        let canonical = adaptor().to_execution_request(&parsed).unwrap().canonical;
+        let seller = crate::seller::Seller {
+            dialect,
+            quirks: Default::default(),
+        };
+        let encoded = seller.encode(&canonical, Some(Dialect::AnthropicMessages));
+        JsonValue::Object(encoded.unwrap().body)
+    };
+    use crate::seller::Dialect;
+    let messages = encode(Dialect::AnthropicMessages, &content);
+    assert_eq!(messages["messages"][1]["content"], json!(content));
+    assert_eq!(messages["messages"][2]["content"], json!(results));
+    assert_eq!(messages["messages"].as_array().unwrap().len(), 3);
+    let responses = encode(Dialect::OpenaiResponses, &content);
+    let items: Vec<_> = responses["input"].as_array().unwrap()[1..5]
+        .iter()
+        .map(|item| {
+            let text = item["content"][0]["text"].as_str();
+            item["name"].as_str().or(text).unwrap()
+        })
+        .collect();
+    assert_eq!(items, ["f0", "f1", "note", "f2"]);
+    // Chat holds a turn in one message, with its results right after it.
+    let chat = encode(Dialect::OpenaiChat, &content);
+    let turn = &chat["messages"][1];
+    assert_eq!(turn["content"], "note");
+    let calls = turn["tool_calls"].as_array().unwrap().iter();
+    let names: Vec<_> = calls.map(|call| &call["function"]["name"]).collect();
+    assert_eq!(names, ["f0", "f1", "f2"]);
+    let roles: Vec<_> = chat["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| &m["role"])
+        .collect();
+    assert_eq!(roles, ["user", "assistant", "tool", "tool", "tool"]);
+
+    // Thinking keeps its place too, and in Chat joins its turn.
+    let mut thought = content.clone();
+    let thinking = |text: &str| json!({"type": "thinking", "thinking": text, "signature": "s"});
+    thought.insert(3, thinking("mid"));
+    thought.insert(0, json!({"type": "text", "text": "first"}));
+    thought.push(thinking("last"));
+    let messages = encode(Dialect::AnthropicMessages, &thought);
+    assert_eq!(messages["messages"][1]["content"], json!(thought));
+    let chat = encode(Dialect::OpenaiChat, &thought);
+    let turn = &chat["messages"][1];
+    let text = |text: &str| json!({"type": "text", "text": text});
+    assert_eq!(turn["content"], json!([text("first"), text("note")]));
+    assert_eq!(turn["reasoning_content"], "midlast");
+    assert_eq!(chat["messages"].as_array().unwrap().len(), 5);
+}
+
+/// Calls that end in the reverse of their order: each waits for its turn, and
+/// a batch of any size takes one pass, streamed or collected.
+#[test]
+fn a_large_batch_of_calls_that_end_in_reverse_renders_in_order() {
+    const CALLS: usize = 20_000;
+    let mut events: Vec<OutputEvent> = (0..CALLS)
+        .map(|index| {
+            OutputEvent::ToolCallStart(crate::ToolCallStart {
+                index,
+                id: Some(format!("id{index}")),
+                name: "f".into(),
+            })
+        })
+        .collect();
+    for index in (0..CALLS).rev() {
+        let arguments = json!({"i": index});
+        events.push(OutputEvent::ToolCallArgumentsDelta(
+            crate::ToolCallArgumentsDelta {
+                index,
+                delta: arguments.to_string(),
+            },
+        ));
+        events.push(OutputEvent::ToolCallEnd(crate::ToolCallEnd {
+            index,
+            arguments,
+            namespace: None,
+            incomplete: false,
+        }));
+    }
+    events.push(OutputEvent::Finished {
+        stop_reason: StopReason::ToolCall,
+        usage: None,
+    });
+    let request = sample_request();
+    let mut state = adaptor().initial_state(&request, RenderContext::new("m", "m", 0));
+    let mut next = 0;
+    for event in events.clone() {
+        for event in render(&request, &mut state, event) {
+            match event["type"].as_str().unwrap() {
+                "content_block_start" => assert_eq!(event["index"], next),
+                "content_block_delta" => {
+                    let input = event["delta"]["partial_json"].as_str().unwrap();
+                    assert_eq!(input, json!({"i": next}).to_string());
+                    next += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(next, CALLS);
+    let stream = futures_util::stream::iter(events.into_iter().map(|event| Ok(event.into())));
+    let collected = crate::BackendStream::new(stream, None).collect();
+    let output = futures_executor::block_on(collected).unwrap().output;
+    assert_eq!(output.len(), CALLS);
+    for (index, item) in output.iter().enumerate() {
+        let OutputItem::ToolCall { arguments, .. } = item else {
+            panic!("{item:?}");
+        };
+        assert_eq!(arguments["i"], index);
+    }
+}
+
+/// An event of a call that has ended, or never began, is an error, and so is
+/// a call that begins twice, whether or not another is open.
+#[test]
+fn a_call_that_waits_is_still_checked() {
+    let request = sample_request();
+    let start = |index| {
+        OutputEvent::ToolCallStart(crate::ToolCallStart {
+            index,
+            id: Some("id".into()),
+            name: "f".into(),
+        })
+    };
+    let piece = |index| {
+        OutputEvent::ToolCallArgumentsDelta(crate::ToolCallArgumentsDelta {
+            index,
+            delta: "{}".into(),
+        })
+    };
+    let end = |index| {
+        OutputEvent::ToolCallEnd(crate::ToolCallEnd {
+            index,
+            arguments: json!({}),
+            namespace: None,
+            incomplete: false,
+        })
+    };
+    for events in [
+        vec![start(0), piece(1)],
+        vec![start(0), end(1)],
+        vec![start(0), start(0)],
+        vec![start(0), start(1), start(1)],
+        vec![start(0), end(0), piece(0)],
+        vec![start(0), start(1), end(1), piece(1), end(0)],
+    ] {
+        let mut state = adaptor().initial_state(&request, RenderContext::new("m", "m", 0));
+        let rendered: AdaptorResult<Vec<_>> = events
+            .iter()
+            .map(|event| adaptor().render_stream_event(&request, &mut state, event.clone()))
+            .collect();
+        assert!(rendered.is_err(), "{events:?}");
+    }
 }
 
 fn decode(events: &[JsonValue]) -> AdaptorResult<Vec<OutputEvent>> {

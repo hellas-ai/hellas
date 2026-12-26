@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -153,7 +154,11 @@ impl BackendStream {
 
 /// The output in the order the stream began each part of it.
 #[derive(Default)]
-struct CollectedOutput(Vec<Collected>);
+struct CollectedOutput {
+    items: Vec<Collected>,
+    /// Where each tool call is, by its index.
+    tools: HashMap<usize, usize>,
+}
 
 enum Collected {
     Text {
@@ -167,12 +172,12 @@ enum Collected {
 
 impl CollectedOutput {
     fn push(&mut self, item: OutputItem) {
-        self.0.push(Collected::Item(item));
+        self.items.push(Collected::Item(item));
     }
 
     /// Text continues the text before it, whatever describes that in between.
     fn push_text(&mut self, index: usize, channel: TextChannel, delta: String) {
-        let last = self.0.iter_mut().rev().find(|item| {
+        let last = self.items.iter_mut().rev().find(|item| {
             !matches!(
                 item,
                 Collected::Item(OutputItem::Annotation(_) | OutputItem::Logprobs(_))
@@ -184,7 +189,7 @@ impl CollectedOutput {
                 channel: c,
                 text,
             }) if (*i, &*c) == (index, &channel) => text.push_str(&delta),
-            _ => self.0.push(Collected::Text {
+            _ => self.items.push(Collected::Text {
                 index,
                 channel,
                 text: delta,
@@ -193,7 +198,7 @@ impl CollectedOutput {
     }
 
     fn push_logprobs(&mut self, tokens: Vec<crate::TokenLogprob>) {
-        match self.0.last_mut() {
+        match self.items.last_mut() {
             Some(Collected::Item(OutputItem::Logprobs(before))) => before.extend(tokens),
             _ => self.push(OutputItem::Logprobs(tokens)),
         }
@@ -206,7 +211,7 @@ impl CollectedOutput {
     }
 
     fn finish(self) -> Vec<OutputItem> {
-        self.0
+        self.items
             .into_iter()
             .map(|item| match item {
                 Collected::Item(item) => item,
@@ -226,18 +231,12 @@ impl CollectedOutput {
     }
 
     fn tool_mut(&mut self, index: usize) -> &mut CollectedToolCall {
-        let position = self
-            .0
-            .iter()
-            .position(|item| matches!(item, Collected::Tool(tool) if tool.index == index))
-            .unwrap_or_else(|| {
-                self.0.push(Collected::Tool(CollectedToolCall {
-                    index,
-                    ..Default::default()
-                }));
-                self.0.len() - 1
-            });
-        match &mut self.0[position] {
+        let items = &mut self.items;
+        let position = *self.tools.entry(index).or_insert_with(|| {
+            items.push(Collected::Tool(CollectedToolCall::default()));
+            items.len() - 1
+        });
+        match &mut self.items[position] {
             Collected::Tool(tool) => tool,
             _ => unreachable!("found by its tool index"),
         }
@@ -246,7 +245,6 @@ impl CollectedOutput {
 
 #[derive(Default)]
 struct CollectedToolCall {
-    index: usize,
     id: Option<String>,
     name: String,
     arguments_delta: String,

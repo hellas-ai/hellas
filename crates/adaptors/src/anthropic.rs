@@ -1,5 +1,5 @@
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use crate::{
     AdaptorError, AdaptorResult, CacheBreakpoint, CanonicalExecution, ContentPart,
@@ -39,14 +39,26 @@ pub struct AnthropicMessagesStreamState {
     /// How many blocks have begun.
     blocks: usize,
     open: Option<Block>,
-    /// Events that wait for the open tool block to end.
-    waiting: Vec<OutputEvent>,
+    /// What waits for the open tool block to end, in order.
+    waiting: VecDeque<Waiting>,
+    /// Where in `waiting` each call is, counted from the first ever to wait.
+    slots: HashMap<usize, usize>,
+    /// How many have left `waiting`.
+    released: usize,
     /// Tool calls begun, by event index.
     calls: BTreeSet<usize>,
     unfinished_call: bool,
     stop_sequence: Option<String>,
     /// Events not yet returned.
     events: Vec<WireStreamEvent>,
+}
+
+/// What waits for its turn to be rendered: a call with all of it that has
+/// arrived, or another event.
+#[derive(Clone, Debug, PartialEq)]
+enum Waiting {
+    Tool(usize, Vec<OutputEvent>),
+    Other(OutputEvent),
 }
 
 /// An open block and the event index it takes content from.
@@ -109,7 +121,9 @@ impl WireAdaptor for AnthropicMessagesAdaptor {
             provenance: None,
             blocks: 0,
             open: None,
-            waiting: Vec::new(),
+            waiting: VecDeque::new(),
+            slots: HashMap::new(),
+            released: 0,
             calls: BTreeSet::new(),
             unfinished_call: false,
             stop_sequence: None,
@@ -336,6 +350,23 @@ fn project_message(
         tool_calls: Vec::new(),
     };
     let start = items.len();
+    // One item holds text, then calls. Text after a call, or thinking after
+    // either, begins another item of the same turn, in its order.
+    fn next(message: &mut Message, items: &mut Vec<InputItem>) {
+        let role = message.role.clone();
+        let done = std::mem::replace(
+            message,
+            Message {
+                role,
+                content: Vec::new(),
+                name: None,
+                tool_calls: Vec::new(),
+            },
+        );
+        if !done.content.is_empty() || !done.tool_calls.is_empty() {
+            items.push(InputItem::Message(done));
+        }
+    }
     for block in blocks {
         let block = block.as_object().ok_or_else(|| {
             AdaptorError::invalid_request("Anthropic content block must be a JSON object")
@@ -343,13 +374,12 @@ fn project_message(
         match required_string(block, "type")?.as_str() {
             "text" => {
                 if !message.tool_calls.is_empty() {
-                    return Err(AdaptorError::invalid_request(
-                        "text after tool_use cannot be represented by the chat template",
-                    ));
+                    next(&mut message, items);
                 }
                 message.content.push(text_part(block)?);
             }
             "thinking" | "redacted_thinking" if message.role == "assistant" => {
+                next(&mut message, items);
                 items.push(InputItem::Reasoning(ReasoningItem::Messages(
                     JsonValue::Object(block.clone()),
                 )));
@@ -388,8 +418,10 @@ fn project_message(
             }
         }
     }
-    if !message.content.is_empty() || !message.tool_calls.is_empty() || items.len() == start {
+    if items.len() == start && message.content.is_empty() && message.tool_calls.is_empty() {
         items.push(InputItem::Message(message));
+    } else {
+        next(&mut message, items);
     }
     Ok(())
 }
@@ -710,23 +742,57 @@ impl AnthropicMessagesStreamState {
         }
     }
 
+    /// Render `event`, or keep it until the open tool block ends.
     fn render(&mut self, event: OutputEvent) -> AdaptorResult<()> {
-        if let Some(Block::Tool(open)) = self.open {
-            let waits = match &event {
-                OutputEvent::ToolCallArgumentsDelta(delta) => delta.index != open,
-                OutputEvent::ToolCallEnd(end) => end.index != open,
-                OutputEvent::TextDelta { .. }
-                | OutputEvent::StructuredOutputDelta(_)
-                | OutputEvent::ToolCallStart(_)
-                | OutputEvent::TextAnnotation(_)
-                | OutputEvent::ReasoningItem(_) => true,
-                _ => false,
-            };
-            if waits {
-                self.waiting.push(event);
-                return Ok(());
+        if let OutputEvent::ToolCallStart(start) = &event
+            && !self.calls.insert(start.index)
+        {
+            return Err(AdaptorError::render(format!(
+                "duplicate tool call start for index {}",
+                start.index
+            )));
+        }
+        let Some(Block::Tool(open)) = self.open else {
+            return self.show(event);
+        };
+        match &event {
+            OutputEvent::ToolCallStart(start) => {
+                let slot = self.released + self.waiting.len();
+                self.slots.insert(start.index, slot);
+                self.waiting
+                    .push_back(Waiting::Tool(start.index, vec![event]));
+            }
+            OutputEvent::ToolCallArgumentsDelta(crate::ToolCallArgumentsDelta {
+                index, ..
+            })
+            | OutputEvent::ToolCallEnd(crate::ToolCallEnd { index, .. })
+                if *index != open =>
+            {
+                let entry = match self.slots.get(index) {
+                    Some(slot) => self.waiting.get_mut(slot - self.released),
+                    None => None,
+                };
+                let Some(Waiting::Tool(_, events)) = entry else {
+                    return Err(not_open(*index));
+                };
+                events.push(event);
+            }
+            OutputEvent::TextDelta { .. }
+            | OutputEvent::StructuredOutputDelta(_)
+            | OutputEvent::TextAnnotation(_)
+            | OutputEvent::ReasoningItem(_) => self.waiting.push_back(Waiting::Other(event)),
+            _ => {
+                let ends = matches!(event, OutputEvent::ToolCallEnd(_));
+                self.show(event)?;
+                if ends {
+                    self.release()?;
+                }
             }
         }
+        Ok(())
+    }
+
+    fn show(&mut self, event: OutputEvent) -> AdaptorResult<()> {
         match event {
             OutputEvent::TextDelta {
                 index,
@@ -764,12 +830,6 @@ impl AnthropicMessagesStreamState {
                 let id = start.id.ok_or_else(|| {
                     AdaptorError::render("Anthropic tool call start requires an id")
                 })?;
-                if !self.calls.insert(start.index) {
-                    return Err(AdaptorError::render(format!(
-                        "duplicate tool call start for index {}",
-                        start.index
-                    )));
-                }
                 self.begin(
                     Block::Tool(start.index),
                     json!({"type": "tool_use", "id": id, "name": start.name, "input": {}}),
@@ -782,7 +842,7 @@ impl AnthropicMessagesStreamState {
             OutputEvent::ToolCallEnd(end) => {
                 self.require_tool(end.index)?;
                 self.unfinished_call |= end.incomplete;
-                self.release()?;
+                self.close();
             }
             OutputEvent::StopSequence(text) => self.stop_sequence = Some(text),
             OutputEvent::Error { message, code } => {
@@ -812,28 +872,36 @@ impl AnthropicMessagesStreamState {
     fn require_tool(&self, index: usize) -> AdaptorResult<()> {
         match self.open {
             Some(Block::Tool(open)) if open == index => Ok(()),
-            _ => Err(AdaptorError::render(format!(
-                "tool call index {index} is not open"
-            ))),
+            _ => Err(not_open(index)),
         }
     }
 
-    /// End the open block, then render what waited for it.
+    /// Render what waited, up to a call that has not ended.
     fn release(&mut self) -> AdaptorResult<()> {
-        self.close();
-        for event in std::mem::take(&mut self.waiting) {
-            self.render(event)?;
+        while !matches!(self.open, Some(Block::Tool(_)))
+            && let Some(waiting) = self.waiting.pop_front()
+        {
+            self.released += 1;
+            match waiting {
+                Waiting::Other(event) => self.show(event)?,
+                Waiting::Tool(index, events) => {
+                    self.slots.remove(&index);
+                    for event in events {
+                        self.show(event)?;
+                    }
+                }
+            }
         }
         Ok(())
     }
 
     /// End every block, a call's too if the seller left it open.
     fn release_all(&mut self) -> AdaptorResult<()> {
-        self.release()?;
-        while matches!(self.open, Some(Block::Tool(_))) {
-            self.release()?;
-        }
         self.close();
+        while !self.waiting.is_empty() {
+            self.release()?;
+            self.close();
+        }
         Ok(())
     }
 
@@ -887,6 +955,10 @@ impl AnthropicMessagesStreamState {
         }
         self.close();
     }
+}
+
+fn not_open(index: usize) -> AdaptorError {
+    AdaptorError::render(format!("tool call index {index} is not open"))
 }
 
 /// Whether an annotation is a Messages citation: `char_location`,

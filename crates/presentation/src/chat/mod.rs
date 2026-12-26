@@ -14,7 +14,7 @@ mod tool_spec;
 use crate::TextPresentation;
 use anyhow::{Result, ensure};
 use catena_models::spec::ModelArchitecture;
-use hellas_adaptors::{CanonicalExecution, Input, OutputEvent, StopReason, ToolChoice};
+use hellas_adaptors::{CanonicalExecution, Input, InputItem, OutputEvent, StopReason, ToolChoice};
 use sentinel_engine::{SentinelEngine, text_delta};
 use std::sync::Arc;
 use tool_spec::{ToolDirectory, template_tool};
@@ -36,6 +36,10 @@ impl TextPresentation {
         ensure!(
             request.reasoning.is_none(),
             "reasoning options are not supported by the configured chat template"
+        );
+        ensure!(
+            !text_after_calls(&request.input),
+            "text after tool_use cannot be represented by the chat template"
         );
         let offered = input::chat_tools(request)?;
         let require_tool = matches!(
@@ -85,6 +89,19 @@ impl TextPresentation {
             },
         })
     }
+}
+
+/// Whether an assistant turn goes on with text after its calls. A chat
+/// template puts a turn's text before its calls, and would swap them.
+fn text_after_calls(input: &Input) -> bool {
+    let Input::Items(items) = input else {
+        return false;
+    };
+    items.windows(2).any(|pair| {
+        matches!(pair, [InputItem::Message(before), InputItem::Message(after)]
+            if before.role == "assistant" && !before.tool_calls.is_empty()
+                && after.role == "assistant" && !after.content.is_empty())
+    })
 }
 
 impl ChatTurn {
@@ -361,6 +378,40 @@ mod tests {
             json!({"type": "none", "disable_parallel_tool_use": true}),
         ] {
             assert!(parse(invalid.clone()).is_err(), "accepted {invalid}");
+        }
+    }
+
+    /// A template would render the text first.
+    #[test]
+    fn text_after_a_call_is_refused_by_the_template_alone() {
+        use hellas_adaptors::{RawRequest, WireAdaptor, anthropic::AnthropicMessagesAdaptor};
+        let text = |text: &str| json!({"type": "text", "text": text});
+        let call = |id: &str| json!({"type": "tool_use", "id": id, "name": "f", "input": {}});
+        for (content, renders) in [
+            (json!([text("a"), call("1"), call("2")]), true),
+            (json!([text("a"), text("b")]), true),
+            (json!([call("1"), text("a")]), false),
+            (json!([call("1"), text("a"), call("2")]), false),
+        ] {
+            let request = json!({"model": "m", "max_tokens": 8, "messages": [
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": content},
+                {"role": "user", "content": "on"},
+            ]});
+            let parsed = AnthropicMessagesAdaptor
+                .parse(RawRequest::from_value(request).unwrap())
+                .unwrap();
+            let request = AnthropicMessagesAdaptor
+                .to_execution_request(&parsed)
+                .unwrap();
+            let prepared = presentation().prepare(&request.canonical);
+            match prepared {
+                Ok(_) => assert!(renders, "{content}"),
+                Err(error) => {
+                    assert!(!renders, "{content}: {error}");
+                    assert!(error.to_string().contains("text after tool_use"), "{error}");
+                }
+            }
         }
     }
 
