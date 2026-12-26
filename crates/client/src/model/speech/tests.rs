@@ -99,3 +99,66 @@ fn output_descriptor_is_checked_and_only_valid_samples_enter_wav() {
         .push(Artifact::new("extra", "catena.bytes.v1", vec![]));
     assert!(decode(&extra).is_err());
 }
+
+const PUBLISHED_MMS_ENG_VOCAB: &str = r#"{" ":19,"'":1,"-":14,"0":23,"1":15,"2":28,"3":11,"4":27,"5":35,"6":36,"_":30,"a":26,"b":24,"c":12,"d":5,"e":7,"f":20,"g":37,"h":6,"i":18,"j":16,"k":0,"l":21,"m":17,"n":29,"o":22,"p":13,"q":34,"r":25,"s":8,"t":33,"u":4,"v":32,"w":9,"x":31,"y":3,"z":2,"–":10}"#;
+
+#[tokio::test]
+async fn mms_rejects_out_of_vocab_characters_and_malformed_vocab() -> Result<()> {
+    let req = |text| ModelRequest::Speech {
+        text,
+        voice: "default",
+        speed: 1.,
+    };
+    let hip = crate::model::evaluator(GpuDialect::Hip, "gfx1151");
+    let cuda = crate::model::evaluator(GpuDialect::Cuda, "sm_120");
+    let root = tempfile::tempdir()?;
+    write_test_checkpoint(root.path())?;
+
+    let fixture = ModelPackage::open(root.path(), &hip).await?;
+    fixture.render_job(&req("temperature 20")).await?;
+    for (input, missing) in [
+        ("temperature -20", "'-'"),
+        ("one\ntwo", "'\\n'"),
+        ("hello\n", "'\\n'"),
+    ] {
+        let msg = format!("{:?}", fixture.render_job(&req(input)).await.err().unwrap());
+        assert!(msg.contains(missing), "{input:?}: {msg}");
+    }
+
+    // Published English MMS vocab ('-' and 0..6 and '–', no 7/8/9/'.'/'+'/'\n'/'\t').
+    std::fs::write(root.path().join("vocab.json"), PUBLISHED_MMS_ENG_VOCAB)?;
+    for eval in [&hip, &cuda] {
+        let m = ModelPackage::open(root.path(), eval).await?;
+        assert_ne!(
+            m.render_job(&req("temperature -20")).await?.inputs,
+            m.render_job(&req("temperature 20")).await?.inputs
+        );
+        for ok in ["  Hello world  ", "read 1-2", "read 1–2"] {
+            m.render_job(&req(ok)).await?;
+        }
+        for (input, expected) in [
+            ("read 19", &["'9'"][..]),
+            ("read 18.99", &["'8'", "'.'", "'9'"][..]),
+            ("read 7", &["'7'"][..]),
+            ("read 1+2", &["'+'"][..]),
+            ("one\ntwo", &["'\\n'"][..]),
+            ("one\ttwo", &["'\\t'"][..]),
+            ("hello, world!", &["','", "'!'"][..]),
+            ("İ", &["'\\u{307}'"][..]),
+            ("!@#$%^&*()~", &["and 3 more"][..]),
+            ("   ", &["empty"][..]),
+        ] {
+            let msg = m.render_job(&req(input)).await.err().unwrap().to_string();
+            assert!(expected.iter().all(|s| msg.contains(s)), "{input:?}: {msg}");
+        }
+    }
+    for bad in [
+        r#"{"":0}"#,
+        r#"{"ab":0}"#,
+        &PUBLISHED_MMS_ENG_VOCAB.replace(r#""z":2"#, r#""z":3"#),
+    ] {
+        std::fs::write(root.path().join("vocab.json"), bad)?;
+        assert!(ModelPackage::open(root.path(), &hip).await.is_err());
+    }
+    Ok(())
+}

@@ -8,7 +8,11 @@ use super::{
 use anyhow::{Result, ensure};
 use catena_models::{harness::Speak, omnivoice, phonon as model_phonon, tts};
 use hellas_rpc::protocol::invocation::{MAX_ARTIFACTS, compute::*, output::InvocationOutput};
-use std::{path::Path, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::Arc,
+};
 
 pub mod phonon;
 pub use catena_models::tts::Audio;
@@ -29,19 +33,57 @@ pub const CHECKPOINT: [&str; 5] = [
     "model.safetensors",
 ];
 
-/// Bound all input files before the pinned model's readers interpret them.
-fn check_metadata(dir: &Path) -> Result<()> {
+/// Bound all input files before the pinned model's readers interpret them,
+/// returning the character vocabulary parsed from `vocab.json`.
+fn check_metadata(dir: &Path) -> Result<BTreeSet<char>> {
+    let mut vocab = BTreeSet::new();
     for name in METADATA {
-        hellas_private::read_bounded_regular_file(&dir.join(name), MAX_METADATA_BYTES)?;
+        let bytes = hellas_private::read_bounded_regular_file(&dir.join(name), MAX_METADATA_BYTES)?;
+        if name == "vocab.json" {
+            let entries: BTreeMap<String, u64> = serde_json::from_slice(&bytes)?;
+            for key in entries.into_keys() {
+                let mut chars = key.chars();
+                let ch = chars
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("empty vocabulary character"))?;
+                ensure!(chars.next().is_none(), "expected character vocabulary");
+                vocab.insert(ch);
+            }
+        }
     }
+    Ok(vocab)
+}
+
+/// Reject characters missing from the MMS vocabulary instead of letting
+/// `catena_models::tts::Tokenizer::encode` silently drop them.
+fn validate_mms_text(text: &str, vocab: &BTreeSet<char>) -> Result<()> {
+    let trimmed = text.trim_matches(' ');
+    ensure!(!trimmed.is_empty(), "text is empty after MMS normalization");
+    let (mut seen, mut shown) = (BTreeSet::new(), Vec::new());
+    for ch in trimmed.to_lowercase().chars() {
+        if !vocab.contains(&ch) && seen.insert(ch) && shown.len() < 8 {
+            shown.push(format!("{ch:?}"));
+        }
+    }
+    ensure!(
+        seen.is_empty(),
+        "MMS English text contains unsupported character(s) not in vocabulary: {}{}",
+        shown.join(", "),
+        if seen.len() > shown.len() {
+            format!(", and {} more", seen.len() - shown.len())
+        } else {
+            String::new()
+        }
+    );
     Ok(())
 }
+
 pub(super) struct Speech {
     environment: Environment,
     model: Model,
 }
 enum Model {
-    Mms(Box<Harnessed<tts::Mms>>),
+    Mms(Box<(Harnessed<tts::Mms>, BTreeSet<char>)>),
     Phonon(Box<Harnessed<model_phonon::Phonon>>),
     OmniVoice(Box<Harnessed<omnivoice::OmniVoice>>),
 }
@@ -52,7 +94,7 @@ struct Harnessed<M> {
 }
 /// A model before its program's environment is known.
 enum Opened {
-    Mms(tts::Mms),
+    Mms(tts::Mms, BTreeSet<char>),
     OmniVoice(Box<omnivoice::OmniVoice>),
     Phonon(Box<model_phonon::Phonon>),
 }
@@ -65,11 +107,11 @@ impl Speech {
         let (model, bundle, native) = tokio::task::spawn_blocking(move || -> Result<_> {
             let (model, bundle) = match kind {
                 super::native::Kind::Mms => {
-                    check_metadata(source.dir())?;
+                    let vocab = check_metadata(source.dir())?;
                     let model =
                         tts::Mms::open(source.dir(), &*source, tts::Sampling::default(), false)?;
                     let bundle = model.program().source.clone();
-                    (Opened::Mms(model), bundle)
+                    (Opened::Mms(model, vocab), bundle)
                 }
                 super::native::Kind::Phonon => {
                     let layout = model_phonon::Layout::of(source.dir());
@@ -96,10 +138,13 @@ impl Speech {
         let (environment, content) = native.environment(&bundle).await?;
         let remote = |program| Remote::new((environment.clone(), content.clone()), native, program);
         let model = match model {
-            Opened::Mms(model) => Model::Mms(Box::new(Harnessed {
-                remote: remote(model.program()),
-                model,
-            })),
+            Opened::Mms(model, vocab) => Model::Mms(Box::new((
+                Harnessed {
+                    remote: remote(model.program()),
+                    model,
+                },
+                vocab,
+            ))),
             Opened::OmniVoice(model) => Model::OmniVoice(Box::new(Harnessed {
                 remote: remote(model.program()),
                 model: *model,
@@ -131,7 +176,10 @@ impl Speech {
         );
         let request = Speak { text, voice, speed };
         match &self.model {
-            Model::Mms(mms) => mms.remote.job(mms.model.plan(request)?),
+            Model::Mms(mms) => {
+                validate_mms_text(text, &mms.1)?;
+                mms.0.remote.job(mms.0.model.plan(request)?)
+            }
             Model::OmniVoice(omni) => omni.remote.job(omni.model.plan(request)?),
             Model::Phonon(phonon) => {
                 let plan = phonon.model.plan(request, &**phonon.remote.assets())?;
@@ -146,7 +194,7 @@ impl Speech {
     }
     pub fn decode(&self, output: &InvocationOutput) -> Result<Audio> {
         match &self.model {
-            Model::Mms(mms) => Self::decode_mms(&mms.model, output),
+            Model::Mms(mms) => Self::decode_mms(&mms.0.model, output),
             Model::Phonon(phonon) => {
                 ensure!(
                     output
