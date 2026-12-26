@@ -2092,7 +2092,8 @@ fn said(path: &str, body: &str) -> (String, String) {
 }
 
 /// The seller's refusal reaches each client once, as a refusal, however the
-/// seller spreads it over deltas, `done` events and the terminal.
+/// seller spreads it over deltas, `done` events and the terminal. One whose
+/// words the output limit cut is still a refusal.
 #[tokio::test]
 async fn a_refusal_reaches_every_client_once_and_apart_from_the_answer() {
     let part = json!({"type": "refusal", "refusal": "I decline"});
@@ -2117,7 +2118,17 @@ async fn a_refusal_reaches_every_client_once_and_apart_from_the_answer() {
         json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
     ]) + "data: [DONE]\n\n";
     for (label, dialect, reply) in [
-        ("chat", Dialect::OpenaiChat, chat),
+        ("chat", Dialect::OpenaiChat, chat.clone()),
+        (
+            "cut chat",
+            Dialect::OpenaiChat,
+            chat.replace("\"stop\"", "\"length\""),
+        ),
+        (
+            "messages",
+            Dialect::AnthropicMessages,
+            declined(&messages(&[])),
+        ),
         (
             "everything",
             Dialect::OpenaiResponses,
@@ -2181,6 +2192,66 @@ async fn a_refusal_reaches_every_client_once_and_apart_from_the_answer() {
                 "I decline"
             };
             assert_eq!(deltas, expected, "{label} {path}: {body}");
+        }
+    }
+}
+
+/// `reply` as a Messages seller ends it when the model declines.
+fn declined(reply: &str) -> String {
+    let stop = "\"stop_reason\":\"end_turn\"";
+    assert_eq!(reply.matches(stop).count(), 1);
+    reply.replace(
+        stop,
+        r#""stop_reason":"refusal","stop_details":{"type":"refusal","category":null,"explanation":"I decline"}"#,
+    )
+}
+
+/// A Messages seller that declines midway: what it had said stays the answer,
+/// and its explanation is the refusal.
+#[tokio::test]
+async fn a_messages_refusal_after_an_answer_keeps_both_apart() {
+    let dialect = Dialect::AnthropicMessages;
+    let partial = hello(dialect);
+    let silent = partial.replace("\"end_turn\"", "\"refusal\"");
+    assert_ne!(silent, partial);
+    for (reply, words) in [(declined(&partial), "I decline"), (silent, "")] {
+        for (path, request) in clients() {
+            let (router, _) = app(seller(dialect), reply.clone()).await;
+            let (status, body) = post(router, path, request).await;
+            assert_eq!(status, 200, "{path}: {body}");
+            let whole: Value = serde_json::from_str(&body).unwrap();
+            let texts = |parts: &Value, field: &str| -> Vec<String> {
+                let parts = parts.as_array().unwrap().iter();
+                parts
+                    .filter_map(|part| Some(part[field].as_str()?.to_owned()))
+                    .collect()
+            };
+            let mut both = vec!["Hello"];
+            both.extend((!words.is_empty()).then_some(words));
+            match path {
+                "/v1/chat/completions" => {
+                    let message = &whole["choices"][0]["message"];
+                    assert_eq!(message["content"], "Hello", "{body}");
+                    assert_eq!(message["refusal"].as_str().unwrap_or(""), words, "{body}");
+                }
+                "/v1/messages" => {
+                    assert_eq!(texts(&whole["content"], "text"), both, "{body}");
+                    assert_eq!(whole["stop_reason"], "refusal");
+                }
+                "/v1/responses" => {
+                    let output = whole["output"].as_array().unwrap();
+                    let parts: Value = output
+                        .iter()
+                        .flat_map(|item| item["content"].as_array().unwrap().clone())
+                        .collect();
+                    assert_eq!(texts(&parts, "text"), ["Hello"], "{body}");
+                    assert_eq!(texts(&parts, "refusal").concat(), words, "{body}");
+                }
+                _ => {
+                    assert_eq!(whole["choices"][0]["text"], "Hello");
+                    assert_eq!(whole["choices"][0]["finish_reason"], "content_filter");
+                }
+            }
         }
     }
 }
@@ -2297,9 +2368,17 @@ async fn a_cut_tool_call_ends_as_a_length_stop() {
         json!({"type": "content_block_stop", "index": 0}),
     ])
     .replace("end_turn", "max_tokens");
+    // One that ended before its first argument looks like a call of none.
+    let unsaid = messages(&[
+        json!({"type": "content_block_start", "index": 0,
+            "content_block": {"type": "tool_use", "id": "c", "name": "f", "input": {}}}),
+        json!({"type": "content_block_stop", "index": 0}),
+    ])
+    .replace("end_turn", "max_tokens");
     for (dialect, reply) in [
         (Dialect::OpenaiChat, chat),
         (Dialect::AnthropicMessages, cut),
+        (Dialect::AnthropicMessages, unsaid),
     ] {
         for (path, request) in clients().into_iter().filter(|c| c.0 != "/v1/completions") {
             let (router, _) = app(seller(dialect), reply.clone()).await;

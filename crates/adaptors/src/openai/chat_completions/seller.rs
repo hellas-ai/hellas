@@ -258,7 +258,8 @@ pub(crate) struct Decoder {
     sse: crate::SseDecoder,
     calls: ToolCalls,
     stop: Option<StopReason>,
-    /// The model declined to answer, which Chat reports as an ordinary stop.
+    /// The model declined to answer, which Chat reports as an ordinary stop
+    /// or, where the words were cut, as a length.
     refused: bool,
     done: bool,
     usage: Option<Usage>,
@@ -399,7 +400,10 @@ impl StreamDecoder for Decoder {
         }
         events.push(OutputEvent::Finished {
             stop_reason: match stop_reason {
-                StopReason::EndOfText if self.refused => StopReason::ContentFilter,
+                // Words that decline tell more than where they broke off.
+                StopReason::EndOfText | StopReason::MaxOutputTokens if self.refused => {
+                    StopReason::ContentFilter
+                }
                 stop => stop,
             },
             usage: self.usage.map(consistent_usage),

@@ -433,6 +433,13 @@ pub(crate) fn push_text(
     }
 }
 
+/// Whether a response that stopped for this reason may have broken off inside
+/// a call.
+pub(crate) fn cuts(stop: crate::StopReason) -> bool {
+    use crate::StopReason::*;
+    matches!(stop, MaxOutputTokens | ContentFilter | Cancelled)
+}
+
 /// Streamed tool calls by the vendor's key, each with its canonical index
 /// and its arguments so far.
 #[derive(Default)]
@@ -479,16 +486,14 @@ impl ToolCalls {
         }
     }
 
-    /// Whether a call's arguments so far are all the seller will send.
-    pub(crate) fn whole(&self, key: u64) -> bool {
-        self.open.get(&key).is_some_and(|(_, sent)| {
-            sent.is_empty() || serde_json::from_str::<serde::de::IgnoredAny>(sent).is_ok()
-        })
+    /// An open call's arguments so far.
+    pub(crate) fn sent(&self, key: u64) -> &str {
+        self.open.get(&key).map_or("", |(_, sent)| sent)
     }
 
     /// End a call. One that streamed no arguments has `whole`, else none, which
     /// a client that only joins the pieces must also be told. A response that
-    /// was `cut` leaves a call without JSON arguments unfinished.
+    /// was `cut` leaves a call without a JSON object unfinished.
     pub(crate) fn end(
         &mut self,
         key: u64,
@@ -501,19 +506,18 @@ impl ToolCalls {
             self.arguments(key, &whole, events);
         }
         if let Some((index, arguments)) = self.open.remove(&key) {
-            let parsed = serde_json::from_str(&arguments);
+            let parsed = serde_json::from_str(&arguments).unwrap_or(JsonValue::String(arguments));
             events.push(OutputEvent::ToolCallEnd(ToolCallEnd {
                 index,
-                incomplete: cut && parsed.is_err(),
-                arguments: parsed.unwrap_or(JsonValue::String(arguments)),
+                incomplete: cut && !parsed.is_object(),
+                arguments: parsed,
                 namespace: None,
             }));
         }
     }
 
     pub(crate) fn end_all(&mut self, stop: crate::StopReason, events: &mut Vec<OutputEvent>) {
-        use crate::StopReason::*;
-        let cut = matches!(stop, MaxOutputTokens | ContentFilter | Cancelled);
+        let cut = cuts(stop);
         for key in self.open.keys().copied().collect::<Vec<_>>() {
             self.end(key, None, cut, events);
         }

@@ -1108,6 +1108,192 @@ fn a_messages_stream_must_end_its_blocks_and_its_message() {
     }
 }
 
+fn block_start(index: u64, block: JsonValue) -> JsonValue {
+    json!({"type": "content_block_start", "index": index, "content_block": block})
+}
+
+fn block_delta(index: u64, kind: &str, field: &str, value: JsonValue) -> JsonValue {
+    json!({"type": "content_block_delta", "index": index, "delta": {"type": kind, field: value}})
+}
+
+fn block_stop(index: u64) -> JsonValue {
+    json!({"type": "content_block_stop", "index": index})
+}
+
+/// `events` as a whole message that stops for `reason`.
+fn stopped(events: &[JsonValue], reason: &str) -> Vec<JsonValue> {
+    let mut events = events.to_vec();
+    events.push(
+        json!({"type": "message_delta", "delta": {"stop_reason": reason},
+                       "usage": {"output_tokens": 1}}),
+    );
+    events.push(json!({"type": "message_stop"}));
+    events
+}
+
+/// One block is open at a time, and its deltas are its own. An event of a kind
+/// this decoder does not know changes nothing.
+#[test]
+fn a_messages_block_takes_only_its_own_events() {
+    let text = |index| block_start(index, json!({"type": "text", "text": ""}));
+    let tool = json!({"type": "tool_use", "id": "a", "name": "f", "input": {}});
+    let said = |index| block_delta(index, "text_delta", "text", json!("x"));
+    let cited = |index| block_delta(index, "citations_delta", "citation", json!({}));
+    let mut nameless = said(0);
+    nameless.as_object_mut().unwrap().remove("index");
+    let extended = [
+        json!({"type": "ping"}),
+        text(0),
+        json!({"type": "ping"}),
+        block_delta(0, "sparkle_delta", "sparkle", json!(1)),
+        json!({"type": "a_new_event", "index": 9}),
+        said(0),
+        block_stop(0),
+        text(2),
+        said(2),
+        block_stop(2),
+    ];
+    let decoded = decode(&stopped(&extended, "end_turn")).unwrap();
+    assert_eq!(decoded.len(), 3, "{decoded:?}");
+    for (label, events) in [
+        ("a delta of no block", vec![said(0)]),
+        (
+            "another block's delta",
+            vec![text(0), said(1), block_stop(0)],
+        ),
+        (
+            "a delta after its block",
+            vec![text(0), block_stop(0), said(0)],
+        ),
+        (
+            "a delta without an index",
+            vec![text(0), nameless, block_stop(0)],
+        ),
+        (
+            "an unknown delta of no block",
+            vec![block_delta(0, "sparkle_delta", "sparkle", json!(1))],
+        ),
+        ("a stop of no block", vec![block_stop(0)]),
+        (
+            "another block's stop",
+            vec![text(0), block_stop(1), block_stop(0)],
+        ),
+        ("a second stop", vec![text(0), block_stop(0), block_stop(0)]),
+        ("a second start", vec![text(0), text(0), block_stop(0)]),
+        (
+            "an index used again",
+            vec![text(0), block_stop(0), text(0), block_stop(0)],
+        ),
+        (
+            "blocks that overlap",
+            vec![
+                text(0),
+                said(0),
+                cited(0),
+                text(1),
+                said(1),
+                block_stop(0),
+                block_stop(1),
+            ],
+        ),
+        (
+            "text in a tool block",
+            vec![block_start(0, tool.clone()), said(0), block_stop(0)],
+        ),
+        (
+            "input in a text block",
+            vec![
+                text(0),
+                block_delta(0, "input_json_delta", "partial_json", json!("{}")),
+                block_stop(0),
+            ],
+        ),
+    ] {
+        assert!(decode(&stopped(&events, "end_turn")).is_err(), "{label}");
+    }
+    let mut late = stopped(&[], "end_turn");
+    late.insert(1, text(0));
+    late.insert(2, block_stop(0));
+    assert!(decode(&late).is_err(), "a block after the stop reason");
+    let mut changed = stopped(&[], "end_turn");
+    changed.splice(1..1, stopped(&[], "max_tokens").drain(..1));
+    assert!(decode(&changed).is_err(), "a second stop reason");
+    let mut repeated = stopped(&[], "end_turn");
+    repeated.insert(1, repeated[0].clone());
+    assert_eq!(decode(&repeated).unwrap().len(), 1);
+}
+
+/// A finished call has one JSON object as its input. An empty one is an input
+/// only if the response went on after it.
+#[test]
+fn a_messages_call_ends_with_one_whole_input_or_is_cut() {
+    let call = |index: u64, input: JsonValue, deltas: &[&str]| {
+        let block = json!({"type": "tool_use", "id": "a", "name": "f", "input": input});
+        let mut events = vec![block_start(index, block)];
+        events.extend(
+            deltas
+                .iter()
+                .map(|delta| block_delta(index, "input_json_delta", "partial_json", json!(delta))),
+        );
+        events.push(block_stop(index));
+        events
+    };
+    // The arguments and completeness of each call, and the pieces' text.
+    let ended = |events: &[JsonValue], reason: &str| {
+        let decoded = decode(&stopped(events, reason)).ok()?;
+        let mut pieces = String::new();
+        let mut ends = Vec::new();
+        for event in decoded {
+            match event {
+                OutputEvent::ToolCallArgumentsDelta(delta) => pieces.push_str(&delta.delta),
+                OutputEvent::ToolCallEnd(end) => ends.push((end.arguments, !end.incomplete)),
+                _ => {}
+            }
+        }
+        Some((ends, pieces))
+    };
+    let whole = |input: JsonValue, pieces: &str| Some((vec![(input, true)], pieces.to_owned()));
+    for (input, deltas, expected) in [
+        (json!({}), &[][..], whole(json!({}), "{}")),
+        (
+            json!({}),
+            &["{\"x\"", ":1}"],
+            whole(json!({"x": 1}), "{\"x\":1}"),
+        ),
+        (json!({"x": 1}), &[], whole(json!({"x": 1}), "{\"x\":1}")),
+        (
+            json!({"x": 1}),
+            &["{ \"x\"", ": 1 }"],
+            whole(json!({"x": 1}), "{ \"x\": 1 }"),
+        ),
+        (json!({"x": 1}), &["{\"x\":2}"], None),
+        (json!({"x": 1}), &["{}"], None),
+        (json!({}), &["{\"x\":"], None),
+        (json!({}), &["[1]"], None),
+        (json!({}), &["3"], None),
+        (json!("text"), &[], None),
+    ] {
+        let events = call(0, input.clone(), deltas);
+        assert_eq!(ended(&events, "tool_use"), expected, "{input} {deltas:?}");
+    }
+    for reason in ["max_tokens", "refusal"] {
+        for deltas in [&[][..], &["{\"x\":"], &["3"]] {
+            let (ends, _) = ended(&call(0, json!({}), deltas), reason).unwrap();
+            assert!(!ends[0].1, "{reason} {deltas:?}: {ends:?}");
+        }
+        let (ends, _) = ended(&call(0, json!({}), &["{\"x\":1}"]), reason).unwrap();
+        assert_eq!(ends, [(json!({"x": 1}), true)], "{reason}");
+        // The response went on after the first call, so that one was whole.
+        let two = [call(0, json!({}), &[]), call(1, json!({}), &[])].concat();
+        let (ends, pieces) = ended(&two, reason).unwrap();
+        assert_eq!((ends[0].clone(), ends[1].1), ((json!({}), true), false));
+        assert_eq!(pieces, "{}", "{reason}");
+    }
+    // Malformed input that the response went on after is not a cut either.
+    let two = [call(0, json!({}), &["{\"x\":"]), call(1, json!({}), &[])].concat();
+    assert_eq!(ended(&two, "max_tokens"), None);
+}
+
 /// A citation belongs to its block's text, even when it arrives first.
 #[test]
 fn citations_stay_with_the_text_they_describe() {
