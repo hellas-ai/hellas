@@ -40,7 +40,9 @@ pub(crate) fn encode(
                 }
                 input.push(call);
             }
-            InputItem::ToolResult { call_id, output } => input.push(json!({
+            InputItem::ToolResult {
+                call_id, output, ..
+            } => input.push(json!({
                 "type": "function_call_output", "call_id": call_id,
                 "output": plain_text(output, "tool result")?,
             })),

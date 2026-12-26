@@ -2228,3 +2228,31 @@ async fn a_cut_tool_call_ends_as_a_length_stop() {
         }
     }
 }
+
+#[tokio::test]
+async fn integrity_hoisted_write_preserves_error_flag() {
+    let d = Dialect::AnthropicMessages;
+    let request = json!({"model":"m","max_tokens":16,"messages":[
+        {"role":"user","content":"write it"},
+        {"role":"system","content":"context"},
+        {"role":"assistant","content":[{"type":"tool_use","id":"a","name":"Write","input":{}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"","is_error":true}]}
+    ]});
+    for hoist in [false, true] {
+        let target = if hoist {
+            Seller {
+                dialect: d,
+                quirks: [Quirk::HoistSystem].into(),
+            }
+        } else {
+            seller(d)
+        };
+        let (router, vendor) = app(target, hello(d)).await;
+        let (status, body) = post(router, path(d), request.clone()).await;
+        assert_eq!(status, 200, "{body}");
+        let upstream = sent(&vendor, d);
+        let block = &upstream["messages"].as_array().unwrap().last().unwrap()["content"][0];
+        assert_eq!(block["type"], "tool_result");
+        assert_eq!(block["is_error"], true, "hoist={hoist}: {block}");
+    }
+}

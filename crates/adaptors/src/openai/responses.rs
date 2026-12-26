@@ -454,6 +454,7 @@ fn project_input_item(value: &JsonValue) -> AdaptorResult<InputItem> {
                 text: required_string(object, "output")?,
                 cache: None,
             }],
+            is_error: None,
         }),
         "function_call" => Ok(InputItem::ToolCall {
             id: required_string(object, "call_id").or_else(|_| required_string(object, "id"))?,

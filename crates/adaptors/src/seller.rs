@@ -56,6 +56,9 @@ impl Seller {
             return Err(refused("a stored previous response"));
         }
         refuse_choices(canonical)?;
+        if dialect != Dialect::AnthropicMessages {
+            refuse_silent_failures(canonical)?;
+        }
         let mut canonical = canonical.clone();
         if client == Some(Dialect::OpenaiChat) && dialect != Dialect::OpenaiChat {
             canonical.input =
@@ -273,6 +276,23 @@ pub fn refuse_choices(canonical: &CanonicalExecution) -> AdaptorResult<()> {
         Some(_) => Err(AdaptorError::unsupported(
             "`n` must be 1 for a response the gateway translates or streams",
         )),
+    }
+}
+
+/// A failed tool call is told by its message where a protocol has no flag for
+/// it, as Chat, Responses and chat templates have none. A failure without a
+/// message would reach the model as a success.
+pub fn refuse_silent_failures(canonical: &CanonicalExecution) -> AdaptorResult<()> {
+    let silent = |item: &InputItem| {
+        matches!(item, InputItem::ToolResult { output, is_error: Some(true), .. }
+            if output.iter().all(|part|
+                matches!(part, ContentPart::Text { text, .. } if text.trim().is_empty())))
+    };
+    match &canonical.input {
+        crate::Input::Items(items) if items.iter().any(silent) => Err(AdaptorError::unsupported(
+            "a failed tool result needs a message: this model's protocol has no error flag",
+        )),
+        _ => Ok(()),
     }
 }
 

@@ -357,7 +357,10 @@ protocol, such as Claude Code's `/v1/messages?beta=true`: it reaches only a
 seller of that protocol and a translated request goes without it. So do a
 Messages client's `anthropic-beta` tokens (Claude Code sends
 `claude-code-20250219,...`): translated, they stay behind, and a body field
-the seller's protocol cannot express is still refused. Responses
+the seller's protocol cannot express is still refused. Only Messages marks a
+tool result as failed; every other protocol, and a local model, gets the
+failure's message as the result, and a failed result with no message is
+refused, since it would read as a success. Responses
 `developer` instructions reach a Chat seller as `system`, the role every Chat
 implementation takes; a Chat client's own role is sent as written. A streamed
 request (`"stream": true`) gets its 200 and SSE headers as soon as the seller's

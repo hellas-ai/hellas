@@ -573,6 +573,7 @@ pub(crate) fn project_raw_messages(input: Input) -> AdaptorResult<Input> {
             projected.push(InputItem::ToolResult {
                 call_id: required_string(object, "tool_call_id")?,
                 output: content,
+                is_error: None,
             });
             continue;
         }

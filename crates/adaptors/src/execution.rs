@@ -116,6 +116,9 @@ pub enum InputItem {
     ToolResult {
         call_id: String,
         output: Vec<ContentPart>,
+        /// Whether the tool failed, if the client said.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        is_error: Option<bool>,
     },
     Reasoning(ReasoningItem),
     Raw(JsonValue),

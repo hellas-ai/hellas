@@ -53,7 +53,9 @@ pub(crate) fn encode(
                         .push(json!({"role": "assistant", "content": null, "tool_calls": [call]})),
                 }
             }
-            InputItem::ToolResult { call_id, output } => messages.push(json!({
+            InputItem::ToolResult {
+                call_id, output, ..
+            } => messages.push(json!({
                 "role": "tool", "tool_call_id": call_id,
                 "content": plain_text(output, "tool result")?,
             })),

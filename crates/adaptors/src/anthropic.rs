@@ -453,11 +453,10 @@ fn project_message(
                 if let Some(ContentPart::Text { cache, .. }) = output.last_mut() {
                     *cache = CacheBreakpoint::of(block).or(cache.take());
                 }
-                // Chat templates carry the result text, without an error flag.
-                optional_bool(block, "is_error")?;
                 items.push(InputItem::ToolResult {
                     call_id: required_string(block, "tool_use_id")?,
                     output,
+                    is_error: optional_bool(block, "is_error")?,
                 });
             }
             kind => {

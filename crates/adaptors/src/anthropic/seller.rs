@@ -94,11 +94,18 @@ pub(crate) fn encode(
                 arguments,
                 ..
             } => turns.push("assistant", vec![tool_use(id, name, arguments)?])?,
-            InputItem::ToolResult { call_id, output } => {
+            InputItem::ToolResult {
+                call_id,
+                output,
+                is_error,
+            } => {
                 let mut result = json!({
                     "type": "tool_result", "tool_use_id": call_id,
                     "content": crate::seller::plain_text(output, "tool result")?,
                 });
+                if let Some(failed) = is_error {
+                    result["is_error"] = json!(failed);
+                }
                 if let Some(ContentPart::Text { cache, .. }) = output.last() {
                     cached(&mut result, cache);
                 }

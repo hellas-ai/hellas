@@ -376,6 +376,7 @@ fn tools_and_tool_history_reach_canonical_execution() {
                     text: "/: 40% used".into(),
                     cache: None,
                 }],
+                is_error: None,
             },
         ])
     );
@@ -486,10 +487,10 @@ fn tool_results_keep_references_order_and_following_user_text() {
     };
     assert_eq!(items.len(), 3);
     assert!(
-        matches!(&items[0], InputItem::ToolResult { call_id, output } if call_id == "a" && output.len() == 1)
+        matches!(&items[0], InputItem::ToolResult { call_id, output, .. } if call_id == "a" && output.len() == 1)
     );
     assert!(
-        matches!(&items[1], InputItem::ToolResult { call_id, output } if call_id == "b" && output.is_empty())
+        matches!(&items[1], InputItem::ToolResult { call_id, output, .. } if call_id == "b" && output.is_empty())
     );
     assert!(matches!(&items[2], InputItem::Message(message) if message.content.len() == 2));
 }
@@ -708,6 +709,7 @@ fn stream_errors_carry_the_type_of_their_status() {
 /// OpenAI tool message would: Claude Code reports a failed write this way.
 #[test]
 fn error_tool_results_reach_the_model_as_their_message() {
+    use crate::seller::{Dialect, Seller, refuse_silent_failures};
     for content in [
         None,
         Some(json!("")),
@@ -733,14 +735,41 @@ fn error_tool_results_reach_the_model_as_their_message() {
         else {
             panic!("expected input items");
         };
-        let Some(InputItem::ToolResult { call_id, output }) = items.last() else {
+        let Some(InputItem::ToolResult {
+            call_id,
+            output,
+            is_error,
+        }) = items.last()
+        else {
             panic!("expected a tool result: {items:?}");
         };
         assert_eq!(call_id, "a");
+        assert_eq!(*is_error, Some(true));
         assert_eq!(
             text_of(output),
             content.as_ref().and_then(JsonValue::as_str).unwrap_or("")
         );
+        let canonical = adaptor().to_execution_request(&parsed).unwrap().canonical;
+        let told = content == Some(json!("EACCES: permission denied"));
+        assert_eq!(refuse_silent_failures(&canonical).is_ok(), told);
+        for dialect in [
+            Dialect::OpenaiChat,
+            Dialect::OpenaiResponses,
+            Dialect::AnthropicMessages,
+        ] {
+            let quirks = Default::default();
+            let encoded =
+                Seller { dialect, quirks }.encode(&canonical, Some(Dialect::AnthropicMessages));
+            // Only Messages can say that a tool failed without saying why.
+            assert_eq!(
+                encoded.is_ok(),
+                told || dialect == Dialect::AnthropicMessages
+            );
+            if let Ok(encoded) = encoded {
+                let body = json!(encoded.body).to_string();
+                assert_eq!(body.contains("EACCES"), told, "{body}");
+            }
+        }
     }
 }
 
@@ -841,4 +870,54 @@ fn messages_cache_counts_must_have_a_representable_input_total() {
             .unwrap();
         assert!(decoder.finish().is_err());
     }
+}
+
+#[test]
+fn integrity_hoisting_preserves_an_empty_failed_tool_result() {
+    use crate::seller::{Dialect, Quirk, Seller};
+    let parsed = adaptor()
+        .parse(raw(json!({
+            "model": "m", "max_tokens": 8,
+            "messages": [
+                {"role": "user", "content": "write it"},
+                {"role": "system", "content": "keep the existing format"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "a", "name": "Write", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "a", "content": "", "is_error": true}
+                ]}
+            ]
+        })))
+        .unwrap();
+    let canonical = adaptor().to_execution_request(&parsed).unwrap().canonical;
+    let seller = Seller {
+        dialect: Dialect::AnthropicMessages,
+        quirks: [Quirk::HoistSystem].into(),
+    };
+    assert!(seller.requires_rewrite(&canonical));
+    let encoded = seller
+        .encode(&canonical, Some(Dialect::AnthropicMessages))
+        .unwrap();
+    let messages = encoded.body["messages"].as_array().unwrap();
+    let result = &messages.last().unwrap()["content"][0];
+    assert_eq!(result["tool_use_id"], "a");
+    assert_eq!(result["is_error"], true);
+}
+
+#[test]
+fn integrity_failed_write_is_distinct_from_success() {
+    let project = |failed: bool| {
+        let parsed = adaptor().parse(raw(json!({"model":"m","max_tokens":8,"messages":[
+            {"role":"user","content":"write it"},
+            {"role":"assistant","content":[{"type":"tool_use","id":"a","name":"Write","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"a","is_error":failed,"content":""}]}
+        ]}))).unwrap();
+        adaptor()
+            .to_execution_request(&parsed)
+            .unwrap()
+            .canonical
+            .input
+    };
+    assert_ne!(project(false), project(true));
 }
