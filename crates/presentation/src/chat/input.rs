@@ -2,9 +2,10 @@ use crate::ChatMessage;
 use anyhow::Context;
 use hellas_adaptors::{ContentPart, Input, InputItem, Message, ToolChoice};
 
+/// The function tools this turn may call, in the order offered.
 pub(super) fn chat_tools(
     request: &hellas_adaptors::CanonicalExecution,
-) -> anyhow::Result<Vec<serde_json::Value>> {
+) -> anyhow::Result<Vec<&hellas_adaptors::ToolSpec>> {
     let bad = |message: &str| anyhow::anyhow!("{message}");
     if matches!(request.tool_choice, ToolChoice::Raw(_)) {
         return Err(bad("unsupported tool_choice"));
@@ -25,10 +26,7 @@ pub(super) fn chat_tools(
         if tool.namespace.is_some() {
             return Err(bad("Qwen chat does not support tool namespaces"));
         }
-        tools.push(serde_json::json!({
-            "type": "function",
-            "function": {"name": tool.name, "description": tool.description, "parameters": tool.parameters}
-        }));
+        tools.push(tool);
     }
     if tools.is_empty()
         && matches!(
@@ -557,7 +555,11 @@ mod tests {
             .unwrap()
             .canonical;
         let messages = text_chat_messages(&canonical.input, None, false).unwrap();
-        let tools = chat_tools(&canonical).unwrap();
+        let tools = chat_tools(&canonical)
+            .unwrap()
+            .into_iter()
+            .map(crate::chat::template_tool)
+            .collect::<Vec<_>>();
         for template in [crate::tests::template(false), crate::tests::template(true)] {
             let prompt = template.render(&messages, &tools).unwrap();
             assert_eq!(prompt.matches("<|im_start|>system").count(), 1);

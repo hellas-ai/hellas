@@ -6,20 +6,18 @@ mod codecs {
     pub mod json;
     pub mod xml_function;
 }
-mod event;
 mod input;
 mod parser;
 mod sentinel_engine;
 mod tool_spec;
 
 use crate::TextPresentation;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use catena_models::spec::ModelArchitecture;
-use event::{DecodeEvent, SchemaError, StopReason};
-use hellas_adaptors::{CanonicalExecution, Input, OutputEvent, TextChannel, ToolChoice};
-use parser::{IncrementalToolCallParser, PassthroughParser};
+use hellas_adaptors::{CanonicalExecution, Input, OutputEvent, StopReason, ToolChoice};
+use sentinel_engine::{SentinelEngine, text_delta};
 use std::sync::Arc;
-use tool_spec::ToolDirectory;
+use tool_spec::{ToolDirectory, template_tool};
 
 pub struct PreparedChat {
     pub input_ids: Vec<u32>,
@@ -28,11 +26,9 @@ pub struct PreparedChat {
 
 /// A request's model adapter, retained while its token-native execution runs.
 pub struct ChatTurn {
-    parser: Box<dyn IncrementalToolCallParser>,
-    called: bool,
+    /// Reads tool calls out of the text, if the turn offered any tools.
+    engine: Option<SentinelEngine>,
     require_tool: bool,
-    parallel: bool,
-    id: String,
 }
 
 impl TextPresentation {
@@ -41,25 +37,15 @@ impl TextPresentation {
             request.reasoning.is_none(),
             "reasoning options are not supported by the configured chat template"
         );
-        let tools = input::chat_tools(request)?;
-        let selected = request
-            .tools
-            .iter()
-            .filter(|tool| {
-                tools
-                    .iter()
-                    .any(|item| item["function"]["name"] == tool.name)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
+        let offered = input::chat_tools(request)?;
         let require_tool = matches!(
             request.tool_choice,
             ToolChoice::Required | ToolChoice::Tool { .. }
         );
-        let parser: Box<dyn IncrementalToolCallParser> = if tools.is_empty() {
-            Box::new(PassthroughParser)
+        let engine = if offered.is_empty() {
+            None
         } else {
-            let directory = Arc::new(ToolDirectory::new(selected)?);
+            let directory = Arc::new(ToolDirectory::new(offered.iter().copied())?);
             let codec: Box<dyn sentinel_engine::PayloadCodec> = match self.architecture {
                 ModelArchitecture::Qwen3Dense => Box::new(codecs::json::JsonObjectOrArrayCodec),
                 ModelArchitecture::Qwen35Dense
@@ -69,13 +55,15 @@ impl TextPresentation {
                     directory.clone(),
                 )),
             };
-            Box::new(sentinel_engine::SentinelEngine::new_pair(
+            Some(SentinelEngine::new_pair(
                 directory,
                 codec,
                 "<tool_call>",
                 "</tool_call>",
+                request.sampling.parallel_tool_calls != Some(false),
             ))
         };
+        let tools = offered.into_iter().map(template_tool).collect::<Vec<_>>();
         let input_ids = match &request.input {
             Input::Text(text) if request.instructions.is_none() && tools.is_empty() => {
                 self.encode(text)?
@@ -92,106 +80,45 @@ impl TextPresentation {
         Ok(PreparedChat {
             input_ids,
             turn: ChatTurn {
-                parser,
-                called: false,
+                engine,
                 require_tool,
-                parallel: request.sampling.parallel_tool_calls != Some(false),
-                id: uuid::Uuid::new_v4().simple().to_string(),
             },
         })
     }
 }
 
 impl ChatTurn {
+    /// A turn that offered no tools: every delta is text.
     pub fn plain() -> Self {
         Self {
-            parser: Box::new(PassthroughParser),
-            called: false,
+            engine: None,
             require_tool: false,
-            parallel: true,
-            id: String::new(),
         }
     }
 
     pub fn feed(&mut self, text: &str) -> Result<Vec<OutputEvent>> {
-        let events = self.parser.feed(text);
-        self.map(events)
+        match &mut self.engine {
+            Some(engine) => engine.feed(text),
+            None if text.is_empty() => Ok(Vec::new()),
+            None => Ok(vec![text_delta(text.into())]),
+        }
     }
 
-    pub fn finish(&mut self, reason: hellas_adaptors::StopReason) -> Result<Vec<OutputEvent>> {
-        let reason = match reason {
-            hellas_adaptors::StopReason::MaxOutputTokens => StopReason::MaxTokens,
-            _ => StopReason::EndOfText,
+    /// The rest of the turn's output, once generation stopped for `reason`.
+    pub fn finish(&mut self, reason: StopReason) -> Result<Vec<OutputEvent>> {
+        let events = match &mut self.engine {
+            Some(engine) => engine.finish(reason)?,
+            None => Vec::new(),
         };
-        let events = self.parser.finish(reason);
-        let mapped = self.map(events)?;
         ensure!(
-            !self.require_tool || self.called,
+            !self.require_tool || self.called(),
             "model did not produce the required tool call"
         );
-        Ok(mapped)
+        Ok(events)
     }
 
     pub fn called(&self) -> bool {
-        self.called
-    }
-
-    fn map(&mut self, events: Vec<DecodeEvent>) -> Result<Vec<OutputEvent>> {
-        let mut output = Vec::new();
-        for event in events {
-            output.push(match event {
-                DecodeEvent::TextDelta(delta) => OutputEvent::TextDelta {
-                    index: 0,
-                    delta,
-                    channel: TextChannel::Output,
-                },
-                DecodeEvent::ToolCallStart { index, name } => {
-                    ensure!(
-                        self.parallel || !self.called,
-                        "model produced parallel tool calls but `parallel_tool_calls` is false"
-                    );
-                    self.called = true;
-                    OutputEvent::ToolCallStart(hellas_adaptors::ToolCallStart {
-                        index,
-                        name,
-                        id: Some(format!("call_{}_{index}", self.id)),
-                    })
-                }
-                DecodeEvent::ToolCallArgsDelta { index, delta } => {
-                    OutputEvent::ToolCallArgumentsDelta(hellas_adaptors::ToolCallArgumentsDelta {
-                        index,
-                        delta,
-                    })
-                }
-                DecodeEvent::ToolCallEnd { index, args } => {
-                    OutputEvent::ToolCallEnd(hellas_adaptors::ToolCallEnd {
-                        index,
-                        arguments: args,
-                        namespace: None,
-                        incomplete: false,
-                    })
-                }
-                DecodeEvent::Stop { reason } => {
-                    ensure!(
-                        reason != StopReason::ProtocolError,
-                        "model tool protocol failed"
-                    );
-                    continue;
-                }
-                DecodeEvent::UnknownTool { name, .. } => {
-                    anyhow::bail!("model called an unavailable tool: {name}")
-                }
-                DecodeEvent::InvalidArgs { name, errors, .. } => {
-                    anyhow::bail!("model produced invalid arguments for {name}: {errors:?}")
-                }
-                DecodeEvent::ParseError { sentinel, source } => {
-                    return Err(source).with_context(|| {
-                        format!("model tool call at {sentinel} could not be decoded")
-                    });
-                }
-            });
-        }
-        Ok(output)
+        self.engine.as_ref().is_some_and(SentinelEngine::called)
     }
 }
 
@@ -213,6 +140,11 @@ mod tests {
             }}]
         })).unwrap()).unwrap();
         adaptor.to_execution_request(&request).unwrap().canonical
+    }
+
+    fn template_tools(request: &CanonicalExecution) -> Vec<serde_json::Value> {
+        let offered = input::chat_tools(request).unwrap();
+        offered.into_iter().map(template_tool).collect()
     }
 
     fn presentation() -> TextPresentation {
@@ -270,7 +202,7 @@ mod tests {
         ]);
         let messages = input::text_chat_messages(&input, None, false).unwrap();
         let rendered = crate::tests::template(false)
-            .render(&messages, &input::chat_tools(&request()).unwrap())
+            .render(&messages, &template_tools(&request()))
             .unwrap();
         // MiniJinja 3's tojson follows Jinja's spaced JSON separators.
         assert!(
@@ -317,7 +249,7 @@ mod tests {
             ]);
             let messages = input::text_chat_messages(&input, None, false).unwrap();
             let rendered = crate::tests::template(true)
-                .render(&messages, &input::chat_tools(&request()).unwrap())
+                .render(&messages, &template_tools(&request()))
                 .unwrap();
             assert!(rendered.contains(&output));
             assert!(rendered.ends_with("<|im_start|>user\n<tool_response>\n/home: 74% used\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"));
@@ -481,6 +413,47 @@ mod tests {
             })
             .unwrap();
         assert_eq!(args, &json!({"a": "1", "b": 2}));
+    }
+
+    /// One feed or many, a batch with a bad call delivers no part of it, and
+    /// a turn that failed stays failed.
+    #[test]
+    fn a_bad_call_in_a_batch_never_leaks_and_ends_the_turn() {
+        let good = r#"{"name":"bash","arguments":{"command":"df"}}"#;
+        for bad in [
+            r#"{"name":"bash","arguments":{"command":1}}"#,
+            r#"{"name":"absent","arguments":{}}"#,
+            r#"{"arguments":{}}"#,
+        ] {
+            let mut turn = presentation().prepare(&request()).unwrap().turn;
+            let text = turn.feed("é<tool_").unwrap();
+            assert_eq!(text, [text_delta("é".into())]);
+            assert!(
+                turn.feed(&format!("call>[{good},{bad}]</tool_call>tail"))
+                    .is_err()
+            );
+            assert!(turn.feed("more").unwrap().is_empty());
+        }
+        // A call completed in an earlier feed stays delivered.
+        let mut turn = presentation().prepare(&request()).unwrap().turn;
+        let events = turn
+            .feed(&format!("<tool_call>{good}</tool_call>é<é"))
+            .unwrap();
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[3], text_delta("é<é".into()));
+        assert!(turn.feed("<tool_call>{}</tool_call>").is_err());
+        assert!(turn.called());
+    }
+
+    #[test]
+    fn an_output_limit_inside_a_call_says_so() {
+        let mut turn = presentation().prepare(&request()).unwrap().turn;
+        turn.feed("<tool_call>{\"name\"").unwrap();
+        let error = turn.finish(StopReason::MaxOutputTokens).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("output token limit"),
+            "{error:#}"
+        );
     }
 
     #[test]

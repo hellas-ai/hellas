@@ -22,8 +22,7 @@ use super::super::ToolDirectory;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use std::sync::Arc;
 
-use super::super::event::ParserError;
-use super::super::sentinel_engine::{CodecOutcome, DecodedCall, PayloadCodec};
+use super::super::sentinel_engine::{DecodedCall, ParserError, PayloadCodec};
 
 const FUNCTION_OPEN: &str = "<function=";
 const FUNCTION_CLOSE: &str = "</function>";
@@ -42,15 +41,13 @@ impl XmlFunctionCodec {
 }
 
 impl PayloadCodec for XmlFunctionCodec {
-    fn parse(&self, payload: &str) -> CodecOutcome {
+    fn parse(&self, payload: &str) -> Result<Vec<DecodedCall>, ParserError> {
         let trimmed = payload.trim();
         if trimmed.is_empty() {
-            return CodecOutcome::Error(ParserError::Malformed("empty tool-call payload".into()));
+            return Err(ParserError::Malformed("empty tool-call payload".into()));
         }
-        match parse_function_block_with_tools(trimmed, self.tools.as_deref()) {
-            Ok((name, args)) => CodecOutcome::Calls(vec![DecodedCall { name, args }]),
-            Err(err) => CodecOutcome::Error(err),
-        }
+        let (name, args) = parse_function_block_with_tools(trimmed, self.tools.as_deref())?;
+        Ok(vec![DecodedCall { name, args }])
     }
 }
 
@@ -103,7 +100,7 @@ fn parse_function_block_with_tools(
             })
             .collect(),
     );
-    if let Some((_, validator)) = tools.and_then(|tools| tools.lookup(&name)) {
+    if let Some(validator) = tools.and_then(|tools| tools.validator(&name)) {
         let text = JsonValue::Object(text_arguments.clone());
         if validator.is_valid(&text) {
             return Ok((name, text));
@@ -233,21 +230,14 @@ mod tests {
 
     /// Decode through the codec, returning the single (name, args).
     fn decode_one(payload: &str) -> (String, JsonValue) {
-        match XmlFunctionCodec::default().parse(payload) {
-            CodecOutcome::Calls(mut calls) => {
-                assert_eq!(calls.len(), 1, "expected one call");
-                let c = calls.remove(0);
-                (c.name, c.args)
-            }
-            other => panic!("expected Calls, got {other:?}"),
-        }
+        let mut calls = XmlFunctionCodec::default().parse(payload).unwrap();
+        assert_eq!(calls.len(), 1, "expected one call");
+        let c = calls.remove(0);
+        (c.name, c.args)
     }
 
     fn decode_err(payload: &str) -> ParserError {
-        match XmlFunctionCodec::default().parse(payload) {
-            CodecOutcome::Error(e) => e,
-            other => panic!("expected Error, got {other:?}"),
-        }
+        XmlFunctionCodec::default().parse(payload).unwrap_err()
     }
 
     #[test]
@@ -298,10 +288,7 @@ mod tests {
             "<function=f></function><function=g></function>",
         ] {
             assert!(
-                matches!(
-                    XmlFunctionCodec::default().parse(payload),
-                    CodecOutcome::Error(_)
-                ),
+                XmlFunctionCodec::default().parse(payload).is_err(),
                 "accepted {payload}"
             );
         }
