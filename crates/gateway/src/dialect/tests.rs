@@ -2450,11 +2450,17 @@ async fn a_cut_tool_call_ends_as_a_length_stop() {
         json!({"type": "response.output_item.done", "output_index": 0, "item": call}),
     ]);
     assert!(unstated.contains("incomplete_details"));
+    // One that reads as whole is still cut if the vendor says so.
+    let mut stated = call.clone();
+    stated["arguments"] = json!("{\"x\":1}");
+    stated["status"] = json!("incomplete");
+    let stated = limited(vec![done_item(0, &stated)]);
     for (dialect, reply) in [
         (Dialect::OpenaiChat, chat),
         (Dialect::AnthropicMessages, cut),
         (Dialect::AnthropicMessages, unsaid),
         (Dialect::OpenaiResponses, unstated),
+        (Dialect::OpenaiResponses, stated),
     ] {
         for (path, request) in clients().into_iter().filter(|c| c.0 != "/v1/completions") {
             let (router, _) = app(seller(dialect), reply.clone()).await;
@@ -2793,13 +2799,23 @@ async fn sealed_reasoning_keeps_the_summary_and_id_already_sent() {
             ],
             &["why"],
         ),
+        (
+            "longer, after the answer began",
+            vec![
+                added.clone(),
+                delta(0, "why"),
+                message(1, "so"),
+                done_item(0, &sealed(&["why now"])),
+            ],
+            &["why now"],
+        ),
     ] {
         let (whole, events) = answers(&responses(events)).await;
-        let done = of_type(&events, "response.output_item.done");
-        let last = done
-            .iter()
-            .rfind(|event| event["item"]["type"] == "reasoning")
-            .unwrap();
+        let mut done = of_type(&events, "response.output_item.done");
+        done.retain(|event| event["item"]["type"] == "reasoning");
+        let [last] = done[..] else {
+            panic!("{label}: {done:?}");
+        };
         let end = events.last().unwrap();
         for item in [
             &whole["output"][0],
@@ -2855,6 +2871,12 @@ async fn text_events_carry_their_log_probabilities() {
         ]
     };
     let silent = || vec![delta(0, "a", None), delta(0, "b", Some(json!([])))];
+    let some = || {
+        vec![
+            delta(0, "a", None),
+            delta(0, "b", Some(json!([token("b")]))),
+        ]
+    };
     let paired = || vec![json!([token("a")]), json!([token("b")])];
     for (label, events, deltas, aggregate) in [
         ("none", silent(), vec![json!([]), json!([])], json!([])),
@@ -2883,6 +2905,18 @@ async fn text_events_carry_their_log_probabilities() {
             vec![delta(0, "a", Some(json!([token("a")]))), done("ab", both())],
             paired(),
             both(),
+        ),
+        (
+            "some, then all when done",
+            [some(), vec![done("ab", both()), item(both())]].concat(),
+            vec![json!([]), json!([])],
+            both(),
+        ),
+        (
+            "some, never all",
+            [some(), vec![done("ab", json!([]))]].concat(),
+            vec![json!([]), json!([])],
+            json!([token("b")]),
         ),
     ] {
         let (whole, events) = answers(&responses(events)).await;

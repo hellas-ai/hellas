@@ -177,6 +177,8 @@ struct FunctionCall {
     id: String,
     name: String,
     namespace: Option<String>,
+    /// The arguments it began with, which the rest must agree with.
+    first: String,
     /// The arguments the vendor's deltas gave.
     streamed: String,
     /// The arguments the recipient has.
@@ -202,12 +204,16 @@ const FUNCTION_CALL: &str = "function_call";
 struct Item {
     id: Option<String>,
     texts: BTreeMap<(Text, usize), Sent>,
+    /// The last part that has text.
+    reached: usize,
     /// Some event of its text did not say which part it was for.
     unindexed: bool,
     /// The recipient was told that it begins.
     added: bool,
     /// The recipient has it whole, to keep or to send back.
     whole: bool,
+    /// Its `done` came.
+    ended: bool,
 }
 
 /// What was delivered of one text part.
@@ -215,6 +221,10 @@ struct Item {
 struct Sent {
     text: String,
     logprobs: usize,
+    /// Text went out without its log probabilities, so those of later text
+    /// wait here for the whole list, which has them all in order.
+    unlogged: bool,
+    late: Vec<TokenLogprob>,
     /// How often each annotation was delivered, and given in an event.
     annotations: HashMap<String, usize>,
     annotated: HashMap<String, usize>,
@@ -281,6 +291,11 @@ pub(crate) struct ResponsesDecoder {
     carried: BTreeMap<String, String>,
     /// The item and the part the recipient takes the next text for.
     cursor: (usize, usize),
+    /// The reasoning item that began and is not done. It stays one item for
+    /// the recipient, so what the vendor tells of others meanwhile is held
+    /// here, by output index.
+    reasoning: Option<usize>,
+    held: BTreeMap<usize, Vec<(StreamEvent, JsonValue)>>,
     terminal: Option<OutputEvent>,
 }
 
@@ -302,10 +317,33 @@ impl StreamDecoder for ResponsesDecoder {
                 "Responses stream continued after its terminal",
             ));
         }
-        self.event(event, value, events)
+        let index = match &event {
+            StreamEvent::Completed { response } | StreamEvent::Incomplete { response } => {
+                self.release_all(response.output.as_deref().unwrap_or_default(), events)?;
+                None
+            }
+            StreamEvent::Failed {} | StreamEvent::Error {} => {
+                self.release_all(&[], events)?;
+                None
+            }
+            // An event that does not say belongs to the item before it.
+            _ => value["output_index"]
+                .as_u64()
+                .and_then(|index| usize::try_from(index).ok())
+                .or_else(|| self.held.keys().next_back().copied()),
+        };
+        if let Some(index) = index
+            && self.reasoning.is_some_and(|open| open != index)
+        {
+            self.held.entry(index).or_default().push((event, value));
+            return Ok(());
+        }
+        self.event(event, value, events)?;
+        self.release(events)
     }
 
     fn end(&mut self, events: &mut Vec<OutputEvent>) -> AdaptorResult<()> {
+        self.release_all(&[], events)?;
         events.push(self.terminal.take().ok_or_else(|| {
             AdaptorError::invalid_response("Responses stream ended without a terminal")
         })?);
@@ -314,6 +352,41 @@ impl StreamDecoder for ResponsesDecoder {
 }
 
 impl ResponsesDecoder {
+    /// Read what was held, one item after another, up to reasoning that is
+    /// not done.
+    fn release(&mut self, events: &mut Vec<OutputEvent>) -> AdaptorResult<()> {
+        while self.reasoning.is_none()
+            && let Some((_, held)) = self.held.pop_first()
+        {
+            for (event, value) in held {
+                self.event(event, value, events)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Read all that was held at the end of the stream, whose `output` may
+    /// have the rest of the reasoning it waited for.
+    fn release_all(
+        &mut self,
+        output: &[JsonValue],
+        events: &mut Vec<OutputEvent>,
+    ) -> AdaptorResult<()> {
+        while !self.held.is_empty()
+            && let Some(open) = self.reasoning.take()
+        {
+            let id = self.items[&(open, REASONING.into())].id.clone();
+            let same = |item: &&JsonValue| {
+                item["type"] == REASONING && item["id"].as_str() == id.as_deref()
+            };
+            if let Some(item) = output.iter().find(same).filter(|_| id.is_some()) {
+                self.item_done(open, item.clone(), events)?;
+            }
+            self.release(events)?;
+        }
+        Ok(())
+    }
+
     fn event(
         &mut self,
         event: StreamEvent,
@@ -328,8 +401,15 @@ impl ResponsesDecoder {
                 logprobs,
             } => {
                 let part = self.part(output_index, Text::Output, content_index, events)?;
-                let logprobs = tokens(logprobs);
-                self.deliver(output_index, Text::Output, part, delta, logprobs, events);
+                let mut logprobs = tokens(logprobs);
+                if !delta.is_empty() || !logprobs.is_empty() {
+                    let sent = self.sent(output_index, Text::Output, part);
+                    sent.unlogged |= logprobs.is_empty();
+                    if sent.unlogged {
+                        sent.late.append(&mut logprobs);
+                    }
+                }
+                self.deliver(output_index, Text::Output, part, delta, logprobs, events)?;
             }
             StreamEvent::RefusalDelta {
                 output_index,
@@ -337,7 +417,7 @@ impl ResponsesDecoder {
                 delta,
             } => {
                 let part = self.part(output_index, Text::Refusal, content_index, events)?;
-                self.deliver(output_index, Text::Refusal, part, delta, Vec::new(), events);
+                self.deliver(output_index, Text::Refusal, part, delta, Vec::new(), events)?;
             }
             StreamEvent::ReasoningDelta {
                 output_index,
@@ -346,8 +426,8 @@ impl ResponsesDecoder {
                 delta,
             } => {
                 let part = self.part(output_index, Text::Summary, summary_index, events)?;
-                self.announce(output_index, item_id.as_deref(), events);
-                self.deliver(output_index, Text::Summary, part, delta, Vec::new(), events);
+                self.announce(output_index, item_id.as_deref(), events)?;
+                self.deliver(output_index, Text::Summary, part, delta, Vec::new(), events)?;
             }
             StreamEvent::TextDone {
                 output_index,
@@ -364,7 +444,7 @@ impl ResponsesDecoder {
                     &text,
                     logprobs,
                     events,
-                );
+                )?;
             }
             StreamEvent::RefusalDone {
                 output_index,
@@ -373,7 +453,7 @@ impl ResponsesDecoder {
             } => {
                 self.part(output_index, Text::Refusal, content_index, events)?;
                 let (text, none) = (Text::Refusal, Vec::new());
-                self.restate(output_index, text, content_index, &refusal, none, events);
+                self.restate(output_index, text, content_index, &refusal, none, events)?;
             }
             StreamEvent::ReasoningDone {
                 output_index,
@@ -382,19 +462,21 @@ impl ResponsesDecoder {
                 text: whole,
             } => {
                 self.part(output_index, Text::Summary, summary_index, events)?;
-                self.announce(output_index, item_id.as_deref(), events);
+                self.announce(output_index, item_id.as_deref(), events)?;
                 let (text, none) = (Text::Summary, Vec::new());
-                self.restate(output_index, text, summary_index, &whole, none, events);
+                self.restate(output_index, text, summary_index, &whole, none, events)?;
             }
             StreamEvent::ItemAdded { output_index, item } => match parse_item(&item)? {
                 OutputItem::FunctionCall {
                     call_id,
                     name,
+                    arguments,
                     namespace,
                     ..
                 } => {
                     self.note(output_index, FUNCTION_CALL, item["id"].as_str(), events)?;
-                    self.start_call(output_index, call_id, name, namespace, events)?
+                    self.start_call(output_index, call_id, name, namespace, events)?;
+                    self.call(output_index)?.begin(arguments)?;
                 }
                 OutputItem::Reasoning { id, .. } => {
                     let known = self.note(output_index, REASONING, id.as_deref(), events)?;
@@ -412,9 +494,7 @@ impl ResponsesDecoder {
                 output_index,
                 delta,
             } => {
-                let call = self.calls.get_mut(&output_index).ok_or_else(|| {
-                    AdaptorError::invalid_response("function arguments for an unknown call")
-                })?;
+                let call = self.call(output_index)?;
                 if call.closed || call.ended || call.whole.is_some() {
                     return Err(AdaptorError::invalid_response(
                         "function arguments continued after they were done",
@@ -431,11 +511,7 @@ impl ResponsesDecoder {
             StreamEvent::ArgumentsDone {
                 output_index,
                 arguments,
-            } => {
-                if let Some(call) = self.calls.get_mut(&output_index) {
-                    call.restate(&arguments, false)?;
-                }
-            }
+            } => self.call(output_index)?.restate(&arguments, false)?,
             StreamEvent::ItemDone { output_index, item } => {
                 self.item_done(output_index, item, events)?
             }
@@ -532,6 +608,9 @@ impl ResponsesDecoder {
                     call.end(false, events)?;
                 }
             }
+            if kind == REASONING {
+                self.reasoning = Some(index);
+            }
         }
         let item = self.items.entry(key).or_default();
         if let Some(id) = id.filter(|id| !id.is_empty()) {
@@ -586,17 +665,22 @@ impl ResponsesDecoder {
     }
 
     /// Tell the recipient the id of a reasoning item before its first text.
-    fn announce(&mut self, index: usize, id: Option<&str>, events: &mut Vec<OutputEvent>) {
-        let item = self.items.entry((index, REASONING.into())).or_default();
-        let id = id.filter(|id| !id.is_empty()).or(item.id.as_deref());
-        if let Some(id) = id
+    fn announce(
+        &mut self,
+        index: usize,
+        id: Option<&str>,
+        events: &mut Vec<OutputEvent>,
+    ) -> AdaptorResult<()> {
+        let item = self.note(index, REASONING, id, events)?;
+        if let Some(id) = &item.id
             && !item.added
             && item.texts.is_empty()
         {
             let item_json = serde_json::json!({"type": REASONING, "id": id, "summary": []});
-            events.push(OutputEvent::ProviderItem(ProviderItem::Added(item_json)));
             item.added = true;
+            events.push(OutputEvent::ProviderItem(ProviderItem::Added(item_json)));
         }
+        Ok(())
     }
 
     /// The part an event's text is for. One that does not say continues the
@@ -640,9 +724,19 @@ impl ResponsesDecoder {
         delta: String,
         logprobs: Vec<TokenLogprob>,
         events: &mut Vec<OutputEvent>,
-    ) {
+    ) -> AdaptorResult<()> {
         if delta.is_empty() && logprobs.is_empty() {
-            return;
+            return Ok(());
+        }
+        // The recipient has the parts one after another, and cannot go back.
+        let item = self.items.entry((index, text.item().into())).or_default();
+        if !delta.is_empty() {
+            if part < item.reached {
+                return Err(AdaptorError::invalid_response(
+                    "Responses text for a part before one already streamed",
+                ));
+            }
+            item.reached = part;
         }
         self.aim(index, part, !logprobs.is_empty(), events);
         let sent = self.sent(index, text, part);
@@ -658,6 +752,7 @@ impl ResponsesDecoder {
                 channel: text.channel(),
             });
         }
+        Ok(())
     }
 
     /// A part's whole text, or without a part the item's, of which the deltas
@@ -670,7 +765,7 @@ impl ResponsesDecoder {
         whole: &str,
         mut logprobs: Vec<TokenLogprob>,
         events: &mut Vec<OutputEvent>,
-    ) {
+    ) -> AdaptorResult<()> {
         let item = self.items.entry((index, text.item().into())).or_default();
         let part = part.filter(|_| !item.unindexed);
         let of = |at: usize| part.is_none_or(|part| part == at);
@@ -683,8 +778,15 @@ impl ResponsesDecoder {
         let described: usize = parts().map(|sent| sent.logprobs).sum();
         let rest = undelivered(&sent, whole);
         logprobs.drain(..described.min(logprobs.len()));
-        let part = part.unwrap_or_else(|| item.last(text));
-        self.deliver(index, text, part, rest, logprobs, events);
+        let last = part.unwrap_or_else(|| item.last(text));
+        if !logprobs.is_empty() {
+            for ((kind, at), sent) in &mut item.texts {
+                if *kind == text && part.is_none_or(|part| part == *at) {
+                    sent.late.clear();
+                }
+            }
+        }
+        self.deliver(index, text, last, rest, logprobs, events)
     }
 
     /// An annotation of the text part, given in its own event or among those
@@ -714,7 +816,12 @@ impl ResponsesDecoder {
 
     /// The parts a done item holds, against those delivered so far. Each is
     /// delivered in its place, unless the deltas numbered them otherwise.
-    fn parts_done(&mut self, index: usize, parts: Vec<TextPart>, events: &mut Vec<OutputEvent>) {
+    fn parts_done(
+        &mut self,
+        index: usize,
+        parts: Vec<TextPart>,
+        events: &mut Vec<OutputEvent>,
+    ) -> AdaptorResult<()> {
         let parts: Vec<_> = parts.into_iter().map(TextPart::read).collect();
         let mut places: Vec<Option<usize>> = (0..parts.len()).map(Some).collect();
         let mut joined = Vec::new();
@@ -750,8 +857,11 @@ impl ResponsesDecoder {
             };
             let sent = self.sent(index, part.kind, place);
             let rest = undelivered(&sent.text, &part.text);
+            if !part.logprobs.is_empty() {
+                sent.late.clear();
+            }
             let logprobs = part.logprobs.into_iter().skip(sent.logprobs).collect();
-            self.deliver(index, part.kind, place, rest, logprobs, events);
+            self.deliver(index, part.kind, place, rest, logprobs, events)?;
             let mut given = HashMap::new();
             for annotation in part.annotations {
                 self.annotate(index, place, annotation, Some(&mut given), events);
@@ -759,8 +869,15 @@ impl ResponsesDecoder {
         }
         // Where the parts cannot be told apart, neither can their annotations.
         for (text, whole, logprobs) in joined {
-            self.restate(index, text, None, &whole, logprobs, events);
+            self.restate(index, text, None, &whole, logprobs, events)?;
         }
+        Ok(())
+    }
+
+    fn call(&mut self, index: usize) -> AdaptorResult<&mut FunctionCall> {
+        self.calls
+            .get_mut(&index)
+            .ok_or_else(|| AdaptorError::invalid_response("function arguments for an unknown call"))
     }
 
     fn start_call(
@@ -812,21 +929,26 @@ impl ResponsesDecoder {
         match parse_item(&raw)? {
             OutputItem::Message { content } => {
                 self.note(output_index, MESSAGE, raw["id"].as_str(), events)?;
-                self.parts_done(output_index, content, events);
+                self.parts_done(output_index, content, events)?;
             }
             OutputItem::Reasoning {
                 id,
                 summary,
                 encrypted_content,
             } => {
-                self.note(output_index, REASONING, id.as_deref(), events)?;
+                let followed = self.continued(output_index);
+                let known = self.note(output_index, REASONING, id.as_deref(), events)?;
+                let closed = std::mem::replace(&mut known.ended, true) && followed;
+                self.reasoning.take_if(|open| *open == output_index);
+                // A summary that other output followed takes no more text.
+                let summary = if closed { Vec::new() } else { summary };
                 if summary
                     .iter()
                     .any(|part| matches!(part, TextPart::Summary { text } if !text.is_empty()))
                 {
-                    self.announce(output_index, id.as_deref(), events);
+                    self.announce(output_index, id.as_deref(), events)?;
                 }
-                self.parts_done(output_index, summary, events);
+                self.parts_done(output_index, summary, events)?;
                 // An item the client can send back on a later turn goes to it
                 // whole.
                 let item = self.note(output_index, REASONING, None, events)?;
@@ -857,8 +979,9 @@ impl ResponsesDecoder {
                 }
                 call.closed = true;
                 match (status, call.argued()) {
-                    (Some("completed"), _) | (_, Some(true)) => call.end(false, events)?,
+                    // A cut call is not for running, even if it reads as whole.
                     (Some("incomplete"), _) => call.end(true, events)?,
+                    (Some("completed"), _) | (_, Some(true)) => call.end(false, events)?,
                     (_, None) if continued => call.end(false, events)?,
                     // Without a status, no arguments may be all of them or a
                     // cut: what follows tells.
@@ -919,7 +1042,8 @@ impl ResponsesDecoder {
             let kind = kind(item);
             let mut place = None;
             let here = (position, kind.clone());
-            if self.items.contains_key(&here) && !claimed.contains(&here) {
+            if self.items.get(&here).is_some_and(|at| !at.differs(item)) && !claimed.contains(&here)
+            {
                 place = Some(position);
             } else if let Some(waiting) = unclaimed.get_mut(kind.as_str())
                 && kind != FUNCTION_CALL
@@ -976,6 +1100,18 @@ impl ResponsesDecoder {
         for (index, item) in self.places(&output).into_iter().zip(output) {
             self.item_done(index, item, events)?;
         }
+        // No list of them all came for these.
+        let mut late = Vec::new();
+        for ((index, _), item) in &mut self.items {
+            for ((text, part), sent) in &mut item.texts {
+                if !sent.late.is_empty() {
+                    late.push((*index, *text, *part, std::mem::take(&mut sent.late)));
+                }
+            }
+        }
+        for (index, text, part, logprobs) in late {
+            self.deliver(index, text, part, String::new(), logprobs, events)?;
+        }
         let open: Vec<_> = self
             .calls
             .iter()
@@ -1012,10 +1148,15 @@ impl ResponsesDecoder {
 }
 
 impl Item {
+    /// Whether an item not found by its id has one that is not this one's.
+    fn differs(&self, item: &JsonValue) -> bool {
+        self.id.is_some() && item["id"].as_str().is_some_and(|id| !id.is_empty())
+    }
+
     /// Whether an item of the terminal can be this one, which has neither its
     /// place nor its id: it then goes on where the delivered text ends.
     fn may_be(&self, item: &JsonValue) -> bool {
-        if item["id"].is_string() && self.id.is_some() {
+        if self.differs(item) {
             return false;
         }
         [
@@ -1092,10 +1233,31 @@ impl FunctionCall {
         }
     }
 
+    fn begin(&mut self, arguments: String) -> AdaptorResult<()> {
+        if !substantive(&arguments) {
+            return Ok(());
+        }
+        if self.first.is_empty() && !self.ended {
+            self.first = arguments;
+        } else if !agree(self.known(), &arguments, true) {
+            return Err(contradicted());
+        }
+        Ok(())
+    }
+
+    /// The arguments as last stated, though they may still grow.
+    fn known(&self) -> &str {
+        match &self.whole {
+            Some(whole) => whole,
+            None if self.first.is_empty() || substantive(&self.streamed) => &self.streamed,
+            None => &self.first,
+        }
+    }
+
     /// Whether the arguments known so far are whole JSON, or none if there are
     /// none but a placeholder.
     fn argued(&self) -> Option<bool> {
-        let known = self.whole.as_ref().unwrap_or(&self.streamed);
+        let known = self.known();
         substantive(known).then(|| serde_json::from_str::<serde::de::IgnoredAny>(known).is_ok())
     }
 
@@ -1122,12 +1284,13 @@ impl FunctionCall {
     /// End the call with the arguments the vendor gave in its item, in their
     /// own event or as deltas.
     fn end(&mut self, incomplete: bool, events: &mut Vec<OutputEvent>) -> AdaptorResult<()> {
-        let whole = match &self.whole {
-            Some(whole) => whole.clone(),
-            None if !self.streamed.is_empty() => self.streamed.clone(),
-            None if self.empty || !incomplete => "{}".into(),
-            None => String::new(),
+        let whole = match self.known() {
+            "" if self.empty || !incomplete => "{}".into(),
+            known => known.to_owned(),
         };
+        if !self.first.is_empty() && !agree(&self.first, &whole, true) {
+            return Err(contradicted());
+        }
         if let Some(rest) = whole.strip_prefix(&self.delivered) {
             self.send(rest, events);
         } else if !agree(&whole, &self.delivered, incomplete) {
@@ -1684,6 +1847,7 @@ mod tests {
             &cut[..],
             [
                 OutputEvent::ToolCallStart(_),
+                OutputEvent::ToolCallArgumentsDelta(_),
                 OutputEvent::ToolCallEnd(ToolCallEnd {
                     incomplete: true,
                     ..
@@ -1770,7 +1934,17 @@ mod tests {
             item
         };
         let end = |output: JsonValue| ended(false, output);
+        let given = || at(0, "added", call_item(ONE, None));
         for (label, events) in [
+            (
+                "start and item",
+                vec![given(), at(0, "done", call_item(TWO, None))],
+            ),
+            (
+                "start and deltas",
+                vec![given(), arguments_delta(TWO), end(json!([]))],
+            ),
+            ("done before its start", vec![arguments_done(ONE), added()]),
             (
                 "deltas and done",
                 vec![
@@ -1860,6 +2034,15 @@ mod tests {
             assert!(error.contains("function"), "{label}: {error}");
         }
         for (label, events) in [
+            (
+                "only its start",
+                vec![
+                    given(),
+                    arguments_delta("{}"),
+                    at(0, "done", call_item("", None)),
+                    end(json!([])),
+                ],
+            ),
             (
                 "spaced",
                 vec![
@@ -2036,7 +2219,8 @@ mod tests {
                     json!({"type": "reasoning", "id": "rs", "summary": []}),
                 )],
             ),
-            ("a prefix of the reasoning", vec![summary]),
+            ("a prefix of the reasoning", vec![summary.clone()]),
+            ("a prefix of both", vec![summary, text(1, "hel")]),
             ("only the call", vec![at(2, "done", items[2].clone())]),
             ("everything, twice", repeats.collect()),
         ] {
@@ -2059,6 +2243,36 @@ mod tests {
             let texts: Vec<_> = texts.values().map(String::as_str).collect();
             assert_eq!(texts, ["hello", "why", "no"], "{label}: {projected:?}");
             assert_eq!((calls, sealed_items, searches), (1, 1, 1), "{label}");
+            if label == "a prefix of both" {
+                let sealed = |event: &OutputEvent| matches!(event, OutputEvent::ReasoningItem(_));
+                assert_eq!(projected.iter().position(sealed), Some(3), "{projected:?}");
+            }
+        }
+
+        // A terminal that leaves out an item has another in its place.
+        let other = message_item("n", "completed", Some("bye"));
+        for output in [json!([other]), json!([other, message])] {
+            let events = [at(0, "done", message.clone()), ended(false, output)];
+            let projected = project_events(&events).unwrap();
+            let said = projected.iter().filter_map(|event| match event {
+                OutputEvent::TextDelta { delta, .. } => Some(delta.as_str()),
+                _ => None,
+            });
+            assert_eq!(said.collect::<Vec<_>>(), ["hello", "bye"]);
+        }
+
+        // Text cannot go before text that the recipient already has.
+        let part = |text: &str| json!({"type": "output_text", "text": text});
+        let no = json!({"type": "refusal", "refusal": "no"});
+        for (second, content) in [
+            (2, json!([part("A"), no, part("B")])),
+            (1, json!([part("AX"), part("B")])),
+        ] {
+            let mut later = text(0, "B");
+            later["content_index"] = json!(second);
+            let item = json!({"type": "message", "content": content});
+            let error = project_events(&[text(0, "A"), later, at(0, "done", item)]).unwrap_err();
+            assert!(error.to_string().contains("before one already"), "{error}");
         }
 
         // A vendor that leaves its reasoning out of the terminal numbers the
