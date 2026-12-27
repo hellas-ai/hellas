@@ -92,7 +92,7 @@ async fn a_finished_stream_s_reset_cannot_cancel_the_slot_s_next_tenant() {
     let (_wire_tx, wire_rx) = mpsc::unbounded_channel();
     let (sent_tx, mut sent_rx) = mpsc::unbounded_channel();
     let mut driver = MuxDriver::<8, _> {
-        mux: Multiplexer::new(Role::Server, MuxConfig::default()),
+        mux: Multiplexer::new(Role::Server, MuxConfig { stream_window: 6 }),
         pipe: RecordingPipe {
             recv_rx: wire_rx,
             sent: sent_tx,
@@ -133,7 +133,14 @@ async fn a_finished_stream_s_reset_cannot_cancel_the_slot_s_next_tenant() {
 
     // The handler drops a recv half it never drained, which asks the
     // driver to reset the stream it was reading.
-    drop(recv);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    {
+        let mut r1 = std::pin::pin!(recv);
+        assert!(matches!(
+            futures_core::Stream::poll_next(r1.as_mut(), &mut cx),
+            std::task::Poll::Ready(Some(Ok(b))) if &b[..] == b"one"
+        ));
+    }
 
     // Before that command is served, the peer seats a new stream in
     // the freed index.
@@ -143,6 +150,10 @@ async fn a_finished_stream_s_reset_cannot_cancel_the_slot_s_next_tenant() {
         .expect("second inbound stream")
         .accept(&cmd_tx);
     let (_send, recv) = crate::transport::Stream::split(second.stream);
+    driver.handle_inbound(body_frame(0, 2, b"two")).await;
+    while sent_rx.try_recv().is_ok() {}
+    let stale_credit = driver.cmd_rx.try_recv().unwrap();
+    driver.handle_command(stale_credit).await;
 
     let stale = driver
         .cmd_rx
@@ -161,23 +172,21 @@ async fn a_finished_stream_s_reset_cannot_cancel_the_slot_s_next_tenant() {
     driver.handle_command(stale).await;
     assert!(driver.flush_outbound().await);
 
-    // Nothing may have gone out cancelling the new tenant.
-    while let Ok(bytes) = sent_rx.try_recv() {
-        let decoded = decode_keyed_frame(&bytes).expect("driver ships decodable frames");
-        assert!(
-            !(decoded.key == StreamKey::new(0, 2) && matches!(decoded.frame, Frame::Reset(_))),
-            "generation 1's reset was applied to generation 2"
-        );
-    }
+    // Nothing may have gone out cancelling or crediting the new tenant.
+    assert!(sent_rx.try_recv().is_err());
 
     // And the new tenant's request body must still reach it.
-    driver.handle_inbound(body_frame(0, 2, b"two")).await;
     let mut recv = std::pin::pin!(recv);
-    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     match futures_core::Stream::poll_next(recv.as_mut(), &mut cx) {
         std::task::Poll::Ready(Some(Ok(bytes))) => assert_eq!(&bytes[..], b"two"),
         other => panic!("the new tenant lost its request body: {other:?}"),
     }
+    let fresh = driver.cmd_rx.try_recv().unwrap();
+    driver.handle_command(fresh).await;
+    assert!(driver.flush_outbound().await);
+    let c = decode_keyed_frame(&sent_rx.try_recv().unwrap()).unwrap();
+    assert_eq!(c.key, StreamKey::new(0, 2));
+    assert!(matches!(c.frame, Frame::Credit(f) if f.additional_bytes == 3));
 }
 
 #[tokio::test]

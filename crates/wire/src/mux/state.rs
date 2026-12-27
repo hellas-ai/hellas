@@ -297,16 +297,23 @@ impl<const N: usize> Multiplexer<N> {
             .push_front(Frame::Reset(ResetFrame { code }));
     }
 
-    /// Return receive credit after the application takes ownership of a Body.
-    ///
-    /// Credit is tied to consumption rather than socket receipt, so the
-    /// advertised window genuinely bounds bytes queued inside the transport.
-    /// Multiple consumption notifications that arrive before the next wire
-    /// flush are coalesced into one Credit frame.
-    pub fn consume(&mut self, idx: SlotIndex, bytes: u32) -> Result<(), MuxError> {
-        if bytes == 0 {
-            return Ok(());
-        }
+    /// Return receive credit and one unread-body slot after consuming a
+    /// completed Body frame of `bytes` payload bytes (including empty bodies).
+    pub fn consume_body(&mut self, idx: SlotIndex, bytes: u32) -> Result<(), MuxError> {
+        self.consume_bodies(idx, 1, bytes)
+    }
+
+    /// Return receive credit for `bodies` completed Body frames totaling
+    /// `bytes` payload bytes (`bodies = 0` returns partial bytes without
+    /// freeing the frame slot; `bodies > 1` batches multiple completed bodies).
+    /// Multiple non-zero byte-credit returns before the next flush coalesce
+    /// into one `Credit` frame.
+    pub fn consume_bodies(
+        &mut self,
+        idx: SlotIndex,
+        bodies: u32,
+        bytes: u32,
+    ) -> Result<(), MuxError> {
         let Some(slot) = self.slot_mut(idx) else {
             // A peer may send Body followed by End before the application
             // polls the buffered Body. No credit is useful after reclamation.
@@ -315,11 +322,26 @@ impl<const N: usize> Multiplexer<N> {
         if slot.peer_terminal {
             return Ok(());
         }
-        let available = slot.local_credit_high_water - slot.local_recv_credit;
-        if bytes > available {
+        let available_bytes = slot.local_credit_high_water - slot.local_recv_credit;
+        if bytes > available_bytes {
             return Err(MuxError::Protocol("consumed more body bytes than received"));
         }
+        let available_bodies = slot.local_recv_frames_max - slot.local_recv_frames;
+        if bodies > available_bodies {
+            return Err(MuxError::Protocol("consumed more bodies than received"));
+        }
+        if bodies == available_bodies && bytes < available_bytes {
+            return Err(MuxError::Protocol(
+                "consumed all bodies while body bytes remain unconsumed",
+            ));
+        }
+        slot.local_recv_frames += bodies;
         slot.local_recv_credit += bytes;
+        if bytes == 0 {
+            // The peer spent no credit on this Body (or this call returned only
+            // frame capacity).
+            return Ok(());
+        }
         if let Some(Frame::Credit(credit)) = slot
             .send_queue
             .iter_mut()
@@ -521,8 +543,8 @@ impl<const N: usize> Multiplexer<N> {
             Frame::Open(_) => unreachable!("handled above"),
             Frame::Body(payload) => {
                 let n = payload.len() as u32;
-                if n > slot.local_recv_credit {
-                    // Peer overran our credit. Reset their stream.
+                if n > slot.local_recv_credit || slot.local_recv_frames == 0 {
+                    // Peer overran our credit or our queue. Reset their stream.
                     let code = WireCode::ResourceExhausted;
                     slot.peer_terminal = true;
                     slot.local_terminal = true;
@@ -533,6 +555,7 @@ impl<const N: usize> Multiplexer<N> {
                     return Ok(events);
                 }
                 slot.local_recv_credit -= n;
+                slot.local_recv_frames -= 1;
                 // Forward the chunk via the event channel; do NOT also
                 // retain it in recv_buf. The driver that surfaces
                 // BodyChunk events is responsible for forwarding bytes
@@ -540,7 +563,7 @@ impl<const N: usize> Multiplexer<N> {
                 // events-flow path.
                 //
                 // Credit does not refill here. The receive half returns it
-                // through `consume()` only when the application polls this
+                // through `consume_body()` only when the application polls this
                 // Body from its transport queue.
                 events.push(Event::BodyChunk { slot: idx, payload });
             }

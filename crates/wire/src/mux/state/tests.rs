@@ -143,7 +143,7 @@ fn credit_returns_only_after_application_consumption() {
         client.try_send_body(s, Bytes::from_static(b"abcdef")),
         Ok(SendBodyOutcome::Blocked(_))
     ));
-    server.consume(s, 6).unwrap();
+    server.consume_body(s, 6).unwrap();
     let credit = server.next_outbound().expect("consumption returns credit");
     let decoded = decode_keyed_frame(&credit).unwrap();
     assert!(matches!(
@@ -174,7 +174,7 @@ fn request_end_still_allows_response_credit_and_cancellation() {
         server.try_send_body(slot, Bytes::from_static(b"next")),
         Ok(SendBodyOutcome::Blocked(_))
     ));
-    client.consume(slot, 8).unwrap();
+    client.consume_body(slot, 8).unwrap();
     assert!(matches!(
         drain(&mut client, &mut server).as_slice(),
         [Event::PeerCredit { .. }]
@@ -226,4 +226,36 @@ fn stale_gen_discarded() {
         events.is_empty(),
         "stale-generation body should produce no events"
     );
+}
+
+#[test]
+fn sec_crypto_sec_01_unread_body_cap_and_consume_accounting() {
+    let mut s = Multiplexer::<8>::new(Role::Server, MuxConfig { stream_window: 64 });
+    let enc = |g, f| encode_keyed_frame(StreamKey::new(0, g), &f);
+    let open = Frame::Open(OpenFrame {
+        method_id: 7,
+        headers: Metadata::new(),
+    });
+    let e1 = enc(1, Frame::Body(Bytes::new()));
+    let b4 = enc(2, Frame::Body(Bytes::from_static(b"abcd")));
+    s.recv(&enc(1, open.clone())).unwrap();
+    for _ in 0..256 {
+        assert!(matches!(
+            s.recv(&e1).unwrap()[..],
+            [Event::BodyChunk { .. }]
+        ));
+    }
+    let ev = s.recv(&e1).unwrap();
+    assert!(matches!(
+        ev[..],
+        [Event::ResetStream {
+            code: WireCode::ResourceExhausted,
+            ..
+        }]
+    ));
+    s.recv(&enc(2, open)).unwrap();
+    s.recv(&b4).unwrap();
+    assert!(s.consume_bodies(0, 1, 3).is_err() && s.consume_bodies(0, 2, 4).is_err());
+    assert!(s.consume_body(0, 4).is_ok() && s.next_outbound().is_some());
+    assert!(s.consume_body(0, 0).is_err());
 }
