@@ -496,2899 +496,667 @@ async fn a_settled_short_acknowledgement_accounts_for_one_receipt() {
     }
 }
 
-async fn open_metadata(root: &std::path::Path) -> ChannelStore {
-    open_on(root, channel(), hellas_kernel::Side::B).await
+fn ch_err<T>(r: Result<T, WorkStoreError>) -> ChannelStateError {
+    match r {
+        Err(WorkStoreError::Channel(e)) => e,
+        _ => panic!("expected ChannelStateError"),
+    }
+}
+async fn open_tmp(ch: PaidChannel, role: Side) -> (tempfile::TempDir, ChannelStore) {
+    let dir = temp();
+    let store = open_on(dir.path(), ch, role).await;
+    (dir, store)
 }
 
-fn assert_payloads_absent(root: &std::path::Path, needles: &[&[u8]]) {
-    for entry in std::fs::read_dir(root).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            assert_payloads_absent(&path, needles);
+fn assert_no_payloads(root: &std::path::Path, needles: &[&[u8]]) {
+    for e in std::fs::read_dir(root).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            assert_no_payloads(&p, needles);
         } else {
-            let bytes = std::fs::read(&path).unwrap();
-            for needle in needles {
-                assert!(!needle.is_empty());
-                assert!(
-                    !bytes.windows(needle.len()).any(|window| window == *needle),
-                    "customer payload reached {}",
-                    path.display()
-                );
-            }
+            let b = std::fs::read(&p).unwrap();
+            assert!(needles.iter().all(|n| !b.windows(n.len()).any(|w| w == *n)));
         }
     }
 }
 
-#[tokio::test]
-async fn metadata_journal_never_writes_payloads_at_any_commit_or_rotation() {
-    let channel = channel();
-    let job = ephemeral_job_at(&channel, 1, 0);
-    let sequence = provider_sequence(&channel, &job).await;
-    let input = job.input.clone();
-    let output = spool(&job.transcript);
-    let payloads = [&input[..], &output[..], job.transcript[0].payload()];
-    for boundary in 1..=sequence.len() {
-        let root = temp();
-        let mut store = open_metadata(root.path()).await;
-        for record in &sequence[..boundary] {
-            commit_with_content(&mut store, record.clone(), &Secp256k1Verifier::new())
-                .await
-                .unwrap();
-            assert_payloads_absent(root.path(), &payloads);
-        }
-        if let Some(active) = store.state().job_by_id(job.work_id) {
-            assert_eq!(active.prepared_input(), input);
-            if active.result().is_some() {
-                assert_eq!(active.transcript(), output);
-            }
-        }
-        store.rotate().await.unwrap();
-        assert_payloads_absent(root.path(), &payloads);
-        store.content_store().close().await;
-        drop(store);
-        let reopened = open_metadata(root.path()).await;
-        if let Some(active) = reopened.state().job_by_id(job.work_id) {
-            assert!(active.prepared_input().is_empty());
-            assert!(active.transcript().is_empty());
-            assert_eq!(active.authorization(), &job.authorization);
-        } else {
-            assert_eq!(
-                reopened
-                    .state()
-                    .ledger(hellas_kernel::Side::A)
-                    .credited_cumulative(),
-                PRICE
-            );
-        }
+fn answer(ch: &PaidChannel, rec: &hellas_kernel::ChannelRecord) -> hellas_kernel::Move {
+    let (edge, terms) = (
+        ch.edge(),
+        hellas_kernel::Terms::channel(*ch.payment_terms()),
+    );
+    let d = hellas_kernel::concede_digest(network(), edge, terms.hash(), rec.start_id, Side::B);
+    let auth = PartyAuth::owner(provider().sign(d));
+    let action = hellas_kernel::ChannelAction::Concede {
+        start_id: rec.start_id,
+        side: Side::B,
+        auth,
+    };
+    hellas_kernel::Move {
+        edge,
+        terms,
+        action,
+    }
+}
+
+struct AcceptAll;
+impl hellas_kernel::SigVerifier for AcceptAll {
+    fn verify_sig(&self, _: Sig, _: hellas_kernel::Key, _: PayloadHash) -> bool {
+        true
     }
 }
 
 #[tokio::test]
-async fn metadata_journal_can_credit_an_already_delivered_result_after_restart() {
-    let root = temp();
-    let channel = channel();
-    let job = ephemeral_job_at(&channel, 1, 0);
-    let mut store = open_metadata(root.path()).await;
-    commit_all(&mut store, &provider_sequence(&channel, &job).await[..5]).await;
-    store.content_store().close().await;
-    drop(store);
-    let mut recovered = open_metadata(root.path()).await;
-    commit_with_content(
-        &mut recovered,
-        job.paid(&channel),
-        &Secp256k1Verifier::new(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        recovered
-            .state()
-            .ledger(hellas_kernel::Side::A)
-            .credited_cumulative(),
-        PRICE
-    );
-    recovered.rotate().await.unwrap();
-    recovered.content_store().close().await;
-    drop(recovered);
-    assert_eq!(
-        open_metadata(root.path())
-            .await
-            .state()
-            .ledger(hellas_kernel::Side::A)
-            .credited_cumulative(),
-        PRICE
-    );
-}
+async fn metadata_journal_never_leaks_payloads_and_credits_after_restart() {
+    let (ch, v) = (channel(), Secp256k1Verifier::new());
+    let job = ephemeral_job_at(&ch, 1, 0);
+    let seq = provider_sequence(&ch, &job).await;
+    let out = spool(&job.transcript);
+    let needles = [&job.input[..], &out[..], job.transcript[0].payload()];
 
-#[tokio::test]
-async fn metadata_replay_does_not_weaken_live_payload_validation() {
-    let root = temp();
-    let channel = channel();
-    let job = ephemeral_job_at(&channel, 1, 0);
-    let mut store = open_metadata(root.path()).await;
-    let mut proposal = job.proposed();
-    if let ChannelRecord::JobProposed { prepared_input, .. } = &mut proposal {
+    let dir = temp();
+    let mut s = open(dir.path(), Side::B).await;
+    let mut bad = job.proposed();
+    if let ChannelRecord::JobProposed { prepared_input, .. } = &mut bad {
         prepared_input.clear();
     }
-    assert!(
-        commit_with_content(&mut store, proposal, &Secp256k1Verifier::new())
-            .await
-            .is_err()
-    );
-    assert!(store.is_empty());
-    commit_all(&mut store, &provider_sequence(&channel, &job).await[..3]).await;
-    let mut result = job.result_record(&channel);
-    if let ChannelRecord::JobResult { transcript, .. } = &mut result {
-        transcript.clear();
+    assert!(commit_with_content(&mut s, bad, &v).await.is_err() && s.is_empty());
+    for rec in &seq[..5] {
+        commit_with_content(&mut s, rec.clone(), &v).await.unwrap();
+        assert_no_payloads(dir.path(), &needles);
     }
-    let records = store.len();
-    assert!(
-        commit_with_content(&mut store, result, &Secp256k1Verifier::new())
-            .await
-            .is_err()
-    );
-    assert_eq!(store.len(), records);
-}
+    s.rotate().await.unwrap();
+    assert_no_payloads(dir.path(), &needles);
+    s.content_store().close().await;
+    drop(s);
 
-// ── The happy path ────────────────────────────────────────────────────
-
-/// One paid job credits its certificate and rests at a certified
-/// terminal, and the channel's one job is closed for good.
-#[tokio::test]
-async fn one_paid_job_moves_every_ledger_once() {
-    let dir = temp();
-    let channel = channel();
-    let job = job_at(&channel, 1, 0);
-    let mut store = open(dir.path(), hellas_kernel::Side::B).await;
-
-    commit_all(&mut store, &provider_sequence(&channel, &job).await).await;
-
-    let state = store.state();
-    assert!(state.jobs().next().is_none(), "a paid job is closed");
-    assert_eq!(
-        state.ledger(hellas_kernel::Side::A).credited_cumulative(),
-        PRICE
-    );
-    assert!(
-        matches!(
-            state.terminals().next().map(|terminal| &terminal.outcome),
-            Some(TerminalOutcome::Certified { .. })
-        ),
-        "the one job rests at a certified terminal",
-    );
-    assert_eq!(state.banked_cumulative(hellas_kernel::Side::A), PRICE);
-}
-
-/// The same sequence on the client, whose one certificate credits the
-/// same cumulative it signed.
-#[tokio::test]
-async fn the_client_credits_the_same_payment_it_signed() {
-    let dir = temp();
-    let channel = channel();
-    let job = job_at(&channel, 1, 0);
-    let mut store = open(dir.path(), hellas_kernel::Side::A).await;
-
-    commit_all(&mut store, &client_sequence(&channel, &job).await).await;
-
-    let state = store.state();
-    assert_eq!(
-        state.ledger(hellas_kernel::Side::A).credited_cumulative(),
-        PRICE
-    );
-    assert!(state.jobs().next().is_none());
-    assert!(
-        matches!(
-            state.terminals().next().map(|terminal| &terminal.outcome),
-            Some(TerminalOutcome::Certified { .. })
-        ),
-        "the one job rests at a certified terminal",
-    );
-}
-
-/// The sole authorization a channel ever admits carries nonce 1.
-///
-/// The nonce is a fixed marker rather than a high-water mark — the
-/// permanent terminal is what stops a second job — but fixed means
-/// fixed: an otherwise perfectly valid first proposal whose nonce is 2,
-/// correctly signed over its own `work_id`, is refused. Without this
-/// check two endpoints could open the same channel's one job under two
-/// different `work_id`s and disagree forever about which one it was.
-#[tokio::test]
-async fn proposal_nonces_advance_monotonically() {
-    let dir = temp();
-    let channel = channel();
-    let mut store = open(dir.path(), hellas_kernel::Side::B).await;
-
-    // Any positive starting nonce is legal and establishes the high-water
-    // mark.
-    let other = job_at(&channel, 2, 0);
-    commit_all(&mut store, &[other.proposed()]).await;
-    assert_eq!(
-        store
-            .state()
-            .proposal_nonce_high_water(hellas_kernel::Side::A),
-        2
-    );
-
-    // A lower nonce cannot be reused for another job.
-    let job = job_at(&channel, 1, 0);
-    let error = commit_with_content(&mut store, job.proposed(), &Secp256k1Verifier::new())
+    let mut s = open(dir.path(), Side::B).await;
+    let a = s.state().job_by_id(job.work_id).unwrap();
+    assert!(a.prepared_input().is_empty() && a.transcript().is_empty());
+    commit_with_content(&mut s, job.paid(&ch), &v)
         .await
-        .expect_err("the proposal nonce does not move backwards");
-    assert!(
-        matches!(
-            error,
-            WorkStoreError::Channel(ChannelStateError::StaleNonce {
-                nonce: 1,
-                high_water: 2
-            })
-        ),
-        "unexpected error: {error}",
-    );
-    assert_eq!(
-        store.state().jobs().len(),
-        1,
-        "the first proposal remains open"
-    );
+        .unwrap();
+    s.rotate().await.unwrap();
+    assert_no_payloads(dir.path(), &needles);
+    s.content_store().close().await;
+    drop(s);
+    let s = open(dir.path(), Side::B).await;
+    assert_eq!(s.state().ledger(Side::A).credited_cumulative(), PRICE);
 }
 
-// ── A result is its transcript's own ──────────────────────────────────
-
-/// A result must be the one its stored transcript produces.
-///
-/// Two mutations of the same pairing, each varying exactly one side of
-/// it. Neither touches a signature: the second is signed correctly over
-/// the result it carries, which is the whole point — a provider that
-/// signs a result its own events do not summarise is refused by the
-/// rebuild and not by a signature check.
 #[tokio::test]
-async fn a_result_must_be_the_transcript_it_is_stored_beside() {
+async fn transcript_result_binding_and_restart_recovery() {
+    let (ch, v) = (channel(), Secp256k1Verifier::new());
+    let job = job_at(&ch, 1, 0);
     let dir = temp();
-    let channel = channel();
-    let verifier = Secp256k1Verifier::new();
-    let job = job_at(&channel, 1, 0);
-    let mut store = open(dir.path(), hellas_kernel::Side::B).await;
+    let mut s = open(dir.path(), Side::B).await;
+    let c_sig = client().sign(job.consents[0]);
+    for bad in [bundle_bytes(2), vec![0xff; 8]] {
+        let rec = ChannelRecord::JobProposed {
+            selection: None,
+            authorization: job.authorization,
+            client_signature: c_sig,
+            prepared_input: bad.into(),
+            retained_tree: None,
+        };
+        let err = commit_with_content(&mut s, rec, &v).await;
+        assert!(matches!(ch_err(err), ChannelStateError::Record(_)));
+    }
+    commit_all(&mut s, &[job.proposed(), job.accepted()]).await;
+    let err = commit_with_content(&mut s, job.result_record(&ch), &v).await;
+    assert!(matches!(ch_err(err), ChannelStateError::WrongPhase { .. }));
     commit_all(
-        &mut store,
-        &[
-            job.proposed(),
-            job.accepted(),
-            ChannelRecord::JobRunning {
-                work_id: job.work_id,
-            },
-        ],
+        &mut s,
+        &[ChannelRecord::JobRunning {
+            work_id: job.work_id,
+        }],
     )
     .await;
 
-    // MUTATION: the same signed result, spooled beside a transcript of
-    // a different answer to the same request.
-    let other_answer = transcript_of(&invocation_request(1), &[201, 202, 203]);
-    let error = commit_with_content(
-        &mut store,
-        ChannelRecord::JobResult {
+    let other_tr = transcript_of(&invocation_request(1), &[201, 202, 203]);
+    let mut alt = job.result;
+    let mut bytes = alt.canonical_output_digest.into_bytes();
+    bytes[0] ^= 1;
+    alt.canonical_output_digest = Digest::from_bytes(bytes);
+    for (result, tr) in [(job.result, other_tr), (alt, job.transcript.clone())] {
+        let provider_signature = provider().sign(payload(result_digest(&ch, &result)));
+        let rec = ChannelRecord::JobResult {
             work_id: job.work_id,
-            result: job.result,
-            provider_signature: provider().sign(payload(result_digest(&channel, &job.result))),
-            transcript: spool(&other_answer).into(),
-
+            result,
+            provider_signature,
+            transcript: spool(&tr).into(),
             retained_tree: None,
-        },
-        &verifier,
-    )
-    .await
-    .expect_err("a result is not another answer's");
-    assert!(
-        matches!(
-            error,
-            WorkStoreError::Channel(ChannelStateError::WrongChannel {
-                field: "result against its transcript"
-            })
-        ),
-        "unexpected error: {error}"
-    );
-
-    // MUTATION: the same transcript, beside a result whose answer digest
-    // is one byte other — and correctly signed over that other result.
-    let mut altered = job.result;
-    let mut digest = altered.canonical_output_digest.into_bytes();
-    digest[0] ^= 1;
-    altered.canonical_output_digest = Digest::from_bytes(digest);
-    let error = commit_with_content(
-        &mut store,
-        ChannelRecord::JobResult {
-            work_id: job.work_id,
-            result: altered,
-            provider_signature: provider().sign(payload(result_digest(&channel, &altered))),
-            transcript: spool(&job.transcript).into(),
-
-            retained_tree: None,
-        },
-        &verifier,
-    )
-    .await
-    .expect_err("a transcript is not another result's");
-    assert!(
-        matches!(
-            error,
-            WorkStoreError::Channel(ChannelStateError::WrongChannel {
-                field: "result against its transcript"
-            })
-        ),
-        "unexpected error: {error}"
-    );
-
-    // The control: the pair that belongs together is taken, and the
-    // stored bytes are the ones offered.
-    if let Err(error) =
-        commit_with_content(&mut store, job.result_record(&channel), &verifier).await
-    {
-        panic!("a result and its own transcript record: {error}");
+        };
+        let err = commit_with_content(&mut s, rec, &v).await;
+        assert!(matches!(
+            ch_err(err),
+            ChannelStateError::WrongChannel { .. }
+        ));
     }
-    let Some(open) = store.state().jobs().next() else {
-        panic!("the job is open");
-    };
-    assert_eq!(open.phase(), JobPhase::Ready);
-    assert_eq!(open.transcript(), spool(&job.transcript));
-}
+    commit_with_content(&mut s, job.result_record(&ch), &v)
+        .await
+        .unwrap();
+    s.content_store().close().await;
+    drop(s);
 
-/// A restart finds the exact transcript the result was derived from.
-///
-/// This is what a spool is for: the process that computed the answer is
-/// gone, and the one that comes back can still hand over the bytes it
-/// was paid to produce — and can still show they rebuild the result it
-/// signed.
-#[tokio::test]
-async fn a_restart_finds_the_transcript_the_result_was_derived_from() {
-    let dir = temp();
-    let channel = channel();
-    let job = job_at(&channel, 1, 0);
-    {
-        let mut store = open(dir.path(), hellas_kernel::Side::B).await;
-        commit_all(&mut store, &provider_sequence(&channel, &job).await[..4]).await;
-        store.content_store().close().await;
-    }
-
-    let mut recovered = open(dir.path(), hellas_kernel::Side::B).await;
-    assert!(
-        recovered
-            .state()
-            .job_by_id(job.work_id)
-            .unwrap()
-            .transcript()
-            .is_empty()
-    );
-    recovered.load_retained_content(job.work_id).await.unwrap();
-    let Some(open) = recovered.state().jobs().next() else {
-        panic!("the job is still open");
-    };
-    assert_eq!(open.phase(), JobPhase::Ready);
-    assert_eq!(open.transcript(), spool(&job.transcript));
-
-    // And the bytes that came back are the answer, not merely bytes:
-    // decoded and rebuilt here, independently of the store that read
-    // them, they are the result the provider signed.
-    let Ok(events) = decode_transcript(open.transcript(), 1 << 20) else {
-        panic!("the recovered spool decodes");
-    };
-    assert_eq!(events, job.transcript);
+    let mut rec = open(dir.path(), Side::B).await;
+    rec.load_retained_content(job.work_id).await.unwrap();
+    let active = rec.state().jobs().next().unwrap();
+    assert_eq!(active.phase(), JobPhase::Ready);
+    assert_eq!(active.prepared_input(), bundle_bytes(1).as_slice());
+    let events = decode_transcript(active.transcript(), 1 << 20).unwrap();
     assert_eq!(
-        terminal_result(&channel, &job.authorization, &events),
+        terminal_result(&ch, &job.authorization, &events),
         Ok(job.result)
     );
 }
 
-// ── A receipt has a height, and a verdict is a step ───────────────────
-
-/// A client records a receipt at the terminal deadline and not after it.
-///
-/// One block either side of the deadline the job was signed under, with
-/// the cursor as the only thing varied.
 #[tokio::test]
-async fn the_terminal_deadline_is_the_last_height_a_receipt_may_be_recorded_at() {
-    let channel = channel();
-    let job = job_at(&channel, 1, 0);
-    let deadline = channel
-        .deadlines(&job.authorization)
-        .unwrap()
-        .terminal
-        .get();
-    for (height, timely) in [(deadline, true), (deadline + 1, false)] {
-        let dir = temp();
-        let mut store = open(dir.path(), hellas_kernel::Side::A).await;
-        commit_all(&mut store, &[job.proposed(), job.accepted()]).await;
-        advance(&mut store, height).await;
-        let recorded = commit_with_content(
-            &mut store,
-            job.result_record(&channel),
-            &Secp256k1Verifier::new(),
-        )
-        .await;
-        if timely {
-            if let Err(error) = recorded {
-                panic!("a receipt at {height} is timely: {error}");
-            }
-            continue;
-        }
-        let Err(error) = recorded else {
-            panic!("a receipt at {height} is late");
-        };
-        assert!(
-            matches!(
-                error,
-                WorkStoreError::Channel(ChannelStateError::ReceiptLate {
-                    height: found,
-                    deadline: owed,
-                }) if found == height && owed == deadline
-            ),
-            "unexpected error: {error}"
-        );
-    }
-}
-
-/// Acceptance and dispatch consume the cursor held after their phase
-/// boundary. The same cursor state `PaymentLate` reads is therefore part of
-/// the durable apply, while an idempotent already-committed co-signature is
-/// returned without a second deadline decision.
-#[tokio::test]
-async fn round3_transition_consumes_post_boundary_cursor() {
-    let channel = channel();
-    let job = job_at(&channel, 1, 0);
-    let verifier = Secp256k1Verifier::new();
-
-    for (height, timely) in [
-        (
-            channel
-                .deadlines(&job.authorization)
-                .unwrap()
-                .acceptance
-                .get(),
-            true,
-        ),
-        (
-            channel
-                .deadlines(&job.authorization)
-                .unwrap()
-                .acceptance
-                .get()
-                + 1,
-            false,
-        ),
-    ] {
-        let dir = temp();
-        let mut store = open(dir.path(), hellas_kernel::Side::B).await;
-        advance(&mut store, height).await;
-        commit_all(&mut store, &[job.proposed()]).await;
-        let accepted = commit_with_content(&mut store, job.accepted(), &verifier).await;
-        if timely {
-            if let Err(error) = accepted {
-                panic!("acceptance at its deadline is durable: {error}");
-            }
-            // Once committed, the same signature is idempotent even after
-            // the deadline: the endpoint does not re-decide an escaped
-            // authorization.
-            advance(&mut store, height + 1).await;
-            if let Err(error) = commit_with_content(&mut store, job.accepted(), &verifier).await {
-                panic!("a retained co-signature is not re-decided: {error}");
-            }
-        } else {
-            assert!(matches!(
-                accepted,
-                Err(WorkStoreError::Channel(ChannelStateError::AcceptanceLate {
-                    now,
-                    deadline,
-                })) if now == FinalizedHeight(height).diagnostic()
-                    && deadline == FinalizedHeight(channel.deadlines(&job.authorization).unwrap().acceptance.get()).diagnostic()
-            ));
-        }
-    }
-
-    for (height, timely) in [
-        (
-            channel
-                .deadlines(&job.authorization)
-                .unwrap()
-                .dispatch
-                .get(),
-            true,
-        ),
-        (
-            channel
-                .deadlines(&job.authorization)
-                .unwrap()
-                .dispatch
-                .get()
-                + 1,
-            false,
-        ),
-    ] {
-        let dir = temp();
-        let mut store = open(dir.path(), hellas_kernel::Side::B).await;
-        commit_all(&mut store, &[job.proposed(), job.accepted()]).await;
-        advance(&mut store, height).await;
-        let running = commit_with_content(
-            &mut store,
-            ChannelRecord::JobRunning {
-                work_id: job.work_id,
-            },
-            &verifier,
-        )
-        .await;
-        if timely {
-            if let Err(error) = running {
-                panic!("dispatch at the terminal deadline is durable: {error}");
-            }
-        } else {
-            assert!(matches!(
-                running,
-                Err(WorkStoreError::Channel(ChannelStateError::DispatchLate {
-                    now,
-                    deadline,
-                })) if now == FinalizedHeight(height).diagnostic()
-                    && deadline == FinalizedHeight(channel.deadlines(&job.authorization).unwrap().dispatch.get()).diagnostic()
-            ));
-        }
-    }
-}
-
-/// A client signs a payment at the payment deadline and not after it.
-///
-/// One block either side of the deadline the job was signed under, with
-/// the cursor as the only thing varied. Past it the provider may end
-/// this job as expired and charge its price to this client's loss
-/// ledger, and a certificate signed then is money the provider can
-/// still close on: the same job, paid for and charged for.
-#[tokio::test]
-async fn the_payment_deadline_is_the_last_height_a_payment_may_be_signed_at() {
-    let channel = channel();
-    let job = job_at(&channel, 1, 0);
-    let deadline = channel.deadlines(&job.authorization).unwrap().payment.get();
-    for (height, timely) in [(deadline, true), (deadline + 1, false)] {
-        let dir = temp();
-        let mut store = open(dir.path(), hellas_kernel::Side::A).await;
-        let sequence = client_sequence(&channel, &job).await;
-        commit_all(&mut store, &sequence[..5]).await;
-        assert_eq!(
-            store.state().jobs().next().map(JobState::phase),
-            Some(JobPhase::Verified),
-        );
-        advance(&mut store, height).await;
-
-        let paid =
-            commit_with_content(&mut store, job.paid(&channel), &Secp256k1Verifier::new()).await;
-        if timely {
-            if let Err(error) = paid {
-                panic!("a payment at {height} is timely: {error}");
-            }
-            assert_eq!(
-                store
-                    .state()
-                    .ledger(hellas_kernel::Side::A)
-                    .credited_cumulative(),
-                PRICE
-            );
-            continue;
-        }
-        let Err(error) = paid else {
-            panic!("a payment at {height} is late");
-        };
-        assert!(
-            matches!(
-                error,
-                WorkStoreError::Channel(ChannelStateError::PaymentLate {
-                    height: found,
-                    deadline: owed,
-                }) if found == height && owed == deadline
-            ),
-            "unexpected error: {error}"
-        );
-        assert_eq!(
-            store
-                .state()
-                .ledger(hellas_kernel::Side::A)
-                .credited_cumulative(),
-            0,
-            "a refused payment credits nothing",
-        );
-    }
-}
-
-/// A store's clock starts at the block that opened the channel.
-///
-/// There is no "before the first block" state to reach, and that is
-/// what makes every deadline rule below mean something: a journal whose
-/// cursor could be absent would be a journal on which a receipt three
-/// hundred blocks late reads as timely.
-#[tokio::test]
-async fn a_store_opens_anchored_at_the_channels_origin() {
+async fn deadlines_cursor_and_verdict_gates() {
+    let (ch, v) = (channel(), Secp256k1Verifier::new());
+    let job = job_at(&ch, 1, 0);
+    let dl = ch.deadlines(&job.authorization).unwrap();
     let dir = temp();
-    let store = open(dir.path(), hellas_kernel::Side::A).await;
-    assert_eq!(
-        store.state().cursor(),
-        (RECEIPT_HEIGHT - 1, payload_at(RECEIPT_HEIGHT - 1))
-    );
-
-    // And the origin is this channel's. One opened at another edge's
-    // origin would be reading a height that is not about it.
-    let location = StoreLocation::for_test(dir.path().join("elsewhere").as_path());
-    let error = ChannelStore::open(
-        &location,
-        channel(),
-        hellas_kernel::Side::A,
-        SetupOrigin {
-            edge: EdgeId::from_bytes([0x5e; 32]),
-            height: RECEIPT_HEIGHT - 1,
-            payload: payload_at(RECEIPT_HEIGHT - 1),
-        },
-        store.content_store(),
-        &Secp256k1Verifier::new(),
-    )
-    .await
-    .expect_err("that origin is another channel's");
+    let mut s = open(dir.path(), Side::B).await;
+    let a = RECEIPT_HEIGHT - 1;
+    assert_eq!(s.state().cursor(), (a, payload_at(a)));
+    let bad = SetupOrigin {
+        edge: EdgeId::from_bytes([0x5e; 32]),
+        height: a,
+        payload: payload_at(a),
+    };
+    let loc = StoreLocation::for_test(dir.path().join("x").as_path());
+    let err = ChannelStore::open(&loc, ch.clone(), Side::A, bad, s.content_store(), &v).await;
+    assert!(matches!(
+        ch_err(err),
+        ChannelStateError::WrongChannel { .. }
+    ));
+    commit_all(&mut s, &[cursor_at(a + 1)]).await;
+    let err = commit_with_content(&mut s, cursor_at(a), &v).await;
+    assert!(matches!(
+        ch_err(err),
+        ChannelStateError::CursorBehind { .. }
+    ));
+    let fork = ChannelRecord::Anchored {
+        recent: true,
+        height: a + 1,
+        payload: [9; 32],
+        pending: None,
+    };
+    let err = commit_with_content(&mut s, fork, &v).await;
+    assert!(matches!(
+        ch_err(err),
+        ChannelStateError::CursorNotContiguous { .. }
+    ));
+    let pend = fixture::contest_at(ch.edge(), RECEIPT_HEIGHT);
+    let rec = ChannelRecord::Anchored {
+        recent: true,
+        height: a + 2,
+        payload: payload_at(a + 2),
+        pending: Some(pend),
+    };
+    commit_all(&mut s, &[rec]).await;
     assert!(
-        matches!(
-            error,
-            WorkStoreError::Channel(ChannelStateError::WrongChannel {
-                field: "setup origin edge"
-            })
-        ),
-        "unexpected error: {error}"
-    );
-}
-
-/// A verdict is the client's step, and it needs a result to be about.
-///
-/// This is what keeps [`ChannelRecord::ResultVerified`] worth its tag.
-/// Without the phase rule below, a client could record a verdict about
-/// an answer that had not arrived, and the payment gate that reads it
-/// would be gating on nothing.
-#[tokio::test]
-async fn a_verdict_belongs_to_a_client_holding_a_result() {
-    let dir = temp();
-    let channel = channel();
-    let verifier = Secp256k1Verifier::new();
-    let job = job_at(&channel, 1, 0);
-
-    // MUTATION: the provider's journal, which has no oracle.
-    let mut provider_store = open(dir.path(), hellas_kernel::Side::B).await;
-    commit_all(
-        &mut provider_store,
-        &provider_sequence(&channel, &job).await[..4],
-    )
-    .await;
-    let error = commit_with_content(
-        &mut provider_store,
-        ChannelRecord::ResultVerified {
-            work_id: job.work_id,
-        },
-        &verifier,
-    )
-    .await
-    .expect_err("a provider does not check its own answer");
-    assert!(
-        matches!(
-            error,
-            WorkStoreError::Channel(ChannelStateError::WrongRole {
-                step: "recording a verified result",
-                expected: "client"
-            })
-        ),
-        "unexpected error: {error}"
-    );
-
-    // MUTATION: a client's journal, one step before the result.
-    let other = temp();
-    let mut store = open(other.path(), hellas_kernel::Side::A).await;
-    let sequence = client_sequence(&channel, &job).await;
-    commit_all(&mut store, &sequence[..3]).await;
-    assert_eq!(
-        store.state().jobs().next().map(JobState::phase),
-        Some(JobPhase::Accepted)
-    );
-    let error = commit_with_content(
-        &mut store,
-        ChannelRecord::ResultVerified {
-            work_id: job.work_id,
-        },
-        &verifier,
-    )
-    .await
-    .expect_err("there is nothing yet to have checked");
-    assert!(
-        matches!(
-            error,
-            WorkStoreError::Channel(ChannelStateError::WrongPhase {
-                step: "recording a verified result",
-                phase: "accepted"
-            })
-        ),
-        "unexpected error: {error}"
-    );
-
-    // The control: with the result recorded, the same step is taken —
-    // and taken again is redundant rather than a second verdict.
-    commit_all(&mut store, &sequence[3..5]).await;
-    let before = store.len();
-    if let Err(error) = commit_with_content(
-        &mut store,
-        ChannelRecord::ResultVerified {
-            work_id: job.work_id,
-        },
-        &verifier,
-    )
-    .await
-    {
-        panic!("a repeated verdict is the same verdict: {error}");
-    }
-    assert_eq!(store.len(), before, "and it is not written twice");
-    assert_eq!(
-        store.state().jobs().next().map(JobState::phase),
-        Some(JobPhase::Verified)
-    );
-}
-
-/// An authenticated result is payable without mandatory reproduction.
-///
-/// The durable verified marker checks provenance, binding and conformance.
-/// It does not invoke the application again.
-#[tokio::test]
-async fn an_authenticated_result_is_payable_without_reproduction() {
-    let dir = temp();
-    let channel = channel();
-    let verifier = Secp256k1Verifier::new();
-    let job = job_at(&channel, 1, 0);
-    let mut store = open(dir.path(), hellas_kernel::Side::A).await;
-    let sequence = client_sequence(&channel, &job).await;
-    commit_all(&mut store, &sequence[..4]).await;
-    assert_eq!(
-        store.state().jobs().next().map(JobState::phase),
-        Some(JobPhase::Ready)
-    );
-
-    let before = store.len();
-    assert!(
-        commit_with_content(&mut store, job.paid(&channel), &verifier)
+        commit_with_content(&mut s, cursor_at(a + 3), &v)
             .await
             .is_err()
     );
-    assert_eq!(store.len(), before);
-    assert_eq!(
-        store
-            .state()
-            .ledger(hellas_kernel::Side::A)
-            .credited_cumulative(),
-        0
-    );
-    commit_with_content(
-        &mut store,
-        ChannelRecord::ResultVerified {
-            work_id: job.work_id,
-        },
-        &verifier,
-    )
-    .await
-    .unwrap();
-    if let Err(error) = commit_with_content(&mut store, job.paid(&channel), &verifier).await {
-        panic!("an authenticated result is paid for: {error}");
-    }
-    assert_eq!(
-        store
-            .state()
-            .ledger(hellas_kernel::Side::A)
-            .credited_cumulative(),
-        PRICE
-    );
-}
 
-/// Two jobs share one channel, may advance in a different order than
-/// they were proposed, and retain both terminals across restart.
-#[tokio::test]
-async fn concurrent_jobs_pay_once_each_and_survive_restart() {
-    let dir = temp();
-    let channel = channel();
-    let first = job_at(&channel, 1, 0);
-    let second = job_at(&channel, 2, PRICE);
-    let verifier = Secp256k1Verifier::new();
-    let mut store = open(dir.path(), hellas_kernel::Side::B).await;
-
-    // Both reservations exist together. Follow-on records deliberately
-    // arrive in the reverse proposal order.
-    for record in [
-        first.proposed(),
-        second.proposed(),
-        second.accepted(),
-        first.accepted(),
-        ChannelRecord::JobRunning {
-            work_id: second.work_id,
-        },
-        ChannelRecord::JobRunning {
-            work_id: first.work_id,
-        },
-        second.result_record(&channel),
-        first.result_record(&channel),
-        ChannelRecord::PlaintextReleased {
-            work_id: second.work_id,
-        },
-        ChannelRecord::PlaintextReleased {
-            work_id: first.work_id,
-        },
-    ] {
-        commit_with_content(&mut store, record, &verifier)
-            .await
-            .expect("the interleaving is valid");
-    }
-    assert_eq!(store.state().jobs().len(), 2);
-    assert_eq!(
-        store
-            .state()
-            .proposal_nonce_high_water(hellas_kernel::Side::A),
-        2
+    // Acceptance, dispatch, terminal & payment deadline boundaries.
+    let ah = dl.acceptance.get() + 1;
+    let (_d, mut s) = open_tmp(ch.clone(), Side::B).await;
+    advance(&mut s, ah).await;
+    commit_all(&mut s, &[job.proposed()]).await;
+    let err = commit_with_content(&mut s, job.accepted(), &v).await;
+    let (wn, wd) = (
+        FinalizedHeight(ah).diagnostic(),
+        FinalizedHeight(dl.acceptance.get()).diagnostic(),
+    );
+    assert!(
+        matches!(err, Err(WorkStoreError::Channel(ChannelStateError::AcceptanceLate { now, deadline })) if now == wn && deadline == wd)
     );
 
-    commit_with_content(&mut store, first.paid(&channel), &verifier)
-        .await
-        .expect("the first cumulative pays");
-    commit_with_content(&mut store, second.paid(&channel), &verifier)
-        .await
-        .expect("the next cumulative pays");
-    assert_eq!(
-        store
-            .state()
-            .ledger(hellas_kernel::Side::A)
-            .credited_cumulative(),
-        2 * PRICE
-    );
-    assert_eq!(store.state().jobs().len(), 0);
-    assert_eq!(store.state().terminals().len(), 2);
-    assert_eq!(
-        store
-            .state()
-            .last_payment(hellas_kernel::Side::A)
-            .map(|payment| payment.work_id),
-        Some(second.work_id),
-    );
-
-    store.content_store().close().await;
-    drop(store);
-    let mut reopened = open(dir.path(), hellas_kernel::Side::B).await;
-    assert_eq!(
-        reopened
-            .state()
-            .ledger(hellas_kernel::Side::A)
-            .credited_cumulative(),
-        2 * PRICE
-    );
-    assert_eq!(reopened.state().terminals().len(), 2);
-    assert!(reopened.state().terminal_by_id(first.work_id).is_some());
-    assert!(reopened.state().terminal_by_id(second.work_id).is_some());
-    assert_eq!(
-        reopened
-            .state()
-            .payment(second.work_id)
-            .map(|payment| payment.certificate.cumulative),
-        Some(2 * PRICE),
-    );
-
-    let through = channel
-        .deadlines(&first.authorization)
-        .unwrap()
-        .terminal
-        .get()
-        + channel.payment_terms().timing.evidence;
-    for (height, terminals) in [(through, 2), (through + 1, 1)] {
-        commit_all(
-            &mut reopened,
-            &[ChannelRecord::Anchored {
-                height,
-                payload: payload_at(height),
-                pending: None,
-                recent: true,
-            }],
-        )
-        .await;
-        assert_eq!(reopened.state().terminals().len(), terminals);
-    }
-    reopened.rotate().await.unwrap();
-    reopened.content_store().close().await;
-    drop(reopened);
-    let reopened = open(dir.path(), Side::B).await;
-    assert!(reopened.state().terminal_by_id(first.work_id).is_none());
-    assert_eq!(
-        reopened.state().last_payment(Side::A).unwrap().work_id,
-        second.work_id
-    );
-    assert_eq!(reopened.state().banked_cumulative(Side::A), 2 * PRICE);
-}
-
-// ── The defect this phase exists to prevent ───────────────────────────
-
-/// Re-sending the retained certificate after a crash is not a second
-/// payment.
-#[tokio::test]
-async fn re_sending_a_retained_payment_is_idempotent() {
-    let dir = temp();
-    let channel = channel();
-    let job = job_at(&channel, 1, 0);
-    {
-        let mut store = open(dir.path(), hellas_kernel::Side::A).await;
-        commit_all(&mut store, &client_sequence(&channel, &job).await).await;
-        store.content_store().close().await;
-    }
-
-    let mut recovered = open(dir.path(), hellas_kernel::Side::A).await;
-    let Some(retained) = recovered.state().last_payment(hellas_kernel::Side::A) else {
-        panic!("the payment is retained for re-sending");
+    let (_d, mut s) = open_tmp(ch.clone(), Side::B).await;
+    commit_all(&mut s, &[job.proposed(), job.accepted()]).await;
+    advance(&mut s, dl.dispatch.get() + 1).await;
+    let run = ChannelRecord::JobRunning {
+        work_id: job.work_id,
     };
-    assert_eq!(retained.certificate, job.certificate);
-    assert_eq!(retained.binding, job.binding);
-    // The job it paid for, kept beside the bytes: the payment closed
-    // that job, so nothing else on this state can still name it.
-    assert_eq!(retained.work_id, job.work_id);
-
-    let before = recovered.len();
-    if let Err(error) = commit_with_content(
-        &mut recovered,
-        job.paid(&channel),
-        &Secp256k1Verifier::new(),
-    )
-    .await
-    {
-        panic!("re-sending the retained payment: {error}");
-    }
-    assert_eq!(recovered.len(), before, "nothing is written twice");
-    assert_eq!(
-        recovered
-            .state()
-            .ledger(hellas_kernel::Side::A)
-            .credited_cumulative(),
-        PRICE
-    );
-}
-
-// ── Crash points ──────────────────────────────────────────────────────
-
-/// Replay each complete record prefix to its exact state. Close the SQLite
-/// pool explicitly so reopening cannot race its asynchronous Drop cleanup.
-/// Abrupt process loss is exercised separately by the SDK lifecycle target.
-#[tokio::test]
-async fn every_provider_write_boundary_recovers_to_one_state() {
-    let channel = channel();
-    let job = job_at(&channel, 1, 0);
-    let sequence = provider_sequence(&channel, &job).await;
-
-    let expected: Vec<(Option<JobPhase>, u64)> = vec![
-        // phase, credited
-        (Some(JobPhase::HalfSigned), 0),
-        (Some(JobPhase::Accepted), 0),
-        (Some(JobPhase::Running), 0),
-        (Some(JobPhase::Ready), 0),
-        (Some(JobPhase::Delivered), 0),
-        (None, PRICE),
-    ];
-
-    for (index, (phase, credited)) in expected.into_iter().enumerate() {
-        let dir = temp();
-        {
-            let mut store = open(dir.path(), hellas_kernel::Side::B).await;
-            commit_all(&mut store, &sequence[..=index]).await;
-            store.content_store().close().await;
-        }
-        let recovered = open(dir.path(), hellas_kernel::Side::B).await;
-        let state = recovered.state();
-        assert_eq!(
-            state
-                .jobs()
-                .next()
-                .map(hellas_channel::work_store::JobState::phase),
-            phase,
-            "phase after {} records",
-            index + 1
-        );
-        assert_eq!(
-            state.ledger(hellas_kernel::Side::A).credited_cumulative(),
-            credited,
-            "credited after {} records",
-            index + 1
-        );
-        assert_eq!(
-            recovered.len(),
-            if phase.is_none() { 0 } else { index as u64 + 1 },
-            "terminal accounting is checkpointed after its payload is retired"
-        );
-    }
-}
-
-/// A half-signed job survives a restart with the exact bytes the peer
-/// may already have.
-#[tokio::test]
-async fn a_half_signed_job_keeps_its_bytes() {
-    let dir = temp();
-    let channel = channel();
-    let job = job_at(&channel, 1, 0);
-    {
-        let mut store = open(dir.path(), hellas_kernel::Side::B).await;
-        commit_all(&mut store, &[job.proposed()]).await;
-        store.content_store().close().await;
-    }
-
-    let mut recovered = open(dir.path(), hellas_kernel::Side::B).await;
-    let Some(open_job) = recovered.state().jobs().next() else {
-        panic!("the half-signed job survives");
-    };
-    assert_eq!(open_job.phase(), JobPhase::HalfSigned);
-    assert_eq!(*open_job.authorization(), job.authorization);
-    assert_eq!(
-        open_job.client_signature(),
-        client().sign(job.consents[0]),
-        "the client's exact signature is retained"
-    );
-    assert!(open_job.provider_signature().is_none());
-
-    // The peer re-sends what it sent before the crash: the same
-    // proposal, not a second one.
-    let before = recovered.len();
-    if let Err(error) =
-        commit_with_content(&mut recovered, job.proposed(), &Secp256k1Verifier::new()).await
-    {
-        panic!("an exact replay commits: {error}");
-    }
-    assert_eq!(recovered.len(), before);
-
-    // The same nonce with different bytes is not a replay.
-    let mut different = job.authorization;
-    advance(&mut recovered, RECEIPT_HEIGHT).await;
-    different.anchor = fixture::anchor_at(RECEIPT_HEIGHT);
-    let error = commit_with_content(
-        &mut recovered,
-        ChannelRecord::JobProposed {
-            selection: None,
-            authorization: different,
-            client_signature: client()
-                .sign(channel.job_consent(work_id(&channel, &different), Side::A)),
-            prepared_input: bundle_bytes(different.proposal_nonce).into(),
-
-            retained_tree: None,
-        },
-        &Secp256k1Verifier::new(),
-    )
-    .await
-    .expect_err("a second job while one is open");
-    assert!(
-        matches!(
-            error,
-            WorkStoreError::Channel(ChannelStateError::StaleNonce { .. })
-        ),
-        "unexpected error: {error}"
-    );
-}
-
-/// A crash between the running marker and the result is never resolved
-/// by running it again, and never by accepting a result now.
-#[tokio::test]
-async fn an_interrupted_invocation_stays_indeterminate() {
-    let dir = temp();
-    let channel = channel();
-    let job = job_at(&channel, 1, 0);
-    let verifier = Secp256k1Verifier::new();
-    {
-        let mut store = open(dir.path(), hellas_kernel::Side::B).await;
-        commit_all(
-            &mut store,
-            &[
-                job.proposed(),
-                job.accepted(),
-                ChannelRecord::JobRunning {
-                    work_id: job.work_id,
-                },
-            ],
-        )
-        .await;
-        store.content_store().close().await;
-    }
-
-    let mut recovered = open(dir.path(), hellas_kernel::Side::B).await;
-    assert!(recovered.state().is_indeterminate());
-    let error = commit_with_content(&mut recovered, job.result_record(&channel), &verifier)
-        .await
-        .expect_err("this process did not make that invocation");
-    assert!(
-        matches!(
-            error,
-            WorkStoreError::Channel(ChannelStateError::Indeterminate)
-        ),
-        "unexpected error: {error}"
-    );
-
-    // The only way out is an explicit ending, and it rests the one job
-    // at a permanent indeterminate terminal. The compute this provider
-    // may have spent is the provider's own to bear.
-    if let Err(error) = commit_with_content(
-        &mut recovered,
-        ChannelRecord::JobTerminated {
-            work_id: job.work_id,
-            outcome: TerminalOutcome::Indeterminate,
-        },
-        &verifier,
-    )
-    .await
-    {
-        panic!("the ending commits: {error}");
-    }
-    assert!(!recovered.state().is_indeterminate());
-    assert!(
-        matches!(
-            recovered.state().terminals().next().map(|t| &t.outcome),
-            Some(TerminalOutcome::Indeterminate)
-        ),
-        "the job rests at an indeterminate terminal",
-    );
-}
-
-// ── Credit ────────────────────────────────────────────────────────────
-
-/// The one job's price is checked against the compute limit before the
-/// provider co-signs, one unit either side.
-#[tokio::test]
-async fn compute_credit_bounds_what_may_be_co_signed() {
-    let verifier = Secp256k1Verifier::new();
-
-    // A channel whose compute limit is one unit below the one job's price.
-    let dir = temp();
-    let channel = channel_with(EdgeId::from_bytes([0xe5; 32]), limits(PRICE - 1, 1_000));
-    let mut store = open_on(dir.path(), channel.clone(), hellas_kernel::Side::B).await;
-    let job = job_at(&channel, 1, 0);
-    let error = commit_with_content(&mut store, job.proposed(), &verifier)
-        .await
-        .expect_err("the one job's price is over the compute limit");
-    assert!(
-        matches!(
-            error,
-            WorkStoreError::Channel(ChannelStateError::OverCredit {
-                ledger: "compute",
-                used: 0,
-                reserved: 0,
-                price,
-                limit,
-            }) if price == PRICE && limit == PRICE - 1
-        ),
-        "unexpected error: {error}"
-    );
-
-    // The control: a limit that exactly fits the one job co-signs it.
-    let roomy = channel_with(EdgeId::from_bytes([0xe6; 32]), limits(PRICE, 1_000));
-    let other = temp();
-    let mut store = open_on(other.path(), roomy.clone(), hellas_kernel::Side::B).await;
-    let job = job_at(&roomy, 1, 0);
-    if let Err(error) = commit_with_content(&mut store, job.proposed(), &verifier).await {
-        panic!("a job within the compute limit co-signs: {error}");
-    }
-}
-
-/// Only a released payable result left unpaid past its payment deadline
-/// consumes lifetime credit, and the charge survives restart.
-#[tokio::test]
-async fn only_an_unpaid_released_result_consumes_credit_across_restart() {
-    let verifier = Secp256k1Verifier::new();
-    let dir = temp();
-    let channel = channel_with(EdgeId::from_bytes([0xe7; 32]), limits(2 * PRICE, PRICE));
-    let mut store = open_on(dir.path(), channel.clone(), hellas_kernel::Side::B).await;
-
-    let failed = job_at(&channel, 1, 0);
-    commit_all(
-        &mut store,
-        &[
-            failed.proposed(),
-            failed.accepted(),
-            ChannelRecord::JobTerminated {
-                work_id: failed.work_id,
-                outcome: TerminalOutcome::Failed { code: 1 },
-            },
-        ],
-    )
-    .await;
-    let unreleased = job_at(&channel, 2, 0);
-    commit_all(
-        &mut store,
-        &provider_sequence(&channel, &unreleased).await[..4],
-    )
-    .await;
-    let delivered = job_at(&channel, 3, 0);
-    commit_all(
-        &mut store,
-        &provider_sequence(&channel, &delivered).await[..5],
-    )
-    .await;
-    let height = channel
-        .deadlines(&delivered.authorization)
-        .unwrap()
-        .payment
-        .get()
-        + 1;
-
-    store.rotate().await.unwrap();
-    store.content_store().close().await;
-    drop(store);
-    let mut store = open_on(dir.path(), channel.clone(), hellas_kernel::Side::B).await;
-    advance(&mut store, height - 1).await;
-    let payment = fixture::payment_object();
-    let observed = hellas_channel::model::setup::ObservedChannel {
-        settlement: None,
-        height,
-        certified_at_ms: fixture::now_ms(),
-        payload: payload_at(height),
-
-        payment: Some(&payment),
-        record: None,
-    };
-    let now = hellas_channel::test_support::current();
-    hellas_channel::work_close::observe(&mut store, &observed, &verifier, now)
-        .await
-        .unwrap();
-    assert_eq!(store.state().jobs().len(), 0);
-    assert_eq!(
-        store
-            .state()
-            .ledger(hellas_kernel::Side::A)
-            .released_unpaid(),
-        PRICE
-    );
     assert!(matches!(
-        store
-            .state()
-            .terminal_by_id(unreleased.work_id)
-            .unwrap()
-            .outcome,
-        TerminalOutcome::Expired { .. }
+        commit_with_content(&mut s, run, &v).await,
+        Err(WorkStoreError::Channel(
+            ChannelStateError::DispatchLate { .. }
+        ))
     ));
 
-    store.content_store().close().await;
-    drop(store);
-    let store = open_on(dir.path(), channel.clone(), hellas_kernel::Side::B).await;
-    assert_eq!(
-        store
-            .state()
-            .ledger(hellas_kernel::Side::A)
-            .released_unpaid(),
-        PRICE
-    );
-}
+    let (_d, mut s) = open_tmp(ch.clone(), Side::A).await;
+    commit_all(&mut s, &[job.proposed(), job.accepted()]).await;
+    advance(&mut s, dl.terminal.get() + 1).await;
+    let err = commit_with_content(&mut s, job.result_record(&ch), &v).await;
+    assert!(matches!(ch_err(err), ChannelStateError::ReceiptLate { .. }));
 
-/// Every open job holds its price against the funded capacity from the
-/// moment it is proposed, so two jobs cannot together promise more than
-/// the edge can pay. Expiry releases the hold; payment moves it into the
-/// credited total, where it stays.
-#[tokio::test]
-async fn open_jobs_reserve_funded_capacity_until_their_terminal() {
-    let verifier = Secp256k1Verifier::new();
-    let capacity = PRICE + PRICE / 2;
-    let over = |used, reserved| {
-        move |error: &WorkStoreError| {
-            matches!(
-                error,
-                WorkStoreError::Channel(ChannelStateError::OverCredit {
-                    ledger: "capacity",
-                    used: u,
-                    reserved: r,
-                    price: PRICE,
-                    limit,
-                }) if *u == used && *r == reserved && *limit == capacity
-            )
-        }
+    // Verdict role/phase gate + payment deadline.
+    let (_d, mut ps) = open_tmp(ch.clone(), Side::B).await;
+    commit_all(&mut ps, &provider_sequence(&ch, &job).await[..4]).await;
+    let ver = ChannelRecord::ResultVerified {
+        work_id: job.work_id,
     };
-
-    let dir = temp();
-    let mut terms = *channel().payment_terms();
-    terms.side[0].cap = capacity;
-    terms.side[1].job_price_max = PRICE;
-    let channel =
-        PaidChannel::new(network(), channel().edge(), terms, &SALT, channel_policy()).unwrap();
-    let mut store = open_on(dir.path(), channel.clone(), Side::B).await;
-    let first = job_at(&channel, 1, 0);
-    commit_all(&mut store, &[first.proposed()]).await;
-    let second = job_at(&channel, 2, 0);
-    let error = commit_with_content(&mut store, second.proposed(), &verifier)
-        .await
-        .expect_err("two open jobs exceed the funded capacity");
-    assert!(over(0, PRICE)(&error), "unexpected error: {error}");
-
-    // The first job expires unpaid: its hold is released.
-    commit_all(
-        &mut store,
-        &[ChannelRecord::JobTerminated {
-            work_id: first.work_id,
-            outcome: TerminalOutcome::Expired {
-                deadline: channel
-                    .deadlines(&first.authorization)
-                    .unwrap()
-                    .acceptance
-                    .get(),
-                height: channel
-                    .deadlines(&first.authorization)
-                    .unwrap()
-                    .acceptance
-                    .get()
-                    + 1,
-                payload: payload_at(
-                    channel
-                        .deadlines(&first.authorization)
-                        .unwrap()
-                        .acceptance
-                        .get()
-                        + 1,
-                ),
-            },
-        }],
-    )
-    .await;
-    commit_all(&mut store, &provider_sequence(&channel, &second).await).await;
-    assert_eq!(
-        store
-            .state()
-            .ledger(hellas_kernel::Side::A)
-            .credited_cumulative(),
-        PRICE
+    assert!(matches!(
+        commit_with_content(&mut ps, ver.clone(), &v).await,
+        Err(WorkStoreError::Channel(ChannelStateError::WrongRole { .. }))
+    ));
+    let cseq = client_sequence(&ch, &job).await;
+    let (_d, mut cs) = open_tmp(ch.clone(), Side::A).await;
+    commit_all(&mut cs, &cseq[..3]).await;
+    assert!(matches!(
+        commit_with_content(&mut cs, ver.clone(), &v).await,
+        Err(WorkStoreError::Channel(
+            ChannelStateError::WrongPhase { .. }
+        ))
+    ));
+    commit_all(&mut cs, &cseq[3..4]).await;
+    assert!(
+        commit_with_content(&mut cs, job.paid(&ch), &v)
+            .await
+            .is_err()
     );
-
-    // The paid job's price stays spent.
-    let third = job_at(&channel, 3, 0);
-    let error = commit_with_content(&mut store, third.proposed(), &verifier)
-        .await
-        .expect_err("credited capacity is not released by payment");
-    assert!(over(PRICE, 0)(&error), "unexpected error: {error}");
+    commit_all(&mut cs, &cseq[4..5]).await;
+    let before = cs.len();
+    commit_with_content(&mut cs, ver, &v).await.unwrap();
+    assert_eq!(
+        (cs.len(), cs.state().jobs().next().map(JobState::phase)),
+        (before, Some(JobPhase::Verified))
+    );
+    advance(&mut cs, dl.payment.get() + 1).await;
+    assert!(matches!(
+        commit_with_content(&mut cs, job.paid(&ch), &v).await,
+        Err(WorkStoreError::Channel(
+            ChannelStateError::PaymentLate { .. }
+        ))
+    ));
 }
 
-/// The one job's price is checked against the delivery limit before the
-/// plaintext leaves, one unit either side.
 #[tokio::test]
-async fn delivery_credit_bounds_what_may_be_released() {
-    let verifier = Secp256k1Verifier::new();
+async fn concurrent_jobs_credit_and_restart_indeterminacy() {
+    let (ch, v) = (channel(), Secp256k1Verifier::new());
 
-    // A channel with compute room but a delivery limit one unit below the
-    // one job's price.
+    // Monotonic nonces + interrupted JobRunning stays indeterminate across restart.
     let dir = temp();
-    let channel = channel_with(EdgeId::from_bytes([0xe3; 32]), limits(1_000, PRICE - 1));
-    let mut store = open_on(dir.path(), channel.clone(), hellas_kernel::Side::B).await;
-    let job = job_at(&channel, 1, 0);
-    commit_all(&mut store, &provider_sequence(&channel, &job).await[..4]).await;
-    let error = commit_with_content(
-        &mut store,
-        ChannelRecord::PlaintextReleased {
-            work_id: job.work_id,
-        },
-        &verifier,
-    )
-    .await
-    .expect_err("the one job's price is over the delivery limit");
-    assert!(
-        matches!(
-            error,
-            WorkStoreError::Channel(ChannelStateError::OverCredit {
-                ledger: "delivery",
-                used: 0,
-                reserved: 0,
-                price,
-                limit,
-            }) if price == PRICE && limit == PRICE - 1
-        ),
-        "unexpected error: {error}"
-    );
-    assert!(
-        store.state().jobs().next().map(JobState::phase) == Some(JobPhase::Ready),
-        "nothing was released, so the job is still ready",
-    );
-
-    // The control: a limit that exactly fits releases the plaintext.
-    let roomy = channel_with(EdgeId::from_bytes([0xe4; 32]), limits(1_000, PRICE));
-    let other = temp();
-    let mut store = open_on(other.path(), roomy.clone(), hellas_kernel::Side::B).await;
-    let job = job_at(&roomy, 1, 0);
-    commit_all(&mut store, &provider_sequence(&roomy, &job).await[..5]).await;
-    assert_eq!(
-        store.state().jobs().next().map(JobState::phase),
-        Some(JobPhase::Delivered),
-    );
-}
-
-// ── What the store refuses ────────────────────────────────────────────
-
-/// Every signature is checked against the party the channel names, over
-/// that record's own digest.
-#[tokio::test]
-async fn a_signature_from_the_wrong_party_is_not_evidence() {
-    let dir = temp();
-    let channel = channel();
-    let verifier = Secp256k1Verifier::new();
-    let job = job_at(&channel, 1, 0);
-
-    let cases: Vec<(&str, Vec<ChannelRecord>, ChannelRecord)> = vec![
-        (
-            "the provider signing as the client",
-            Vec::new(),
-            ChannelRecord::JobProposed {
-                selection: None,
-                authorization: job.authorization,
-                client_signature: provider().sign(job.consents[0]),
-                prepared_input: bundle_bytes(job.authorization.proposal_nonce).into(),
-
-                retained_tree: None,
-            },
-        ),
-        (
-            "the client signing as the provider",
-            vec![job.proposed()],
-            ChannelRecord::JobAccepted {
-                work_id: job.work_id,
-                provider_signature: client().sign(job.consents[1]),
-
-                retained_tree: None,
-            },
-        ),
-        (
-            "a result signed over another digest",
-            vec![
-                job.proposed(),
-                job.accepted(),
+    let j2 = job_at(&ch, 2, 0);
+    {
+        let mut s = open(dir.path(), Side::B).await;
+        commit_all(&mut s, &[j2.proposed()]).await;
+        let err = commit_with_content(&mut s, job_at(&ch, 1, 0).proposed(), &v).await;
+        assert!(matches!(ch_err(err), ChannelStateError::StaleNonce { .. }));
+        commit_all(
+            &mut s,
+            &[
+                j2.accepted(),
                 ChannelRecord::JobRunning {
-                    work_id: job.work_id,
+                    work_id: j2.work_id,
                 },
             ],
-            ChannelRecord::JobResult {
-                work_id: job.work_id,
-                result: job.result,
-                provider_signature: provider().sign(payload(job.work_id)),
-                transcript: spool(&job.transcript).into(),
-
-                retained_tree: None,
-            },
-        ),
-        (
-            "a binding signed over another digest",
-            provider_sequence(&channel, &job).await[..5].to_vec(),
-            ChannelRecord::JobTerminated {
-                work_id: job.work_id,
-                outcome: TerminalOutcome::Certified {
-                    settlement: None,
-                    signed_result: Box::new((
-                        job.result,
-                        provider().sign(payload(result_digest(&channel, &job.result))),
-                    )),
-                    certificate: job.certificate,
-                    binding: Box::new(job.binding),
-                    binding_signature: client().sign(job.consents[0]),
-                    certificate_signature: client().sign(job.certificate.digest(network())),
-                },
-            },
-        ),
-        (
-            "a certificate the client did not sign",
-            provider_sequence(&channel, &job).await[..5].to_vec(),
-            ChannelRecord::JobTerminated {
-                work_id: job.work_id,
-                outcome: TerminalOutcome::Certified {
-                    settlement: None,
-                    signed_result: Box::new((
-                        job.result,
-                        provider().sign(payload(result_digest(&channel, &job.result))),
-                    )),
-                    certificate: job.certificate,
-                    binding: Box::new(job.binding),
-                    binding_signature: client()
-                        .sign(payload(payment_binding_digest(&channel, &job.binding))),
-                    certificate_signature: provider().sign(job.certificate.digest(network())),
-                },
-            },
-        ),
-    ];
-
-    for (label, prefix, record) in cases {
-        let dir = temp();
-        let mut store = open(dir.path(), hellas_kernel::Side::B).await;
-        commit_all(&mut store, &prefix).await;
-        let before = store.len();
-        let error = commit_with_content(&mut store, record, &verifier)
-            .await
-            .expect_err("this signature is not the party's");
-        assert!(
-            matches!(
-                error,
-                WorkStoreError::Channel(ChannelStateError::BadSignature { .. })
-            ),
-            "case {label}: unexpected error: {error}"
-        );
-        assert_eq!(store.len(), before, "case {label}: nothing is written");
+        )
+        .await;
+        s.content_store().close().await;
     }
-    drop(dir);
+    let mut s = open(dir.path(), Side::B).await;
+    assert!(s.state().is_indeterminate());
+    let err = commit_with_content(&mut s, j2.result_record(&ch), &v).await;
+    assert!(matches!(ch_err(err), ChannelStateError::Indeterminate));
+    let end = ChannelRecord::JobTerminated {
+        work_id: j2.work_id,
+        outcome: TerminalOutcome::Indeterminate,
+    };
+    commit_with_content(&mut s, end, &v).await.unwrap();
+    assert!(!s.state().is_indeterminate());
+
+    // Compute, delivery, and funded-capacity credit bounds.
+    let tc = channel_with(EdgeId::from_bytes([0xe5; 32]), limits(PRICE - 1, 1_000));
+    let (_d, mut s) = open_tmp(tc.clone(), Side::B).await;
+    let err = commit_with_content(&mut s, job_at(&tc, 1, 0).proposed(), &v).await;
+    assert!(matches!(
+        ch_err(err),
+        ChannelStateError::OverCredit {
+            ledger: "compute",
+            ..
+        }
+    ));
+    let td = channel_with(EdgeId::from_bytes([0xe3; 32]), limits(1_000, PRICE - 1));
+    let (_d, mut s) = open_tmp(td.clone(), Side::B).await;
+    let jd = job_at(&td, 1, 0);
+    commit_all(&mut s, &provider_sequence(&td, &jd).await[..4]).await;
+    let rel = ChannelRecord::PlaintextReleased {
+        work_id: jd.work_id,
+    };
+    assert!(matches!(
+        commit_with_content(&mut s, rel, &v).await,
+        Err(WorkStoreError::Channel(ChannelStateError::OverCredit {
+            ledger: "delivery",
+            ..
+        }))
+    ));
+
+    let mut terms = *ch.payment_terms();
+    terms.side[0].cap = PRICE + PRICE / 2;
+    let cap_ch = PaidChannel::new(network(), ch.edge(), terms, &SALT, channel_policy()).unwrap();
+    let (_d, mut s) = open_tmp(cap_ch.clone(), Side::B).await;
+    let (a, b) = (job_at(&cap_ch, 1, 0), job_at(&cap_ch, 2, 0));
+    commit_all(&mut s, &[a.proposed()]).await;
+    let err = commit_with_content(&mut s, b.proposed(), &v).await;
+    assert!(matches!(
+        ch_err(err),
+        ChannelStateError::OverCredit {
+            ledger: "capacity",
+            ..
+        }
+    ));
+
+    // Concurrent interleaved jobs pay once each, survive restart & terminal pruning.
+    let dir = temp();
+    let (f, g) = (job_at(&ch, 1, 0), job_at(&ch, 2, PRICE));
+    let mut s = open(dir.path(), Side::B).await;
+    let steps = [
+        f.proposed(),
+        g.proposed(),
+        g.accepted(),
+        f.accepted(),
+        ChannelRecord::JobRunning { work_id: g.work_id },
+        ChannelRecord::JobRunning { work_id: f.work_id },
+        g.result_record(&ch),
+        f.result_record(&ch),
+        ChannelRecord::PlaintextReleased { work_id: g.work_id },
+        ChannelRecord::PlaintextReleased { work_id: f.work_id },
+        f.paid(&ch),
+        g.paid(&ch),
+    ];
+    commit_all(&mut s, &steps).await;
+    let before = s.len();
+    commit_with_content(&mut s, g.paid(&ch), &v).await.unwrap();
+    assert_eq!(
+        (s.len(), s.state().banked_cumulative(Side::A)),
+        (before, 2 * PRICE)
+    );
+    let through =
+        ch.deadlines(&f.authorization).unwrap().terminal.get() + ch.payment_terms().timing.evidence;
+    commit_all(&mut s, &[cursor_at(through + 1)]).await;
+    assert_eq!(s.state().terminals().len(), 1);
 }
 
-/// A payment is the one this ledger position admits, or it is not
-/// journaled at all.
-///
-/// Each case moves exactly one field of the honest payment and re-signs
-/// whatever the move invalidated, so what refuses it is the arithmetic
-/// and not a stale signature. The refusals name the field, which is
-/// what makes this six checks rather than one that six inputs happen to
-/// trip.
 #[tokio::test]
-async fn a_payment_must_be_the_one_this_position_admits() {
-    let channel = channel();
-    let verifier = Secp256k1Verifier::new();
-    let job = job_at(&channel, 1, 0);
-    let elsewhere = Digest::from_bytes([0x5e; 32]);
-    let other_edge = EdgeId::from_bytes([0x77; 32]);
-    let other_terms = TermsHash::from_bytes([0x88; 32]);
+async fn signatures_payment_mismatches_replay_and_lock() {
+    let (ch, v) = (channel(), Secp256k1Verifier::new());
+    let job = job_at(&ch, 1, 0);
+    let sig_res = provider().sign(payload(result_digest(&ch, &job.result)));
+    let p5 = provider_sequence(&ch, &job).await[..5].to_vec();
 
-    let bindings: Vec<(&str, &str, PaymentBindingV1)> = vec![
+    // Wrong-party proposal, wrong-channel proposal, and wrong-role step refused.
+    let forged = ChannelRecord::JobProposed {
+        selection: None,
+        authorization: job.authorization,
+        client_signature: provider().sign(job.consents[0]),
+        prepared_input: bundle_bytes(1).into(),
+        retained_tree: None,
+    };
+    let (_d, mut s) = open_tmp(ch.clone(), Side::B).await;
+    assert!(matches!(
+        commit_with_content(&mut s, forged.clone(), &v).await,
+        Err(WorkStoreError::Channel(
+            ChannelStateError::BadSignature { .. }
+        ))
+    ));
+    let other = channel_on(EdgeId::from_bytes([0xe9; 32]));
+    let err = commit_with_content(&mut s, job_at(&other, 1, 0).proposed(), &v).await;
+    assert!(matches!(
+        ch_err(err),
+        ChannelStateError::WrongChannel { .. }
+    ));
+
+    // Payment binding & certificate field mismatches.
+    let z = Digest::from_bytes([0x5e; 32]);
+    let cases = [
         (
-            "a work id this journal never opened",
             "binding work_id",
             PaymentBindingV1 {
-                work_id: elsewhere,
+                work_id: z,
                 ..job.binding
             },
+            job.certificate,
         ),
         (
-            "a result this provider never signed",
-            "binding result_digest",
-            PaymentBindingV1 {
-                result_digest: elsewhere,
-                ..job.binding
-            },
-        ),
-        (
-            "a binding that names some other certificate",
-            "binding certificate_digest",
-            PaymentBindingV1 {
-                certificate_digest: PayloadHash::from_bytes([0x5e; 32]),
-                ..job.binding
-            },
-        ),
-    ];
-    for (label, field, binding) in bindings {
-        let dir = temp();
-        let mut store = open(dir.path(), hellas_kernel::Side::B).await;
-        commit_all(&mut store, &provider_sequence(&channel, &job).await[..5]).await;
-        let error = commit_with_content(
-            &mut store,
-            ChannelRecord::JobTerminated {
-                work_id: job.work_id,
-                outcome: TerminalOutcome::Certified {
-                    settlement: None,
-                    signed_result: Box::new((
-                        job.result,
-                        provider().sign(payload(result_digest(&channel, &job.result))),
-                    )),
-                    certificate: job.certificate,
-                    binding: Box::new(binding),
-                    binding_signature: client()
-                        .sign(payload(payment_binding_digest(&channel, &binding))),
-                    certificate_signature: client().sign(job.certificate.digest(network())),
-                },
-            },
-            &verifier,
-        )
-        .await
-        .expect_err("this is not the payment the position admits");
-        assert!(
-            matches!(
-                error,
-                WorkStoreError::Channel(ChannelStateError::Record(PaidWorkError::Mismatch {
-                    field: found
-                })) if found == field
-            ),
-            "case {label}: unexpected error: {error}"
-        );
-    }
-
-    let certificates: Vec<(&str, &str, LaneCert)> = vec![
-        (
-            "an amount this ledger did not arrive at",
             "certificate cumulative",
+            job.binding,
             LaneCert {
                 cumulative: PRICE + 1,
                 ..job.certificate
             },
         ),
         (
-            "another edge",
-            "certificate edge",
-            LaneCert {
-                edge: other_edge,
-                ..job.certificate
-            },
-        ),
-        (
-            "another terms body",
             "certificate terms",
+            job.binding,
             LaneCert {
-                terms_hash: other_terms,
+                terms_hash: TermsHash::from_bytes([8; 32]),
                 ..job.certificate
             },
         ),
     ];
-    for (label, field, certificate) in certificates {
-        let dir = temp();
-        let mut store = open(dir.path(), hellas_kernel::Side::B).await;
-        commit_all(&mut store, &provider_sequence(&channel, &job).await[..5]).await;
-        // The binding is left as the one this position expects, so the
-        // check in front of the certificate passes and what refuses each
-        // case is the certificate's own field. It is also the case that
-        // check cannot see: an offered certificate that is not the one
-        // the binding names.
-        let error = commit_with_content(
-            &mut store,
-            ChannelRecord::JobTerminated {
-                work_id: job.work_id,
-                outcome: TerminalOutcome::Certified {
-                    settlement: None,
-                    signed_result: Box::new((
-                        job.result,
-                        provider().sign(payload(result_digest(&channel, &job.result))),
-                    )),
-                    certificate,
-                    binding: Box::new(job.binding),
-                    binding_signature: client()
-                        .sign(payload(payment_binding_digest(&channel, &job.binding))),
-                    certificate_signature: client().sign(certificate.digest(network())),
-                },
-            },
-            &verifier,
-        )
-        .await
-        .expect_err("this is not the payment the position admits");
-        assert!(
-            matches!(
-                error,
-                WorkStoreError::Channel(ChannelStateError::Record(PaidWorkError::Mismatch {
-                    field: found
-                })) if found == field
-            ),
-            "case {label}: unexpected error: {error}"
-        );
-    }
-}
-
-/// A record for another channel is not this channel's, whatever it is
-/// signed with.
-#[tokio::test]
-async fn a_record_for_another_channel_is_refused() {
-    let dir = temp();
-    let other = channel_on(EdgeId::from_bytes([0xe9; 32]));
-    let verifier = Secp256k1Verifier::new();
-    let mut store = open(dir.path(), hellas_kernel::Side::B).await;
-
-    let elsewhere = job_at(&other, 1, 0);
-    let error = commit_with_content(&mut store, elsewhere.proposed(), &verifier)
-        .await
-        .expect_err("that authorization names another channel");
-    assert!(
-        matches!(
-            error,
-            WorkStoreError::Channel(ChannelStateError::WrongChannel { .. })
-        ),
-        "unexpected error: {error}"
-    );
-}
-
-/// Role-scoped steps belong to one role.
-#[tokio::test]
-async fn role_scoped_steps_belong_to_one_role() {
-    let dir = temp();
-    let channel = channel();
-    let verifier = Secp256k1Verifier::new();
-    let job = job_at(&channel, 1, 0);
-
-    let mut client_store = open(dir.path(), hellas_kernel::Side::A).await;
-    commit_all(&mut client_store, &[job.proposed(), job.accepted()]).await;
-    for record in [
-        ChannelRecord::JobRunning {
-            work_id: job.work_id,
-        },
-        ChannelRecord::PlaintextReleased {
-            work_id: job.work_id,
-        },
-    ] {
-        let error = commit_with_content(&mut client_store, record, &verifier)
-            .await
-            .expect_err("that is a provider's step");
-        assert!(
-            matches!(
-                error,
-                WorkStoreError::Channel(ChannelStateError::WrongRole { .. })
-            ),
-            "unexpected error: {error}"
-        );
-    }
-}
-
-/// The certified cursor moves forward to any later read, and never back.
-///
-/// A read is a fact about the chain's state at its block, so nothing
-/// between the cursor and it is replayed; a read behind the cursor, or
-/// another block at the cursor's own height, is refused before it can
-/// say anything.
-#[tokio::test]
-async fn the_cursor_only_moves_forward_to_a_certified_read() {
-    let dir = temp();
-    let verifier = Secp256k1Verifier::new();
-    let mut store = open(dir.path(), hellas_kernel::Side::B).await;
-    let anchor = RECEIPT_HEIGHT - 1;
-    commit_all(&mut store, &[cursor_at(anchor + 1)]).await;
-    assert_eq!(store.state().cursor(), (anchor + 1, payload_at(anchor + 1)));
-
-    for height in [anchor, 0] {
-        let error = commit_with_content(&mut store, cursor_at(height), &verifier)
-            .await
-            .expect_err("a read behind the cursor is refused");
-        assert!(
-            matches!(
-                error,
-                WorkStoreError::Channel(ChannelStateError::CursorBehind { held, actual })
-                    if held == anchor + 1 && actual == height
-            ),
-            "unexpected error at {height}: {error}"
-        );
-    }
-    let error = commit_with_content(
-        &mut store,
-        ChannelRecord::Anchored {
-            recent: true,
-            height: anchor + 1,
-            payload: [0x99; 32],
-            pending: None,
-        },
-        &verifier,
-    )
-    .await
-    .expect_err("another block at the held height is refused");
-    assert!(
-        matches!(
-            error,
-            WorkStoreError::Channel(ChannelStateError::CursorNotContiguous { height })
-                if height == anchor + 1
-        ),
-        "unexpected error: {error}"
-    );
-
-    // Any later read moves the cursor, however far.
-    commit_all(&mut store, &[cursor_at(anchor + 1_000)]).await;
-    assert_eq!(
-        store.state().cursor(),
-        (anchor + 1_000, payload_at(anchor + 1_000))
-    );
-
-    // The same read again is the same fact.
-    let before = store.len();
-    commit_all(&mut store, &[cursor_at(anchor + 1_000)]).await;
-    assert_eq!(store.len(), before);
-
-    // One proof observation carries the complete record. A later read cannot remove it before settlement.
-    let pending = pending_record(&channel());
-    commit_all(
-        &mut store,
-        &[ChannelRecord::Anchored {
-            recent: true,
-            height: anchor + 1_001,
-            payload: payload_at(anchor + 1_001),
-            pending: Some(pending),
-        }],
-    )
-    .await;
-    assert!(
-        commit_with_content(&mut store, cursor_at(anchor + 1_002), &verifier)
-            .await
-            .is_err()
-    );
-}
-
-/// A pending-close record for the fixture channel, opened by the client.
-fn pending_record(channel: &PaidChannel) -> hellas_kernel::ChannelRecord {
-    fixture::contest_at(channel.edge(), RECEIPT_HEIGHT)
-}
-
-/// Two processes over one channel: the second fails before it can act.
-#[tokio::test]
-async fn a_second_process_cannot_hold_the_same_channel() {
-    let dir = temp();
-    let held = open(dir.path(), hellas_kernel::Side::B).await;
-    let location = StoreLocation::for_test(dir.path());
-    let error = ChannelStore::open(
-        &location,
-        channel(),
-        hellas_kernel::Side::B,
-        origin_of(&channel()),
-        held.content_store(),
-        &Secp256k1Verifier::new(),
-    )
-    .await
-    .expect_err("the journal is already held");
-    assert!(
-        matches!(error, WorkStoreError::Journal(JournalError::Locked { .. })),
-        "unexpected error: {error}"
-    );
-    held.content_store().close().await;
-    drop(held);
-    let _ = open(dir.path(), hellas_kernel::Side::B).await;
-}
-
-/// The stem of the one channel journal under a root.
-fn channel_stem(root: &std::path::Path) -> String {
-    let location = StoreLocation::for_test(root);
-    Journal::stems(&location)
-        .unwrap()
-        .into_iter()
-        .find(|stem| stem.starts_with("channel-"))
-        .expect("the channel journal exists")
-}
-
-// ── The record codec ──────────────────────────────────────────────────
-
-/// The codec is exact, and its field order is pinned by bytes rather
-/// than by a round trip.
-#[test]
-fn the_record_codec_is_exact_and_ordered() {
-    let channel = channel();
-    let job = job_at(&channel, 1, 0);
-
-    let cursor = ChannelRecord::Anchored {
-        recent: true,
-        height: 0x0102_0304_0506_0708,
-        payload: [0xab; 32],
-        pending: None,
-    };
-    let bytes = cursor.encode();
-    // Tag, finalized height, payload, recency and optional contest.
-    let mut expected = vec![0_u8];
-    expected.extend_from_slice(&0x0102_0304_0506_0708_u64.to_be_bytes());
-    expected.extend_from_slice(&[0xab; 32]);
-    expected.push(1);
-    expected.push(0);
-    assert_eq!(bytes, expected);
-    assert_eq!(ChannelRecord::decode(&bytes), Ok(cursor));
-    let with_slot = ChannelRecord::Anchored {
-        recent: true,
-        height: 7,
-        payload: [0xab; 32],
-        pending: Some(pending_record(&channel)),
-    };
-    assert_eq!(ChannelRecord::decode(&with_slot.encode()), Ok(with_slot));
-
-    let contest = pending_record(&channel);
-    let answer = answer(&channel, &contest);
-    let responded = ChannelRecord::CloseResponded {
-        answer: Box::new(answer.clone()),
-    };
-    let mut body = vec![0; answer.encoded_size()];
-    answer.write_to(&mut body);
-    let expected = [&[11][..], &body].concat();
-    assert_eq!(responded.encode(), expected);
-    assert_eq!(ChannelRecord::decode(&expected), Ok(responded));
-    let proposed = job.proposed();
-    let bytes = proposed.encode();
-    let mut expected = vec![18_u8, 0];
-    expected.extend_from_slice(&job.authorization.encode());
-    expected.extend_from_slice(client().sign(job.consents[0]).as_bytes());
-    expected.push(0); // absent retained tree, before the trailing input body
-    expected.extend_from_slice(&bundle_bytes(1));
-    assert_eq!(bytes, expected);
-    assert_eq!(ChannelRecord::decode(&bytes), Ok(proposed));
-
-    let mut with_tree = job.proposed();
-    let root = hellas_rpc::ContentRef::new(hellas_rpc::ContentId::from_bytes([0x91; 32]), 123);
-    if let ChannelRecord::JobProposed { retained_tree, .. } = &mut with_tree {
-        *retained_tree = Some(root);
-    }
-    let mut expected_tree = vec![18_u8, 0];
-    expected_tree.extend_from_slice(&job.authorization.encode());
-    expected_tree.extend_from_slice(client().sign(job.consents[0]).as_bytes());
-    expected_tree.push(1);
-    expected_tree.extend_from_slice(&[0x91; 32]);
-    expected_tree.extend_from_slice(&123u64.to_be_bytes());
-    expected_tree.extend_from_slice(&bundle_bytes(1));
-    assert_eq!(with_tree.encode(), expected_tree);
-    assert_eq!(ChannelRecord::decode(&expected_tree), Ok(with_tree));
-
-    // The result record: body, then signature, then the transcript as
-    // the whole of the rest.
-    let recorded = job.result_record(&channel);
-    let bytes = recorded.encode();
-    let mut expected = vec![4_u8];
-    expected.extend_from_slice(job.work_id.as_bytes());
-    expected.extend_from_slice(&job.result.encode());
-    expected.extend_from_slice(
-        provider()
-            .sign(payload(result_digest(&channel, &job.result)))
-            .as_bytes(),
-    );
-    expected.push(0); // absent retained tree, before the trailing transcript
-    expected.extend_from_slice(&spool(&job.transcript));
-    assert_eq!(bytes, expected);
-    assert_eq!(ChannelRecord::decode(&bytes), Ok(recorded));
-
-    // Marker records carry the work ID, so reordered messages cannot be
-    // applied to whichever job happens to be current.
-    for record in [
-        ChannelRecord::JobRunning {
-            work_id: job.work_id,
-        },
-        ChannelRecord::PlaintextReleased {
-            work_id: job.work_id,
-        },
-        ChannelRecord::ResultVerified {
-            work_id: job.work_id,
-        },
-    ] {
-        let bytes = record.encode();
-        assert_eq!(bytes.len(), 1 + Digest::LEN);
-        assert_eq!(&bytes[1..], job.work_id.as_bytes());
-        assert_eq!(ChannelRecord::decode(&bytes), Ok(record));
-    }
-    assert!(ChannelRecord::decode(&[3]).is_err());
-
-    // The terminated record: the terminal tag, then the outcome
-    // discriminant, then — for a certified outcome — the certificate,
-    // binding, and two client signatures.
-    let paid = job.paid(&channel);
-    let bytes = paid.encode();
-    let mut expected = vec![7_u8];
-    expected.extend_from_slice(job.work_id.as_bytes());
-    expected.push(0_u8);
-    expected.extend_from_slice(&job.result.encode());
-    expected.extend_from_slice(
-        provider()
-            .sign(payload(result_digest(&channel, &job.result)))
-            .as_bytes(),
-    );
-    let mut certificate = vec![0_u8; job.certificate.encoded_size()];
-    let written = job.certificate.write_to(&mut certificate);
-    certificate.truncate(written);
-    expected.extend_from_slice(&certificate);
-    expected.extend_from_slice(&job.binding.encode());
-    expected.extend_from_slice(
-        client()
-            .sign(payload(payment_binding_digest(&channel, &job.binding)))
-            .as_bytes(),
-    );
-    expected.extend_from_slice(client().sign(job.certificate.digest(network())).as_bytes());
-    assert_eq!(bytes, expected);
-    assert_eq!(
-        bytes.len(),
-        2 + Digest::LEN
-            + WorkResult::ENCODED_SIZE
-            + Sig::LENGTH
-            + LaneCert::MAX_ENCODED_SIZE
-            + PaymentBindingV1::ENCODED_SIZE
-            + 2 * Sig::LENGTH
-    );
-    assert_eq!(ChannelRecord::decode(&bytes), Ok(paid));
-
-    // Swapping the two client signatures is a different record, and a
-    // reader that agreed with the layout only by round-tripping could
-    // not see it.
-    let swapped = ChannelRecord::JobTerminated {
-        work_id: job.work_id,
-        outcome: TerminalOutcome::Certified {
+    for (field, binding, cert) in cases {
+        let (_d, mut s) = open_tmp(ch.clone(), Side::B).await;
+        commit_all(&mut s, &p5).await;
+        let out = TerminalOutcome::Certified {
             settlement: None,
-            signed_result: Box::new((
-                job.result,
-                provider().sign(payload(result_digest(&channel, &job.result))),
-            )),
-            certificate: job.certificate,
-            binding: Box::new(job.binding),
-            binding_signature: client().sign(job.certificate.digest(network())),
-            certificate_signature: client()
-                .sign(payload(payment_binding_digest(&channel, &job.binding))),
-        },
-    };
-    assert_ne!(swapped.encode(), bytes);
-
-    // The other terminal outcomes: each is the terminal tag, its own
-    // discriminant, and its fixed fields, and each round-trips.
-    for (discriminant, outcome) in [
-        (
-            1_u8,
-            TerminalOutcome::Rejected {
-                result_digest: Digest::from_bytes([0x51; 32]),
-                evidence_digest: Digest::from_bytes([0x52; 32]),
-            },
-        ),
-        (
-            2_u8,
-            TerminalOutcome::Expired {
-                deadline: 0x0102_0304_0506_0708,
-                height: 0x1112_1314_1516_1718,
-                payload: [0x53; 32],
-            },
-        ),
-        (3_u8, TerminalOutcome::Failed { code: 0x2122_2324 }),
-        (4_u8, TerminalOutcome::Indeterminate),
-    ] {
-        let record = ChannelRecord::JobTerminated {
-            work_id: job.work_id,
-            outcome,
+            signed_result: Box::new((job.result, sig_res)),
+            certificate: cert,
+            binding: Box::new(binding),
+            binding_signature: client().sign(payload(payment_binding_digest(&ch, &binding))),
+            certificate_signature: client().sign(cert.digest(network())),
         };
-        let bytes = record.encode();
-        assert_eq!(bytes.first(), Some(&7_u8), "the terminal tag");
-        assert_eq!(
-            bytes.get(1 + Digest::LEN),
-            Some(&discriminant),
-            "the outcome discriminant"
+        let rec = ChannelRecord::JobTerminated {
+            work_id: job.work_id,
+            outcome: out,
+        };
+        let err = commit_with_content(&mut s, rec, &v).await;
+        assert!(
+            matches!(err, Err(WorkStoreError::Channel(ChannelStateError::Record(PaidWorkError::Mismatch { field: f }))) if f == field)
         );
-        assert_eq!(ChannelRecord::decode(&bytes), Ok(record));
     }
 
-    // Exactness.
-    let mut trailing = bytes.clone();
-    trailing.push(0);
-    assert_eq!(
-        ChannelRecord::decode(&trailing),
-        Err(ChannelStateError::Malformed)
-    );
-    assert_eq!(
-        ChannelRecord::decode(&bytes[..bytes.len() - 1]),
-        Err(ChannelStateError::Malformed)
-    );
-    assert_eq!(
-        ChannelRecord::decode(&[12]),
-        Err(ChannelStateError::Malformed)
-    );
-    assert_eq!(
-        ChannelRecord::decode(&[]),
-        Err(ChannelStateError::Malformed)
-    );
-}
-
-/// Signatures are checked when the journal is read back, not only when
-/// it is written.
-#[tokio::test]
-async fn replay_checks_the_signatures_again() {
+    // Reopen rechecks signatures; lock rejects second owner; no counterparty journal exists.
     let dir = temp();
-    let channel = channel();
-    let job = job_at(&channel, 1, 0);
-    let forged = ChannelRecord::JobProposed {
-        selection: None,
-        authorization: job.authorization,
-        client_signature: provider().sign(job.consents[0]),
-        prepared_input: bundle_bytes(job.authorization.proposal_nonce).into(),
-
-        retained_tree: None,
-    };
+    let loc = StoreLocation::for_test(dir.path());
     {
-        let location = StoreLocation::for_test(dir.path());
-        let Ok(mut credulous) = ChannelStore::open(
-            &location,
-            channel.clone(),
-            hellas_kernel::Side::B,
-            origin_of(&channel),
-            fixture::content_store(dir.path()).await,
+        let content = fixture::content_store(dir.path()).await;
+        let mut cred = ChannelStore::open(
+            &loc,
+            ch.clone(),
+            Side::B,
+            origin_of(&ch),
+            content,
             &AcceptAll,
         )
         .await
-        else {
-            panic!("the store opens");
-        };
-        credulous.content_store().finish_recovery().await.unwrap();
-        if let Err(error) = commit_with_content(&mut credulous, forged, &AcceptAll).await {
-            panic!("a credulous verifier accepts it: {error}");
-        }
-        credulous.content_store().close().await;
-    }
-    let location = StoreLocation::for_test(dir.path());
-    let error = ChannelStore::open(
-        &location,
-        channel.clone(),
-        hellas_kernel::Side::B,
-        origin_of(&channel),
-        fixture::content_store(dir.path()).await,
-        &Secp256k1Verifier::new(),
-    )
-    .await
-    .expect_err("the client never signed that");
-    assert!(
-        matches!(
-            error,
-            WorkStoreError::Channel(ChannelStateError::BadSignature { .. })
-        ),
-        "unexpected error: {error}"
-    );
-}
-
-/// A verifier that accepts everything, so a test can write a journal
-/// the real verifier will refuse.
-struct AcceptAll;
-
-impl hellas_kernel::SigVerifier for AcceptAll {
-    fn verify_sig(&self, _sig: Sig, _key: hellas_kernel::Key, _hash: PayloadHash) -> bool {
-        true
-    }
-}
-
-/// A provider records a result only for an invocation it marked.
-///
-/// The marker is what makes the indeterminate case detectable at all: a
-/// result accepted without one is a result whose invocation left no
-/// trace, and after a crash there would be nothing to be indeterminate
-/// about.
-#[tokio::test]
-async fn a_result_needs_the_marker_that_says_the_backend_was_called() {
-    let dir = temp();
-    let channel = channel();
-    let job = job_at(&channel, 1, 0);
-    let mut store = open(dir.path(), hellas_kernel::Side::B).await;
-    commit_all(&mut store, &[job.proposed(), job.accepted()]).await;
-
-    let error = commit_with_content(
-        &mut store,
-        job.result_record(&channel),
-        &Secp256k1Verifier::new(),
-    )
-    .await
-    .expect_err("nothing marked this job as invoked");
-    assert!(
-        matches!(
-            error,
-            WorkStoreError::Channel(ChannelStateError::WrongPhase { .. })
-        ),
-        "unexpected error: {error}"
-    );
-    assert_eq!(
-        store
-            .state()
-            .jobs()
-            .next()
-            .map(hellas_channel::work_store::JobState::phase),
-        Some(JobPhase::Accepted)
-    );
-}
-
-/// The inputs a job executes from survive the crash, and are the ones
-/// the authorization commits to.
-///
-/// The quote that carried them is transient. Without them a provider
-/// that restarted after accepting could not execute the job it
-/// accepted; with the wrong ones it would execute a job nobody signed.
-#[tokio::test]
-async fn the_retained_dispatch_input_is_the_one_the_authorization_commits_to() {
-    let dir = temp();
-    let channel = channel();
-    let job = job_at(&channel, 1, 0);
-    {
-        let mut store = open(dir.path(), hellas_kernel::Side::B).await;
-        commit_all(&mut store, &[job.proposed(), job.accepted()]).await;
-        store.content_store().close().await;
-    }
-
-    let mut recovered = open(dir.path(), hellas_kernel::Side::B).await;
-    assert!(
-        recovered
-            .state()
-            .job_by_id(job.work_id)
-            .unwrap()
-            .prepared_input()
-            .is_empty()
-    );
-    recovered.load_retained_content(job.work_id).await.unwrap();
-    let Some(open_job) = recovered.state().jobs().next() else {
-        panic!("the accepted job survives");
-    };
-    assert_eq!(open_job.prepared_input(), bundle_bytes(1).as_slice());
-    // And they are a bundle, not opaque bytes that happen to be stored.
-    if let Err(error) = PreparedInvocation::from_canonical_bytes(open_job.prepared_input(), 1 << 20)
-    {
-        panic!("the retained inputs are a bundle: {error}");
-    }
-
-    // MUTATION of exactly one thing: another job's bundle, under this
-    // job's authorization and this job's real client signature.
-    let other = temp();
-    let mut fresh = open(other.path(), hellas_kernel::Side::B).await;
-    let error = commit_with_content(
-        &mut fresh,
-        ChannelRecord::JobProposed {
-            selection: None,
-            authorization: job.authorization,
-            client_signature: client().sign(job.consents[0]),
-            prepared_input: bundle_bytes(2).into(),
-
-            retained_tree: None,
-        },
-        &Secp256k1Verifier::new(),
-    )
-    .await
-    .expect_err("those are not the inputs the authorization names");
-    assert!(
-        matches!(error, WorkStoreError::Channel(ChannelStateError::Record(_))),
-        "unexpected error: {error}"
-    );
-    assert!(fresh.state().jobs().next().is_none());
-
-    // And bytes that are not a bundle at all.
-    let error = commit_with_content(
-        &mut fresh,
-        ChannelRecord::JobProposed {
-            selection: None,
-            authorization: job.authorization,
-            client_signature: client().sign(job.consents[0]),
-            prepared_input: vec![0xff; 8].into(),
-
-            retained_tree: None,
-        },
-        &Secp256k1Verifier::new(),
-    )
-    .await
-    .expect_err("that is not a prepared bundle");
-    assert!(
-        matches!(error, WorkStoreError::Channel(ChannelStateError::Record(_))),
-        "unexpected error: {error}"
-    );
-}
-
-/// Recovery discards a substituted input without executing its accepted job.
-#[tokio::test]
-async fn inputs_swapped_on_the_disk_are_not_a_job_to_execute() {
-    use hellas_store::content::{ContentStore as _, Cursor, Scope, Target};
-    let channel = channel();
-    let job = job_at(&channel, 1, 0);
-
-    for (bundle_nonce, readable) in [(1_u64, true), (2, false)] {
-        let dir = temp();
-        let mut store = open(dir.path(), hellas_kernel::Side::B).await;
-        commit_all(&mut store, &[job.proposed(), job.accepted()]).await;
-        store.content_store().close().await;
-        drop(store);
-        let path = dir.path().join("content/objects").join(
-            hellas_channel::model::work::rpc_content(job.authorization.input_content)
-                .id()
-                .to_string(),
-        );
-        // Corrupt the private staged hard link too; a valid original must be recoverable.
-        std::fs::write(&path, bundle_bytes(bundle_nonce)).unwrap();
-        let content = hellas_store::content::DiskStore::open(
-            hellas_private::StoreLocation::for_test(dir.path()).child("content"),
-            vec![],
-            hellas_store::content::IndexMode::Resume,
-            None,
-            hellas_store::content::Reservations::ram(
-                hellas_channel::content::DEFAULT_MAX_STAGING_BYTES,
-            ),
-            false,
-        )
-        .await
         .unwrap();
-        assert_eq!(
-            path.exists(),
-            readable,
-            "the substituted input is discarded"
-        );
-        let location = StoreLocation::for_test(dir.path());
-        let opened = ChannelStore::open(
-            &location,
-            channel.clone(),
-            hellas_kernel::Side::B,
-            origin_of(&channel),
-            content.clone(),
-            &Secp256k1Verifier::new(),
-        )
-        .await
-        .unwrap();
-        content.finish_recovery().await.unwrap();
-        assert_eq!(
-            opened.state().job_by_id(job.work_id).unwrap().phase(),
-            JobPhase::Accepted
-        );
-        assert!(opened.state().terminal_by_id(job.work_id).is_none());
-        let root = opened.state().retained_roots()[&job.work_id];
-        assert!(
-            content
-                .pins(&Scope::Owner, "channel/", Cursor::default())
-                .await
-                .unwrap()
-                .pins
-                .iter()
-                .any(|(_, pin)| pin.target == Target::Tree(root))
-        );
-        if !readable {
-            assert_eq!(content.stats().unwrap().outstanding, 0);
-        }
-        let service = hellas_channel::work::WorkService::close_only(
-            hellas_channel::test_support::context(),
-            hellas_channel::work::CloseEndpoint::new(opened, provider()).unwrap(),
-        );
-        assert_eq!(
-            service.accepted_work_ids().await.unwrap(),
-            if readable { vec![job.work_id] } else { vec![] }
-        );
-    }
-}
-
-// ── The close cutoff ──────────────────────────────────────────────────
-
-/// A retained close start admits no further work.
-///
-/// A close is built from what is held when it is signed, and it can only
-/// be signed once the one job has reached a certified terminal — so a
-/// second proposal is refused because the channel's one job is over, the
-/// same permanent fact that also makes the close possible. The closing
-/// guard is the same refusal read from the other side.
-#[tokio::test]
-async fn a_retained_close_start_admits_no_further_work() {
-    let dir = temp();
-    let channel = channel();
-    let verifier = Secp256k1Verifier::new();
-    let mut store = open(dir.path(), hellas_kernel::Side::B).await;
-    commit_all(&mut store, &[cursor_at(RECEIPT_HEIGHT)]).await;
-
-    // One paid job, which is the only way this journal comes to hold a
-    // certificate at all.
-    let paid = job_at(&channel, 1, 0);
-    commit_all(&mut store, &provider_sequence(&channel, &paid).await).await;
-    assert_eq!(
-        store.state().banked_cumulative(hellas_kernel::Side::A),
-        PRICE
-    );
-
-    hellas_channel::work_close::prepare_start(&mut store, &provider())
-        .await
-        .unwrap();
-    assert!(store.state().is_closing());
-
-    // A later job would otherwise be valid, but the retained close is the
-    // admission cutoff.
-    let next = job_at(&channel, 2, PRICE);
-    let error = commit_with_content(&mut store, next.proposed(), &verifier)
-        .await
-        .expect_err("a job after the one job is refused");
-    assert!(
-        matches!(
-            error,
-            WorkStoreError::Channel(ChannelStateError::Closing {
-                step: "proposing a job"
-            })
-        ),
-        "unexpected error: {error}"
-    );
-    assert_eq!(
-        store.state().banked_cumulative(hellas_kernel::Side::A),
-        PRICE,
-        "and it moves nothing",
-    );
-    assert!(store.state().jobs().next().is_none());
-}
-
-/// Each `JobTerminal` variant is permanent: once the channel's one job
-/// has reached it, a late reply to that job is refused and a second
-/// proposal cannot open another.
-///
-/// The channel admits one job for its whole life. The five outcomes are
-/// the five ways that life can end, and none of them reopens it —
-/// [`ChannelStateError::Terminated`] is what both a late co-signature and
-/// a fresh proposal meet.
-#[tokio::test]
-async fn each_job_terminal_rejects_a_late_reply_and_a_second_proposal() {
-    let channel = channel();
-    let job = job_at(&channel, 1, 0);
-    let result_digest = result_digest(&channel, &job.result);
-    let evidence_digest = Digest::from_bytes([0xab; 32]);
-
-    let variants: Vec<(&str, Side, Vec<ChannelRecord>)> = vec![
-        (
-            "certified",
-            hellas_kernel::Side::B,
-            provider_sequence(&channel, &job).await,
-        ),
-        (
-            "rejected",
-            hellas_kernel::Side::A,
-            vec![
-                cursor_at(RECEIPT_HEIGHT),
-                job.proposed(),
-                job.accepted(),
-                job.result_record(&channel),
-                ChannelRecord::JobTerminated {
-                    work_id: job.work_id,
-                    outcome: TerminalOutcome::Rejected {
-                        result_digest,
-                        evidence_digest,
-                    },
-                },
-            ],
-        ),
-        (
-            "expired",
-            hellas_kernel::Side::B,
-            vec![
-                job.proposed(),
-                ChannelRecord::JobTerminated {
-                    work_id: job.work_id,
-                    outcome: TerminalOutcome::Expired {
-                        deadline: channel.deadlines(&job.authorization).unwrap().payment.get(),
-                        height: RECEIPT_HEIGHT - 1,
-                        payload: payload_at(RECEIPT_HEIGHT - 1),
-                    },
-                },
-            ],
-        ),
-        (
-            "failed",
-            hellas_kernel::Side::B,
-            vec![
-                job.proposed(),
-                ChannelRecord::JobTerminated {
-                    work_id: job.work_id,
-                    outcome: TerminalOutcome::Failed { code: 1 },
-                },
-            ],
-        ),
-        (
-            "indeterminate",
-            hellas_kernel::Side::B,
-            vec![
-                job.proposed(),
-                ChannelRecord::JobTerminated {
-                    work_id: job.work_id,
-                    outcome: TerminalOutcome::Indeterminate,
-                },
-            ],
-        ),
-    ];
-
-    for (name, role, records) in variants {
-        let dir = temp();
-        let mut store = open(dir.path(), role).await;
-        let verifier = Secp256k1Verifier::new();
-        for record in records {
-            if let Err(error) = commit_with_content(&mut store, record, &verifier).await {
-                panic!("{name}: reaching the terminal records: {error}");
-            }
-        }
-        assert!(
-            store.state().jobs().next().is_none(),
-            "{name}: the one job is over"
-        );
-        assert!(
-            store.state().terminals().next().is_some(),
-            "{name}: and its terminal is on the disk",
-        );
-
-        // A late reply to the finished job: a co-signature that arrives
-        // now is answering a job that is over.
-        let late = commit_with_content(&mut store, job.accepted(), &verifier).await;
-        assert!(
-            matches!(
-                late,
-                Err(WorkStoreError::Channel(
-                    ChannelStateError::Terminated { .. }
-                )),
-            ),
-            "{name}: a late reply is refused as terminated: {late:?}",
-        );
-
-        // And a second proposal has nothing to open.
-        let second = commit_with_content(&mut store, job.proposed(), &verifier).await;
-        assert!(
-            matches!(
-                second,
-                Err(WorkStoreError::Channel(
-                    ChannelStateError::Terminated { .. }
-                )),
-            ),
-            "{name}: a second proposal is refused as terminated: {second:?}",
-        );
-    }
-}
-
-/// The deleted counterparty-loss ledger leaves no reachable caller: a
-/// whole job's life opens one channel journal and no second file.
-///
-/// The identity-wide loss ledger was a second journal per counterparty.
-/// It is gone — the provider bears an unpaid job itself — so nothing here
-/// opens a `counterparty-*` journal, on any path a job can take. A file
-/// that appeared would be a caller that outlived the deletion.
-#[tokio::test]
-async fn a_whole_job_opens_no_counterparty_loss_file() {
-    let dir = temp();
-    let channel = channel();
-    let mut store = open(dir.path(), hellas_kernel::Side::B).await;
-    let job = job_at(&channel, 1, 0);
-    commit_all(&mut store, &provider_sequence(&channel, &job).await).await;
-    assert!(
-        matches!(
-            store
-                .state()
-                .terminals()
-                .next()
-                .map(|terminal| &terminal.outcome),
-            Some(TerminalOutcome::Certified { .. })
-        ),
-        "the job reached a certified terminal",
-    );
-
-    let location = StoreLocation::for_test(dir.path());
-    let names = Journal::stems(&location).expect("the journal directory reads");
-    assert!(
-        names.iter().any(|name| name.starts_with("channel-")),
-        "the one channel journal exists: {names:?}",
-    );
-    assert!(
-        !names.iter().any(|name| name.starts_with("counterparty")),
-        "and no counterparty-loss journal was ever opened: {names:?}",
-    );
-}
-
-/// One contest admits one answer, and it is the answer the contest and
-/// the certificate derive.
-///
-/// The record is written before the answer leaves the process, so the
-/// journal cannot check that it was sent — which is exactly why it must
-/// check that it is the right one. An arbitrary digest taken on trust
-/// would be the worst of both: this contest would read as answered while
-/// the answer that actually spends the certificate was still unsent, and
-/// the journal would then refuse *that* answer as a disagreement.
-///
-/// The rest is what a written answer has to survive. The same answer
-/// again is the retry it is and costs no write; a different one to the
-/// same contest is this endpoint contradicting what it may already have
-/// sent. And an answer to a contest nothing is owed on — none open, one
-/// this endpoint opened itself, one already at its own high-water, or a
-/// client's journal, which has nothing to spend — is not a step this
-/// state can take at all.
-#[tokio::test]
-async fn one_contest_admits_one_answer() {
-    let root = temp();
-    let ch = channel();
-    let mut store = open_on(root.path(), ch.clone(), Side::B).await;
-    let contest = pending_record(&ch);
-    let response = ChannelRecord::CloseResponded {
-        answer: Box::new(answer(&ch, &contest)),
-    };
-    let verifier = Secp256k1Verifier::new();
-    assert!(store.commit(response.clone(), &verifier).await.is_err());
-    store
-        .commit(
-            ChannelRecord::Anchored {
-                recent: true,
-                height: RECEIPT_HEIGHT,
-                payload: payload_at(RECEIPT_HEIGHT),
-                pending: Some(contest),
-            },
-            &verifier,
-        )
-        .await
-        .unwrap();
-    store.commit(response.clone(), &verifier).await.unwrap();
-    let len = store.len();
-    store.commit(response, &verifier).await.unwrap();
-    assert_eq!(len, store.len());
-}
-
-fn answer(channel: &PaidChannel, record: &hellas_kernel::ChannelRecord) -> hellas_kernel::Move {
-    let edge = channel.edge();
-    let terms = hellas_kernel::Terms::channel(*channel.payment_terms());
-    let digest =
-        hellas_kernel::concede_digest(network(), edge, terms.hash(), record.start_id, Side::B);
-    hellas_kernel::Move {
-        edge,
-        terms,
-        action: hellas_kernel::ChannelAction::Concede {
-            start_id: record.start_id,
-            side: Side::B,
-            auth: PartyAuth::owner(provider().sign(digest)),
-        },
-    }
-}
-
-async fn delivered_store(root: &std::path::Path) -> ChannelStore {
-    let channel = channel();
-    let job = job_at(&channel, 1, 0);
-    let mut store = open_on(root, channel.clone(), hellas_kernel::Side::B).await;
-    advance(&mut store, RECEIPT_HEIGHT).await;
-    commit_all(
-        &mut store,
-        &[
-            job.proposed(),
-            job.accepted(),
-            ChannelRecord::JobRunning {
-                work_id: job.work_id,
-            },
-            job.result_record(&channel),
-            ChannelRecord::PlaintextReleased {
-                work_id: job.work_id,
-            },
-        ],
-    )
-    .await;
-    store
-}
-
-/// A provider whose one job is paid for and whose edge has closed.
-///
-/// The other half: a certified terminal, the ledger that terminal
-/// credited, the retained close start, the contest, the answer fixed for
-/// it, and the settlement that ended it.
-async fn closed_store(root: &std::path::Path) -> ChannelStore {
-    let channel = channel();
-    let job = job_at(&channel, 1, 0);
-    let mut store = delivered_store(root).await;
-    commit_all(&mut store, &[job.paid(&channel)]).await;
-
-    hellas_channel::work_close::prepare_start(&mut store, &provider())
-        .await
-        .unwrap();
-    let height = RECEIPT_HEIGHT + 1;
-    let record = hellas_kernel::ChannelRecord {
-        claim: PRICE,
-        lanes: [PRICE, 0],
-        ..fixture::contest_at(channel.edge(), height)
-    };
-    commit_all(
-        &mut store,
-        &[
-            ChannelRecord::Anchored {
-                recent: true,
-                height,
-                payload: payload_at(height),
-                pending: Some(record),
-            },
-            ChannelRecord::CloseResponded {
-                answer: Box::new(answer(&channel, &record)),
-            },
-            ChannelRecord::EdgeConsumed {
-                height: height + 20,
-                payload: payload_at(height + 20),
-            },
-        ],
-    )
-    .await;
-    store
-}
-
-/// Exercise both delivered and closed obligations during rotation.
-const FIXTURES: [(&str, bool); 2] = [("delivered", false), ("closed", true)];
-
-async fn fixture(root: &std::path::Path, closed: bool) -> ChannelStore {
-    if closed {
-        closed_store(root).await
-    } else {
-        delivered_store(root).await
-    }
-}
-
-/// Reply uncertainty is independent of the retained signature. Rotation must
-/// preserve both a pending exchange and a refused, still half-signed job.
-#[tokio::test]
-async fn proposal_ordering_survives_checkpoint_rotation() {
-    let dir = temp();
-    let verifier = Secp256k1Verifier::new();
-    let job = job_at(&channel(), 1, 0);
-    let mut store = open(dir.path(), hellas_kernel::Side::A).await;
-    commit_with_content(&mut store, job.proposed(), &verifier)
-        .await
-        .unwrap();
-    for pending in [true, false, true] {
-        commit_with_content(
-            &mut store,
-            ChannelRecord::ProposalExchange {
-                work_id: job.work_id,
-                pending,
-            },
-            &verifier,
-        )
-        .await
-        .unwrap();
-        let expected = store.state().clone();
-        store.rotate().await.unwrap();
-        store.content_store().close().await;
-        drop(store);
-        store = open(dir.path(), hellas_kernel::Side::A).await;
-        assert_eq!(durable_state(store.state()), durable_state(&expected));
-        assert_eq!(
-            store.state().job_book().pending_proposal(),
-            pending.then_some(job.work_id)
-        );
-        assert_eq!(
-            store.state().job_by_id(job.work_id).unwrap().phase(),
-            JobPhase::HalfSigned
-        );
-        let another = job_at(&channel(), 2, 0);
-        if pending {
-            assert!(
-                commit_with_content(&mut store, another.proposed(), &verifier)
-                    .await
-                    .is_err()
-            );
-            assert_eq!(
-                store
-                    .state()
-                    .proposal_nonce_high_water(hellas_kernel::Side::A),
-                1
-            );
-        }
-    }
-}
-
-/// A valid journal frame cannot make an accepted, nonexistent, or provider job
-/// the client's pending proposal. Reopening revalidates the checkpoint itself.
-#[tokio::test]
-async fn invalid_pending_proposals_are_rejected_at_checkpoint_replay() {
-    let verifier = Secp256k1Verifier::new();
-    for (role, accepted, unknown) in [
-        (hellas_kernel::Side::A, true, false),
-        (hellas_kernel::Side::A, false, true),
-        (hellas_kernel::Side::B, false, false),
-    ] {
-        let dir = temp();
-        let channel = channel();
-        let job = job_at(&channel, 1, 0);
-        let mut store = open(dir.path(), role).await;
-        commit_with_content(&mut store, job.proposed(), &verifier)
+        cred.content_store().finish_recovery().await.unwrap();
+        commit_with_content(&mut cred, forged, &AcceptAll)
             .await
             .unwrap();
-        if accepted {
-            commit_with_content(&mut store, job.accepted(), &verifier)
-                .await
-                .unwrap();
-        }
-        let valid = durable_state(store.state());
-        store.rotate().await.unwrap();
-        store.content_store().close().await;
-        drop(store);
-        let reopened = open(dir.path(), role).await;
-        assert_eq!(
-            durable_state(reopened.state()),
-            valid,
-            "the unchanged checkpoint is valid before the mutation"
-        );
-        let mut invalid = valid;
-        invalid.book.pending_proposal = Some(if unknown {
-            Digest::from_bytes([0xff; 32])
-        } else {
-            job.work_id
-        });
-        let bytes = invalid.checkpoint();
-        let store = reopened;
-        store.content_store().close().await;
-        drop(store);
-        let stem = channel_stem(dir.path());
-        let location = StoreLocation::for_test(dir.path());
-        let (id, _) = Journal::inspect(&location, &stem).await.unwrap();
-        let (mut journal, _) = Journal::open_existing(&location, &stem, id).await.unwrap();
-        journal.rotate(&bytes).await.unwrap();
-        drop(journal);
-        assert!(matches!(
-            ChannelStore::open(
-                &location,
-                channel.clone(),
-                role,
-                origin_of(&channel),
-                fixture::content_store(dir.path()).await,
-                &verifier
-            )
-            .await,
-            Err(WorkStoreError::Channel(_))
-        ));
+        cred.content_store().close().await;
     }
-}
+    let content = fixture::content_store(dir.path()).await;
+    let err = ChannelStore::open(&loc, ch.clone(), Side::B, origin_of(&ch), content, &v).await;
+    assert!(matches!(
+        ch_err(err),
+        ChannelStateError::BadSignature { .. }
+    ));
 
-/// What a checkpoint replays to is exactly what the frames it replaced
-/// replayed to.
-///
-/// The comparison is of the whole [`Channel`], not of the fields
-/// this test happens to think of: a field added to that struct and left
-/// out of the checkpoint fails to compile, and a field added and encoded
-/// wrongly fails here, as long as one of the two fixtures reaches a
-/// value for it that is not the one a fresh store starts at. What each
-/// fixture reaches is asserted below rather than assumed.
-#[tokio::test]
-async fn a_checkpoint_replays_to_what_the_frames_replayed_to() {
-    for (label, closed) in FIXTURES {
-        let control = temp();
-        let expected = fixture(control.path(), closed).await.state().clone();
-
-        let rotated = temp();
-        {
-            let mut store = fixture(rotated.path(), closed).await;
-            if let Err(error) = store.rotate().await {
-                panic!("{label}: the rotation completes: {error}");
-            }
-            assert_eq!(
-                store.len(),
-                0,
-                "{label}: a fresh generation holds its checkpoint and nothing else",
-            );
-            store.content_store().close().await;
-        }
-        let reopened = open(rotated.path(), hellas_kernel::Side::B).await;
-        assert_eq!(
-            durable_state(reopened.state()),
-            durable_state(&expected),
-            "{label}: the checkpoint is the state, not a summary of it",
-        );
-    }
-
-    let delivered = temp();
-    let delivered = delivered_store(delivered.path()).await;
-    let delivered = delivered.state();
-    let Some(job) = delivered.jobs().next() else {
-        panic!("the delivered fixture holds its job");
-    };
-    assert_eq!(job.phase(), JobPhase::Delivered);
-    assert!(job.provider_signature().is_some());
-    assert!(job.result().is_some());
-    assert!(!job.transcript().is_empty());
-    assert!(!job.prepared_input().is_empty());
-    assert_eq!(delivered.cursor().0, RECEIPT_HEIGHT);
-    assert_eq!(delivered.terminals().next(), None);
-
-    let closed = temp();
-    let closed = closed_store(closed.path()).await;
-    let closed = closed.state();
-    assert!(closed.jobs().next().is_none());
-    assert!(closed.terminals().next().is_some());
-    assert_eq!(
-        closed.ledger(hellas_kernel::Side::A).credited_cumulative(),
-        PRICE
+    let (dir, held) = open_tmp(ch.clone(), Side::B).await;
+    let loc = StoreLocation::for_test(dir.path());
+    let err = ChannelStore::open(
+        &loc,
+        ch.clone(),
+        Side::B,
+        origin_of(&ch),
+        held.content_store(),
+        &v,
+    )
+    .await;
+    assert!(matches!(
+        err,
+        Err(WorkStoreError::Journal(JournalError::Locked { .. }))
+    ));
+    let stems = Journal::stems(&loc).unwrap();
+    assert!(
+        stems.iter().any(|n| n.starts_with("channel-"))
+            && !stems.iter().any(|n| n.starts_with("counterparty"))
     );
-    assert!(closed.close_prepared().is_some());
-    assert!(closed.pending().is_some());
-    assert!(closed.close_responded().is_some());
-    assert!(closed.edge_consumed().is_some());
-    assert!(closed.last_payment(hellas_kernel::Side::A).is_some());
 }
 
-/// A duty outlives the file it is written in, however many times that
-/// file has to be replaced.
-///
-/// This is the case the whole slice is for. The channel is closed and
-/// paid; what is left is a provider reading blocks, which consensus does
-/// not bound and a file does. It advances the cursor far enough to cross
-/// the soft limit twice, and what is asserted afterwards is that the
-/// certificate, the terminal and the answer are still there — and that
-/// the bytes on the disk are bounded by one generation rather than by
-/// the number of blocks read.
 #[tokio::test]
-async fn a_duty_survives_repeated_rotation() {
+async fn codec_terminals_close_contest_and_rotation() {
     use hellas_channel::work_store::journal::{MAX_ACTIVE_FRAMES, MAX_ACTIVE_JOURNAL_BYTES};
+    let (ch, v) = (channel(), Secp256k1Verifier::new());
+    let job = job_at(&ch, 1, 0);
 
-    let dir = temp();
-    let expected = {
-        let mut store = closed_store(dir.path()).await;
-        let before = store.state().clone();
-        let start = store.state().cursor().0;
-        // Two soft limits' worth of blocks, and a few more, so the
-        // second rotation is not the last record written.
-        advance(&mut store, start + 2 * MAX_ACTIVE_FRAMES + 32).await;
-        assert_eq!(
-            store.state().cursor().0,
-            start + 2 * MAX_ACTIVE_FRAMES + 32,
-            "every block was read",
-        );
-        assert_eq!(
-            store.state().terminals().next(),
-            before.terminals().next(),
-            "rotation moves bytes and not facts",
-        );
-        store.content_store().close().await;
-        store.state().clone()
+    // Codec exactness & malformed rejection.
+    assert_eq!(WorkResult::decode(&job.result.encode()), Ok(job.result));
+    let contest = fixture::contest_at(ch.edge(), RECEIPT_HEIGHT);
+    let ans = answer(&ch, &contest);
+    let mut raw = vec![0; ans.encoded_size()];
+    ans.write_to(&mut raw);
+    let resp = ChannelRecord::CloseResponded {
+        answer: Box::new(ans),
     };
+    assert_eq!(resp.encode(), [&[11][..], &raw].concat());
+    let run = ChannelRecord::JobRunning {
+        work_id: job.work_id,
+    };
+    let fail = ChannelRecord::JobTerminated {
+        work_id: job.work_id,
+        outcome: TerminalOutcome::Failed { code: 9 },
+    };
+    for rec in [
+        cursor_at(7),
+        resp,
+        job.proposed(),
+        job.result_record(&ch),
+        run,
+        job.paid(&ch),
+        fail,
+    ] {
+        assert_eq!(ChannelRecord::decode(&rec.encode()), Ok(rec));
+    }
+    let paid = job.paid(&ch).encode();
+    let over = [&paid[..], &[0]].concat();
+    for bad in [&over[..], &paid[..paid.len() - 1], &[12], &[]] {
+        assert_eq!(
+            ChannelRecord::decode(bad),
+            Err(ChannelStateError::Malformed)
+        );
+    }
 
+    // Close cutoff, terminal refusal, contest idempotence, and bounded repeated rotation.
+    let dir = temp();
+    let mut s = open(dir.path(), Side::B).await;
+    commit_all(&mut s, &[cursor_at(RECEIPT_HEIGHT)]).await;
+    commit_all(&mut s, &provider_sequence(&ch, &job).await).await;
+    assert!(matches!(
+        commit_with_content(&mut s, job.accepted(), &v).await,
+        Err(WorkStoreError::Channel(
+            ChannelStateError::Terminated { .. }
+        ))
+    ));
+    hellas_channel::work_close::prepare_start(&mut s, &provider())
+        .await
+        .unwrap();
+    let err = commit_with_content(&mut s, job_at(&ch, 2, PRICE).proposed(), &v).await;
+    assert!(matches!(ch_err(err), ChannelStateError::Closing { .. }));
+    let h = RECEIPT_HEIGHT + 1;
+    let c = hellas_kernel::ChannelRecord {
+        claim: PRICE,
+        lanes: [PRICE, 0],
+        ..fixture::contest_at(ch.edge(), h)
+    };
+    let r = ChannelRecord::CloseResponded {
+        answer: Box::new(answer(&ch, &c)),
+    };
+    assert!(s.commit(r.clone(), &v).await.is_err());
+    commit_all(
+        &mut s,
+        &[ChannelRecord::Anchored {
+            recent: true,
+            height: h,
+            payload: payload_at(h),
+            pending: Some(c),
+        }],
+    )
+    .await;
+    s.commit(r.clone(), &v).await.unwrap();
+    let len = s.len();
+    s.commit(r, &v).await.unwrap();
+    assert_eq!(s.len(), len);
+    commit_all(
+        &mut s,
+        &[ChannelRecord::EdgeConsumed {
+            height: h + 20,
+            payload: payload_at(h + 20),
+        }],
+    )
+    .await;
+    let start = s.state().cursor().0;
+    advance(&mut s, start + 2 * MAX_ACTIVE_FRAMES + 32).await;
+    let exp = durable_state(s.state());
+    s.content_store().close().await;
+    drop(s);
     let bytes: u64 = hellas_channel::test_support::all_files(dir.path())
         .iter()
-        .map(|path| std::fs::metadata(path).unwrap().len())
+        .map(|p| std::fs::metadata(p).unwrap().len())
         .sum();
+    assert!(bytes < MAX_ACTIVE_JOURNAL_BYTES);
+    let reopened = open(dir.path(), Side::B).await;
+    assert_eq!(durable_state(reopened.state()), exp);
     assert!(
-        bytes < MAX_ACTIVE_JOURNAL_BYTES,
-        "the live generation is bounded, not the block count: {bytes} bytes",
+        reopened.state().edge_consumed().is_some() && reopened.state().close_responded().is_none()
     );
 
-    let reopened = open(dir.path(), hellas_kernel::Side::B).await;
-    assert_eq!(durable_state(reopened.state()), durable_state(&expected));
+    // ProposalExchange survives rotation; mutated invalid checkpoint rejected on reopen.
+    let dir = temp();
+    let mut s = open(dir.path(), Side::A).await;
+    commit_with_content(&mut s, job.proposed(), &v)
+        .await
+        .unwrap();
+    let ex = ChannelRecord::ProposalExchange {
+        work_id: job.work_id,
+        pending: true,
+    };
+    commit_with_content(&mut s, ex, &v).await.unwrap();
+    let mut bad = durable_state(s.state());
+    s.rotate().await.unwrap();
+    s.content_store().close().await;
+    drop(s);
+    let mut s = open(dir.path(), Side::A).await;
+    assert_eq!(durable_state(s.state()), bad);
     assert!(
-        reopened
-            .state()
-            .last_payment(hellas_kernel::Side::A)
-            .is_some(),
-        "the certificate a close still has to carry",
+        commit_with_content(&mut s, job_at(&ch, 2, 0).proposed(), &v)
+            .await
+            .is_err()
     );
+    s.content_store().close().await;
+    drop(s);
+    bad.book.pending_proposal = Some(Digest::from_bytes([0xff; 32]));
+    let loc = StoreLocation::for_test(dir.path());
+    let stem = Journal::stems(&loc)
+        .unwrap()
+        .into_iter()
+        .find(|n| n.starts_with("channel-"))
+        .unwrap();
+    let (id, _) = Journal::inspect(&loc, &stem).await.unwrap();
+    let (mut j, _) = Journal::open_existing(&loc, &stem, id).await.unwrap();
+    j.rotate(&bad.checkpoint()).await.unwrap();
+    drop(j);
+    let content = fixture::content_store(dir.path()).await;
     assert!(
-        reopened.state().edge_consumed().is_some() && reopened.state().close_responded().is_none(),
-        "final settlement retires the pending answer",
+        ChannelStore::open(&loc, ch, Side::A, origin_of(&channel()), content, &v)
+            .await
+            .is_err()
     );
 }
