@@ -471,6 +471,31 @@ async fn a_settled_short_acknowledgement_accounts_for_one_receipt() {
     for job in [&first, &second] {
         commit_all(&mut store, &client_sequence(channel, job).await).await;
     }
+    let first_deadlines = channel.deadlines(&first.authorization).unwrap();
+    let prune_at = first_deadlines
+        .terminal
+        .get()
+        .saturating_add(channel.payment_terms().timing.evidence)
+        .max(first_deadlines.payment.get())
+        + 1;
+    let payment = fixture::payment_object();
+    let observed = hellas_channel::model::setup::ObservedChannel {
+        settlement: None,
+        height: prune_at,
+        certified_at_ms: fixture::now_ms(),
+        payload: payload_at(prune_at),
+        payment: Some(&payment),
+        record: None,
+    };
+    hellas_channel::work_close::observe(
+        &mut store,
+        &observed,
+        &Secp256k1Verifier::new(),
+        hellas_channel::test_support::current(),
+    )
+    .await
+    .unwrap();
+    assert!(store.state().terminal_by_id(first.work_id).is_none());
     let endpoint = fixture::endpoint(ready, store, client()).unwrap();
     let acknowledge = |paid| {
         endpoint.acknowledged(

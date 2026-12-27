@@ -2716,11 +2716,11 @@ async fn a_refused_job_allows_a_different_upload_on_the_same_connection() {
     decline(&first).await;
     assert!(upload(older(), &connection).await.is_err());
     drive_upload(Ok(replies)).await.unwrap();
-    // An abandoned opening cannot evict the first job's retryable input.
+    // An abandoned opening cannot evict the first job's retryable input;
+    // the single decline above already freed it once the stream ended.
     let abandoned = Cancellation::new();
     abandoned.cancel();
     assert!(upload(older(), &abandoned).await.is_err());
-    decline(&first).await;
     let (second, stream) = upload(older(), &connection).await.unwrap();
     drive_upload(Ok(stream)).await.unwrap();
     assert!(upload(signed_request(3, 3), &connection).await.is_err());
@@ -2741,29 +2741,235 @@ async fn a_refused_job_allows_a_different_upload_on_the_same_connection() {
     let refused = lookup(AnchorCertification::Unavailable).await.unwrap();
     assert_eq!(refusal_code(&refused), WorkRefusalCode::NotReady);
     assert_eq!(service.content_upload_count().await.unwrap(), 1);
-    let (third, stream) = upload(signed_request(3, 3), &connection).await.unwrap();
-    drive_upload(Ok(stream)).await.unwrap();
-    let accepted = service.accept(&third, None).await.unwrap();
-    assert!(matches!(accepted.outcome, Some(Outcome::Accepted(_))));
+    // Definite Invalid refusals (uncertified anchor, stale nonce) also release the slot.
+    let third = upload_complete(
+        &service,
+        &signed_request_with(3, 3, anchor_at(CURSOR - 1)),
+        &connection,
+    )
+    .await
+    .unwrap();
+    let uncertified = service
+        .accept_with_anchor(&third, None, |_| async {
+            AnchorCertification::NotCertified
+        })
+        .await
+        .unwrap();
+    assert_eq!(refusal_code(&uncertified), WorkRefusalCode::Invalid);
+    let fourth = upload_complete(&service, &signed_request(4, 4), &connection)
+        .await
+        .unwrap();
+    assert!(matches!(
+        service.accept(&fourth, None).await.unwrap().outcome,
+        Some(Outcome::Accepted(_))
+    ));
+    let stale = upload_complete(&service, &signed_request(1, 1), &connection)
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal_code(&service.accept(&stale, None).await.unwrap()),
+        WorkRefusalCode::Invalid
+    );
+    let fifth = upload_complete(&service, &signed_request(5, 5), &connection)
+        .await
+        .unwrap();
+    assert!(matches!(
+        service.accept(&fifth, None).await.unwrap().outcome,
+        Some(Outcome::Accepted(_))
+    ));
     connection.cancel();
+}
+
+async fn upload_complete(
+    service: &WorkService,
+    request: &AcceptWorkRequest,
+    connection: &hellas_channel::work::admission::Cancellation,
+) -> Result<AcceptWorkRequest, hellas_wire::WireStatus> {
+    use futures::StreamExt as _;
+    use hellas_channel::test_support::{channel::fixture_uploads, drive_upload};
+    use hellas_rpc::pb::content::upload_request::Part;
+
+    let (wire, frames) = fixture_uploads(ready().channel(), request);
+    let (send, receive) = futures::channel::mpsc::unbounded();
+    let mut frames = frames.into_iter();
+    send.unbounded_send(Ok(frames.next().unwrap())).unwrap();
+    let mut replies = service
+        .upload_stream(
+            Box::pin(receive),
+            hellas_wire::TransportContext {
+                open_exporter: Some([7; 32]),
+                ..Default::default()
+            },
+            connection.clone(),
+        )
+        .await?;
+    loop {
+        let complete = replies.next().await.unwrap()?.complete;
+        match frames.find(|f| !complete || matches!(f.part, Some(Part::Open(_)))) {
+            Some(frame) => send.unbounded_send(Ok(frame)).unwrap(),
+            None => break,
+        }
+    }
+    drop(send);
+    drive_upload(Ok(replies)).await.map(|()| wire)
 }
 
 #[tokio::test]
 async fn a_late_anchor_failure_returns_the_signature_from_a_concurrent_retry() {
     use hellas_channel::test_support::channel::{anchor_at, fixture_uploads};
     use hellas_channel::work::AnchorCertification;
+    for failure in [
+        AnchorCertification::Unavailable,
+        AnchorCertification::NotCertified,
+    ] {
+        let root = temp();
+        let service = provider_service(root.path()).await;
+        let request = signed_request_with(1, 1, anchor_at(CURSOR - 1));
+        let (wire, _) = fixture_uploads(ready().channel(), &request);
+        let response = service
+            .accept_with_anchor(&wire, None, |_| async {
+                let retry = accept_uploaded_service(&service, &request).await;
+                accepted_signature(&retry);
+                failure
+            })
+            .await
+            .unwrap();
+        accepted_signature(&response);
+        assert_eq!(response, service.accept(&wire, None).await.unwrap());
+    }
+}
+
+#[tokio::test]
+async fn a_late_refusal_does_not_evict_a_replacement_upload() {
+    use hellas_channel::test_support::channel::anchor_at;
+    use hellas_channel::work::{AnchorCertification, admission::Cancellation};
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
     let root = temp();
     let service = provider_service(root.path()).await;
-    let request = signed_request_with(1, 1, anchor_at(CURSOR - 1));
-    let (wire, _) = fixture_uploads(ready().channel(), &request);
-    let response = service
-        .accept_with_anchor(&wire, None, |_| async {
-            let retry = accept_uploaded_service(&service, &request).await;
-            accepted_signature(&retry);
-            AnchorCertification::Unavailable
+    let connection = Cancellation::new();
+    let req = signed_request_with(1, 1, anchor_at(CURSOR - 1));
+
+    let wire = upload_complete(&service, &req, &connection).await.unwrap();
+    // Pause an acceptance during anchor verification, then reopen the same work
+    // (reusing its scope with a new upload generation) and finish uploading.
+    let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (entered_cb, release_cb) = (entered.clone(), release.clone());
+    let svc = service.clone();
+    let stale_accept = tokio::spawn(async move {
+        svc.accept_with_anchor(&wire, None, move |_| {
+            let (entered, release) = (entered_cb.clone(), release_cb.clone());
+            async move {
+                entered.notify_one();
+                release.notified().await;
+                AnchorCertification::NotCertified
+            }
+        })
+        .await
+        .unwrap()
+    });
+    entered.notified().await;
+    let replacement = upload_complete(&service, &req, &connection).await.unwrap();
+    release.notify_one();
+    assert_eq!(
+        refusal_code(&stale_accept.await.unwrap()),
+        WorkRefusalCode::Invalid
+    );
+
+    // The completed replacement must not be evictable by a competing proposal.
+    assert!(
+        upload_complete(&service, &signed_request(2, 2), &connection)
+            .await
+            .is_err()
+    );
+    let accepted = service
+        .accept_with_anchor(&replacement, None, |_| async {
+            AnchorCertification::Certified
         })
         .await
         .unwrap();
-    accepted_signature(&response);
-    assert_eq!(response, service.accept(&wire, None).await.unwrap());
+    accepted_signature(&accepted);
+
+    // A paused acceptance returning Certified while a fresh replacement upload
+    // is still incomplete must not mark that replacement evictable either.
+    let root = temp();
+    let service = provider_service(root.path()).await;
+    let first_conn = Cancellation::new();
+    let req2 = signed_request_with(1, 1, anchor_at(CURSOR - 1));
+    let wire2 = upload_complete(&service, &req2, &first_conn).await.unwrap();
+    let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (entered_cb, release_cb) = (entered.clone(), release.clone());
+    let svc = service.clone();
+    let stale = tokio::spawn(async move {
+        svc.accept_with_anchor(&wire2, None, move |_| {
+            let (entered, release) = (entered_cb.clone(), release_cb.clone());
+            async move {
+                entered.notify_one();
+                release.notified().await;
+                AnchorCertification::Certified
+            }
+        })
+        .await
+        .unwrap()
+    });
+    entered.notified().await;
+    first_conn.cancel();
+    while service.content_upload_count().await.unwrap() > 0 {
+        tokio::task::yield_now().await;
+    }
+    let second_conn = Cancellation::new();
+    let (replacement2, frames) =
+        hellas_channel::test_support::channel::fixture_uploads(ready().channel(), &req2);
+    let (send, receive) = futures::channel::mpsc::unbounded();
+    let mut frames = frames.into_iter();
+    send.unbounded_send(Ok(frames.next().unwrap())).unwrap();
+    let mut replies = service
+        .upload_stream(
+            Box::pin(receive),
+            hellas_wire::TransportContext {
+                open_exporter: Some([7; 32]),
+                ..Default::default()
+            },
+            second_conn.clone(),
+        )
+        .await
+        .unwrap();
+    // Advance only the first object (program root), leaving prepared_input missing.
+    use futures::StreamExt as _;
+    use hellas_rpc::pb::content::upload_request::Part;
+    let mut complete = replies.next().await.unwrap().unwrap().complete;
+    while !complete {
+        send.unbounded_send(Ok(frames.next().unwrap())).unwrap();
+        complete = replies.next().await.unwrap().unwrap().complete;
+    }
+    release.notify_one();
+    assert_eq!(
+        refusal_code(&stale.await.unwrap()),
+        WorkRefusalCode::Unavailable
+    );
+    // Finish the replacement upload; it must remain protected from competing proposals.
+    while let Some(frame) = frames.find(|f| !complete || matches!(f.part, Some(Part::Open(_)))) {
+        send.unbounded_send(Ok(frame)).unwrap();
+        complete = replies.next().await.unwrap().unwrap().complete;
+    }
+    drop(send);
+    hellas_channel::test_support::drive_upload(Ok(replies))
+        .await
+        .unwrap();
+    assert!(
+        upload_complete(&service, &signed_request(2, 2), &second_conn)
+            .await
+            .is_err()
+    );
+    accepted_signature(
+        &service
+            .accept_with_anchor(&replacement2, None, |_| async {
+                AnchorCertification::Certified
+            })
+            .await
+            .unwrap(),
+    );
+    second_conn.cancel();
+    connection.cancel();
 }

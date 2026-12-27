@@ -14,6 +14,7 @@ pub struct ChannelStore {
     journal: Journal,
     pub(super) state: Channel,
     pub(crate) contents: BTreeMap<Digest, ContentEntry>,
+    pub(super) upload_generation: u64,
     pub(super) content: hellas_store::content::DiskStore,
 }
 
@@ -227,6 +228,7 @@ impl ChannelStore {
             state,
             content,
             contents: BTreeMap::new(),
+            upload_generation: 0,
         };
         // A journal reopened past a deadline must not keep an active job the
         // watcher would have ended on the block that crossed it. A crash can
