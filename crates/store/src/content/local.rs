@@ -273,13 +273,16 @@ impl LocalStore {
                 .iter()
                 .map(|locator| (locator.clone(), None))
                 .collect();
-            if let (Some((caller, hints)), Some(policy)) = (hints, policy.hints()) {
+            // Only the empty object has no bytes, so no source can supply
+            // another object of that length.
+            let possible = object.bytes() != 0 || object == ContentRef::for_bytes(b"");
+            if let (true, Some((caller, hints)), Some(policy)) = (possible, hints, policy.hints()) {
                 candidates.extend(
                     hints
                         .sources(object.id())
                         .iter()
                         .filter(|locator| policy.follows(caller, locator))
-                        .map(|locator| (locator.clone(), Some(policy))),
+                        .filter_map(|locator| Some((policy.permitted(locator)?, Some(policy)))),
                 );
             }
             for (locator, hint) in candidates {
@@ -290,7 +293,7 @@ impl LocalStore {
                 };
                 if hint.is_some_and(|policy| {
                     !attempts
-                        .checked_mul(object.bytes())
+                        .checked_mul(object.bytes().max(1))
                         .is_some_and(|bytes| policy.charge(*job, bytes))
                 }) {
                     continue;

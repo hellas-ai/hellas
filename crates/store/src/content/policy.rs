@@ -69,7 +69,8 @@ pub enum HintCaller {
 
 /// Which callers' hints a provider follows, by locator kind, and the bytes
 /// those attempts may cost each job and the provider as a whole. HTTPS hints
-/// reach only public addresses unless `allow_private_addresses` is set.
+/// and the addresses named in peer hints reach only public addresses unless
+/// `allow_private_addresses` is set.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HintPolicy {
@@ -109,12 +110,14 @@ impl HintPolicy {
             tracing::warn!(
                 "https source hints enabled: this provider will fetch URLs supplied by eligible callers"
             );
-            if self.allow_private_addresses {
-                tracing::warn!(
-                    "https source hints may reach loopback, private and link-local networks \
-                     (including cloud metadata services): allow_private_addresses is set"
-                );
-            }
+        }
+        let dials = |kind| self.kinds.contains(&kind);
+        if self.allow_private_addresses && (dials(LocatorKind::Https) || dials(LocatorKind::Hellas))
+        {
+            tracing::warn!(
+                "source hints may reach loopback, private and link-local networks \
+                 (including cloud metadata services): allow_private_addresses is set"
+            );
         }
         Ok(())
     }
@@ -140,9 +143,30 @@ impl HintPolicy {
             && !matches!(locator, Locator::Hub(reference) if reference.selector.is_none())
     }
 
+    /// The part of a followed hint this provider may contact. Unless private
+    /// destinations are allowed, a peer seed naming a non-public address is
+    /// dropped, and a peer hint left without seeds is not followed. A seed
+    /// naming only a node leaves its address to peer discovery.
+    pub(crate) fn permitted(&self, locator: &Locator) -> Option<Locator> {
+        let Locator::Hellas { id, seeds } = locator else {
+            return Some(locator.clone());
+        };
+        let seeds: Vec<_> = seeds
+            .iter()
+            .filter(|seed| {
+                self.allow_private_addresses || seed.ip_addrs().all(|address| public(address.ip()))
+            })
+            .cloned()
+            .collect();
+        (!seeds.is_empty()).then_some(Locator::Hellas { id: *id, seeds })
+    }
+
     /// Charge an attempt to the job and the provider before any egress. A failed
-    /// attempt keeps its charge.
+    /// attempt keeps its charge. No attempt is free, so the budget also bounds
+    /// the number of attempts and of jobs remembered here. Jobs are never
+    /// forgotten: one that returned would start with a fresh budget.
     pub(crate) fn charge(&self, job: JobId, bytes: u64) -> bool {
+        let bytes = bytes.max(1);
         let Ok(mut spent) = self.spent.lock() else {
             return false;
         };
@@ -369,7 +393,7 @@ mod tests {
         assert!(policy.charge(job(), 5));
         assert!(!policy.charge(job(), 1));
         assert!(policy.charge(other, 3));
-        assert!(!policy.charge(other, 1));
+        assert!(!policy.charge(other, 1) && !policy.charge(job(), 0));
     }
 
     #[test]
@@ -380,6 +404,19 @@ mod tests {
             ))
             .unwrap()
         };
+        let peer = iroh::SecretKey::from_bytes(&[2; 32]).public();
+        let id = ContentId::from_bytes([7; 32]);
+        let strict = hints(r#""hellas""#, "");
+        let open = hints(r#""hellas""#, r#","allow_private_addresses":true"#);
+        for a in "@127.0.0.1:1 @10.0.0.1:1 @[::1]:1 @[::ffff:127.0.0.1]:1 @[fd00::1]:1".split(' ') {
+            let h: Locator = format!("hellas://{id}?seed={peer}{a}").parse().unwrap();
+            assert!(strict.permitted(&h).is_none() && open.permitted(&h) == Some(h));
+        }
+        let mix = format!("hellas://{id}?seed={peer}@10.0.0.1:1&seed={peer}@1.1.1.1:1");
+        let pub_h = format!("hellas://{id}?seed={peer}@1.1.1.1:1")
+            .parse()
+            .unwrap();
+        assert_eq!(strict.permitted(&mix.parse().unwrap()), Some(pub_h));
         let (url, http, serving) = super::super::acquire::tests::https(b"weights");
         let https = Locator::Https(url.clone());
         assert!(!hints(r#""hellas","hf""#, "").follows(HintCaller::Paid, &https));

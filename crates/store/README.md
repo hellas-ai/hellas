@@ -87,15 +87,17 @@ callers choose URLs this provider fetches, and logs a warning at startup. Each
 hint connection, and each redirect hop, goes only to the addresses resolved
 for it, and refuses loopback, private (RFC 1918, ULA), link-local (including
 `169.254.169.254`), unspecified and other non-global addresses, so an HTTP
-proxy on such an address is refused too. `allow_private_addresses = true`
-lifts that check and logs a stronger warning; use it only on an isolated test
-network.
+proxy on such an address is refused too. The same rule covers an `IP:port`
+named in a Hellas seed: seeds with a non-public address are skipped. A seed
+that names only a node ID is still resolved by peer discovery, which this rule
+does not check. `allow_private_addresses = true` lifts the rule for both kinds
+and logs a stronger warning; use it only on an isolated test network.
 
 `allow_list` entries are tried first and are not charged. A failed source
 leaves the object missing. A Hub hint must name a single file, and
 a Hellas hint must name a seed. Each attempt is charged the expected object
-size (per seed for Hellas) against the job and the provider before any
-egress, and keeps its charge if it fails. Budgets reset when the provider
+size (per seed for Hellas, and at least one byte) against the job and the
+provider before any egress, and keeps its charge if it fails. Budgets reset when the provider
 installs the policy again.
 
 ## Owner commands
