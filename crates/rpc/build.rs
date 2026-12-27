@@ -50,7 +50,8 @@ fn regenerate() {
     );
     let proto_root = manifest_dir.join("proto");
     let mut protos = Vec::new();
-    collect_proto_files(&proto_root.join("hellas"), &mut protos);
+    collect_proto_files(&proto_root.join("hellas"), &mut protos)
+        .unwrap_or_else(|error| panic!("failed to read hellas .proto files: {error}"));
     protos.sort();
 
     for proto in &protos {
@@ -91,18 +92,22 @@ fn regenerate() {
     fs::write(&out_path, body).expect("failed to write hellas_rpc_services.rs");
 }
 
-fn collect_proto_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
+/// Collects every `.proto` file under `dir`. Cargo watches each directory too,
+/// so that a file added to it later reruns this script.
+fn collect_proto_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let failed = |error: std::io::Error| {
+        std::io::Error::new(error.kind(), format!("{}: {error}", dir.display()))
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for entry in fs::read_dir(dir).map_err(failed)? {
+        let path = entry.map_err(failed)?.path();
         if path.is_dir() {
-            collect_proto_files(&path, out);
+            collect_proto_files(&path, out)?;
         } else if path.extension().is_some_and(|ext| ext == "proto") {
             out.push(path);
         }
     }
+    Ok(())
 }
 
 // =============================================================================
