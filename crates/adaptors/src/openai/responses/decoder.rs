@@ -612,6 +612,12 @@ impl ResponsesDecoder {
         }
         let item = self.items.entry(key).or_default();
         if let Some(id) = id.filter(|id| !id.is_empty()) {
+            // A call is known by its call id.
+            if kind != FUNCTION_CALL && item.id.as_ref().is_some_and(|known| known != id) {
+                return Err(AdaptorError::invalid_response(
+                    "a Responses item changed its id",
+                ));
+            }
             item.id.get_or_insert_with(|| id.to_owned());
             let id = (kind.to_owned(), id.to_owned());
             self.ids.entry(id).or_insert(index);
@@ -764,7 +770,7 @@ impl ResponsesDecoder {
     ) -> AdaptorResult<()> {
         let item = self.items.entry((index, text.item().into())).or_default();
         let part = part.filter(|_| !item.unindexed);
-        let logprobs = item.unlogged(text, part, whole, logprobs);
+        let mut shares = item.unlogged(text, part, whole, logprobs);
         let sent: String = item
             .parts(text)
             .filter(|(at, _)| part.is_none_or(|part| part == *at))
@@ -772,6 +778,10 @@ impl ResponsesDecoder {
             .collect();
         let rest = undelivered(&sent, whole);
         let last = part.unwrap_or_else(|| item.last(text));
+        let (_, logprobs) = shares.pop().unwrap_or_default();
+        for (part, logprobs) in shares {
+            self.deliver(index, text, part, String::new(), logprobs, events)?;
+        }
         self.deliver(index, text, last, rest, logprobs, events)
     }
 
@@ -860,7 +870,8 @@ impl ResponsesDecoder {
                 .items
                 .entry((index, part.kind.item().into()))
                 .or_default();
-            let logprobs = item.unlogged(part.kind, Some(place), &part.text, part.logprobs);
+            let mut shares = item.unlogged(part.kind, Some(place), &part.text, part.logprobs);
+            let (_, logprobs) = shares.pop().unwrap_or_default();
             self.deliver(index, part.kind, place, rest, logprobs, events)?;
             let mut given = HashMap::new();
             for annotation in part.annotations {
@@ -1153,30 +1164,66 @@ impl ResponsesDecoder {
 
 impl Item {
     /// Of the log probabilities `given` with the `whole` text of a part, or of
-    /// all, those the recipient lacks. A list that leaves some of the text out
-    /// does not tell which it has: it waits, if there is nothing better.
+    /// all, those the recipient lacks, by part and the last part's last. A list
+    /// that leaves some of the text out does not tell which it has: it waits,
+    /// if there is nothing better.
     fn unlogged(
         &mut self,
         text: Text,
         part: Option<usize>,
         whole: &str,
         given: Vec<TokenLogprob>,
-    ) -> Vec<TokenLogprob> {
+    ) -> Vec<(usize, Vec<TokenLogprob>)> {
         let last = part.unwrap_or_else(|| self.last(text));
-        let range = (text, part.unwrap_or(0))..=(text, part.unwrap_or(usize::MAX));
-        let mut parts = self.texts.range_mut(range).map(|(_, sent)| sent);
-        if !given.is_empty() && spell(&given, whole) {
-            let mut described = 0;
-            for sent in parts {
-                described += sent.logprobs;
-                sent.late.clear();
-            }
-            return given.into_iter().skip(described).collect();
+        let range = (text, part.unwrap_or(0))..=(text, last);
+        if given.is_empty() {
+            return Vec::new();
         }
-        if parts.all(|sent| sent.logprobs == 0 && sent.late.is_empty()) && !given.is_empty() {
+        if spell(&given, whole) {
+            let split = self.split(text, *range.start(), last, whole, &given);
+            if split.is_some() {
+                for (_, sent) in self.texts.range_mut(range) {
+                    sent.late.clear();
+                }
+            }
+            return split.unwrap_or_default();
+        }
+        let mut parts = self.texts.range(range).map(|(_, sent)| sent);
+        if parts.all(|sent| sent.logprobs == 0 && sent.late.is_empty()) {
             self.texts.entry((text, last)).or_default().late = given;
         }
         Vec::new()
+    }
+
+    /// Share the tokens of the `whole` text among its parts up to the `last`,
+    /// less those each was given, unless one belongs to two parts.
+    fn split(
+        &self,
+        text: Text,
+        first: (Text, usize),
+        last: usize,
+        mut whole: &str,
+        mut tokens: &[TokenLogprob],
+    ) -> Option<Vec<(usize, Vec<TokenLogprob>)>> {
+        let mut shares = Vec::new();
+        for ((_, at), sent) in self.texts.range(first..(text, last)) {
+            whole = whole.strip_prefix(&*sent.text)?;
+            let mut left = sent.text.len();
+            let mut count = 0;
+            while left > 0 {
+                left = left.checked_sub(bytes(tokens.get(count)?).len())?;
+                count += 1;
+            }
+            let (own, rest) = tokens.split_at(count);
+            shares.push((*at, own.iter().skip(sent.logprobs).cloned().collect()));
+            tokens = rest;
+        }
+        let had = self
+            .texts
+            .get(&(text, last))
+            .map_or(0, |sent| sent.logprobs);
+        shares.push((last, tokens.iter().skip(had).cloned().collect()));
+        Some(shares)
     }
 
     /// Whether an item not found by its id has one that is not this one's.
@@ -1242,11 +1289,11 @@ fn tokens(logprobs: Option<Vec<JsonValue>>) -> Vec<TokenLogprob> {
 
 /// Whether the tokens are all of the text, and nothing else.
 fn spell(tokens: &[TokenLogprob], text: &str) -> bool {
-    let bytes = |token: &'_ TokenLogprob| match &token.bytes {
-        Some(bytes) => bytes.clone(),
-        None => token.token.clone().into_bytes(),
-    };
-    tokens.iter().flat_map(bytes).eq(text.bytes())
+    tokens.iter().flat_map(bytes).eq(text.as_bytes())
+}
+
+fn bytes(token: &TokenLogprob) -> &[u8] {
+    token.bytes.as_deref().unwrap_or(token.token.as_bytes())
 }
 
 /// Whether arguments are more than a placeholder.
@@ -2324,7 +2371,7 @@ mod tests {
         for (first, output) in [
             (at(0, "done", message.clone()), json!([other])),
             (at(0, "done", message.clone()), json!([other, message])),
-            (named, json!([other])),
+            (named.clone(), json!([other])),
         ] {
             let events = [first, ended(false, output)];
             let projected = project_events(&events).unwrap();
@@ -2355,6 +2402,15 @@ mod tests {
         let refusal = json!({"type": "response.refusal.delta", "output_index": 0,
                              "content_index": 0, "delta": "no"});
         assert!(project_events(&[text(0, "A"), refusal, end]).is_err());
+
+        // Text under another id is another item's.
+        let mut done = json!({"type": "response.output_text.done", "output_index": 0,
+                              "content_index": 0, "item_id": "n", "text": "bye"});
+        let events = |done| [named.clone(), done, ended(false, json!([other]))];
+        let error = project_events(&events(done.clone())).unwrap_err();
+        assert!(error.to_string().contains("changed its id"), "{error}");
+        done["item_id"] = json!("m");
+        project_events(&events(done)).unwrap();
 
         // A vendor that leaves its reasoning out of the terminal numbers the
         // rest differently, with or without ids.

@@ -2992,20 +2992,33 @@ async fn text_events_carry_their_log_probabilities() {
             assert_eq!(given, aggregate, "{label}: {response}");
         }
     }
-    // Two parts: each has its own.
-    let two = vec![
-        delta(0, "a", Some(json!([token("a")]))),
-        delta(1, "b", Some(json!([token("b")]))),
-    ];
-    let (whole, events) = answers(&responses(two)).await;
-    let done = of_type(&events, "response.output_text.done");
-    for (part, text) in ["a", "b"].into_iter().enumerate() {
-        assert_eq!(done[part]["logprobs"], json!([token(text)]));
-        assert_eq!(
-            whole["output"][0]["content"][part]["logprobs"],
-            json!([token(text)])
-        );
+    // Two parts: each has its own, even if the item has them as one.
+    let own = |text: &str| Some(json!([token(text)]));
+    for (first, second) in [("a", "b"), ("a", ""), ("", "b"), ("", "")] {
+        let given = |text: &str| own(text).filter(|_| !text.is_empty());
+        let two = vec![delta(0, "a", given(first)), delta(1, "b", given(second))];
+        let (whole, events) = answers(&responses([two, vec![item(both())]].concat())).await;
+        let done = of_type(&events, "response.output_text.done");
+        // The first part ended before the item, so it tells what it had.
+        assert_eq!(done[0]["logprobs"], given(first).unwrap_or(json!([])));
+        assert_eq!(Some(&done[1]["logprobs"]), own("b").as_ref());
+        for response in [&whole, &events.last().unwrap()["response"]] {
+            for (part, text) in ["a", "b"].into_iter().enumerate() {
+                let part = &response["output"][0]["content"][part];
+                assert_eq!(part.get("logprobs"), own(text).as_ref(), "{response}");
+            }
+        }
     }
+    // A token of both parts tells nothing of either.
+    let two = vec![
+        delta(0, "a", None),
+        delta(1, "b", own("b")),
+        item(json!([token("ab")])),
+    ];
+    let (whole, _) = answers(&responses(two)).await;
+    let content = &whole["output"][0]["content"];
+    assert_eq!(content[0].get("logprobs"), None);
+    assert_eq!(content[1].get("logprobs"), own("b").as_ref());
     // A Chat seller's come beside their text.
     let chat = sse(&[
         json!({"choices": [{"index": 0, "delta": {"content": "a"},
