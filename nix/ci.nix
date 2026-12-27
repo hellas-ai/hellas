@@ -48,7 +48,7 @@ let
       '';
 
   mkCargoConfigured =
-    config: offline: name: cmd: environment:
+    config: offline: needsArtifacts: name: cmd: environment:
     (mk name
       ''
         cargo_home=$(mktemp -d)
@@ -78,11 +78,16 @@ let
             command = cmd;
             inherit (environment) toolchain;
             nativeBuildInputs = environment.inputs;
+            inherit needsArtifacts;
           };
         };
       };
 
-  mkCargo = mkCargoConfigured cargoConfig true;
+  mkCargo = mkCargoConfigured cargoConfig true true;
+  # Checks that only read Cargo metadata/graphs, build for wasm32, or compile
+  # tiny no-alloc crates do not reuse x86_64 cargoDeps; skipping it avoids
+  # downloading and unpacking gigabytes of unused native artifacts.
+  mkCargoNoDeps = mkCargoConfigured cargoConfig true false;
 
   # Every test gate runs under nextest, so the one slow-timeout in
   # .config/nextest.toml bounds every test. Nix builds run on a
@@ -138,7 +143,7 @@ let
     # Resolve the entire locked graph with an empty Cargo home before compiling.
     # This catches source replacement regressions without runner credentials.
     cargo-sources =
-      mkCargo "check-cargo-sources" "cargo metadata --locked --format-version 1 > /dev/null"
+      mkCargoNoDeps "check-cargo-sources" "cargo metadata --locked --format-version 1 > /dev/null"
         (cargoEnv rustToolchain);
     sqlx-prepare = mkCargo "check-sqlx-prepare" (lib.getExe sqlxPrepare) (cargoEnv rustToolchain);
     sqruff = mk "check-sqruff" ''
@@ -191,7 +196,7 @@ let
     executor = mkCargo "check-executor" "${nextest} ${s.executor}" (cargoEnv rustToolchain);
     # Money-only consumers keep node authority, attestation and compression out
     # of their production dependency graph. Grant-aware dev fixtures are separate.
-    channel-dependencies = mkCargo "check-channel-dependencies" ''
+    channel-dependencies = mkCargoNoDeps "check-channel-dependencies" ''
       assert_money_graph() {
         dependencies="$(cargo tree --locked --edges normal,build --prefix none "$@")"
         if grep -Eq '^(hellas-authority|hellas-attestation|brotli|flate2) v' <<< "$dependencies"; then
@@ -218,7 +223,7 @@ let
     # The keyhole: providers run generic compute and know no models. Provider
     # crates must not reach client model code, and the provider half of the
     # CLI and SDK must not name it. Client model code stays client-side.
-    provider-dependencies = mkCargo "check-provider-dependencies" ''
+    provider-dependencies = mkCargoNoDeps "check-provider-dependencies" ''
       for package in hellas-executor hellas-authority hellas-providers hellas-rpc hellas-channel hellas-admission hellas-store hellas-chain hellas-kernel; do
         dependencies="$(cargo tree --locked --edges normal,build --prefix none -p "$package")"
         if grep -Eq '^(hellas-client|hellas-gateway|hellas-presentation|catena-models|tokenizers|hound|png|safetensors) v' <<< "$dependencies"; then
@@ -323,7 +328,7 @@ let
         ];
     buf = mk "check-buf" bufLintCommand [ pkgs.buf ];
     # cargo deny reads `cargo metadata` and compiles nothing.
-    deny = mkCargoConfigured cargoAuditConfig false "check-deny" denyCommand {
+    deny = mkCargoConfigured cargoAuditConfig false false "check-deny" denyCommand {
       toolchain = rustToolchain;
       inputs = [
         pkgs.cargo-deny
@@ -340,26 +345,26 @@ let
       nixfmt --check flake.nix nix/**/*.nix
     '' [ pkgs.nixfmt ];
     wasm-rpc =
-      mkCargo "check-wasm-rpc"
+      mkCargoNoDeps "check-wasm-rpc"
         "cargo check -p hellas-rpc --no-default-features --target wasm32-unknown-unknown"
         (cargoEnv (rustToolchain.override { targets = [ "wasm32-unknown-unknown" ]; }));
-    wasm-chain = mkCargo "check-wasm-chain" ''
+    wasm-chain = mkCargoNoDeps "check-wasm-chain" ''
       export CC_wasm32_unknown_unknown=${lib.getExe' pkgs.llvmPackages.clang-unwrapped "clang"}
       export AR_wasm32_unknown_unknown=${lib.getExe' pkgs.llvmPackages.llvm "llvm-ar"}
       cargo check -p hellas-chain --no-default-features --features wasm-client --target wasm32-unknown-unknown
     '' (cargoEnv (rustToolchain.override { targets = [ "wasm32-unknown-unknown" ]; }));
-    wasm-xet = mkCargo "check-wasm-xet" "cargo check -p hellas-xet --target wasm32-unknown-unknown" (
-      cargoEnv (rustToolchain.override { targets = [ "wasm32-unknown-unknown" ]; })
-    );
+    wasm-xet =
+      mkCargoNoDeps "check-wasm-xet" "cargo check -p hellas-xet --target wasm32-unknown-unknown"
+        (cargoEnv (rustToolchain.override { targets = [ "wasm32-unknown-unknown" ]; }));
     # `hellas-xet` sits inside the `#![no_std]` kernel's dependency
     # closure, which must be allocation-free. With default features off
     # the crate takes the `alloc` name for an empty module of its own, so
     # this build is what fails — loudly, at compile time — the moment
     # someone reaches for a `Vec` there again. It cannot ride along with
     # `check-clippy`: a workspace build unifies `chunking` back on.
-    xet-no-alloc = mkCargo "check-xet-no-alloc" "cargo build -p hellas-xet --no-default-features" (
-      cargoEnv rustToolchain
-    );
+    xet-no-alloc =
+      mkCargoNoDeps "check-xet-no-alloc" "cargo build -p hellas-xet --no-default-features"
+        (cargoEnv rustToolchain);
   };
 
   checks =

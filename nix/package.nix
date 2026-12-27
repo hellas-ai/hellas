@@ -150,9 +150,21 @@ let
       chain-validator-integration = chain "validator,integration-tests";
       chain-setup = chain "validator,work-watcher,indexer-api,integration-tests";
     };
-  checkSelections = lib.concatMapStrings (
-    selection: "cargo check --locked ${selection} --all-targets\n"
-  ) (lib.attrValues cargoSelections);
+  checkSelections =
+    selections:
+    lib.concatMapStrings (selection: "cargo check --locked ${selection} --all-targets\n") (
+      lib.attrValues selections
+    );
+  # Selections already checked identically by `clippy` (same workspace/default
+  # features with `--all-targets`) plus `--lib` in `checkLibraries`.
+  featureTargetSelections = builtins.removeAttrs cargoSelections [
+    "workspace"
+    "cloud"
+    "channel-authority"
+    "http"
+    "executor"
+    "cli-integration"
+  ];
 
   # Each library on its own, as a dependent builds it: `--lib` leaves out the
   # dev-dependencies, and one package per command keeps workspace siblings
@@ -231,12 +243,14 @@ let
   cargoDeps = craneLib.buildDepsOnly (
     craneArgs
     // {
+      nativeBuildInputs = craneArgs.nativeBuildInputs ++ [ pkgs.buildPackages.jq ];
       # Every configuration the checks build, so none recompiles dependencies.
       buildPhaseCargoCommand = ''
         cargo check --locked --workspace --all-targets --features ${integrationFeatures}
         cargo test --locked --workspace --no-run
         cargo test --locked --workspace --features ${integrationFeatures} --no-run
-        ${checkSelections}
+        ${checkLibraries}
+        ${checkSelections cargoSelections}
       '';
       doCheck = false;
     }
@@ -250,12 +264,13 @@ let
       command,
       toolchain,
       nativeBuildInputs,
+      needsArtifacts ? true,
     }:
     (craneLib.overrideToolchain toolchain).mkCargoDerivation (
       craneArgs
       // {
         pname = "hellas-check-${name}";
-        cargoArtifacts = cargoDeps;
+        cargoArtifacts = if needsArtifacts then cargoDeps else null;
         doInstallCargoArtifacts = false;
         inherit nativeBuildInputs;
         buildPhaseCargoCommand = command;
@@ -283,7 +298,7 @@ let
         # Terminal check: nothing consumes its target directory.
         doInstallCargoArtifacts = false;
         nativeBuildInputs = craneArgs.nativeBuildInputs ++ [ pkgs.buildPackages.jq ];
-        buildPhaseCargoCommand = checkLibraries + checkSelections;
+        buildPhaseCargoCommand = checkLibraries + checkSelections featureTargetSelections;
         installPhaseCommand = "mkdir -p $out";
       }
     );

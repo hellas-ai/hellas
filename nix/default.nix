@@ -484,8 +484,9 @@ in
   formatter = pkgs.nixfmt;
 
   checks = buildChecks // {
-    # Published so later builds substitute compiled dependencies.
+    # Published so later builds substitute compiled dependencies and coverage tooling.
     cargo-deps = nativePkg.cargoDeps;
+    cargo-llvm-cov = nativePkg.cargoLlvmCov;
   };
   nixosTests = linuxOutputs.nixosTests or { };
 
