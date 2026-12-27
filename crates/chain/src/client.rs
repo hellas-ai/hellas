@@ -15,12 +15,19 @@ use std::sync::{Arc, Mutex, MutexGuard};
 mod finalized;
 mod objects;
 mod read;
+mod wait;
 
 use read::ReadClient;
+use wait::{Limits, within};
 
 pub use finalized::FinalizedBlocks;
 
 pub use objects::TrustedReader;
+
+struct TransportSlot {
+    transport: MuxTransport,
+    generation: u64,
+}
 
 /// The WebSocket carrier to one endpoint. Servers close idle and long-lived
 /// connections; the next call after a close opens a fresh one, so a close is
@@ -28,59 +35,193 @@ pub use objects::TrustedReader;
 /// never ran: the call is made once more on a fresh carrier.
 struct Connection {
     address: String,
-    transport: std::sync::Mutex<MuxTransport>,
+    transport: Mutex<TransportSlot>,
+    limits: Limits,
+    standing: Mutex<Standing>,
+}
+
+/// What this source's answers have shown about it.
+#[derive(Default)]
+struct Standing {
+    faulty: bool,
+    refusing: [Option<wait::Instant>; 2],
+    carrier_errors: u64,
+    last_carrier_error_gen: Option<u64>,
+}
+
+/// The two heights a source reports. Execution trails finality, so a source
+/// can have a finalized block and no applied state yet.
+#[derive(Clone, Copy)]
+enum Tip {
+    Finalized,
+    Applied,
 }
 
 impl Connection {
-    async fn open(address: String) -> Result<Self, QueryError> {
+    async fn open_with_limits(address: String, limits: Limits) -> Result<Self, QueryError> {
         let transport = connect_transport(&address).await?;
         Ok(Self {
             address,
-            transport: std::sync::Mutex::new(transport),
+            transport: Mutex::new(TransportSlot {
+                transport,
+                generation: 0,
+            }),
+            limits,
+            standing: Mutex::default(),
         })
     }
 
-    fn current(&self) -> MuxTransport {
+    fn slot(&self) -> MutexGuard<'_, TransportSlot> {
         self.transport
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
     }
 
-    /// A client on the live carrier, reconnecting if the server closed it.
-    async fn client(&self) -> Result<LightClientClientImpl<MuxTransport>, QueryError> {
-        let current = self.current();
-        if !current.is_closed() {
-            return Ok(LightClientClientImpl::new(current));
-        }
-        let fresh = connect_transport(&self.address).await?;
-        let mut transport = self
-            .transport
+    fn standing(&self) -> MutexGuard<'_, Standing> {
+        self.standing
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // A concurrent call may have replaced it first; keep the live one.
-        if transport.is_closed() {
-            *transport = fresh;
-        }
-        Ok(LightClientClientImpl::new(transport.clone()))
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Run one read on the live carrier, and once more on a fresh carrier if
-    /// the server's mux refused a stream of it. The unit of retry is the
-    /// whole `read`, which may make several RPCs (a tip and the block that
-    /// authenticates it). It can only read, through [`ReadClient`], so
-    /// running it again is safe even if an earlier RPC of it ran. A refusal
-    /// is a Reset the server's mux sends before dispatch, never a handler's
-    /// word (hellas-wire guarantees this), so the refused RPC itself never
-    /// ran. A second refusal is returned.
-    async fn read<T, F>(&self, mut read: impl FnMut(ReadClient) -> F) -> Result<T, QueryError>
+    fn blame(&self) {
+        self.standing().faulty = true;
+    }
+
+    fn faulty(&self) -> bool {
+        self.standing().faulty
+    }
+
+    fn carrier_errors(&self) -> u64 {
+        self.standing().carrier_errors
+    }
+
+    fn record_carrier_error(&self, generation: u64) {
+        let mut standing = self.standing();
+        standing.carrier_errors += 1;
+        standing.last_carrier_error_gen = standing.last_carrier_error_gen.max(Some(generation));
+    }
+
+    /// Whether a closed-carrier read error happened since `before` that still
+    /// applies to the current carrier generation.
+    fn carrier_failed_since(&self, before: u64) -> bool {
+        let standing = self.standing();
+        if standing.carrier_errors == before {
+            return false;
+        }
+        let slot = self.slot();
+        slot.transport.is_closed()
+            || standing
+                .last_carrier_error_gen
+                .is_some_and(|generation| generation >= slot.generation)
+    }
+
+    /// Judge the source by one reply about `tip`, once the reply is verified.
+    fn judge<T>(
+        &self,
+        tip: Tip,
+        latest: bool,
+        lag_limit: std::time::Duration,
+        reply: &Result<T, QueryError>,
+    ) {
+        let mut standing = self.standing();
+        let since = &mut standing.refusing[tip as usize];
+        match reply {
+            Err(QueryError::Remote(_)) => standing.faulty = true,
+            _ if !latest => {}
+            Ok(_) => *since = None,
+            Err(QueryError::StateUnavailable(_) | QueryError::NotYetApplied) => {
+                let now = wait::now();
+                let since = *since.get_or_insert(now);
+                standing.faulty |= now.duration_since(since) >= lag_limit;
+            }
+            Err(_) => {}
+        }
+    }
+
+    #[cfg(any(all(test, feature = "validator"), feature = "test-support"))]
+    fn current(&self) -> MuxTransport {
+        self.slot().transport.clone()
+    }
+
+    /// A client on the live carrier, reconnecting if the server closed it,
+    /// together with the carrier handle and generation selected.
+    async fn client_and_carrier(
+        &self,
+    ) -> Result<(MuxTransport, u64, LightClientClientImpl<MuxTransport>), QueryError> {
+        let (current, generation) = {
+            let slot = self.slot();
+            (slot.transport.clone(), slot.generation)
+        };
+        if !current.is_closed() {
+            return Ok((
+                current.clone(),
+                generation,
+                LightClientClientImpl::new(current),
+            ));
+        }
+        let fresh = match connect_transport(&self.address).await {
+            Ok(fresh) => fresh,
+            Err(error) => {
+                self.record_carrier_error(generation);
+                return Err(error);
+            }
+        };
+        let mut slot = self.slot();
+        if slot.transport.is_closed() {
+            slot.transport = fresh;
+            slot.generation += 1;
+        }
+        let carrier = slot.transport.clone();
+        let generation = slot.generation;
+        Ok((
+            carrier.clone(),
+            generation,
+            LightClientClientImpl::new(carrier),
+        ))
+    }
+
+    async fn client(&self) -> Result<LightClientClientImpl<MuxTransport>, QueryError> {
+        Ok(self.client_and_carrier().await?.2)
+    }
+
+    async fn read<T, F>(&self, read: impl FnMut(ReadClient) -> F) -> Result<T, QueryError>
     where
         F: Future<Output = Result<T, QueryError>>,
     {
-        match read(ReadClient::new(self.client().await?)).await {
-            Err(QueryError::Refused(_)) => read(ReadClient::new(self.client().await?)).await,
-            result => result,
+        self.read_within(self.limits.read, read).await
+    }
+
+    /// Run `read` on the live carrier (retrying once on a fresh carrier if the
+    /// server's mux refused before dispatch), giving each run at most `limit`.
+    async fn read_within<T, F>(
+        &self,
+        limit: std::time::Duration,
+        mut read: impl FnMut(ReadClient) -> F,
+    ) -> Result<T, QueryError>
+    where
+        F: Future<Output = Result<T, QueryError>>,
+    {
+        for attempt in 0..2 {
+            let (carrier, generation, client) = self.client_and_carrier().await?;
+            let reply = within(limit, read(ReadClient::new(client)))
+                .await
+                .unwrap_or_else(|| {
+                    self.blame();
+                    Err(QueryError::StateUnavailable(format!(
+                        "the source did not answer within {limit:?}"
+                    )))
+                });
+            match reply {
+                Err(QueryError::Refused(_)) if attempt == 0 => continue,
+                result => {
+                    if result.is_err() && carrier.is_closed() {
+                        self.record_carrier_error(generation);
+                    }
+                    return result;
+                }
+            }
         }
+        unreachable!()
     }
 
     /// Submit `tx` once, and once more on a fresh carrier if the server's
@@ -100,6 +241,8 @@ pub struct RemoteLightClient {
     sources: Arc<Sources>,
     validators: Arc<[String]>,
     proof_verifier: std::sync::Arc<crate::proof_verify::ProofVerifier>,
+    /// Optional per-source cap for reads and latest-state lag on this handle.
+    source_budget: Option<std::time::Duration>,
 }
 
 /// Whether this build can open a chain connection: always on wasm, and on a
@@ -118,19 +261,57 @@ impl RemoteLightClient {
         addr: impl Into<String>,
         proof_verifier: std::sync::Arc<crate::proof_verify::ProofVerifier>,
     ) -> Result<Self, QueryError> {
+        Self::connect_with_limits(addr.into(), Limits::default(), proof_verifier).await
+    }
+
+    async fn connect_with_limits(
+        addr: String,
+        limits: Limits,
+        proof_verifier: std::sync::Arc<crate::proof_verify::ProofVerifier>,
+    ) -> Result<Self, QueryError> {
         Ok(Self {
             sources: Arc::new(Sources {
                 active: Mutex::new(ActiveSource {
-                    connection: Arc::new(Connection::open(addr.into()).await?),
-                    seeking: false,
+                    connection: Arc::new(Connection::open_with_limits(addr, limits).await?),
+                    search: Search::Idle,
                     finalized: 0,
                     applied: 0,
+                    distrusted: Default::default(),
+                    excluded: Default::default(),
                 }),
                 changed: Default::default(),
+                excluded_changed: Default::default(),
             }),
             validators: Arc::default(),
             proof_verifier,
+            source_budget: None,
         })
+    }
+
+    /// Return a handle sharing the same sources whose reads and latest-state
+    /// lag are capped at `budget` (never exceeding the connection's limits).
+    pub fn with_source_budget(&self, budget: std::time::Duration) -> Self {
+        let mut copy = self.clone();
+        copy.source_budget = Some(copy.source_budget.map_or(budget, |prev| prev.min(budget)));
+        copy
+    }
+
+    /// Whether another configured validator route exists besides the active source.
+    pub fn has_alternate_validators(&self) -> bool {
+        let current = self.sources.connection();
+        self.validators.iter().any(|addr| addr != &current.address)
+    }
+
+    fn cap(&self, limit: std::time::Duration) -> std::time::Duration {
+        self.source_budget.map_or(limit, |b| limit.min(b))
+    }
+
+    fn read_limit(&self, connection: &Connection) -> std::time::Duration {
+        self.cap(connection.limits.read)
+    }
+
+    fn lag_limit(&self, connection: &Connection) -> std::time::Duration {
+        self.cap(connection.limits.lag)
     }
 
     /// Subscribe to the consensus activity stream.
@@ -212,22 +393,82 @@ impl RemoteLightClient {
     }
 }
 
+#[derive(Default)]
+enum Search {
+    #[default]
+    Idle,
+    /// Active subscription-only searchers; clears to `Idle` when the last exits.
+    Subscription(usize),
+    /// Pinned by a fault or read handoff until a replacement is installed.
+    Pinned,
+}
+
 struct ActiveSource {
     connection: Arc<Connection>,
-    seeking: bool,
+    search: Search,
     finalized: u64,
     applied: u64,
+    /// Routes abandoned for a fault. They are tried again after the others.
+    distrusted: std::collections::BTreeSet<String>,
+    /// Routes excluded by in-flight `FinalizedBlocks::read` failovers while
+    /// untried routes remain.
+    excluded: std::collections::BTreeMap<String, usize>,
 }
 
 impl ActiveSource {
     fn floor(&self) -> u64 {
         self.finalized.max(self.applied)
     }
+
+    fn seeking(&self) -> bool {
+        !matches!(self.search, Search::Idle)
+    }
+
+    fn is_excluded(&self, validators: &[String], address: &str) -> bool {
+        self.excluded.contains_key(address)
+            && validators.iter().any(|v| !self.excluded.contains_key(v))
+    }
+}
+
+/// The source of one read, and what was verified when it was sent. A reply
+/// overtaken by a newer one is late, not wrong: only a reply behind these
+/// heights shows that its source went backwards.
+struct Asked {
+    source: Arc<Connection>,
+    finalized: u64,
+    applied: u64,
+    carrier_errors: u64,
 }
 
 struct Sources {
     active: Mutex<ActiveSource>,
     changed: event_listener::Event,
+    excluded_changed: event_listener::Event,
+}
+
+/// RAII guard for a watcher's subscription-only replacement search.
+struct SubscriptionSearchGuard {
+    sources: Arc<Sources>,
+    source: Arc<Connection>,
+}
+
+impl Drop for SubscriptionSearchGuard {
+    fn drop(&mut self) {
+        let mut active = self.sources.active();
+        if !Arc::ptr_eq(&self.source, &active.connection) {
+            return;
+        }
+        if let Search::Subscription(count) = active.search {
+            active.search = if count > 1 {
+                Search::Subscription(count - 1)
+            } else if self.source.faulty() {
+                Search::Pinned
+            } else {
+                self.sources.changed.notify(usize::MAX);
+                Search::Idle
+            };
+        }
+    }
 }
 
 impl Sources {
@@ -241,6 +482,111 @@ impl Sources {
         self.active().connection.clone()
     }
 
+    fn ask(&self) -> Asked {
+        let active = self.active();
+        let source = active.connection.clone();
+        let carrier_errors = source.carrier_errors();
+        Asked {
+            source,
+            finalized: active.finalized,
+            applied: active.applied,
+            carrier_errors,
+        }
+    }
+
+    /// Pin a replacement search on `source`, unless it was already replaced.
+    fn seek(&self, source: &Arc<Connection>) -> bool {
+        let mut active = self.active();
+        if !Arc::ptr_eq(source, &active.connection) {
+            return false;
+        }
+        if source.faulty() {
+            active.distrusted.insert(source.address.clone());
+        }
+        let was_seeking = active.seeking();
+        active.search = Search::Pinned;
+        if !was_seeking {
+            self.changed.notify(usize::MAX);
+        }
+        true
+    }
+
+    /// Enter a subscription-driven search on `source`; releases `seeking` when
+    /// the last searcher exits if `source` is not faulty or pinned.
+    fn seek_subscription(
+        self: &Arc<Self>,
+        source: &Arc<Connection>,
+        distrust: bool,
+    ) -> Option<SubscriptionSearchGuard> {
+        let mut active = self.active();
+        if !Arc::ptr_eq(source, &active.connection) {
+            return None;
+        }
+        if source.faulty() || distrust {
+            active.distrusted.insert(source.address.clone());
+        }
+        let was_seeking = active.seeking();
+        active.search = if source.faulty() {
+            Search::Pinned
+        } else {
+            match active.search {
+                Search::Idle => Search::Subscription(1),
+                Search::Subscription(n) => Search::Subscription(n + 1),
+                Search::Pinned => Search::Pinned,
+            }
+        };
+        if !was_seeking {
+            self.changed.notify(usize::MAX);
+        }
+        Some(SubscriptionSearchGuard {
+            sources: Arc::clone(self),
+            source: Arc::clone(source),
+        })
+    }
+
+    /// Commit a reply about `tip`, already verified, at the `height` it
+    /// proves. A reply about `latest` may not fall behind verified state.
+    fn commit<T>(
+        &self,
+        asked: &Asked,
+        tip: Tip,
+        latest: bool,
+        lag_limit: std::time::Duration,
+        reply: Result<Option<T>, QueryError>,
+        height: impl FnOnce(&T) -> u64,
+    ) -> Result<Option<T>, QueryError> {
+        let carrier_died = reply.is_err() && asked.source.carrier_errors() != asked.carrier_errors;
+        if !carrier_died {
+            asked.source.judge(tip, latest, lag_limit, &reply);
+        }
+        let reply = reply?;
+        let height = reply.as_ref().map(height);
+        let mut active = self.verified(&asked.source)?;
+        let (before, known) = match tip {
+            // An applied block is finalized, so a latest finalized reply may
+            // not fall behind either verified height.
+            Tip::Finalized => (asked.finalized.max(asked.applied), active.floor()),
+            Tip::Applied => (asked.applied, active.applied),
+        };
+        let reached = height.unwrap_or(0);
+        if latest && reached < known {
+            if reached < before {
+                asked.source.blame();
+            }
+            return Err(QueryError::StateUnavailable(match height {
+                Some(height) => format!("remote tip {height} is behind verified height {known}"),
+                None => format!("the remote reports no state after verified height {known}"),
+            }));
+        }
+        match tip {
+            Tip::Finalized => active.finalized = reached.max(active.finalized),
+            // Only its latest applied block says how far a source has executed.
+            Tip::Applied if latest => active.applied = reached.max(active.applied),
+            Tip::Applied => {}
+        }
+        Ok(reply)
+    }
+
     /// A proof and a handoff commit under this same lock. Once the old source
     /// fails, its in-flight replies cannot change the floor for its replacement.
     fn verified(
@@ -248,7 +594,7 @@ impl Sources {
         source: &Arc<Connection>,
     ) -> Result<MutexGuard<'_, ActiveSource>, QueryError> {
         let active = self.active();
-        if active.seeking || !Arc::ptr_eq(source, &active.connection) {
+        if active.seeking() || !Arc::ptr_eq(source, &active.connection) {
             return Err(QueryError::StateUnavailable(
                 "the finalized source changed during the read".into(),
             ));
@@ -266,7 +612,7 @@ impl Sources {
         let changed = self.changed.listen();
         {
             let active = self.active();
-            if active.seeking != seeking || !Arc::ptr_eq(source, &active.connection) {
+            if active.seeking() != seeking || !Arc::ptr_eq(source, &active.connection) {
                 return None;
             }
         }
@@ -276,16 +622,6 @@ impl Sources {
             futures_util::future::Either::Right((output, _)) => Some(output),
         }
     }
-}
-
-fn record_progress(known: &mut u64, height: u64, latest: bool) -> Result<(), QueryError> {
-    if latest && height < *known {
-        return Err(QueryError::StateUnavailable(format!(
-            "remote tip {height} is behind verified height {known}"
-        )));
-    }
-    *known = height.max(*known);
-    Ok(())
 }
 
 async fn submit_over(
@@ -322,15 +658,23 @@ pub(crate) async fn forward_submission(
 async fn connect_transport(addr: &str) -> Result<MuxTransport, QueryError> {
     #[cfg(target_family = "wasm")]
     {
-        hellas_wire::ws::wasm::connect(addr)
+        // Native dials carry the same bound in hellas-wire.
+        let limit = Limits::default().dial;
+        within(limit, hellas_wire::ws::wasm::connect(addr))
             .await
+            .ok_or(QueryError::ConnectTimeout(limit))?
             .map_err(|error| QueryError::Connect(error.to_string()))
     }
     #[cfg(all(not(target_family = "wasm"), feature = "client"))]
     {
         hellas_wire::ws::connect(addr)
             .await
-            .map_err(|error| QueryError::Connect(error.to_string()))
+            .map_err(|error| match error {
+                hellas_wire::ws::WsError::ConnectTimeout(limit) => {
+                    QueryError::ConnectTimeout(limit)
+                }
+                other => QueryError::Connect(other.to_string()),
+            })
     }
     #[cfg(all(not(target_family = "wasm"), not(feature = "client")))]
     {
@@ -346,12 +690,42 @@ impl RemoteLightClient {
     where
         F: Future<Output = Result<T, QueryError>>,
     {
-        self.sources.connection().read(read).await
+        let connection = self.sources.connection();
+        connection
+            .read_within(self.read_limit(&connection), read)
+            .await
+    }
+
+    async fn fetch_block(
+        &self,
+        tip: Tip,
+        query: FinalizedBlockQuery,
+    ) -> Result<Option<FinalizedBlock>, QueryError> {
+        let asked = self.sources.ask();
+        let response = asked
+            .source
+            .read_within(self.read_limit(&asked.source), |client| async move {
+                let req = finalized_block_query_to_proto(query);
+                match tip {
+                    Tip::Finalized => client.get_finalized_block(req).await,
+                    Tip::Applied => client.get_applied_finalized_block(req).await,
+                }
+                .map_err(QueryError::from)
+            })
+            .await;
+        self.sources.commit(
+            &asked,
+            tip,
+            matches!(query, FinalizedBlockQuery::Latest),
+            self.lag_limit(&asked.source),
+            response.and_then(|r| certified_block(r, query, &self.proof_verifier)),
+            |block| block.snapshot.height,
+        )
     }
 
     /// Completes once the current carrier has ended.
-    #[cfg(all(test, feature = "validator"))]
-    pub(crate) async fn carrier_closed(&self) {
+    #[cfg(any(all(test, feature = "validator"), feature = "test-support"))]
+    pub async fn carrier_closed(&self) {
         self.sources.connection().current().closed().await;
     }
 }
@@ -431,33 +805,46 @@ impl LightClient for RemoteLightClient {
         let this = self.clone();
         let verifier = self.proof_verifier.clone();
         async move {
-            let source = this.sources.connection();
+            let asked = this.sources.ask();
             // The tip and the block that authenticates it are one read: a
-            // refusal of either repeats both on a fresh carrier.
-            let latest = source
-                .read(|client| {
-                    let verifier = verifier.clone();
-                    async move {
-                        let response = client
-                            .get_latest_block(GetLatestBlockRequest {})
-                            .await
-                            .map_err(QueryError::from)?;
-                        let latest = response.latest.map(latest_block_from_proto).transpose()?;
-                        if let Some(snapshot) = &latest {
-                            authenticate_snapshot(&client, snapshot, &verifier).await?;
-                        }
-                        Ok(latest)
-                    }
+            // refusal of either repeats both on a fresh carrier. Verification
+            // runs after the RPCs return so a carrier disconnect is never
+            // confused with a corrupt proof.
+            let fetched = asked
+                .source
+                .read_within(this.read_limit(&asked.source), |client| async move {
+                    let response = client
+                        .get_latest_block(GetLatestBlockRequest {})
+                        .await
+                        .map_err(QueryError::from)?;
+                    let Some(snapshot) = response.latest else {
+                        return Ok(None);
+                    };
+                    let snapshot = latest_block_from_proto(snapshot)?;
+                    let block = client
+                        .get_finalized_block(finalized_block_query_to_proto(
+                            FinalizedBlockQuery::Payload(snapshot.payload),
+                        ))
+                        .await
+                        .map_err(QueryError::from)?;
+                    Ok(Some((snapshot, block)))
                 })
-                .await?;
-            if let Some(snapshot) = &latest {
-                record_progress(
-                    &mut this.sources.verified(&source)?.finalized,
-                    snapshot.height,
-                    true,
-                )?;
-            }
-            Ok(latest)
+                .await;
+            let latest = fetched.and_then(|fetched| {
+                fetched
+                    .map(|(snapshot, response)| {
+                        verify_snapshot_block(snapshot, response, &verifier)
+                    })
+                    .transpose()
+            });
+            this.sources.commit(
+                &asked,
+                Tip::Finalized,
+                true,
+                this.lag_limit(&asked.source),
+                latest,
+                |latest| latest.height,
+            )
         }
     }
 
@@ -466,63 +853,15 @@ impl LightClient for RemoteLightClient {
         query: FinalizedBlockQuery,
     ) -> impl Future<Output = Result<Option<FinalizedBlock>, QueryError>> + Send {
         let this = self.clone();
-        let verifier = self.proof_verifier.clone();
-        async move {
-            let source = this.sources.connection();
-            let response = source
-                .read(|client| async move {
-                    client
-                        .get_finalized_block(finalized_block_query_to_proto(query))
-                        .await
-                        .map_err(QueryError::from)
-                })
-                .await?;
-            let block = response.block.map(finalized_block_from_proto).transpose()?;
-            if let Some(block) = &block {
-                verifier
-                    .verify_finalized(block.clone(), crate::proof_verify::ProofQuery::Block(query))
-                    .map_err(|error| QueryError::Remote(error.to_string()))?;
-                record_progress(
-                    &mut this.sources.verified(&source)?.finalized,
-                    block.snapshot.height,
-                    matches!(query, FinalizedBlockQuery::Latest),
-                )?;
-            }
-            Ok(block)
-        }
+        async move { this.fetch_block(Tip::Finalized, query).await }
     }
 
     fn get_applied_finalized_block(
         &self,
         query: FinalizedBlockQuery,
     ) -> impl Future<Output = Result<Option<FinalizedBlock>, QueryError>> + Send {
-        let state = self.clone();
-        let verifier = self.proof_verifier.clone();
-        async move {
-            let source = state.sources.connection();
-            let response = source
-                .read(|client| async move {
-                    client
-                        .get_applied_finalized_block(finalized_block_query_to_proto(query))
-                        .await
-                        .map_err(QueryError::from)
-                })
-                .await?;
-            let block = response.block.map(finalized_block_from_proto).transpose()?;
-            if let Some(block) = &block {
-                verifier
-                    .verify_finalized(block.clone(), crate::proof_verify::ProofQuery::Block(query))
-                    .map_err(|error| QueryError::Remote(error.to_string()))?;
-                if matches!(query, FinalizedBlockQuery::Latest) {
-                    record_progress(
-                        &mut state.sources.verified(&source)?.applied,
-                        block.snapshot.height,
-                        true,
-                    )?;
-                }
-            }
-            Ok(block)
-        }
+        let this = self.clone();
+        async move { this.fetch_block(Tip::Applied, query).await }
     }
 
     fn submit_tx(
@@ -603,17 +942,11 @@ impl LightClient for RemoteLightClient {
     }
 }
 
-async fn authenticate_snapshot(
-    client: &ReadClient,
-    snapshot: &LatestBlock,
+fn verify_snapshot_block(
+    snapshot: LatestBlock,
+    response: GetFinalizedBlockResponse,
     verifier: &crate::proof_verify::ProofVerifier,
-) -> Result<(), QueryError> {
-    let response = client
-        .get_finalized_block(finalized_block_query_to_proto(
-            FinalizedBlockQuery::Payload(snapshot.payload),
-        ))
-        .await
-        .map_err(QueryError::from)?;
+) -> Result<LatestBlock, QueryError> {
     let block = finalized_block_from_proto(
         response
             .block
@@ -625,12 +958,27 @@ async fn authenticate_snapshot(
             crate::proof_verify::ProofQuery::Block(FinalizedBlockQuery::Payload(snapshot.payload)),
         )
         .map_err(|error| QueryError::Remote(error.to_string()))?;
-    if block.snapshot != *snapshot {
+    if block.snapshot != snapshot {
         return Err(QueryError::Remote(
             "listing snapshot differs from certified block".into(),
         ));
     }
-    Ok(())
+    Ok(snapshot)
+}
+
+/// The block a reply carries, once its certificate answers `query`.
+fn certified_block(
+    response: GetFinalizedBlockResponse,
+    query: FinalizedBlockQuery,
+    verifier: &crate::proof_verify::ProofVerifier,
+) -> Result<Option<FinalizedBlock>, QueryError> {
+    let block = response.block.map(finalized_block_from_proto).transpose()?;
+    if let Some(block) = &block {
+        verifier
+            .verify_finalized(block.clone(), crate::proof_verify::ProofQuery::Block(query))
+            .map_err(|error| QueryError::Remote(error.to_string()))?;
+    }
+    Ok(block)
 }
 
 pub(crate) fn finalized_block_from_proto(

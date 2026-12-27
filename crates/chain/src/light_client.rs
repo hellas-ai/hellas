@@ -375,6 +375,9 @@ pub enum QueryError {
     Remote(String),
     #[error("connection failed: {0}")]
     Connect(String),
+    /// The WebSocket dial did not finish within its bound.
+    #[error("connection timed out after {0:?}")]
+    ConnectTimeout(std::time::Duration),
     /// The source refused the request before running it because its
     /// connection is ending. The request may be sent again elsewhere.
     #[error("the source refused the request before running it: {0}")]
@@ -409,6 +412,10 @@ impl From<QueryError> for WireStatus {
             }
             QueryError::Remote(message) => WireStatus::new(WireCode::Unavailable, message),
             QueryError::Connect(message) => WireStatus::new(WireCode::Unavailable, message),
+            QueryError::ConnectTimeout(limit) => WireStatus::new(
+                WireCode::Unavailable,
+                format!("connection timed out after {limit:?}"),
+            ),
             // The upstream connection this server read through refused; this
             // server itself ran the request, so it does not refuse it.
             QueryError::Refused(message) => WireStatus::new(WireCode::Unavailable, message),
