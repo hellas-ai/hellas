@@ -102,9 +102,11 @@ impl OfferChain {
         &self,
     ) -> Result<(RemoteLightClient, crate::client_chain::CertifiedTip), WireStatus> {
         let client = self.client().await.map_err(unavailable)?;
-        let tip = crate::client_chain::certified_tip(&client, &self.context)
-            .await
-            .map_err(unavailable)?;
+        let tip = match crate::client_chain::certified_tip(&client, &self.context).await {
+            Ok(tip) => tip,
+            Err(error) if crate::client_chain::waiting_for_state(&error) => None,
+            Err(error) => return Err(unavailable(error)),
+        };
         let now = self.context.current();
         let mut source = self.source.lock().await;
         let refusal = match tip {
@@ -140,7 +142,10 @@ impl OfferChain {
             result = read => match result {
                 Ok(Some(block)) if block.snapshot.payload.as_ref() == anchor.payload.as_bytes() => return AnchorCertification::Certified,
                 Ok(Some(_)) => return AnchorCertification::NotCertified,
-                Err(hellas_chain::QueryError::ReadUnavailableTimeout { .. }) => AnchorCertification::TimedOut,
+                Err(
+                    hellas_chain::QueryError::ReadUnavailableTimeout { .. }
+                    | hellas_chain::QueryError::ConnectTimeout(_),
+                ) => AnchorCertification::TimedOut,
                 _ => AnchorCertification::Unavailable,
             },
             () = self.context.sleep(hellas_channel::work::OBSERVATION_MAX_AGE) => AnchorCertification::TimedOut,

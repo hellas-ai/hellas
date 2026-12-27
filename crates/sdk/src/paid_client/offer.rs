@@ -56,7 +56,7 @@ impl PaidQuote {
             return Err(PaidClientError::InputMismatch("quote of a retained setup"));
         };
         at_tip(
-            tips(chain, &args.context),
+            tips(chain, &args.context, deadline.at),
             self.observed_height,
             deadline,
             |tip| std::future::ready(self.fundable_at(args, signer, owner, delegation, &tip)),
@@ -475,18 +475,58 @@ pub async fn request_paid_quote(
     open.finish(result)
 }
 
+/// One source's share of the remaining quote or funding deadline when
+/// alternative routes exist. Gives a stalled or persistently lagging source
+/// bounded time so failover completes inside the 15s default quote while still
+/// letting brief ordinary lag recover on the current source.
+fn quote_source_budget(remaining: Duration) -> Duration {
+    const MIN_SHARE: Duration = Duration::from_millis(500);
+    const MAX_SHARE: Duration = Duration::from_secs(5);
+    (remaining / 3).clamp(MIN_SHARE.min(remaining), MAX_SHARE)
+}
+
 /// The certified tip now, then again after each finalized block. The
 /// subscription is taken before the first read, so a block finalized while
 /// a tip is being judged still wakes the next read.
 fn tips<'a>(
     chain: &'a RemoteLightClient,
     context: &'a commonware_runtime::tokio::Context,
+    deadline: std::time::SystemTime,
 ) -> impl Stream<Item = Result<CertifiedTip>> + 'a {
     async_stream::try_stream! {
         let mut blocks = chain.finalized_blocks().await?;
         loop {
-            yield blocks.read(|| crate::client_chain::certified_tip(chain, context)).await?.ok_or(ChainNotReady::MissingBlocks);
-            blocks.next().await?;
+            let remaining = deadline
+                .duration_since(context.current())
+                .unwrap_or(Duration::ZERO);
+            let budget = chain
+                .has_alternate_validators()
+                .then(|| quote_source_budget(remaining));
+            let scoped = match budget {
+                Some(limit) => chain.with_source_budget(limit),
+                None => chain.clone(),
+            };
+            let tip = match blocks
+                .read(|| crate::client_chain::certified_tip(&scoped, context))
+                .await
+            {
+                Ok(tip) => tip.ok_or(ChainNotReady::MissingBlocks),
+                Err(error) if crate::client_chain::waiting_for_state(&error) => {
+                    Err(ChainNotReady::MissingBlocks)
+                }
+                Err(error) => Err(error)?,
+            };
+            let retry_wait = tip.is_err().then_some(budget).flatten();
+            yield tip;
+            if let Some(wait) = retry_wait {
+                let next = tokio::select! {
+                    next = blocks.next() => next,
+                    () = context.sleep(wait) => Ok(()),
+                };
+                next?;
+            } else {
+                blocks.next().await?;
+            }
         }
     }
     .map(|read: Result<_, hellas_chain::QueryError>| Ok(read??))
@@ -534,9 +574,12 @@ pub(super) async fn quote(
     // A deposit scope is bounded by a certified height read before the quote.
     let height = match chain {
         Some(chain) if args.acceptance.max_deposit > 0 => Some(
-            at_tip(tips(chain, &args.context), 0, deadline, |tip| {
-                std::future::ready(Ok(hellas_kernel::BlockHeight::new(tip.height)))
-            })
+            at_tip(
+                tips(chain, &args.context, deadline.at),
+                0,
+                deadline,
+                |tip| std::future::ready(Ok(hellas_kernel::BlockHeight::new(tip.height))),
+            )
             .await?,
         ),
         _ => None,
@@ -556,7 +599,7 @@ pub(super) async fn quote(
             if let Some(chain) = chain {
                 let quote = &quote;
                 at_tip(
-                    tips(chain, &args.context),
+                    tips(chain, &args.context, deadline.at),
                     quote.observed_height,
                     deadline,
                     |tip| async move {
@@ -925,5 +968,15 @@ mod retry_tests {
         assert!(
             matches!(response, Outcome::Refused(refused) if refused.code == OfferRefusalCode::NoFundingAvailable as i32)
         );
+    }
+
+    #[test]
+    fn quote_source_budget_leaves_room_for_failover_inside_quote_deadline() {
+        let s = Duration::from_secs;
+        let ms = Duration::from_millis;
+        assert_eq!(quote_source_budget(OBSERVATION_MAX_AGE), s(5));
+        assert_eq!(quote_source_budget(s(9)), s(3));
+        assert_eq!(quote_source_budget(s(1)), ms(500));
+        assert_eq!(quote_source_budget(ms(200)), ms(200));
     }
 }
