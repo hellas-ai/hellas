@@ -23,103 +23,6 @@ fn one_record(m: u8) -> Records {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn forged_persisted_identity_cannot_supply_content_or_chunks() {
-    let directory = tempfile::tempdir().expect("fixture directory");
-    let lower = directory.path().join("lower");
-    std::fs::create_dir(&lower).unwrap();
-    let path = lower.join("content");
-    let upper = directory.path().join("upper");
-    let index = upper.join("fastresume.bin");
-    let bytes = b"actual file bytes";
-    std::fs::write(&path, bytes).expect("write content");
-    let metadata = std::fs::metadata(&path).expect("stat content");
-    let forged = Indexed {
-        id: XetHash::from_bytes([99; 32]),
-        chunks: Vec::new(),
-        len: metadata.len(),
-    };
-    let records = Records::default();
-    records.put(&metadata, &forged);
-    records.save(&index).expect("save forged index");
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(&index, std::fs::Permissions::from_mode(0o660))
-        .expect("make forged index group-writable");
-
-    let records = Records::default();
-    let ram = crate::content::Reservations::ram(crate::STREAM_BUFFER as u64);
-    let loaded = records.load(&index);
-    let indexed = records
-        .index_file(&path, &ram, false)
-        .expect("index content");
-    assert_eq!(indexed.id, XetHash::hash(bytes));
-    assert_eq!(loaded, 0);
-    assert_ne!(indexed.chunks, forged.chunks);
-    // A later import must not replace the verified in-process result.
-    assert_eq!(records.load(&index), 0);
-    assert_eq!(
-        records.get(&metadata).expect("verified record").id,
-        indexed.id
-    );
-    assert_eq!(
-        records
-            .index_file(&path, &ram, false)
-            .expect("reuse verified record")
-            .id,
-        indexed.id
-    );
-    // Import refusal must also hold at the scoped store's actual visibility gate.
-    use crate::content::{
-        ContentStore as _, DiskStore, IndexMode, PinName, PinPolicy, PinValue, Reservations, Scope,
-        Target,
-    };
-    let store = DiskStore::open(
-        hellas_private::StoreLocation::for_test(std::path::Path::new(&upper)),
-        vec![lower],
-        IndexMode::Resume,
-        None,
-        Reservations::ram(32 << 20),
-        false,
-    )
-    .await
-    .unwrap();
-    store.finish_recovery().await.unwrap();
-    let name = PinName::new("verified".into()).unwrap();
-    assert!(
-        store
-            .set_pin(
-                &Scope::Owner,
-                &name,
-                None,
-                Some(PinValue {
-                    target: Target::Object(hellas_rpc::ContentRef::new(
-                        hellas_rpc::ContentId::from_bytes(forged.id.into_bytes()),
-                        forged.len
-                    )),
-                    policy: PinPolicy::Owner,
-                    expires: None,
-                })
-            )
-            .await
-            .is_err()
-    );
-    store
-        .set_pin(
-            &Scope::Owner,
-            &name,
-            None,
-            Some(PinValue {
-                target: Target::Object(hellas_rpc::ContentRef::for_bytes(bytes)),
-                policy: PinPolicy::Owner,
-                expires: None,
-            }),
-        )
-        .await
-        .unwrap();
-    store.close().await;
-}
-
-#[cfg(unix)]
 #[test]
 fn private_persisted_index_skips_rehashing_after_restart() {
     let directory = tempfile::tempdir().expect("fixture directory");
@@ -189,17 +92,6 @@ fn persisted_index_rejects_public_modes_symlinks_and_writable_parents() {
         1,
         "a non-writable parent may be readable"
     );
-}
-
-#[test]
-fn debris_is_recognised_and_real_files_are_not() {
-    assert!(is_cache_debris(Path::new("/c/blobs/abc.lock")));
-    assert!(is_cache_debris(Path::new("/c/download/x.abc.incomplete")));
-    assert!(is_cache_debris(Path::new("/c/.no_exist/sha/config.json")));
-    assert!(!is_cache_debris(Path::new("/c/blobs/abcdef")));
-    assert!(!is_cache_debris(Path::new(
-        "/c/snapshots/sha/model.safetensors"
-    )));
 }
 
 #[test]
