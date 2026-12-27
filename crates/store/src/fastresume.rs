@@ -51,7 +51,16 @@
 //! The file format carries a magic and a version, and anything
 //! it does not recognise is discarded rather than guessed at — a
 //! misparsed record is a wrong content id, which is the one failure
-//! this module exists to prevent.
+//! this module exists to prevent. A SHA-256 trailer catches a damaged file.
+//! It detects accidents, not tampering, and nothing deletes a file because
+//! a record disagrees with it: only re-hashing the bytes can decide that.
+//!
+//! Version 1 had no trailer, so its hashes are never reused. Files it had
+//! indexed are hashed again, even where an index is required. Until each
+//! legacy file is hashed, its identity is carried forward in version 2 as an
+//! explicitly unverified pending record (no digest or chunk list) under the
+//! new checksum, so partial indexing does not drop migration eligibility for
+//! the remaining files.
 //!
 //! Persisted records are trusted user-private state: loading requires an
 //! owner-only regular file, no final symlink, and a user-owned parent
@@ -60,7 +69,7 @@
 //! records are still checked against the live content file's identity.
 //! An index outside this boundary is ignored and its files are re-hashed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::Metadata;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -69,6 +78,7 @@ use std::sync::Mutex;
 
 use crate::Indexed;
 use hellas_xet::{Chunk, XetHash};
+use sha2::Digest as _;
 
 /// What a file must still look like for its recorded hash to be reused.
 ///
@@ -128,11 +138,24 @@ impl FileIdentity {
     }
 }
 
+#[derive(Debug, Default)]
+struct State {
+    entries: HashMap<FileIdentity, Indexed>,
+    /// Files a version 1 index had recorded that have not yet been re-hashed;
+    /// they may be hashed once even under [`crate::content::IndexMode::Require`].
+    /// Only identities are kept here — never legacy digests or chunks.
+    outdated: HashSet<FileIdentity>,
+    /// Legacy identities that were re-hashed and verified in this process;
+    /// prioritized ahead of unrelated entries during bounded saves so a tight
+    /// cap cannot evict a migrated lower file.
+    migrated: HashSet<FileIdentity>,
+}
+
 /// Verified identities belong to one store. Explicit rechecks forget only
 /// the descriptor identity being indexed, preserving unrelated records.
 #[derive(Debug, Default)]
 pub struct Records {
-    entries: Mutex<HashMap<FileIdentity, Indexed>>,
+    state: Mutex<State>,
 }
 
 /// Walk regular lower files without following nested symlinks; an explicitly
@@ -202,11 +225,11 @@ impl Records {
         let metadata = file.metadata()?;
         let identity = FileIdentity::of(&metadata);
         if recheck {
-            self.forget(identity);
+            self.forget_verified(identity);
         }
         let indexed = match self.get(&metadata) {
             Some(indexed) => indexed,
-            None if matches!(mode, IndexMode::Require) => {
+            None if matches!(mode, IndexMode::Require) && !self.outdated(identity) => {
                 return Err(Error::Invalid("lower file requires an index record"));
             }
             None => {
@@ -233,16 +256,32 @@ impl Records {
     ///
     /// Keyed on identity rather than path, so one blob reached through
     /// two revisions' snapshot symlinks is hashed once.
+    ///
+    /// A record that contradicts the file's length is not reused.
     #[must_use]
     pub fn get(&self, metadata: &Metadata) -> Option<Indexed> {
         if !FileIdentity::REMEMBERS {
             return None;
         }
         let identity = FileIdentity::of(metadata);
-        self.entries
+        self.state
             .lock()
             .ok()
-            .and_then(|entries| entries.get(&identity).cloned())
+            .and_then(|state| state.entries.get(&identity).cloned())
+            .filter(|indexed| {
+                indexed.len == metadata.len()
+                    && indexed
+                        .chunks
+                        .iter()
+                        .try_fold(0_u64, |sum, chunk| sum.checked_add(chunk.data_len))
+                        == Some(indexed.len)
+            })
+    }
+
+    fn outdated(&self, identity: FileIdentity) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|state| state.outdated.contains(&identity))
     }
 
     /// Records what indexing this file produced.
@@ -255,19 +294,32 @@ impl Records {
             return;
         }
         let identity = FileIdentity::of(metadata);
-        let mut entries = self
-            .entries
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        entries.insert(identity, indexed.clone());
+        if state.outdated.remove(&identity) {
+            state.migrated.insert(identity);
+        }
+        state.entries.insert(identity, indexed.clone());
+    }
+
+    fn forget_verified(&self, identity: FileIdentity) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.entries.remove(&identity);
     }
 
     pub(crate) fn forget(&self, identity: FileIdentity) {
-        let mut entries = self
-            .entries
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        entries.remove(&identity);
+        state.entries.remove(&identity);
+        state.outdated.remove(&identity);
+        state.migrated.remove(&identity);
     }
 }
 
@@ -276,7 +328,9 @@ impl Records {
 const MAGIC: &[u8; 8] = b"HELLASFR";
 /// Bumped whenever the record layout changes. Old files are discarded,
 /// never reinterpreted.
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
+/// The same layout without the trailing checksum.
+const UNCHECKED_VERSION: u32 = 1;
 /// Maximum persisted cache file accepted or produced. A 1 GiB ceiling keeps
 /// very large multi-terabyte content indexes practical while preventing an
 /// untrusted or corrupt index from driving an unbounded allocation.
@@ -285,8 +339,12 @@ const MAX_FASTRESUME_INDEX_BYTES: usize = 1024 * 1024 * 1024;
 /// allowing an attacker-controlled record count to size an unbounded table.
 const MAX_FASTRESUME_RECORDS: usize = 1_000_000;
 const FASTRESUME_HEADER_BYTES: usize = 8 + 4 + 8;
-const FASTRESUME_RECORD_FIXED_BYTES: usize = 8 + 8 + 8 + 16 + 16 + 32 + 8 + 8;
+const FASTRESUME_IDENTITY_BYTES: usize = 8 + 8 + 8 + 16 + 16;
+const FASTRESUME_RECORD_FIXED_BYTES: usize = FASTRESUME_IDENTITY_BYTES + 32 + 8 + 8;
 const FASTRESUME_CHUNK_BYTES: usize = 32 + 8;
+const FASTRESUME_PENDING_COUNT_BYTES: usize = 8;
+/// SHA-256 of every byte before it.
+const FASTRESUME_CHECKSUM_BYTES: usize = 32;
 
 /// Writes a bounded subset of remembered records to `path`, atomically.
 ///
@@ -305,57 +363,100 @@ const FASTRESUME_CHUNK_BYTES: usize = 32 + 8;
 impl Records {
     #[allow(clippy::missing_errors_doc, reason = "documented on the item above")]
     pub fn save(&self, path: &Path) -> std::io::Result<usize> {
-        let records = match self.entries.lock() {
-            Ok(entries) => entries,
+        self.save_with_limits(path, MAX_FASTRESUME_RECORDS, MAX_FASTRESUME_INDEX_BYTES)
+    }
+
+    fn save_with_limits(
+        &self,
+        path: &Path,
+        max_records: usize,
+        max_bytes: usize,
+    ) -> std::io::Result<usize> {
+        let state = match self.state.lock() {
+            Ok(state) => state,
             Err(_) => return Ok(0),
         };
-
-        let capacity = records
+        let mut pending: Vec<FileIdentity> = state
+            .outdated
+            .iter()
+            .copied()
+            .filter(|id| !state.entries.contains_key(id))
+            .collect();
+        let (migrated, other): (Vec<_>, Vec<_>) = state
+            .entries
+            .iter()
+            .partition(|(id, _)| state.migrated.contains(id));
+        let total_migration = pending
             .len()
-            .min(MAX_FASTRESUME_RECORDS)
+            .checked_add(migrated.len())
+            .filter(|&n| n <= max_records)
+            .ok_or_else(|| invalid_data("pending fastresume identities exceed record limit"))?;
+        let min_tail = tail_bytes(total_migration)
+            .filter(|&t| {
+                max_bytes
+                    .checked_sub(t)
+                    .is_some_and(|h| h >= FASTRESUME_HEADER_BYTES)
+            })
+            .ok_or_else(|| invalid_data("pending fastresume identities exceed byte limit"))?;
+
+        let capacity = state
+            .entries
+            .len()
+            .min(max_records)
             .saturating_mul(128)
-            .clamp(FASTRESUME_HEADER_BYTES, MAX_FASTRESUME_INDEX_BYTES);
+            .saturating_add(FASTRESUME_HEADER_BYTES + min_tail)
+            .min(max_bytes);
         let mut out = Vec::with_capacity(capacity);
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
         out.extend_from_slice(&0_u64.to_le_bytes());
         let mut saved = 0_usize;
-        for (identity, indexed) in records.iter() {
-            if saved == MAX_FASTRESUME_RECORDS {
+
+        // Write migrated legacy entries first; under a tight byte cap that
+        // cannot fit a migrated record alongside remaining pending identities,
+        // keep its identity in pending so Require mode still succeeds.
+        let mut remaining_migrated = migrated.len();
+        for (&identity, indexed) in migrated {
+            remaining_migrated -= 1;
+            let limit = max_bytes
+                - tail_bytes(pending.len() + remaining_migrated)
+                    .expect("reserved count <= total_migration");
+            if verified_record_bytes(indexed)
+                .and_then(|n| out.len().checked_add(n))
+                .is_some_and(|end| end <= limit)
+            {
+                write_verified(&mut out, identity, indexed);
+                saved += 1;
+            } else {
+                pending.push(identity);
+            }
+        }
+        let verified_limit = max_records - pending.len();
+        let verified_end = max_bytes - tail_bytes(pending.len()).expect("pending <= total");
+        for (&identity, indexed) in other {
+            if saved == verified_limit {
                 break;
             }
-            let Some(record_bytes) = indexed
-                .chunks
-                .len()
-                .checked_mul(FASTRESUME_CHUNK_BYTES)
-                .and_then(|chunks| FASTRESUME_RECORD_FIXED_BYTES.checked_add(chunks))
-            else {
-                continue;
-            };
-            if out
-                .len()
-                .checked_add(record_bytes)
-                .is_none_or(|total| total > MAX_FASTRESUME_INDEX_BYTES)
+            if verified_record_bytes(indexed)
+                .and_then(|n| out.len().checked_add(n))
+                .is_some_and(|end| end <= verified_end)
             {
-                continue;
+                write_verified(&mut out, identity, indexed);
+                saved += 1;
             }
-            out.extend_from_slice(&identity.dev.to_le_bytes());
-            out.extend_from_slice(&identity.ino.to_le_bytes());
-            out.extend_from_slice(&identity.size.to_le_bytes());
-            out.extend_from_slice(&identity.mtime_ns.to_le_bytes());
-            out.extend_from_slice(&identity.ctime_ns.to_le_bytes());
-            out.extend_from_slice(indexed.id.as_bytes());
-            out.extend_from_slice(&indexed.len.to_le_bytes());
-            out.extend_from_slice(&(indexed.chunks.len() as u64).to_le_bytes());
-            for chunk in &indexed.chunks {
-                out.extend_from_slice(chunk.hash.as_bytes());
-                out.extend_from_slice(&chunk.data_len.to_le_bytes());
-            }
-            saved += 1;
         }
         out[12..FASTRESUME_HEADER_BYTES]
             .copy_from_slice(&u64::try_from(saved).unwrap_or(u64::MAX).to_le_bytes());
-        drop(records);
+        out.extend_from_slice(
+            &u64::try_from(pending.len())
+                .unwrap_or(u64::MAX)
+                .to_le_bytes(),
+        );
+        for identity in pending {
+            write_identity(&mut out, identity);
+        }
+        drop(state);
+        out.extend_from_slice(&sha2::Sha256::digest(&out));
 
         let parent = path
             .parent()
@@ -365,6 +466,44 @@ impl Records {
         hellas_private::write_atomically(path, ".fastresume.tmp", &out)?;
         Ok(saved)
     }
+}
+
+fn invalid_data(message: &'static str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, message)
+}
+
+fn tail_bytes(pending: usize) -> Option<usize> {
+    pending
+        .checked_mul(FASTRESUME_IDENTITY_BYTES)?
+        .checked_add(FASTRESUME_PENDING_COUNT_BYTES)?
+        .checked_add(FASTRESUME_CHECKSUM_BYTES)
+}
+
+fn verified_record_bytes(indexed: &Indexed) -> Option<usize> {
+    indexed
+        .chunks
+        .len()
+        .checked_mul(FASTRESUME_CHUNK_BYTES)?
+        .checked_add(FASTRESUME_RECORD_FIXED_BYTES)
+}
+
+fn write_verified(out: &mut Vec<u8>, identity: FileIdentity, indexed: &Indexed) {
+    write_identity(out, identity);
+    out.extend_from_slice(indexed.id.as_bytes());
+    out.extend_from_slice(&indexed.len.to_le_bytes());
+    out.extend_from_slice(&(indexed.chunks.len() as u64).to_le_bytes());
+    for chunk in &indexed.chunks {
+        out.extend_from_slice(chunk.hash.as_bytes());
+        out.extend_from_slice(&chunk.data_len.to_le_bytes());
+    }
+}
+
+fn write_identity(out: &mut Vec<u8>, identity: FileIdentity) {
+    out.extend_from_slice(&identity.dev.to_le_bytes());
+    out.extend_from_slice(&identity.ino.to_le_bytes());
+    out.extend_from_slice(&identity.size.to_le_bytes());
+    out.extend_from_slice(&identity.mtime_ns.to_le_bytes());
+    out.extend_from_slice(&identity.ctime_ns.to_le_bytes());
 }
 
 /// Create any missing index-parent components and durably link every new
@@ -387,8 +526,8 @@ fn create_durable_parent(path: &Path) -> std::io::Result<()> {
 /// Reads records from `path` into memory, returning how many were
 /// adopted.
 ///
-/// A file that is missing, truncated, of another version, or otherwise
-/// unreadable yields zero — never an error and never a partial parse.
+/// A file that is missing, truncated, damaged, of another version, or
+/// otherwise unreadable yields zero — never an error and never a partial parse.
 /// The cost of ignoring a cache is a re-hash; the cost of misreading one
 /// is a wrong content id.
 impl Records {
@@ -436,60 +575,115 @@ impl Records {
         let Some(parsed) = parse(&bytes) else {
             return 0;
         };
-        let count = parsed.len();
-        let mut entries = self
-            .entries
+        let count = parsed.verified.len();
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (identity, indexed) in parsed {
-            entries.entry(identity).or_insert(indexed);
+        // While pending legacy identities remain, keep loaded verified
+        // identities protected across subsequent bounded saves so an already
+        // migrated file cannot be dropped before migration finishes.
+        let migrating = !parsed.pending.is_empty();
+        for (identity, indexed) in parsed.verified {
+            if state.outdated.remove(&identity) || migrating {
+                state.migrated.insert(identity);
+            }
+            state.entries.entry(identity).or_insert(indexed);
+        }
+        for identity in parsed.pending {
+            if !state.entries.contains_key(&identity) {
+                state.outdated.insert(identity);
+            }
         }
         count
     }
 }
 
-fn parse(bytes: &[u8]) -> Option<Vec<(FileIdentity, Indexed)>> {
+struct Parsed {
+    verified: Vec<(FileIdentity, Indexed)>,
+    pending: Vec<FileIdentity>,
+}
+
+fn parse(bytes: &[u8]) -> Option<Parsed> {
+    let version = u32::from_le_bytes(bytes.get(8..12)?.try_into().ok()?);
+    let bytes = match version {
+        UNCHECKED_VERSION => bytes,
+        FORMAT_VERSION => {
+            let (body, checksum) = bytes.split_last_chunk::<FASTRESUME_CHECKSUM_BYTES>()?;
+            (sha2::Sha256::digest(body).as_slice() == checksum).then_some(body)?
+        }
+        _ => return None,
+    };
     let mut at = 0;
-    let mut take = |n: usize| -> Option<&[u8]> {
-        let slice = bytes.get(at..at + n)?;
-        at += n;
+    let take = |at: &mut usize, n: usize| -> Option<&[u8]> {
+        let slice = bytes.get(*at..at.checked_add(n)?)?;
+        *at += n;
         Some(slice)
     };
-    if take(8)? != MAGIC {
+    let take_u64 = |at: &mut usize| Some(u64::from_le_bytes(take(at, 8)?.try_into().ok()?));
+    let take_i128 = |at: &mut usize| Some(i128::from_le_bytes(take(at, 16)?.try_into().ok()?));
+    let take_usize = |at: &mut usize| usize::try_from(take_u64(at)?).ok();
+    let take_id = |at: &mut usize| {
+        Some(FileIdentity {
+            dev: take_u64(at)?,
+            ino: take_u64(at)?,
+            size: take_u64(at)?,
+            mtime_ns: take_i128(at)?,
+            ctime_ns: take_i128(at)?,
+        })
+    };
+    if take(&mut at, 8)? != MAGIC {
         return None;
     }
-    if u32::from_le_bytes(take(4)?.try_into().ok()?) != FORMAT_VERSION {
-        return None;
-    }
-    let count = usize::try_from(u64::from_le_bytes(take(8)?.try_into().ok()?)).ok()?;
+    take(&mut at, 4)?;
+    let count = take_usize(&mut at)?;
     if count > MAX_FASTRESUME_RECORDS {
         return None;
     }
-
-    let mut parsed = Vec::with_capacity(count.min(4096));
+    if version == UNCHECKED_VERSION {
+        let mut pending = Vec::with_capacity(count.min(4096));
+        for _ in 0..count {
+            let identity = take_id(&mut at)?;
+            take(&mut at, 40)?; // validate framing while discarding untrusted v1 digest/len
+            let chunks = take_usize(&mut at)?.checked_mul(FASTRESUME_CHUNK_BYTES)?;
+            take(&mut at, chunks)?;
+            pending.push(identity);
+        }
+        return (at == bytes.len()).then_some(Parsed {
+            verified: Vec::new(),
+            pending,
+        });
+    }
+    let mut verified = Vec::with_capacity(count.min(4096));
     for _ in 0..count {
-        let identity = FileIdentity {
-            dev: u64::from_le_bytes(take(8)?.try_into().ok()?),
-            ino: u64::from_le_bytes(take(8)?.try_into().ok()?),
-            size: u64::from_le_bytes(take(8)?.try_into().ok()?),
-            mtime_ns: i128::from_le_bytes(take(16)?.try_into().ok()?),
-            ctime_ns: i128::from_le_bytes(take(16)?.try_into().ok()?),
-        };
-        let id = XetHash::from_bytes(take(32)?.try_into().ok()?);
-        let len = u64::from_le_bytes(take(8)?.try_into().ok()?);
-        let chunk_count = usize::try_from(u64::from_le_bytes(take(8)?.try_into().ok()?)).ok()?;
+        let identity = take_id(&mut at)?;
+        let id = XetHash::from_bytes(take(&mut at, 32)?.try_into().ok()?);
+        let len = take_u64(&mut at)?;
+        let chunk_count = take_usize(&mut at)?;
         let mut chunks = Vec::with_capacity(chunk_count.min(1 << 20));
         for _ in 0..chunk_count {
-            let hash = XetHash::from_bytes(take(32)?.try_into().ok()?);
-            chunks.push(Chunk::new(
-                hash,
-                u64::from_le_bytes(take(8)?.try_into().ok()?),
-            ));
+            let hash = XetHash::from_bytes(take(&mut at, 32)?.try_into().ok()?);
+            chunks.push(Chunk::new(hash, take_u64(&mut at)?));
         }
-        parsed.push((identity, Indexed { id, chunks, len }));
+        verified.push((identity, Indexed { id, chunks, len }));
     }
-    // Trailing bytes mean this is not the file we think it is.
-    (at == bytes.len()).then_some(parsed)
+    let pending = if at == bytes.len() {
+        // Pre-pending checksummed v2 files end immediately after verified records.
+        Vec::new()
+    } else {
+        let pending_count = take_usize(&mut at)?;
+        if count
+            .checked_add(pending_count)
+            .is_none_or(|total| total > MAX_FASTRESUME_RECORDS)
+            || pending_count.checked_mul(FASTRESUME_IDENTITY_BYTES) != bytes.len().checked_sub(at)
+        {
+            return None;
+        }
+        (0..pending_count)
+            .map(|_| take_id(&mut at))
+            .collect::<Option<Vec<_>>>()?
+    };
+    (at == bytes.len()).then_some(Parsed { verified, pending })
 }
 
 /// True when `path` cannot be content: HuggingFace caches carry lock
