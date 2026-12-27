@@ -19,7 +19,7 @@ fn output_error(error: impl std::fmt::Display) -> BackendError {
 
 pub(super) fn text_events(
     PreparedGeneration {
-        chat,
+        mut chat,
         mut prepared,
         prompt_tokens,
         presentation,
@@ -27,7 +27,6 @@ pub(super) fn text_events(
     accepted: Option<ExecutionProvenance>,
 ) -> impl futures::Stream<Item = Result<BackendEvent, BackendError>> + Send {
     try_stream! {
-        let mut tools = chat.unwrap_or_else(hellas_presentation::chat::ChatTurn::plain);
         let mut signed = None;
         let mut decoder = TextOutputDecoder::new(&presentation);
         let mut pending = Vec::new();
@@ -56,10 +55,9 @@ pub(super) fn text_events(
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(invalid)?;
                     pending.drain(..tokens.len() * 8);
-                    let delta = decoder.push_bytes(&hellas_rpc::encode_token_ids(&tokens))
-                        .map_err(invalid)?;
+                    let delta = decoder.push(&tokens).map_err(output_error)?;
                     if !delta.is_empty() {
-                        for event in tools.feed(&delta).map_err(output_error)? { yield event.into(); }
+                        for event in chat.feed(&delta).map_err(output_error)? { yield event.into(); }
                     }
                 }
                 ComputeEvent::Done { output, .. } => {
@@ -80,16 +78,22 @@ pub(super) fn text_events(
                     let text_artifact = emitted.content_id().map_err(invalid)?.digest();
                     let delta = decoder.finish().map_err(invalid)?;
                     if !delta.is_empty() {
-                        for event in tools.feed(&delta).map_err(output_error)? { yield event.into(); }
+                        for event in chat.feed(&delta).map_err(output_error)? { yield event.into(); }
                     }
                     info!(%text_artifact, provenance = ?accepted, output_tokens, ?stop_reason, "gateway stream ready");
                     if let Some(transcript) = signed {
                         yield BackendEvent::Provenance(completed_provenance(accepted.as_ref(), &transcript));
                     }
                     let stop = stop_reason_from_runtime(stop_reason);
-                    for event in tools.finish(stop).map_err(output_error)? { yield event.into(); }
+                    for event in chat.finish(stop).map_err(output_error)? { yield event.into(); }
                     yield OutputEvent::Finished {
-                        stop_reason: if tools.called() { hellas_adaptors::StopReason::ToolCall } else { stop },
+                        // Only a turn the model ended itself ended for its calls.
+                        stop_reason: match stop {
+                            hellas_adaptors::StopReason::EndOfText if chat.called() => {
+                                hellas_adaptors::StopReason::ToolCall
+                            }
+                            stop => stop,
+                        },
                         usage: Some(usage(prompt_tokens, output_tokens)),
                     }.into();
                     return;
@@ -145,7 +149,7 @@ mod tests {
         }));
         let stream = text_events(
             PreparedGeneration {
-                chat: None,
+                chat: hellas_presentation::chat::ChatTurn::plain(),
                 prepared: Box::pin(
                     futures::stream::iter(events).map(|event| event.map(crate::WorkEvent::Output)),
                 ),
@@ -172,6 +176,66 @@ mod tests {
         }
         assert_eq!(text, "hi");
         assert!(completed);
+    }
+
+    /// Token bytes are checked before any reach the tokenizer.
+    #[tokio::test]
+    async fn malformed_token_bytes_are_not_decoded() {
+        let presentation = Arc::new(
+            hellas_presentation::TextPresentation::from_gguf(
+                &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../client/src/model/package/mini-qwen3.gguf"),
+            )
+            .unwrap(),
+        );
+        let beyond = (u64::from(u32::MAX) + 1).to_le_bytes();
+        for (offset, bytes, expected) in [
+            (0, &beyond[..], "number too large"),
+            (8, &[0; 8][..], "noncontiguous"),
+            (0, &[0; 7][..], "incomplete text token stream"),
+        ] {
+            let events = [
+                ComputeEvent::Output(ArtifactChunk {
+                    name: "emitted".into(),
+                    format: "catena.u64le.v1".into(),
+                    offset,
+                    bytes: JsonBytes(bytes.to_vec()),
+                }),
+                ComputeEvent::Done {
+                    provider: hellas_auth::PublicKey::Secp256k1([0x02; 33]),
+                    output: InvocationOutput {
+                        outcome: Outcome::Succeeded,
+                        artifacts: vec![Artifact::new(
+                            "emitted",
+                            "catena.u64le.v1",
+                            bytes.to_vec(),
+                        )],
+                        metadata: JsonBytes(
+                            hellas_rpc::canonical_dag_cbor(&RunMetadata {
+                                steps: 1,
+                                stop: Some(StopReason::MaxSteps),
+                            })
+                            .unwrap(),
+                        ),
+                    },
+                },
+            ];
+            let events = text_events(
+                PreparedGeneration {
+                    chat: hellas_presentation::chat::ChatTurn::plain(),
+                    prepared: Box::pin(futures::stream::iter(
+                        events.map(|event| Ok(crate::WorkEvent::Output(event))),
+                    )),
+                    prompt_tokens: 1,
+                    presentation: presentation.clone(),
+                },
+                None,
+            )
+            .collect::<Vec<_>>()
+            .await;
+            let error = events.last().unwrap().as_ref().unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
     }
 
     /// Output that breaks the turn's tool contract is the model's, and the
@@ -203,7 +267,7 @@ mod tests {
         let canonical = adaptor.to_execution_request(&parsed).unwrap().canonical;
         let chat = presentation.prepare(&canonical).unwrap().turn;
         let prepared = PreparedGeneration {
-            chat: Some(chat),
+            chat,
             prepared: Box::pin(futures::stream::iter([Ok(crate::WorkEvent::Output(
                 ComputeEvent::Done {
                     output: InvocationOutput {
@@ -226,5 +290,77 @@ mod tests {
         let events = text_events(prepared, None).collect::<Vec<_>>().await;
         let error = events.last().unwrap().as_ref().unwrap_err();
         assert!(matches!(error, BackendError::Output(_)), "{error}");
+    }
+
+    #[tokio::test]
+    async fn qa_an_earlier_tool_call_does_not_hide_max_steps_on_later_text() {
+        use hellas_adaptors::{
+            RawRequest, WireAdaptor, openai::chat_completions::OpenAiChatCompletionsAdaptor,
+        };
+        let presentation = Arc::new(
+            hellas_presentation::TextPresentation::from_gguf(
+                &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../client/src/model/package/mini-qwen3.gguf"),
+            )
+            .unwrap(),
+        );
+        let adaptor = OpenAiChatCompletionsAdaptor;
+        let parsed = adaptor.parse(RawRequest::from_value(serde_json::json!({
+            "model":"m","messages":[{"role":"user","content":"hi"}],
+            "tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]
+        })).unwrap()).unwrap();
+        let canonical = adaptor.to_execution_request(&parsed).unwrap().canonical;
+        let mut chat = presentation.prepare(&canonical).unwrap().turn;
+        // Seed the parser at a completed call. The miniature tokenizer can now emit "hi".
+        chat.feed(r#"<tool_call>{"name":"f","arguments":{}}</tool_call>"#)
+            .unwrap();
+        assert!(chat.called());
+        let bytes: Vec<_> = [0u64, 1].into_iter().flat_map(u64::to_le_bytes).collect();
+        let events = [
+            ComputeEvent::Output(ArtifactChunk {
+                name: "emitted".into(),
+                format: "catena.u64le.v1".into(),
+                offset: 0,
+                bytes: JsonBytes(bytes.clone()),
+            }),
+            ComputeEvent::Done {
+                output: InvocationOutput {
+                    outcome: Outcome::Succeeded,
+                    artifacts: vec![Artifact::new("emitted", "catena.u64le.v1", bytes)],
+                    metadata: JsonBytes(
+                        hellas_rpc::canonical_dag_cbor(&RunMetadata {
+                            steps: 2,
+                            stop: Some(StopReason::MaxSteps),
+                        })
+                        .unwrap(),
+                    ),
+                },
+                provider: hellas_auth::PublicKey::Secp256k1([0x02; 33]),
+            },
+        ];
+        let events = text_events(
+            PreparedGeneration {
+                chat,
+                prompt_tokens: 1,
+                presentation,
+                prepared: Box::pin(futures::stream::iter(
+                    events.map(|e| Ok(crate::WorkEvent::Output(e))),
+                )),
+            },
+            None,
+        )
+        .collect::<Vec<_>>()
+        .await;
+        let terminal = events.last().unwrap().as_ref().unwrap();
+        assert!(
+            matches!(
+                terminal,
+                BackendEvent::Output(OutputEvent::Finished {
+                    stop_reason: hellas_adaptors::StopReason::MaxOutputTokens,
+                    ..
+                })
+            ),
+            "{events:?}"
+        );
     }
 }

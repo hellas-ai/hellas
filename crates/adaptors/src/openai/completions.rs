@@ -1,12 +1,17 @@
 use serde_json::{Value as JsonValue, json};
 
-use super::{finish_reason_json, usage_json};
+use super::{
+    done_event, error_event, failed_response, finish_reason_json, stop_strings, usage_json,
+};
 
 use crate::{
     AdaptorError, AdaptorResult, CanonicalExecution, ExecutionRequest, ExecutionResult, Input,
     ModelRef, OutputEvent, OutputItem, RawRequest, RenderContext, StopReason, TextChannel,
-    WireAdaptor, WireEventData, WireResponse, WireStreamEvent,
-    json::{attach_hellas, json_to_wire_string, optional_bool, optional_u32, required_string},
+    WireAdaptor, WireResponse, WireStreamEvent,
+    json::{
+        attach_hellas, json_to_wire_string, optional_bool, optional_f32, optional_u32, present,
+        required_string, structured_delta_string,
+    },
 };
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -20,6 +25,9 @@ pub struct ParsedCompletionRequest {
     pub max_tokens: Option<u32>,
     pub stream: Option<bool>,
     pub include_usage: bool,
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub stop: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,19 +75,7 @@ impl WireAdaptor for OpenAiCompletionsAdaptor {
         context: RenderContext,
     ) -> AdaptorResult<WireResponse> {
         if let Some(error) = result.error {
-            return Ok(WireResponse::json(
-                500,
-                attach_hellas(
-                    json!({
-                        "error": {
-                            "message": error.message,
-                            "type": "server_error",
-                            "code": error.code.unwrap_or_else(|| "server_error".to_string()),
-                        }
-                    }),
-                    result.provenance.as_ref(),
-                ),
-            ));
+            return Ok(failed_response(error, result.provenance.as_ref()));
         }
         let mut body = json!({
             "id": context.response_id,
@@ -114,21 +110,14 @@ impl WireAdaptor for OpenAiCompletionsAdaptor {
         match event {
             OutputEvent::TextDelta {
                 delta,
-                channel: TextChannel::Output | TextChannel::Reasoning,
+                channel: TextChannel::Output,
                 ..
-            }
-            | OutputEvent::StructuredOutputDelta(crate::StructuredDelta::Text(delta)) => {
-                Ok(vec![WireStreamEvent::json(
-                    None,
-                    completion_chunk_json(state, delta, None),
-                )])
-            }
-            OutputEvent::StructuredOutputDelta(crate::StructuredDelta::Json(value)) => {
-                Ok(vec![WireStreamEvent::json(
-                    None,
-                    completion_chunk_json(state, json_to_wire_string(&value), None),
-                )])
-            }
+            } => Ok(vec![text_chunk(state, delta, None)]),
+            OutputEvent::StructuredOutputDelta(delta) => Ok(vec![text_chunk(
+                state,
+                structured_delta_string(delta),
+                None,
+            )]),
             OutputEvent::ToolCallStart(_)
             | OutputEvent::ToolCallArgumentsDelta(_)
             | OutputEvent::ToolCallEnd(_)
@@ -139,7 +128,12 @@ impl WireAdaptor for OpenAiCompletionsAdaptor {
                 state.usage = Some(usage);
                 Ok(Vec::new())
             }
-            OutputEvent::ProviderItem(_)
+            // This format has one text, the answer. Its finish reason tells of
+            // a refusal.
+            OutputEvent::TextDelta { .. }
+            | OutputEvent::ProviderItem(_)
+            | OutputEvent::StopSequence(_)
+            | OutputEvent::TextPart { .. }
             | OutputEvent::TextAnnotation(_)
             | OutputEvent::ReasoningItem(_)
             | OutputEvent::Logprobs(_) => Ok(Vec::new()),
@@ -147,20 +141,9 @@ impl WireAdaptor for OpenAiCompletionsAdaptor {
                 self.attest(state, provenance.into());
                 Ok(Vec::new())
             }
-            OutputEvent::Error { message, code } => Ok(vec![WireStreamEvent::json(
-                None,
-                json!({
-                    "error": {
-                        "message": message,
-                        "code": code,
-                    },
-                }),
-            )]),
+            OutputEvent::Error { message, code } => Ok(vec![error_event(message, code)]),
             OutputEvent::Finished { stop_reason, usage } => {
-                let mut events = vec![WireStreamEvent::json(
-                    None,
-                    completion_chunk_json(state, String::new(), Some(stop_reason)),
-                )];
+                let mut events = vec![text_chunk(state, String::new(), Some(stop_reason))];
                 if request.include_usage
                     && let Some(usage) = usage.or(state.usage)
                 {
@@ -168,10 +151,7 @@ impl WireAdaptor for OpenAiCompletionsAdaptor {
                     chunk["usage"] = usage_json(usage);
                     events.push(WireStreamEvent::json(None, chunk));
                 }
-                events.push(WireStreamEvent {
-                    name: None,
-                    data: WireEventData::Text("[DONE]".to_string()),
-                });
+                events.push(done_event());
                 Ok(events)
             }
         }
@@ -204,6 +184,10 @@ impl ParsedCompletionRequest {
         let max_tokens = optional_u32(object, "max_tokens")?;
         let stream = optional_bool(object, "stream")?;
         let include_usage = super::stream_include_usage(object)?;
+        refuse_unsupported(object)?;
+        let temperature = optional_f32(object, "temperature")?;
+        let top_p = optional_f32(object, "top_p")?;
+        let stop = stop_strings(object)?;
         Ok(Self {
             raw,
             model,
@@ -211,6 +195,9 @@ impl ParsedCompletionRequest {
             max_tokens,
             stream,
             include_usage,
+            temperature,
+            top_p,
+            stop,
         })
     }
 
@@ -219,24 +206,62 @@ impl ParsedCompletionRequest {
             ModelRef::new(self.model.clone()),
             Input::Text(self.prompt.clone()),
         );
-        if let Some(max_tokens) = self.max_tokens {
-            canonical.sampling.max_output_tokens = Some(max_tokens);
-        }
+        canonical.sampling.max_output_tokens = self.max_tokens;
+        canonical.sampling.temperature = self.temperature;
+        canonical.sampling.top_p = self.top_p;
+        canonical.sampling.stop = self.stop.clone();
         Ok(ExecutionRequest::new(canonical))
     }
+}
+
+/// Controls that would change the answer and that no execution honours. One
+/// set to its own default, in its own type, asks for nothing.
+fn refuse_unsupported(object: &serde_json::Map<String, JsonValue>) -> AdaptorResult<()> {
+    let one = |value: &JsonValue| value.as_u64() == Some(1);
+    let zero = |value: &JsonValue| value.as_f64() == Some(0.0);
+    let off = |value: &JsonValue| value.as_bool() == Some(false);
+    let empty = |value: &JsonValue| value.as_str() == Some("");
+    let none = |value: &JsonValue| value.as_object().is_some_and(|bias| bias.is_empty());
+    let never = |_: &JsonValue| false;
+    type IsDefault = fn(&JsonValue) -> bool;
+    let controls: [(&str, IsDefault); 9] = [
+        ("n", one),
+        ("best_of", one),
+        ("presence_penalty", zero),
+        ("frequency_penalty", zero),
+        ("echo", off),
+        ("suffix", empty),
+        ("logit_bias", none),
+        ("logprobs", never),
+        ("seed", never),
+    ];
+    for (field, is_default) in controls {
+        if present(object, field).is_some_and(|value| !is_default(value)) {
+            return Err(AdaptorError::unsupported(format!(
+                "text completions do not support this `{field}`"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn output_text(output: &[OutputItem]) -> String {
     output
         .iter()
         .map(|item| match item {
-            OutputItem::Text { text, .. } => text.clone(),
+            OutputItem::Text {
+                text,
+                channel: TextChannel::Output,
+            } => text.clone(),
             OutputItem::StructuredJson(value) | OutputItem::Raw(value) => {
                 json_to_wire_string(value)
             }
-            OutputItem::Annotation(_) | OutputItem::Reasoning(_) | OutputItem::Logprobs(_) => {
-                String::new()
-            }
+            OutputItem::Text { .. }
+            | OutputItem::SameItem
+            | OutputItem::ProviderItem(_)
+            | OutputItem::Annotation(_)
+            | OutputItem::Reasoning(_)
+            | OutputItem::Logprobs(_) => String::new(),
             OutputItem::ToolCall {
                 id,
                 name,
@@ -248,23 +273,20 @@ fn output_text(output: &[OutputItem]) -> String {
                 "arguments": arguments,
             })),
         })
-        .collect::<Vec<_>>()
-        .join("")
+        .collect()
 }
 
-fn completion_chunk_json(
+fn text_chunk(
     state: &CompletionStreamState,
     text: String,
     stop_reason: Option<StopReason>,
-) -> JsonValue {
-    completion_chunk(
-        state,
-        json!([{
-            "index": 0,
-            "text": text,
-            "finish_reason": stop_reason.map(finish_reason_json),
-        }]),
-    )
+) -> WireStreamEvent {
+    let choices = json!([{
+        "index": 0,
+        "text": text,
+        "finish_reason": stop_reason.map(finish_reason_json),
+    }]);
+    WireStreamEvent::json(None, completion_chunk(state, choices))
 }
 
 fn completion_chunk(state: &CompletionStreamState, choices: JsonValue) -> JsonValue {

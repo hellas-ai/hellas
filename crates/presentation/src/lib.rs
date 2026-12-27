@@ -124,8 +124,29 @@ impl TextPresentation {
     }
 
     pub fn decode(&self, tokens: &[u32]) -> Result<String> {
+        for token in tokens {
+            self.check_token(*token)?;
+        }
+        self.decode_known(tokens)
+    }
+
+    fn decode_known(&self, tokens: &[u32]) -> Result<String> {
         let tokens = tokens.iter().copied().map(u64::from).collect::<Vec<_>>();
         self.tokenizer.decode(&tokens, true)
+    }
+
+    /// The tokenizer skips an ID outside its vocabulary, as it skips a special
+    /// token, but such an ID shows that the model and the tokenizer disagree.
+    /// With special tokens kept, a known ID also decodes to nothing if its entry
+    /// is the empty string. A vocabulary has at most one, found by its text.
+    fn check_token(&self, token: u32) -> Result<()> {
+        let id = u64::from(token);
+        anyhow::ensure!(
+            !self.tokenizer.decode(&[id], false)?.is_empty()
+                || self.tokenizer.special_token_id("").ok() == Some(id),
+            "token {token} is not in the model's vocabulary"
+        );
+        Ok(())
     }
 }
 
@@ -148,21 +169,25 @@ impl<'a> TextOutputDecoder<'a> {
     }
 
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Result<String> {
-        let tokens = hellas_rpc::decode_token_ids(bytes)?;
-        if tokens.is_empty() {
-            return Ok(String::new());
-        }
-        self.token_ids.extend(&tokens);
+        self.push(&hellas_rpc::decode_token_ids(bytes)?)
+    }
+
+    /// The text `tokens` complete.
+    pub fn push(&mut self, tokens: &[u32]) -> Result<String> {
         let mut delta = String::new();
-        for token in tokens {
-            if let Some(text) = self
+        for &token in tokens {
+            self.token_ids.push(token);
+            let text = self
                 .stream
                 .step(token)
                 .map_err(anyhow::Error::msg)
                 .context("failed to decode streamed token")?
-            {
-                delta.push_str(&text);
+                .unwrap_or_default();
+            // Only a token that adds no text can be an unknown one.
+            if text.is_empty() {
+                self.presentation.check_token(token)?;
             }
+            delta.push_str(&text);
         }
         self.decoded.push_str(&delta);
         Ok(delta)
@@ -173,7 +198,7 @@ impl<'a> TextOutputDecoder<'a> {
     /// complete its UTF-8 character instead of leaving a replacement character.
     pub fn finish(self) -> Result<String> {
         self.presentation
-            .decode(&self.token_ids)?
+            .decode_known(&self.token_ids)?
             .strip_prefix(&self.decoded)
             .context("final tokenizer decode revised already-emitted text")
             .map(str::to_owned)
@@ -332,5 +357,43 @@ mod tests {
         let mut decoder = TextOutputDecoder::new(&presentation);
         assert_eq!(decoder.push_bytes(&first).unwrap(), "");
         assert_eq!(decoder.finish().unwrap(), "�");
+    }
+
+    #[test]
+    fn qa_missing_vocabulary_id_is_not_silently_omitted() {
+        let display = presentation(); // hello=0, world=1, <unk>=2
+        let ids = [0, 99, 1];
+        let mut streamed = TextOutputDecoder::new(&display);
+        let delta = streamed.push_bytes(&hellas_rpc::encode_token_ids(&ids));
+        let end = streamed.finish();
+        let decoded = display.decode(&ids);
+        assert!(
+            decoded.is_err() && (delta.is_err() || end.is_err()),
+            "unknown ID 99 disappeared: full={decoded:?}, stream={delta:?}+{end:?}"
+        );
+    }
+
+    /// An empty entry and a special token add no text but are the model's own;
+    /// only an ID that names no entry is refused.
+    #[test]
+    fn tokens_without_text_are_told_from_unknown_ones() {
+        let display = TextPresentation {
+            tokenizer: tokenizer(
+                r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[{"id":4,"content":"<|end|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},"model":{"type":"WordLevel","vocab":{"a":0,"":1,"b":2,"<|end|>":4},"unk_token":"a"}}"#,
+            ),
+            chat_template: template(false),
+            architecture: ModelArchitecture::Qwen3Dense,
+        };
+        let known = [0, 1, 2, 4, 1];
+        assert_eq!(display.decode(&known).unwrap(), "ab");
+        let mut stream = TextOutputDecoder::new(&display);
+        assert_eq!(stream.push(&known).unwrap(), "ab");
+        assert_eq!(stream.finish().unwrap(), "");
+        // 3 lies in the gap before the special token, 5 past the end.
+        for unknown in [3, 5] {
+            assert!(display.decode(&[0, unknown]).is_err());
+            let mut stream = TextOutputDecoder::new(&display);
+            assert!(stream.push(&[0, unknown]).is_err());
+        }
     }
 }

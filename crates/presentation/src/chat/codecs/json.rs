@@ -5,45 +5,30 @@
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
-use super::super::event::ParserError;
-use super::super::sentinel_engine::{CodecOutcome, DecodedCall, PayloadCodec};
+use super::super::sentinel_engine::{DecodedCall, ParserError, PayloadCodec};
 
 pub(in crate::chat) struct JsonObjectOrArrayCodec;
 
 impl PayloadCodec for JsonObjectOrArrayCodec {
-    fn parse(&self, payload: &str) -> CodecOutcome {
+    fn parse(&self, payload: &str) -> Result<Vec<DecodedCall>, ParserError> {
         let trimmed = payload.trim();
         if trimmed.is_empty() {
-            return CodecOutcome::Error(ParserError::Malformed("empty tool-call payload".into()));
+            return Err(ParserError::Malformed("empty tool-call payload".into()));
         }
-
-        let value: JsonValue = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(err) => return CodecOutcome::Error(ParserError::from(err)),
-        };
-
-        let items = match value {
+        let items = match serde_json::from_str(trimmed)? {
             JsonValue::Array(items) => items,
-            JsonValue::Object(_) => vec![value],
+            value @ JsonValue::Object(_) => vec![value],
             _ => {
-                return CodecOutcome::Error(ParserError::Malformed(
+                return Err(ParserError::Malformed(
                     "tool-call payload is not an object or array of objects".into(),
                 ));
             }
         };
-
-        let mut calls = Vec::new();
-        for item in items {
-            match call_from_value(item) {
-                Ok((name, args)) => calls.push(DecodedCall { name, args }),
-                Err(err) => return CodecOutcome::PartialThenError { calls, error: err },
-            }
-        }
-        CodecOutcome::Calls(calls)
+        items.into_iter().map(call_from_value).collect()
     }
 }
 
-fn call_from_value(value: JsonValue) -> Result<(String, JsonValue), ParserError> {
+fn call_from_value(value: JsonValue) -> Result<DecodedCall, ParserError> {
     let mut obj = peel_spec_shape_echo(value)
         .ok_or_else(|| ParserError::Malformed("tool-call entry is not a JSON object".into()))?;
 
@@ -61,7 +46,7 @@ fn call_from_value(value: JsonValue) -> Result<(String, JsonValue), ParserError>
         .or_else(|| obj.remove("parameters"))
         .unwrap_or_else(|| JsonValue::Object(JsonMap::new()));
     let args = match args {
-        JsonValue::String(encoded) => serde_json::from_str(&encoded).map_err(ParserError::from)?,
+        JsonValue::String(encoded) => serde_json::from_str(&encoded)?,
         other => other,
     };
     if !matches!(args, JsonValue::Object(_)) {
@@ -69,7 +54,7 @@ fn call_from_value(value: JsonValue) -> Result<(String, JsonValue), ParserError>
             "tool-call `arguments` must be an object".into(),
         ));
     }
-    Ok((name, args))
+    Ok(DecodedCall { name, args })
 }
 
 /// Tolerate one echoed tool-spec wrapper around the generated call.

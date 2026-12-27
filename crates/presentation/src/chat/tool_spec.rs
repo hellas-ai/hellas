@@ -1,50 +1,53 @@
-use super::SchemaError;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use hellas_adaptors::ToolSpec;
+use serde_json::{Value as JsonValue, json};
 use std::collections::HashMap;
 
-/// Offered function schemas, shared by rendering and incremental decoding.
-pub struct ToolDirectory {
-    specs: Vec<ToolSpec>,
-    validators: HashMap<String, jsonschema::Validator>,
+/// `tool` as the chat templates render it.
+pub(super) fn template_tool(tool: &ToolSpec) -> JsonValue {
+    json!({
+        "type": "function",
+        "function": {"name": tool.name, "description": tool.description, "parameters": tool.parameters}
+    })
 }
 
+/// The argument schemas of the offered functions, by name.
+pub struct ToolDirectory(HashMap<String, jsonschema::Validator>);
+
 impl ToolDirectory {
-    pub fn new(specs: Vec<ToolSpec>) -> Result<Self> {
+    pub fn new<'a>(tools: impl IntoIterator<Item = &'a ToolSpec>) -> Result<Self> {
         let mut validators = HashMap::new();
-        for spec in &specs {
-            ensure!(!spec.name.is_empty(), "tool name must not be empty");
+        for tool in tools {
+            ensure!(!tool.name.is_empty(), "tool name must not be empty");
+            let validator = jsonschema::validator_for(&tool.parameters)
+                .with_context(|| format!("invalid schema for tool {}", tool.name))?;
             ensure!(
-                !validators.contains_key(&spec.name),
+                validators.insert(tool.name.clone(), validator).is_none(),
                 "duplicate tool name: {}",
-                spec.name
+                tool.name
             );
-            let validator = jsonschema::validator_for(&spec.parameters)
-                .with_context(|| format!("invalid schema for tool {}", spec.name))?;
-            validators.insert(spec.name.clone(), validator);
         }
-        Ok(Self { specs, validators })
+        Ok(Self(validators))
     }
 
-    pub fn lookup(&self, name: &str) -> Option<(&ToolSpec, &jsonschema::Validator)> {
-        Some((
-            self.specs.iter().find(|spec| spec.name == name)?,
-            self.validators.get(name)?,
-        ))
+    pub fn validator(&self, name: &str) -> Option<&jsonschema::Validator> {
+        self.0.get(name)
     }
 
-    pub fn validate_args(&self, name: &str, args: &serde_json::Value) -> Vec<SchemaError> {
-        self.validators
-            .get(name)
-            .map(|validator| {
-                validator
-                    .iter_errors(args)
-                    .map(|error| SchemaError {
-                        path: error.instance_path().to_string(),
-                        message: error.to_string(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+    /// Whether a call names an offered function and fits its schema.
+    pub fn check(&self, name: &str, arguments: &JsonValue) -> Result<()> {
+        let Some(validator) = self.validator(name) else {
+            bail!("model called an unavailable tool: {name}");
+        };
+        let errors = validator
+            .iter_errors(arguments)
+            .map(|error| format!("{}: {error}", error.instance_path()))
+            .collect::<Vec<_>>();
+        ensure!(
+            errors.is_empty(),
+            "model produced invalid arguments for {name}: {}",
+            errors.join("; ")
+        );
+        Ok(())
     }
 }

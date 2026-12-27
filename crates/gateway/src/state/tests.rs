@@ -568,7 +568,7 @@ async fn generation_controls_are_honoured_or_rejected() {
     })))
     .await
     .unwrap();
-    let mut turn = prepared.chat.expect("tool request prepares a chat turn");
+    let mut turn = prepared.chat;
     let call = "<tool_call>\n{\"name\":\"bash\",\"arguments\":{}}\n</tool_call>";
     turn.feed(call).unwrap();
     let error = turn.feed(call).unwrap_err();
@@ -686,6 +686,11 @@ fn native_capabilities_reject_every_unimplemented_control() {
 
     let base = CanonicalExecution::new(ModelRef::new("m"), Input::Text("hello".into()));
     validate_native_text_request(&base).unwrap();
+    for (choices, accepted) in [(1, true), (0, false), (2, false)] {
+        let mut request = base.clone();
+        request.sampling.choices = Some(choices);
+        assert_eq!(validate_native_text_request(&request).is_ok(), accepted);
+    }
     for (key, value) in [
         ("temperature", json!(0.4)),
         ("top_p", json!(0.8)),

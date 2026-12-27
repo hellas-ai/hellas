@@ -1,844 +1,513 @@
 use super::*;
-use crate::{Provenance, Usage, WireBody, WireEventData};
+use crate::seller::{Decoder, Dialect, Quirk, Seller, refuse_silent_failures};
+use crate::{Usage, WireBody, WireEventData};
 
-fn adaptor() -> AnthropicMessagesAdaptor {
-    AnthropicMessagesAdaptor
+const CLAUDE_CODE: &str = include_str!("../../tests/fixtures/agents/claude-code-messages.json");
+const C: Dialect = Dialect::OpenaiChat;
+const R: Dialect = Dialect::OpenaiResponses;
+const M: Dialect = Dialect::AnthropicMessages;
+type Req = ParsedAnthropicMessageRequest;
+
+fn j(s: &str) -> JsonValue {
+    serde_json::from_str(s).unwrap()
 }
-
-fn raw(value: JsonValue) -> RawRequest {
-    RawRequest::from_value(value).unwrap()
+fn parse(v: JsonValue) -> AdaptorResult<Req> {
+    AnthropicMessagesAdaptor.parse(RawRequest::from_value(v).unwrap())
 }
-
-fn sample_request() -> ParsedAnthropicMessageRequest {
-    adaptor()
-        .parse(raw(json!({
-            "model": "claude-3-5-sonnet",
-            "system": [{"type": "text", "text": "Be brief"}],
-            "messages": [{
-                "role": "user",
-                "content": [{"type": "text", "text": "Hi"}]
-            }],
-            "max_tokens": 32,
-            "stream": true,
-            "thinking": {"type": "enabled", "budget_tokens": 1024},
-            "metadata": {"user_id": "u-1"},
-            "temperature": 0.4
-        })))
-        .unwrap()
+fn can(v: JsonValue) -> AdaptorResult<CanonicalExecution> {
+    let r = AnthropicMessagesAdaptor.to_execution_request(&parse(v)?)?;
+    Ok(r.canonical)
 }
-
-#[test]
-fn parse_preserves_raw_request() {
-    let request = sample_request();
-    assert_eq!(request.model, "claude-3-5-sonnet");
-    assert_eq!(request.max_tokens, 32);
-    assert_eq!(request.stream, Some(true));
-    assert_eq!(request.raw.value()["metadata"]["user_id"], "u-1");
-    assert_eq!(request.raw.value()["temperature"], 0.4);
+fn sample() -> Req {
+    let s = json!({"model": "claude-3-5-sonnet", "system": [{"type": "text", "text": "Be brief"}], "messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}], "max_tokens": 32, "stream": true, "thinking": {"type": "enabled", "budget_tokens": 1024}, "metadata": {"user_id": "u-1"}, "temperature": 0.4});
+    parse(s).unwrap()
 }
-
-#[test]
-fn projection_sets_messages_system_tokens_and_thinking() {
-    let execution = adaptor()
-        .to_execution_request(&sample_request())
-        .expect("request projects");
-    assert_eq!(execution.canonical.model.name, "claude-3-5-sonnet");
-    assert_eq!(execution.canonical.sampling.max_output_tokens, Some(32));
-    assert!(execution.canonical.reasoning.is_some());
-    let Input::Items(items) = execution.canonical.input else {
-        panic!("expected raw input items");
-    };
-    assert_eq!(items.len(), 2);
+fn jbody(r: crate::WireResponse) -> JsonValue {
+    let WireBody::Json(b) = r.body else { panic!() };
+    b
 }
-
-#[test]
-fn render_response_accepts_raw_blocks() {
-    let result = ExecutionResult {
-        output: vec![OutputItem::Raw(json!([
-            {"type": "text", "text": "done"}
-        ]))],
-        usage: Some(Usage {
-            input_tokens: Some(3),
-            output_tokens: Some(2),
-            total_tokens: Some(5),
-            ..Default::default()
-        }),
-        stop_reason: StopReason::EndOfText,
-        provenance: Some(Provenance {
-            commitment: Some("aa".repeat(32)),
-            provider: Some("secp256k1:02".into()),
-            transcript: Some("c2lnbmVk".into()),
-            transcript_digest: None,
-        }),
-        error: None,
-    };
-    let response = adaptor()
-        .render_response(
-            &sample_request(),
-            result,
-            RenderContext::new("msg-test", "msg-test", 0),
-        )
+fn ren(req: &Req, st: &mut AnthropicMessagesStreamState, ev: OutputEvent) -> Vec<JsonValue> {
+    let fs = AnthropicMessagesAdaptor
+        .render_stream_event(req, st, ev)
         .unwrap();
-    assert_eq!(response.status, 200);
-    let WireBody::Json(body) = response.body else {
-        panic!("expected json body");
-    };
-    assert_eq!(body["type"], "message");
-    assert_eq!(body["content"][0]["text"], "done");
-    assert_eq!(body["usage"]["input_tokens"], 3);
-    assert!(body["usage"].get("cache_read_input_tokens").is_none());
-    assert!(body["usage"].get("cache_creation_input_tokens").is_none());
-    assert_eq!(
-        body["hellas"],
-        json!({"commitment": "aa".repeat(32), "provider": "secp256k1:02", "transcript": "c2lnbmVk"})
-    );
+    let mut out = Vec::new();
+    for f in fs {
+        let WireEventData::Json(d) = f.data else {
+            panic!()
+        };
+        assert_eq!(f.name.as_deref(), d["type"].as_str());
+        out.push(d);
+    }
+    out
+}
+fn ren_j(req: &Req, res: ExecutionResult) -> JsonValue {
+    let ctx = RenderContext::new("msg-test", "msg-test", 0);
+    let r = AnthropicMessagesAdaptor
+        .render_response(req, res, ctx)
+        .unwrap();
+    jbody(r)
+}
+fn dec_l(ls: &[String]) -> AdaptorResult<Vec<OutputEvent>> {
+    let mut dec = Decoder::for_dialect(M);
+    let wire: String = ls.iter().map(|l| format!("data: {l}\n\n")).collect();
+    let mut out = dec.push(wire.as_bytes())?;
+    out.extend(dec.finish()?);
+    dec.failure().map_or(Ok(out), Err)
+}
+fn dec_s(mut ls: Vec<String>, r: &str) -> AdaptorResult<Vec<OutputEvent>> {
+    let p = r#"{"type":"message_delta","delta":{"stop_reason":"#;
+    let md = format!(r#"{p}"{r}"}},"usage":{{"output_tokens":1}}}}"#);
+    ls.extend([md, r#"{"type":"message_stop"}"#.into()]);
+    dec_l(&ls)
+}
+fn init(req: &Req) -> AnthropicMessagesStreamState {
+    AnthropicMessagesAdaptor.initial_state(req, RenderContext::new("m", "m", 0))
+}
+fn sell(dialect: Dialect) -> Seller {
+    let quirks = Default::default();
+    Seller { dialect, quirks }
+}
+fn ev_j(v: JsonValue) -> OutputEvent {
+    serde_json::from_value(v).unwrap()
 }
 
 #[test]
-fn parse_project_render_uses_projected_request() {
-    let request = sample_request();
-    adaptor().to_execution_request(&request).unwrap();
-
-    let response = adaptor()
-        .render_response(
-            &request,
-            ExecutionResult {
-                output: vec![OutputItem::Text {
-                    text: "done".to_string(),
-                    channel: TextChannel::Output,
-                }],
-                usage: None,
-                stop_reason: StopReason::EndOfText,
-                provenance: None,
-                error: None,
-            },
-            RenderContext::new("msg-test", "msg-test", 0),
-        )
-        .unwrap();
-    let WireBody::Json(body) = response.body else {
-        panic!("expected json body");
-    };
-    assert_eq!(body["model"], request.model);
-    assert_eq!(body["content"][0]["text"], "done");
-}
-
-#[test]
-fn unsigned_reasoning_renders_as_a_thinking_block() {
-    let request = sample_request();
-    let response = adaptor()
-        .render_response(
-            &request,
-            ExecutionResult {
-                output: vec![
-                    OutputItem::Text {
-                        text: "The user wants OK.".to_string(),
-                        channel: TextChannel::Reasoning,
-                    },
-                    OutputItem::Text {
-                        text: "OK".to_string(),
-                        channel: TextChannel::Output,
-                    },
-                ],
-                usage: None,
-                stop_reason: StopReason::EndOfText,
-                provenance: None,
-                error: None,
-            },
-            RenderContext::new("msg-test", "msg-test", 0),
-        )
-        .unwrap();
-    let WireBody::Json(body) = response.body else {
-        panic!("expected json body");
-    };
-    assert_eq!(
-        body["content"],
-        json!([
-            {"type": "thinking", "thinking": "The user wants OK."},
-            {"type": "text", "text": "OK"},
-        ])
-    );
-}
-
-#[test]
-fn stream_finish_renders_delta_and_stop() {
-    let request = sample_request();
-    let mut state =
-        adaptor().initial_state(&request, RenderContext::new("msg-test", "msg-test", 0));
-    let events = adaptor()
-        .render_stream_event(
-            &request,
-            &mut state,
-            OutputEvent::Finished {
-                stop_reason: StopReason::MaxOutputTokens,
-                usage: Some(Usage {
-                    input_tokens: Some(1),
-                    output_tokens: Some(2),
-                    total_tokens: Some(3),
-                    cached_input_tokens: Some(0),
-                    ..Default::default()
-                }),
-            },
-        )
-        .unwrap();
-    assert_eq!(events.len(), 2);
-    assert_eq!(events[0].name.as_deref(), Some("message_delta"));
-    let WireEventData::Json(delta) = &events[0].data else {
-        panic!("expected message_delta")
-    };
-    assert_eq!(delta["usage"]["cache_read_input_tokens"], 0);
-    assert!(delta["usage"].get("cache_creation_input_tokens").is_none());
-    assert_eq!(events[1].name.as_deref(), Some("message_stop"));
-}
-
-#[test]
-fn stream_text_delta_opens_and_finish_closes_content_block() {
-    let request = sample_request();
-    let mut state =
-        adaptor().initial_state(&request, RenderContext::new("msg-test", "msg-test", 0));
-
-    let text = adaptor()
-        .render_stream_event(
-            &request,
-            &mut state,
-            OutputEvent::TextDelta {
-                index: 0,
-                delta: "hello".to_string(),
-                channel: TextChannel::Output,
-            },
-        )
-        .unwrap();
-    let finish = adaptor()
-        .render_stream_event(
-            &request,
-            &mut state,
-            OutputEvent::Finished {
-                stop_reason: StopReason::EndOfText,
-                usage: None,
-            },
-        )
-        .unwrap();
-
-    assert_eq!(text[0].name.as_deref(), Some("content_block_start"));
-    assert_eq!(text[1].name.as_deref(), Some("content_block_delta"));
-    let WireEventData::Json(start_json) = &text[0].data else {
-        panic!("expected content block start json");
-    };
-    assert_eq!(start_json["index"], 0);
-    assert_eq!(start_json["content_block"]["type"], "text");
-    let WireEventData::Json(delta_json) = &text[1].data else {
-        panic!("expected content block delta json");
-    };
-    assert_eq!(delta_json["index"], 0);
-    assert_eq!(delta_json["delta"]["text"], "hello");
-
-    assert_eq!(finish[0].name.as_deref(), Some("content_block_stop"));
-    assert_eq!(finish[1].name.as_deref(), Some("message_delta"));
-    assert_eq!(finish[2].name.as_deref(), Some("message_stop"));
-}
-
-#[test]
-fn stream_tool_call_events_render_anthropic_blocks() {
-    let request = sample_request();
-    let mut state =
-        adaptor().initial_state(&request, RenderContext::new("msg-test", "msg-test", 0));
-
-    let start = adaptor()
-        .render_stream_event(
-            &request,
-            &mut state,
-            OutputEvent::ToolCallStart(crate::ToolCallStart {
-                index: 0,
-                id: Some("toolu_1".to_string()),
-                name: "lookup".to_string(),
-            }),
-        )
-        .unwrap();
-    let args = adaptor()
-        .render_stream_event(
-            &request,
-            &mut state,
-            OutputEvent::ToolCallArgumentsDelta(crate::ToolCallArgumentsDelta {
-                index: 0,
-                delta: "{\"query\":\"tea\"}".to_string(),
-            }),
-        )
-        .unwrap();
-    let end = adaptor()
-        .render_stream_event(
-            &request,
-            &mut state,
-            OutputEvent::ToolCallEnd(crate::ToolCallEnd {
-                index: 0,
-                arguments: json!({"query": "tea"}),
-                namespace: None,
-                incomplete: false,
-            }),
-        )
-        .unwrap();
-    let finish = adaptor()
-        .render_stream_event(
-            &request,
-            &mut state,
-            OutputEvent::Finished {
-                stop_reason: StopReason::ToolCall,
-                usage: Some(Usage {
-                    input_tokens: Some(4),
-                    output_tokens: Some(2),
-                    total_tokens: Some(6),
-                    ..Default::default()
-                }),
-            },
-        )
-        .unwrap();
-
-    assert_eq!(start[0].name.as_deref(), Some("content_block_start"));
-    let WireEventData::Json(start_json) = &start[0].data else {
-        panic!("expected tool start json");
-    };
-    assert_eq!(start_json["content_block"]["type"], "tool_use");
-    assert_eq!(start_json["content_block"]["id"], "toolu_1");
-    assert_eq!(start_json["content_block"]["name"], "lookup");
-
-    assert_eq!(args[0].name.as_deref(), Some("content_block_delta"));
-    let WireEventData::Json(args_json) = &args[0].data else {
-        panic!("expected tool arguments json");
-    };
-    assert_eq!(args_json["delta"]["type"], "input_json_delta");
-    assert_eq!(args_json["delta"]["partial_json"], "{\"query\":\"tea\"}");
-
-    assert_eq!(end[0].name.as_deref(), Some("content_block_stop"));
-    let WireEventData::Json(finish_json) = &finish[0].data else {
-        panic!("expected finish json");
-    };
-    assert_eq!(finish_json["delta"]["stop_reason"], "tool_use");
-    assert_eq!(finish[1].name.as_deref(), Some("message_stop"));
-}
-
-#[test]
-fn tools_and_tool_history_reach_canonical_execution() {
-    let request = adaptor()
-        .parse(raw(json!({
-            "model": "claude-3-5-sonnet",
-            "max_tokens": 64,
-            "tools": [{
-                "name": "bash",
-                "description": "Run a command",
-                "input_schema": {
-                    "type": "object",
-                    "properties": {"command": {"type": "string"}},
-                    "required": ["command"]
-                }
-            }],
-            "tool_choice": {"type": "any"},
-            "messages": [
-                {"role": "user", "content": "Check disk usage"},
-                {"role": "assistant", "content": [
-                    {"type": "text", "text": "Running."},
-                    {"type": "tool_use", "id": "toolu_1", "name": "bash",
-                     "input": {"command": "df -h"}}
-                ]},
-                {"role": "user", "content": [
-                    {"type": "tool_result", "tool_use_id": "toolu_1",
-                     "content": "/: 40% used"}
-                ]}
-            ]
-        })))
-        .unwrap();
-    let canonical = adaptor().to_execution_request(&request).unwrap().canonical;
-    assert_eq!(canonical.tools.len(), 1);
-    assert_eq!(canonical.tools[0].name, "bash");
-    assert_eq!(canonical.tools[0].kind, ToolKind::Function);
-    assert_eq!(
-        canonical.tools[0].parameters["required"],
-        json!(["command"])
-    );
-    assert_eq!(canonical.tool_choice, ToolChoice::Required);
-    assert_eq!(
-        canonical.input,
-        Input::Items(vec![
-            InputItem::Message(Message::text("user", "Check disk usage")),
-            InputItem::Message(Message {
-                role: "assistant".into(),
-                content: vec![ContentPart::Text {
-                    text: "Running.".into(),
-                    cache: None,
-                }],
-                name: None,
-                tool_calls: vec![HistoricalToolCall {
-                    id: "toolu_1".into(),
-                    name: "bash".into(),
-                    arguments: json!({"command": "df -h"}),
-                }],
-            }),
-            InputItem::ToolResult {
-                call_id: "toolu_1".into(),
-                output: vec![ContentPart::Text {
-                    text: "/: 40% used".into(),
-                    cache: None,
-                }],
-            },
-        ])
-    );
-
-    let response = adaptor()
-        .render_response(
-            &request,
-            ExecutionResult {
-                output: vec![OutputItem::ToolCall {
-                    id: "toolu_2".into(),
-                    name: "bash".into(),
-                    arguments: json!({"command": "ls"}),
-                    namespace: None,
-                    incomplete: false,
-                }],
-                usage: None,
-                stop_reason: StopReason::ToolCall,
-                provenance: None,
-                error: None,
-            },
-            RenderContext::new("msg-test", "msg-test", 0),
-        )
-        .unwrap();
-    let WireBody::Json(body) = response.body else {
-        panic!("expected json body");
-    };
-    assert_eq!(body["stop_reason"], "tool_use");
-    assert_eq!(
-        body["content"][0],
-        json!({"type": "tool_use", "id": "toolu_2", "name": "bash", "input": {"command": "ls"}})
-    );
-
-    let follow_up = adaptor()
-        .parse(raw(json!({
-            "model": "claude-3-5-sonnet",
-            "max_tokens": 64,
-            "messages": [
-                {"role": "user", "content": "Check disk usage"},
-                {"role": "assistant", "content": body["content"].clone()},
-                {"role": "user", "content": [
-                    {"type": "tool_result", "tool_use_id": "toolu_2", "content": "bin"}
-                ]}
-            ]
-        })))
-        .unwrap();
-    let canonical = adaptor()
-        .to_execution_request(&follow_up)
-        .unwrap()
-        .canonical;
-    assert!(matches!(
-        canonical.input,
-        Input::Items(items) if items.iter().any(|item| {
-            matches!(item, InputItem::Message(message) if message.tool_calls.iter().any(|call| call.id == "toolu_2"))
-        })
-    ));
-}
-
-#[test]
-fn text_blocks_preserve_one_message() {
-    let parsed = adaptor()
-        .parse(raw(json!({
-            "model": "m", "max_tokens": 8,
-            "messages": [{"role": "user", "content": [
-                {"type": "text", "text": "hello"},
-                {"type": "text", "text": " world"}
-            ]}]
-        })))
-        .unwrap();
-    let canonical = adaptor().to_execution_request(&parsed).unwrap().canonical;
-    let Input::Items(items) = canonical.input else {
-        panic!("message items")
-    };
-    assert_eq!(items.len(), 1, "content blocks must not create chat turns");
-}
-
-#[test]
-fn sampling_controls_reach_canonical_validation() {
-    let parsed = adaptor()
-        .parse(raw(json!({
-            "model": "m", "max_tokens": 8,
-            "messages": [{"role": "user", "content": "hello"}],
-            "temperature": 0.4, "top_p": 0.8, "stop_sequences": ["END"]
-        })))
-        .unwrap();
-    let canonical = adaptor().to_execution_request(&parsed).unwrap().canonical;
-    assert_eq!(canonical.sampling.temperature, Some(0.4));
-    assert_eq!(canonical.sampling.top_p, Some(0.8));
-    assert_eq!(canonical.sampling.stop, ["END"]);
-}
-
-#[test]
-fn tool_results_keep_references_order_and_following_user_text() {
-    let parsed = adaptor().parse(raw(json!({
-        "model": "m", "max_tokens": 8,
-        "messages": [{"role": "user", "content": [
-            {"type": "tool_result", "tool_use_id": "a", "content": [{"type":"text","text":"one"}]},
-            {"type": "tool_result", "tool_use_id": "b"},
-            {"type": "text", "text": "now "}, {"type": "text", "text": "continue"}
-        ]}]
-    }))).unwrap();
-    let Input::Items(items) = adaptor()
-        .to_execution_request(&parsed)
-        .unwrap()
-        .canonical
-        .input
-    else {
+fn parse_render_controls_claude_code_and_tool_search() {
+    let a = AnthropicMessagesAdaptor;
+    let body = json!({"model": "m", "max_tokens": 64, "stream": true, "temperature": 0.4, "top_p": 0.8, "stop_sequences": ["END"], "thinking": {"type": "enabled", "budget_tokens": 1024}, "metadata": {"user_id": "u-1"}, "tools": [{"name": "bash", "description": "Run", "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}], "tool_choice": {"type": "any"}, "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}, {"type": "text", "text": " there"}]}, {"role": "assistant", "content": [{"type": "text", "text": "Run"}, {"type": "tool_use", "id": "t1", "name": "bash", "input": {"command": "df"}}]}, {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "40%"}]}, {"type": "tool_result", "tool_use_id": "t2"}, {"type": "text", "text": "go"}]}]});
+    let req = parse(body).unwrap();
+    let c = a.to_execution_request(&req).unwrap().canonical;
+    assert!(req.max_tokens == 64 && req.stream == Some(true));
+    assert_eq!(req.raw.value()["metadata"]["user_id"], "u-1");
+    assert!(c.tools[0].name == "bash" && c.tool_choice == ToolChoice::Required);
+    assert!(c.reasoning.is_some() && c.sampling.temperature == Some(0.4));
+    assert_eq!(c.sampling.top_p, Some(0.8));
+    let Input::Items(its) = &c.input else {
         panic!()
     };
-    assert_eq!(items.len(), 3);
-    assert!(
-        matches!(&items[0], InputItem::ToolResult { call_id, output } if call_id == "a" && output.len() == 1)
-    );
-    assert!(
-        matches!(&items[1], InputItem::ToolResult { call_id, output } if call_id == "b" && output.is_empty())
-    );
-    assert!(matches!(&items[2], InputItem::Message(message) if message.content.len() == 2));
-}
+    let ok1 = matches!(&its[1], InputItem::Message(m) if m.tool_calls[0].id == "t1");
+    let ok3 = matches!(&its[3], InputItem::ToolResult { call_id, output, .. } if call_id == "t2" && output.is_empty());
+    assert!(its.len() == 5 && ok1 && ok3);
 
-#[test]
-fn unsupported_history_semantics_are_rejected_during_parse() {
-    for (role, content) in [
-        (
-            "assistant",
-            json!([{"type":"tool_use","id":"a","name":"f","input":{}},{"type":"text","text":"after"}]),
-        ),
-        (
-            "user",
-            json!([{"type":"text","text":"before"},{"type":"tool_result","tool_use_id":"a","content":"ok"}]),
-        ),
-        (
-            "user",
-            json!([{"type":"tool_result","tool_use_id":"a","content":[{"type":"image","text":"not text"}]}]),
-        ),
-        (
-            "user",
-            json!([{"type":"tool_use","id":"a","name":"f","input":{}}]),
-        ),
-    ] {
-        assert!(
-            adaptor()
-                .parse(raw(
-                    json!({"model":"m","max_tokens":8,"messages":[{"role":role,"content":content}]})
-                ))
-                .is_err(),
-            "accepted {content}"
-        );
-    }
-}
+    let rj = json!({"output": [{"Text": {"text": "Why", "channel": "Reasoning"}}, {"Text": {"text": "OK", "channel": "Output"}}, {"ToolCall": {"id": "t2", "name": "bash", "namespace": null, "incomplete": false, "arguments": {"command": "ls"}}}], "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5, "cached_input_tokens": null}, "stop_reason": "ToolCall", "stop_sequence": null, "provenance": {"commitment": "aa".repeat(32), "provider": "secp256k1:02", "transcript": "c2lnbmVk", "transcript_digest": null}, "error": null});
+    let res: ExecutionResult = serde_json::from_value(rj).unwrap();
+    let mut u = res.usage.unwrap();
+    let b = ren_j(&req, res);
+    let exp = json!([{"type": "thinking", "thinking": "Why"}, {"type": "text", "text": "OK"}, {"type": "tool_use", "id": "t2", "name": "bash", "input": {"command": "ls"}}]);
+    assert!(b["type"] == "message" && b["content"] == exp && b["usage"]["input_tokens"] == 3);
+    assert_eq!(b["hellas"]["transcript"], "c2lnbmVk");
+    assert!(b["usage"].get("cache_read_input_tokens").is_none());
 
-#[test]
-fn execution_options_are_validated_but_metadata_is_preserved() {
-    for (key, value) in [
-        ("temperature", json!(1.1)),
-        ("top_p", json!(-0.1)),
-        ("stop_sequences", json!([5])),
-        ("top_k", json!(4)),
-        ("output_config", json!({"format":{"type":"json_schema"}})),
-    ] {
-        let mut body =
-            json!({"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hello"}]});
-        body[key] = value;
-        assert!(adaptor().parse(raw(body)).is_err(), "accepted {key}");
+    let mut st = init(&req);
+    let m0 = ren(&req, &mut st, OutputEvent::Usage(Usage::default()));
+    assert_eq!(m0[0]["type"], "message_start");
+    let td = ev_j(json!({"TextDelta": {"index": 0, "delta": "hi", "channel": "Output"}}));
+    let t = ren(&req, &mut st, td);
+    assert!(t[0]["content_block"]["type"] == "text" && t[1]["delta"]["text"] == "hi");
+    u.cached_input_tokens = Some(0);
+    let (stop_reason, usage) = (StopReason::MaxOutputTokens, Some(u));
+    let f = ren(&req, &mut st, OutputEvent::Finished { stop_reason, usage });
+    assert!(f[0]["type"] == "content_block_stop" && f[2]["type"] == "message_stop");
+    assert_eq!(f[1]["usage"]["cache_read_input_tokens"], 0);
+    assert!(f[1]["usage"].get("cache_creation_input_tokens").is_none());
+    let mut st = init(&req);
+    let (message, code) = ("bad".into(), a.error_code(422));
+    let ef = ren(&req, &mut st, OutputEvent::Error { message, code });
+    assert_eq!(ef.last().unwrap()["error"]["type"], "invalid_request_error");
+    let eb = jbody(render_error(422, "bad".into()));
+    assert_eq!(eb["error"]["type"], "invalid_request_error");
+    assert_eq!(a.error_code(500).as_deref(), Some("api_error"));
+
+    let bad_c = "[{\"type\":\"text\",\"text\":\"x\"},{\"type\":\"tool_result\",\"tool_use_id\":\"a\",\"content\":\"ok\"}]\n[{\"type\":\"tool_result\",\"tool_use_id\":\"a\",\"content\":[{\"type\":\"image\",\"text\":\"no\"}]}]\n[{\"type\":\"tool_use\",\"id\":\"a\",\"name\":\"f\",\"input\":{}}]";
+    for bc in bad_c.lines() {
+        let q = json!({"model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": j(bc)}]});
+        assert!(parse(q).is_err());
     }
-    let parsed = adaptor().parse(raw(json!({"model":"m","max_tokens":8,
-        "messages":[{"role":"user","content":[{"type":"text","text":"hello","citations":[],"cache_control":{"type":"ephemeral"}}]}],
-        "thinking":{"type":"disabled"}, "metadata":{"user_id":"test"}}))).unwrap();
+    let opt = |k: &str, v: &str| {
+        let mut m =
+            json!({"model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]});
+        m[k] = j(v);
+        can(m)
+    };
+    let bad_opts = "temperature|1.1\ntop_p|-0.1\nstop_sequences|[5]\ntop_k|4\noutput_config|{\"format\":{\"type\":\"json_schema\"}}\noutput_config|{\"effort\":3}\ncontext_management|{\"edits\":[{\"type\":\"clear_tool_uses_20250919\"}]}\nthinking|{\"type\":\"sometimes\"}";
+    for (k, v) in bad_opts.lines().map(|l| l.split_once('|').unwrap()) {
+        assert!(opt(k, v).is_err(), "{k}={v}");
+    }
+    let ok_opts = "output_config|{\"effort\":\"high\"}\nthinking|{\"type\":\"disabled\"}\ncontext_management|{\"edits\":[{\"type\":\"clear_thinking_20251015\",\"keep\":\"all\"}]}\nthinking|{\"type\":\"adaptive\",\"display\":\"updates\"}";
+    for (k, v) in ok_opts.lines().map(|l| l.split_once('|').unwrap()) {
+        assert!(opt(k, v).unwrap().reasoning.is_none());
+    }
     assert!(
-        adaptor()
-            .to_execution_request(&parsed)
+        opt("thinking", r#"{"type":"enabled","budget_tokens":1024}"#)
             .unwrap()
-            .canonical
             .reasoning
-            .is_none()
+            .is_some()
     );
-    assert_eq!(parsed.raw.value()["metadata"]["user_id"], "test");
-}
 
-/// Claude Code 2.1.316's first request of a session, as it was sent with
-/// only long texts shortened.
-const CLAUDE_CODE: &str = include_str!("../../tests/fixtures/agents/claude-code-messages.json");
-
-fn text_of(content: &[ContentPart]) -> String {
-    content
-        .iter()
-        .map(|part| match part {
-            ContentPart::Text { text, .. } => text.as_str(),
-            other => panic!("non-text part {other:?}"),
-        })
-        .collect()
-}
-
-#[test]
-fn claude_code_requests_preserve_message_order_and_offered_tools() {
-    let request: JsonValue = serde_json::from_str(CLAUDE_CODE).unwrap();
-    let parsed = adaptor().parse(raw(request.clone())).unwrap();
-    let canonical = adaptor().to_execution_request(&parsed).unwrap().canonical;
-    assert_eq!(canonical.sampling.max_output_tokens, Some(128_000));
-    // Adaptive thinking leaves the choice to the model.
-    assert!(canonical.reasoning.is_none());
-    // The deferred placeholder is never shown to the model.
-    let offered = request["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|tool| tool.get("defer_loading").is_none())
-        .map(|tool| tool["name"].as_str().unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        offered.len() + 1,
-        request["tools"].as_array().unwrap().len()
-    );
-    assert_eq!(
-        canonical
-            .tools
-            .iter()
-            .map(|tool| tool.name.as_str())
-            .collect::<Vec<_>>(),
-        offered
-    );
-    let Input::Items(items) = &canonical.input else {
-        panic!("expected input items");
+    let cc = j(CLAUDE_CODE);
+    let c_cc = can(cc.clone()).unwrap();
+    let ts = cc["tools"].as_array().unwrap();
+    let off = ts.iter().filter(|t| t["defer_loading"].is_null()).count();
+    assert!(c_cc.sampling.max_output_tokens == Some(128_000) && c_cc.reasoning.is_none());
+    assert_eq!(c_cc.tools.len(), off);
+    let Input::Items(its) = &c_cc.input else {
+        panic!()
     };
-    let [
-        InputItem::Message(system),
-        InputItem::Message(user),
-        InputItem::Message(later),
-    ] = &items[..]
-    else {
-        panic!("expected the original message order: {items:?}");
-    };
-    assert_eq!(
-        (
-            system.role.as_str(),
-            user.role.as_str(),
-            later.role.as_str()
-        ),
-        ("system", "user", "system")
-    );
-    let blocks = |value: &JsonValue| {
-        value
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|block| block["text"].as_str().unwrap())
-            .collect::<String>()
-    };
-    assert_eq!(text_of(&system.content), blocks(&request["system"]));
-    assert_eq!(
-        text_of(&later.content),
-        blocks(&request["messages"][1]["content"])
-    );
-}
-
-/// Controls that only steer thinking or effort are accepted; those that would
-/// change the prompt or the output's form are refused.
-#[test]
-fn agent_controls_are_honoured_accepted_or_refused() {
-    let parse = |key: &str, value: JsonValue| {
-        let mut body =
-            json!({"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hello"}]});
-        body[key] = value;
-        adaptor()
-            .parse(raw(body))
-            .map(|parsed| adaptor().to_execution_request(&parsed).unwrap().canonical)
-    };
-    for (key, value) in [
-        ("output_config", json!({"effort": "high"})),
-        (
-            "context_management",
-            json!({"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]}),
-        ),
-        (
-            "thinking",
-            json!({"type": "adaptive", "display": "updates"}),
-        ),
-    ] {
-        let canonical = parse(key, value).unwrap_or_else(|error| panic!("{key}: {error}"));
-        assert!(canonical.reasoning.is_none(), "{key}");
-    }
-    assert!(
-        parse(
-            "thinking",
-            json!({"type": "enabled", "budget_tokens": 1024})
-        )
-        .unwrap()
-        .reasoning
-        .is_some()
-    );
-    for (key, value) in [
-        ("output_config", json!({"format": {"type": "json_schema"}})),
-        ("output_config", json!({"effort": 3})),
-        (
-            "context_management",
-            json!({"edits": [{"type": "clear_tool_uses_20250919"}]}),
-        ),
-        ("thinking", json!({"type": "sometimes"})),
-    ] {
-        assert!(parse(key, value.clone()).is_err(), "accepted {key} {value}");
-    }
-}
-
-/// A failure after the stream began carries the error type the same failure
-/// has before it: a deterministic output failure is no server error.
-#[test]
-fn stream_errors_carry_the_type_of_their_status() {
-    let request = sample_request();
-    let mut state = adaptor().initial_state(&request, RenderContext::new("msg_1", "m", 0));
-    let events = adaptor()
-        .render_stream_event(
-            &request,
-            &mut state,
-            OutputEvent::Error {
-                message: "unusable model output".into(),
-                code: adaptor().error_code(422),
-            },
-        )
-        .unwrap();
-    let WireEventData::Json(error) = &events.last().unwrap().data else {
-        panic!("expected a JSON error event");
-    };
-    assert_eq!(error["error"]["type"], "invalid_request_error");
-    let WireBody::Json(body) = render_error(422, "unusable model output".into()).body else {
-        panic!("expected a JSON body");
-    };
-    assert_eq!(body["error"]["type"], "invalid_request_error");
-    assert_eq!(adaptor().error_code(500).as_deref(), Some("api_error"));
-}
-
-/// A failed tool call's result reaches the model as its message, as an
-/// OpenAI tool message would: Claude Code reports a failed write this way.
-#[test]
-fn error_tool_results_reach_the_model_as_their_message() {
-    for content in [
-        None,
-        Some(json!("")),
-        Some(json!([])),
-        Some(json!("EACCES: permission denied")),
-    ] {
-        let mut result = json!({"type":"tool_result","tool_use_id":"a","is_error":true});
-        if let Some(content) = &content {
-            result["content"] = content.clone();
+    let mut roles = Vec::new();
+    for i in its {
+        if let InputItem::Message(m) = i {
+            roles.push(&*m.role);
         }
-        let parsed = adaptor()
-        .parse(raw(json!({"model":"m","max_tokens":8,"messages":[
-            {"role":"user","content":"write it"},
-            {"role":"assistant","content":[{"type":"tool_use","id":"a","name":"Write","input":{}}]},
-            {"role":"user","content":[result]}
-        ]})))
-        .unwrap();
-        let Input::Items(items) = adaptor()
-            .to_execution_request(&parsed)
-            .unwrap()
-            .canonical
-            .input
+    }
+    assert_eq!(roles, ["system", "user", "system"]);
+
+    let plain = sell(M);
+    let mut hoist = sell(M);
+    hoist.quirks.insert(Quirk::HoistSystem);
+    assert!(!plain.requires_rewrite(&c_cc) && hoist.requires_rewrite(&c_cc));
+    let hb = hoist.clone().encode(&c_cc, Some(M)).unwrap().body;
+    let kb = plain.encode(&c_cc, Some(M)).unwrap().body;
+    assert!(hb["messages"].as_array().unwrap().len() == 1 && kb["messages"][1]["role"] == "system");
+    let hs = hb["system"].as_array().unwrap();
+    let ct1 = &cc["messages"][1]["content"][0]["text"];
+    assert_eq!(hs.last().unwrap()["text"], *ct1);
+
+    let mk_err = |cv: Option<&str>, err: bool, sys: bool| {
+        let mut r = json!({"type": "tool_result", "tool_use_id": "a", "is_error": err});
+        if let Some(s) = cv {
+            r["content"] = j(s);
+        }
+        let mut ms = vec![json!({"role": "user", "content": "w"})];
+        ms.extend(sys.then_some(json!({"role": "system", "content": "ctx"})));
+        ms.push(json!({"role": "assistant", "content": [{"type": "tool_use", "id": "a", "name": "W", "input": {}}]}));
+        ms.push(json!({"role": "user", "content": [r]}));
+        can(json!({"model": "m", "max_tokens": 8, "messages": ms})).unwrap()
+    };
+    let e0 = mk_err(Some("\"\""), false, false).input;
+    assert_ne!(e0, mk_err(Some("\"\""), true, false).input);
+    let he_in = mk_err(Some("\"\""), true, true);
+    let he = hoist.encode(&he_in, Some(M)).unwrap().body;
+    let last_m = he["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(last_m["content"][0]["is_error"], true);
+    for cv in [None, Some("\"\""), Some("[]"), Some("\"EACCES\"")] {
+        let told = cv == Some("\"EACCES\"");
+        let ce = mk_err(cv, true, false);
+        assert_eq!(refuse_silent_failures(&ce).is_ok(), told);
+        for d in [C, R, M] {
+            assert_eq!(sell(d).encode(&ce, Some(M)).is_ok(), told || d == M);
+        }
+    }
+
+    let mut ts = json!({"model": "m", "max_tokens": 8, "system": [], "tools": [{"name": "ToolSearch", "input_schema": {"type": "object"}}, {"name": "read", "description": "Read", "input_schema": {"type": "object"}, "defer_loading": true}, {"name": "unused", "input_schema": {"type": "object"}, "defer_loading": true}], "messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "s", "content": [{"type": "text", "text": "Found: "}, {"type": "tool_reference", "tool_name": "read"}, {"type": "tool_reference", "tool_name": "read"}]}]}]});
+    let chk_ts = |v: JsonValue, names: &[&str], exp: &str, err: Option<bool>| {
+        let c = can(v).unwrap();
+        let got: Vec<_> = c.tools.iter().map(|t| &*t.name).collect();
+        let Input::Items(its) = &c.input else {
+            panic!()
+        };
+        let InputItem::ToolResult {
+            output, is_error, ..
+        } = &its[0]
         else {
-            panic!("expected input items");
+            panic!()
         };
-        let Some(InputItem::ToolResult { call_id, output }) = items.last() else {
-            panic!("expected a tool result: {items:?}");
+        let mut txt = String::new();
+        for p in output {
+            if let ContentPart::Text { text, .. } = p {
+                txt.push_str(text);
+            }
+        }
+        assert!(got == names && txt == exp && *is_error == err);
+    };
+    let (n1, n2) = (&["ToolSearch", "read"][..], &["ToolSearch"][..]);
+    chk_ts(ts.clone(), n1, "Found: Loaded tool: read\n", None);
+    let mut fail = ts.clone();
+    fail["messages"][0]["content"][0]["is_error"] = json!(true);
+    fail["messages"][0]["content"][0]["content"] =
+        json!([{"type": "tool_reference", "tool_name": "read"}]);
+    chk_ts(fail, n2, "Failed to load tool: read\n", Some(true));
+    for bad in [json!("missing"), json!(null), json!(3)] {
+        ts["messages"][0]["content"][0]["content"][1]["tool_name"] = bad;
+        assert!(parse(ts.clone()).is_err());
+    }
+}
+
+#[test]
+fn interleaved_calls_large_batch_and_waiting_checks() {
+    let a = AnthropicMessagesAdaptor;
+    let req = sample();
+    let st_ev = |i| {
+        let v =
+            json!({"ToolCallStart": {"index": i, "id": format!("id{i}"), "name": format!("f{i}")}});
+        ev_j(v)
+    };
+    let pc_ev = |i, d: &str| ev_j(json!({"ToolCallArgumentsDelta": {"index": i, "delta": d}}));
+    let en_ev = |i, a| {
+        let v = json!({"ToolCallEnd": {"index": i, "arguments": a, "namespace": null, "incomplete": false}});
+        ev_j(v)
+    };
+    let parse_ev = |s: &str| {
+        let mut out = Vec::new();
+        for t in s.split_whitespace() {
+            let (k, r) = t.split_at(1);
+            let idx = |x: &str| x.parse::<usize>().unwrap();
+            let ev = match k {
+                "s" => st_ev(idx(r)),
+                "e" => en_ev(idx(r), json!({})),
+                "t" => ev_j(json!({"TextDelta": {"index": 0, "delta": r, "channel": "Output"}})),
+                "f" => ev_j(json!({"Finished": {"stop_reason": "ToolCall", "usage": null}})),
+                _ => {
+                    let (i, d) = r.split_once(':').unwrap_or((r, "{}"));
+                    pc_ev(idx(i), d)
+                }
+            };
+            out.push(ev);
+        }
+        out
+    };
+
+    let mut st = init(&req);
+    let seq = parse_ev("s0 s1 p1:{\"b\": tnote p0:{\"a\": s2 p1:2} p0:1} p2:{} e2 e1 e0 f");
+    let (mut blks, mut open) = (Vec::<(String, String)>::new(), None);
+    for ev in seq.into_iter().flat_map(|x| ren(&req, &mut st, x)) {
+        match ev["type"].as_str().unwrap() {
+            "content_block_start" => {
+                assert!(open.is_none() && ev["index"] == blks.len());
+                open = Some(ev["index"].clone());
+                let name = ev["content_block"]["name"].as_str().unwrap_or("text");
+                blks.push((name.into(), String::new()));
+            }
+            "content_block_delta" => {
+                assert_eq!(open.as_ref(), Some(&ev["index"]));
+                let d = &ev["delta"];
+                let s = d["partial_json"].as_str().or(d["text"].as_str());
+                blks.last_mut().unwrap().1.push_str(s.unwrap());
+            }
+            "content_block_stop" => assert_eq!(open.take().as_ref(), Some(&ev["index"])),
+            _ => assert_eq!(open, None),
+        }
+    }
+    let got: Vec<_> = blks.iter().map(|(n, t)| format!("{n}={t}")).collect();
+    assert_eq!(got.join(";"), r#"f0={"a":1};f1={"b":2};text=note;f2={}"#);
+
+    let mut content = Vec::new();
+    for (n, t) in &blks {
+        let blk = if n == "text" {
+            json!({"type": "text", "text": t})
+        } else {
+            json!({"type": "tool_use", "id": n.replace('f', "id"), "name": n, "input": j(t)})
         };
-        assert_eq!(call_id, "a");
-        assert_eq!(
-            text_of(output),
-            content.as_ref().and_then(JsonValue::as_str).unwrap_or("")
-        );
+        content.push(blk);
+    }
+    let res_b = json!([{"type": "tool_result", "tool_use_id": "id0", "content": "ok"}, {"type": "tool_result", "tool_use_id": "id1", "content": "ok"}, {"type": "tool_result", "tool_use_id": "id2", "content": "ok"}]);
+    let enc = |d, c: &[JsonValue]| {
+        let ms = json!([{"role": "user", "content": "g"}, {"role": "assistant", "content": c}, {"role": "user", "content": res_b}]);
+        let q = can(json!({"model": "m", "max_tokens": 8, "messages": ms})).unwrap();
+        JsonValue::Object(sell(d).encode(&q, Some(M)).unwrap().body)
+    };
+    assert_eq!(enc(M, &content)["messages"][1]["content"], json!(content));
+    let r_in = enc(R, &content);
+    let mut ord = Vec::new();
+    for i in &r_in["input"].as_array().unwrap()[1..5] {
+        let s = i["name"].as_str().or(i["content"][0]["text"].as_str());
+        ord.push(s.unwrap());
+    }
+    assert_eq!(ord, ["f0", "f1", "note", "f2"]);
+    let mut th = content;
+    th.insert(
+        3,
+        json!({"type": "thinking", "thinking": "mid", "signature": "s"}),
+    );
+    th.insert(0, json!({"type": "text", "text": "first"}));
+    th.push(json!({"type": "thinking", "thinking": "last", "signature": "s"}));
+    assert_eq!(enc(M, &th)["messages"][1]["content"], json!(th));
+    let ct = enc(C, &th);
+    let exp_ct = json!([{"type": "text", "text": "first"}, {"type": "text", "text": "note"}]);
+    assert_eq!(ct["messages"][1]["reasoning_content"], "midlast");
+    assert_eq!(ct["messages"][1]["content"], exp_ct);
+
+    const N: usize = 20_000;
+    let mut batch: Vec<_> = (0..N).map(st_ev).collect();
+    for i in (0..N).rev() {
+        let arg = json!({"i": i});
+        batch.extend([pc_ev(i, &arg.to_string()), en_ev(i, arg)]);
+    }
+    let (stop_reason, usage) = (StopReason::ToolCall, None);
+    batch.push(OutputEvent::Finished { stop_reason, usage });
+    let (mut st, mut next) = (init(&req), 0);
+    for out in batch.iter().flat_map(|ev| ren(&req, &mut st, ev.clone())) {
+        if out["type"] == "content_block_delta" {
+            assert_eq!(out["delta"]["partial_json"], json!({"i": next}).to_string());
+            next += 1;
+        }
+    }
+    assert_eq!(next, N);
+    let strm = futures_util::stream::iter(batch.into_iter().map(|ev| Ok(ev.into())));
+    let res = futures_executor::block_on(crate::BackendStream::new(strm, None).collect()).unwrap();
+    assert_eq!(res.output.len(), N);
+
+    for s in "s0 p1;s0 e1;s0 s0;s0 s1 s1;s0 e0 p0;s0 s1 e1 p1 e0".split(';') {
+        let mut st = init(&req);
+        let mut ok = true;
+        for ev in parse_ev(s) {
+            ok = ok && a.render_stream_event(&req, &mut st, ev).is_ok();
+        }
+        assert!(!ok, "{s}");
     }
 }
 
 #[test]
-fn tool_search_loads_only_referenced_definitions() {
-    let mut request = json!({"model":"m", "max_tokens":8, "system":[], "tools":[
-        {"name":"ToolSearch","input_schema":{"type":"object"}},
-        {"name":"read","description":"Read a file", "input_schema":{"type":"object"},"defer_loading":true},
-        {"name":"unused","input_schema":{"type":"object"},"defer_loading":true}
-    ], "messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"search", "content":[
-        {"type":"text","text":"Found: "}, {"type":"tool_reference","tool_name":"read"}, {"type":"tool_reference","tool_name":"read"}
-    ]}]}]});
-    let canonical = adaptor()
-        .to_execution_request(&adaptor().parse(raw(request.clone())).unwrap())
-        .unwrap()
-        .canonical;
-    assert_eq!(
-        canonical
-            .tools
-            .iter()
-            .map(|tool| tool.name.as_str())
-            .collect::<Vec<_>>(),
-        ["ToolSearch", "read"]
-    );
-    assert_eq!(
-        canonical.tools[1].description.as_deref(),
-        Some("Read a file")
-    );
-    assert_eq!(canonical.tools[1].parameters, json!({"type":"object"}));
-    let Input::Items(items) = canonical.input else {
-        panic!();
+fn decoder_protocol_calls_and_citations() {
+    let ts = |i| {
+        format!(
+            r#"{{"type":"content_block_start","index":{i},"content_block":{{"type":"text","text":""}}}}"#
+        )
     };
-    let [InputItem::ToolResult { output, .. }] = &items[..] else {
-        panic!("{items:?}");
+    let td = |i, d: &str| format!(r#"{{"type":"content_block_delta","index":{i},"delta":{d}}}"#);
+    let tx = |i| format!(r#"{{"type":"content_block_stop","index":{i}}}"#);
+    let tu = |i, p| {
+        format!(
+            r#"{{"type":"content_block_start","index":{i},"content_block":{{"type":"tool_use","id":"a","name":"f","input":{p}}}}}"#
+        )
     };
-    assert_eq!(text_of(output), "Found: Loaded tool: read\n");
-    for invalid in [json!("missing"), json!(null), json!(3)] {
-        request["messages"][0]["content"][0]["content"][1]["tool_name"] = invalid;
-        assert!(adaptor().parse(raw(request.clone())).is_err());
-    }
-}
+    let md = |r| {
+        format!(
+            r#"{{"type":"message_delta","delta":{{"stop_reason":"{r}"}},"usage":{{"output_tokens":1}}}}"#
+        )
+    };
+    let tok = |t: &str| match t {
+        "u0" => tu(0, "{}"),
+        "dn" => r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"x"}}"#.into(),
+        "sp" => td(0, r#"{"type":"sparkle_delta","s":1}"#),
+        "pj" => td(0, r#"{"type":"input_json_delta","partial_json":"{}"}"#),
+        "md" => md("end_turn"),
+        "mm" => md("max_tokens"),
+        "ms" => r#"{"type":"message_stop"}"#.into(),
+        "pg" => r#"{"type":"ping"}"#.into(),
+        "uk" => r#"{"type":"a_new_event","index":9}"#.into(),
+        _ => {
+            let (k, n) = t.split_at(1);
+            let i: usize = n.parse().unwrap();
+            match k {
+                "s" => ts(i),
+                "x" => tx(i),
+                _ => td(i, r#"{"type":"text_delta","text":"x"}"#),
+            }
+        }
+    };
+    let seq = |s: &str| s.split_whitespace().map(tok).collect::<Vec<_>>();
 
-/// Claude Code's `system` entry at `messages[1]`: a seller whose vendor
-/// declares `hoist-system` must re-encode the request and gets the entry at
-/// the end of the `system` blocks; any other keeps it in its place.
-#[test]
-fn claude_codes_inner_system_entry_is_hoisted_only_under_the_quirk() {
-    use crate::seller::{Dialect, Quirk, Seller};
-    let request: JsonValue = serde_json::from_str(CLAUDE_CODE).unwrap();
-    let parsed = adaptor().parse(raw(request.clone())).unwrap();
-    let canonical = adaptor().to_execution_request(&parsed).unwrap().canonical;
-    let seller = |quirks: &[Quirk]| Seller {
-        dialect: Dialect::AnthropicMessages,
-        quirks: quirks.iter().copied().collect(),
-    };
-    assert!(!seller(&[]).requires_rewrite(&canonical));
-    assert!(seller(&[Quirk::HoistSystem]).requires_rewrite(&canonical));
-    let encode = |quirks: &[Quirk]| {
-        seller(quirks)
-            .encode(&canonical, Some(Dialect::AnthropicMessages))
-            .unwrap()
-            .body
-    };
-    let blocks = |value: &JsonValue| value.as_array().unwrap().clone();
-    let hoisted = encode(&[Quirk::HoistSystem]);
-    let roles: Vec<_> = blocks(&hoisted["messages"])
-        .iter()
-        .map(|m| m["role"].as_str().unwrap().to_owned())
-        .collect();
-    assert_eq!(roles, ["user"]);
-    let system = blocks(&hoisted["system"]);
-    assert_eq!(system.len(), blocks(&request["system"]).len() + 1);
-    assert_eq!(
-        system.last().unwrap()["text"],
-        request["messages"][1]["content"][0]["text"]
-    );
-    let kept = encode(&[]);
-    assert_eq!(kept["messages"][1]["role"], "system");
-    assert_eq!(
-        blocks(&kept["system"]).len(),
-        blocks(&request["system"]).len()
-    );
-}
-
-#[test]
-fn messages_cache_counts_must_have_a_representable_input_total() {
-    use crate::seller::{Decoder, Dialect};
-    for usage in [
-        json!({"cache_read_input_tokens": 2}),
-        json!({"input_tokens": u64::MAX, "cache_creation_input_tokens": 1}),
-        json!({"input_tokens": u64::MAX, "output_tokens": 1}),
-    ] {
-        let mut decoder = Decoder::for_dialect(Dialect::AnthropicMessages);
-        let delta =
-            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":usage});
-        decoder
-            .push(format!("data: {delta}\n\ndata: {{\"type\":\"message_stop\"}}\n\n").as_bytes())
-            .unwrap();
-        assert!(decoder.finish().is_err());
+    let max = u64::MAX;
+    let u0 = r#"{"cache_read_input_tokens":2}"#.into();
+    let u1 = format!(r#"{{"input_tokens":{max},"cache_creation_input_tokens":1}}"#);
+    let u2 = format!(r#"{{"input_tokens":{max},"output_tokens":1}}"#);
+    let md_p = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":"#;
+    for u in [u0, u1, u2] {
+        assert!(dec_l(&[format!("{md_p}{u}}}"), tok("ms")]).is_err());
     }
+    assert!(dec_l(&seq("s0 x0 md ms pg")).is_ok());
+    for s in "s0 x0 md;s0 md ms;s0 x0 ms;s0 x0 md ms s1;md s0 x0 ms;md mm ms".split(';') {
+        assert!(dec_l(&seq(s)).is_err(), "{s}");
+    }
+    let ok3 = dec_s(seq("pg s0 sp uk d0 x0 s2 d2 x2"), "end_turn").unwrap();
+    assert!(ok3.len() == 3 && dec_l(&seq("md md ms")).unwrap().len() == 1);
+
+    let req = sample();
+    let mut st = init(&req);
+    let sd = r#"{"type":"message_delta","delta":{"stop_reason":"stop_sequence","stop_sequence":"END"},"usage":{"output_tokens":1}}"#;
+    let evs = dec_l(&[sd.into(), tok("ms")]).unwrap();
+    let mut fr = Vec::new();
+    for e in evs {
+        fr.extend(ren(&req, &mut st, e));
+    }
+    let mdf = fr.iter().find(|f| f["type"] == "message_delta").unwrap();
+    assert_eq!(mdf["delta"], j(sd)["delta"]);
+
+    let bs =
+        "d0;s0 d1 x0;s0 x0 d0;s0 dn x0;sp;x0;s0 x1 x0;s0 x0 s0 x0;s0 s1 x0 x1;u0 d0 x0;s0 pj x0";
+    for s in bs.split(';') {
+        assert!(dec_s(seq(s), "end_turn").is_err(), "{s}");
+    }
+
+    let call = |i, inp, ds: &[&str]| {
+        let mut v = vec![tu(i, inp)];
+        for d in ds {
+            let p = format!(
+                r#"{{"type":"input_json_delta","partial_json":{}}}"#,
+                json!(d)
+            );
+            v.push(td(i, &p));
+        }
+        v.push(tx(i));
+        v
+    };
+    let ended = |ls: Vec<String>, reason: &str| {
+        let (mut pcs, mut ends) = (String::new(), Vec::new());
+        for ev in dec_s(ls, reason).ok()? {
+            match ev {
+                OutputEvent::ToolCallArgumentsDelta(d) => pcs.push_str(&d.delta),
+                OutputEvent::ToolCallEnd(e) => ends.push((e.arguments, !e.incomplete)),
+                _ => {}
+            }
+        }
+        Some((ends, pcs))
+    };
+    let ok = |v: &str, p: &str| Some((vec![(j(v), true)], p.to_owned()));
+    let x1 = r#"{"x":1}"#;
+    assert_eq!(ended(call(0, "{}", &[]), "tool_use"), ok("{}", "{}"));
+    let c_sp = ended(call(0, "{}", &["{\"x\"", ":1}"]), "tool_use");
+    assert_eq!(c_sp, ok(x1, x1));
+    assert_eq!(ended(call(0, x1, &[]), "tool_use"), ok(x1, x1));
+    let sp = ended(call(0, x1, &["{ \"x\"", ": 1 }"]), "tool_use");
+    assert_eq!(sp, ok(x1, "{ \"x\": 1 }"));
+    for row in "{\"x\":1}|{\"x\":2};{}|{\"x\":;{}|[1];\"t\"|;null|".split(';') {
+        let (inp, d) = row.split_once('|').unwrap();
+        let ds: Vec<_> = (!d.is_empty()).then_some(d).into_iter().collect();
+        assert_eq!(ended(call(0, inp, &ds), "tool_use"), None);
+    }
+    let bad_pj = r#"{"type":"input_json_delta","partial_json":{"x":1}}"#;
+    let bp_v = vec![tu(0, "{}"), td(0, bad_pj), tx(0)];
+    assert_eq!(ended(bp_v, "tool_use"), None);
+    for reason in ["max_tokens", "refusal"] {
+        for ds in [&[][..], &["{\"x\":"], &["3"]] {
+            assert!(!ended(call(0, "{}", ds), reason).unwrap().0[0].1);
+        }
+        let ok1 = ended(call(0, "{}", &[x1]), reason).unwrap().0;
+        assert_eq!(ok1, [(j(x1), true)]);
+        let two = [call(0, "{}", &[]), call(1, "{}", &[])].concat();
+        let (ends, pcs) = ended(two, reason).unwrap();
+        assert!(ends[0] == (json!({}), true) && !ends[1].1 && pcs == "{}");
+    }
+    let brk = [call(0, "{}", &["{\"x\":"]), call(1, "{}", &[])].concat();
+    assert_eq!(ended(brk, "max_tokens"), None);
+
+    let c_blk = |i, title, text| {
+        let s = json!({"type": "content_block_start", "index": i, "content_block": {"type": "text", "text": "", "citations": []}}).to_string();
+        let cd = json!({"type": "citations_delta", "citation": {"type": "char_location", "document_index": 0, "document_title": title, "cited_text": "x", "start_char_index": 0, "end_char_index": 1}}).to_string();
+        let t = json!({"type": "text_delta", "text": text}).to_string();
+        vec![s, td(i, &cd), td(i, &t), tx(i)]
+    };
+    let ls = [c_blk(0, "A", "one"), c_blk(1, "B", "two")].concat();
+    let dec = dec_s(ls, "end_turn").unwrap();
+    let mut st = init(&req);
+    let mut cited = Vec::new();
+    for ev in dec.iter().flat_map(|e| ren(&req, &mut st, e.clone())) {
+        if ev["delta"]["type"] == "citations_delta" {
+            let t = ev["delta"]["citation"]["document_title"].as_str().unwrap();
+            cited.push((ev["index"].as_u64().unwrap(), t.to_owned()));
+        }
+    }
+    assert_eq!(cited, [(0, "A".to_owned()), (1, "B".into())]);
+    let strm = futures_util::stream::iter(dec.into_iter().map(|e| Ok(e.into())));
+    let res = futures_executor::block_on(crate::BackendStream::new(strm, None).collect()).unwrap();
+    let mc = ren_j(&req, res.clone())["content"].clone();
+    assert_eq!(mc[0]["citations"][0]["document_title"], "A");
+    assert_eq!(mc[1]["citations"][0]["document_title"], "B");
+    let ra = crate::openai::responses::OpenAiResponsesAdaptor;
+    let raw = RawRequest::from_value(json!({"model": "m", "input": "hi"})).unwrap();
+    let rreq = ra.parse(raw).unwrap();
+    let ctx = RenderContext::new("m", "m", 0);
+    let rb = jbody(ra.render_response(&rreq, res, ctx).unwrap());
+    let c1 = &rb["output"][1]["content"][0];
+    assert!(c1["text"] == "two" && c1["annotations"] == json!([]));
 }

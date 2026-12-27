@@ -22,8 +22,7 @@ use super::super::ToolDirectory;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use std::sync::Arc;
 
-use super::super::event::ParserError;
-use super::super::sentinel_engine::{CodecOutcome, DecodedCall, PayloadCodec};
+use super::super::sentinel_engine::{DecodedCall, ParserError, PayloadCodec};
 
 const FUNCTION_OPEN: &str = "<function=";
 const FUNCTION_CLOSE: &str = "</function>";
@@ -42,15 +41,13 @@ impl XmlFunctionCodec {
 }
 
 impl PayloadCodec for XmlFunctionCodec {
-    fn parse(&self, payload: &str) -> CodecOutcome {
+    fn parse(&self, payload: &str) -> Result<Vec<DecodedCall>, ParserError> {
         let trimmed = payload.trim();
         if trimmed.is_empty() {
-            return CodecOutcome::Error(ParserError::Malformed("empty tool-call payload".into()));
+            return Err(ParserError::Malformed("empty tool-call payload".into()));
         }
-        match parse_function_block_with_tools(trimmed, self.tools.as_deref()) {
-            Ok((name, args)) => CodecOutcome::Calls(vec![DecodedCall { name, args }]),
-            Err(err) => CodecOutcome::Error(err),
-        }
+        let (name, args) = parse_function_block_with_tools(trimmed, self.tools.as_deref())?;
+        Ok(vec![DecodedCall { name, args }])
     }
 }
 
@@ -89,7 +86,7 @@ fn parse_function_block_with_tools(
         let (value, tail) = value_text.split_once(PARAMETER_CLOSE).ok_or_else(|| {
             ParserError::Malformed("missing </parameter> in tool-call payload".into())
         })?;
-        text_arguments.insert(key, JsonValue::String(value.trim().to_string()));
+        text_arguments.insert(key, JsonValue::String(unframed(value).to_owned()));
         rest = tail.trim();
     }
     let mut arguments = JsonValue::Object(
@@ -103,7 +100,7 @@ fn parse_function_block_with_tools(
             })
             .collect(),
     );
-    if let Some((_, validator)) = tools.and_then(|tools| tools.lookup(&name)) {
+    if let Some(validator) = tools.and_then(|tools| tools.validator(&name)) {
         let text = JsonValue::Object(text_arguments.clone());
         if validator.is_valid(&text) {
             return Ok((name, text));
@@ -111,22 +108,40 @@ fn parse_function_block_with_tools(
         // Let the compiled schema decide whether a value is text, including
         // references, allOf and union types. Ignore errors in other parameters
         // while considering this one; validate the complete object in the engine.
-        for (key, text) in text_arguments {
+        let mut valid = validator.is_valid(&arguments);
+        for (key, text) in &text_arguments {
             // Once the full object satisfies the schema, keep that solution.
             // An optional substitution could otherwise select a different
             // oneOf branch whose constraints conflict with earlier fields.
-            if validator.is_valid(&arguments) {
-                break;
+            // Text read as other text is no such choice: where the schema
+            // takes both, only the text as written is the model's own.
+            if arguments[key] == *text || valid && !arguments[key].is_string() {
+                continue;
             }
-            let parsed = std::mem::replace(&mut arguments[&key], text);
+            let parsed = std::mem::replace(&mut arguments[key], text.clone());
             let pointer = format!("/{}", key.replace('~', "~0").replace('/', "~1"));
             let descendants = format!("{pointer}/");
-            let invalid = validator
-                .iter_errors(&arguments)
-                .any(|error| rejects_parameter(&error, &pointer, &descendants));
-            if invalid {
-                arguments[&key] = parsed;
+            let now = validator.is_valid(&arguments);
+            if !now
+                && (valid
+                    || validator
+                        .iter_errors(&arguments)
+                        .any(|error| rejects_parameter(&error, &pointer, &descendants)))
+            {
+                arguments[key] = parsed;
+            } else {
+                valid = now;
             }
+        }
+        // Values that the schema couples are text only together.
+        let mut written = arguments.clone();
+        for (key, text) in &text_arguments {
+            if written[key].is_string() {
+                written[key] = text.clone();
+            }
+        }
+        if written != arguments && validator.is_valid(&written) {
+            arguments = written;
         }
     }
     Ok((name, arguments))
@@ -157,147 +172,59 @@ fn rejects_parameter(
     }
 }
 
+/// A parameter's own text. The chat templates write a value between one line
+/// feed after the opening tag and one before the closing tag; only that pair
+/// is framing. A value written inline that itself begins and ends with a line
+/// feed looks the same, and loses the pair.
+fn unframed(value: &str) -> &str {
+    value
+        .strip_prefix('\n')
+        .and_then(|value| value.strip_suffix('\n'))
+        .unwrap_or(value)
+}
+
+/// The JSON value `text` spells, or `text` itself, unaltered.
 fn parse_scalar(text: &str) -> JsonValue {
-    let trimmed = text.trim();
-    serde_json::from_str(trimmed).unwrap_or_else(|_| JsonValue::String(trimmed.to_string()))
+    serde_json::from_str(text.trim()).unwrap_or_else(|_| JsonValue::String(text.to_owned()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
-    fn parse_function_block(payload: &str) -> Result<(String, JsonValue), ParserError> {
-        parse_function_block_with_tools(payload, None)
+    fn j(s: &str) -> JsonValue {
+        serde_json::from_str(s).unwrap()
+    }
+    fn one(s: &str) -> (String, JsonValue) {
+        let mut c = XmlFunctionCodec::default().parse(s).unwrap();
+        assert_eq!(c.len(), 1);
+        let call = c.remove(0);
+        (call.name, call.args)
     }
 
     #[test]
-    fn parse_scalar_promotes_json_values() {
-        assert_eq!(parse_scalar("42"), json!(42));
-        assert_eq!(parse_scalar("3.125"), json!(3.125));
-        assert_eq!(parse_scalar("true"), json!(true));
-        assert_eq!(parse_scalar("null"), json!(null));
-        assert_eq!(parse_scalar("\"hi\""), json!("hi"));
-        assert_eq!(parse_scalar("[1, 2, 3]"), json!([1, 2, 3]));
-        assert_eq!(parse_scalar(r#"{"a": 1}"#), json!({"a": 1}));
-    }
-
-    #[test]
-    fn parse_scalar_falls_back_to_string() {
-        assert_eq!(parse_scalar("div"), json!("div"));
-        assert_eq!(parse_scalar("  hello world  "), json!("hello world"));
-        assert_eq!(parse_scalar("not json"), json!("not json"));
-    }
-
-    #[test]
-    fn parse_function_block_extracts_name_and_args() {
-        let (name, args) = parse_function_block(
-            "<function=add><parameter=a>1</parameter><parameter=b>2</parameter></function>",
-        )
-        .unwrap();
-        assert_eq!(name, "add");
-        assert_eq!(args["a"], json!(1));
-        assert_eq!(args["b"], json!(2));
-    }
-
-    #[test]
-    fn parse_function_block_errors_on_missing_function_open() {
-        assert!(parse_function_block("just text").is_err());
-    }
-
-    #[test]
-    fn parse_function_block_errors_on_unclosed_function() {
-        assert!(parse_function_block("<function=x><parameter=k>v</parameter>").is_err());
-    }
-
-    #[test]
-    fn parse_function_block_errors_on_empty_name() {
-        assert!(matches!(
-            parse_function_block("<function=></function>"),
-            Err(ParserError::MissingField("name"))
-        ));
-    }
-
-    /// Decode through the codec, returning the single (name, args).
-    fn decode_one(payload: &str) -> (String, JsonValue) {
-        match XmlFunctionCodec::default().parse(payload) {
-            CodecOutcome::Calls(mut calls) => {
-                assert_eq!(calls.len(), 1, "expected one call");
-                let c = calls.remove(0);
-                (c.name, c.args)
-            }
-            other => panic!("expected Calls, got {other:?}"),
+    fn scalar_blocks_whitespace_and_errors() {
+        let sc = "42|42;3.125|3.125;true|true;null|null;\"hi\"|\"hi\";[1,2]|[1,2];{\"a\":1}|{\"a\":1};div|\"div\"; 42\n|42;  hello  |\"  hello  \";not json|\"not json\"";
+        for (raw, exp) in sc.split(';').map(|p| p.split_once('|').unwrap()) {
+            assert_eq!(parse_scalar(raw), j(exp));
         }
-    }
-
-    fn decode_err(payload: &str) -> ParserError {
-        match XmlFunctionCodec::default().parse(payload) {
-            CodecOutcome::Error(e) => e,
-            other => panic!("expected Error, got {other:?}"),
+        let ok = "<function=add><parameter=a>1</parameter><parameter=b>2</parameter></function>|add|{\"a\":1,\"b\":2};<function=g>\n<parameter=n>\"A\"</parameter>\n<parameter=k>3</parameter>\n</function>|g|{\"n\":\"A\",\"k\":3};<function=op><parameter=m>div</parameter></function>|op|{\"m\":\"div\"};<function=empty></function>|empty|{};<function=W><parameter=c>    return 42\n</parameter></function>|W|{\"c\":\"    return 42\\n\"}";
+        for row in ok.split(';') {
+            let ps: Vec<_> = row.split('|').collect();
+            assert_eq!(one(ps[0]), (ps[1].into(), j(ps[2])));
         }
-    }
-
-    #[test]
-    fn valid_call_with_multiple_parameters() {
-        let (name, args) = decode_one(
-            "<function=greet>\n<parameter=name>\"Alice\"</parameter>\n<parameter=times>3</parameter>\n</function>",
-        );
-        assert_eq!(name, "greet");
-        assert_eq!(args["name"], json!("Alice"));
-        assert_eq!(args["times"], json!(3));
-    }
-
-    #[test]
-    fn parameter_value_falls_back_to_bare_string() {
-        // Unquoted string value — should fall back to bare-string
-        // rather than raise a JSON parse error.
-        let (_, args) = decode_one("<function=op><parameter=mode>div</parameter></function>");
-        assert_eq!(args["mode"], json!("div"));
-    }
-
-    #[test]
-    fn duplicate_parameters_and_unconsumed_content_are_rejected() {
-        for payload in [
-            "<function=f><parameter=x>1</parameter><parameter=x>2</parameter></function>",
-            "prefix<function=f></function>",
-            "<function=f></function>suffix",
-            "<function=f>garbage<parameter=x>1</parameter></function>",
-            "<function=f><parameter=x>1</parameter>garbage</function>",
-            "<function=f></function><function=g></function>",
-        ] {
-            assert!(
-                matches!(
-                    XmlFunctionCodec::default().parse(payload),
-                    CodecOutcome::Error(_)
-                ),
-                "accepted {payload}"
-            );
+        let lfs = "|;\n|\n;\n\n|;\n\n\n|\n;\nx|\nx;x\n|x\n;\n  a\n\tb  \n|  a\n\tb  ;\n\u{a0}é \n|\u{a0}é ";
+        for (raw, exp) in lfs.split(';').map(|p| p.split_once('|').unwrap()) {
+            let xml = format!("<function=f><parameter=x>{raw}</parameter></function>");
+            assert_eq!(one(&xml).1["x"], exp);
         }
-    }
-
-    #[test]
-    fn empty_payload_rejected() {
-        assert!(matches!(decode_err(""), ParserError::Malformed(_)));
-        assert!(matches!(decode_err("   \n  "), ParserError::Malformed(_)));
-    }
-
-    #[test]
-    fn no_parameters_yields_empty_args() {
-        let (name, args) = decode_one("<function=do_thing></function>");
-        assert_eq!(name, "do_thing");
-        assert_eq!(args, json!({}));
-    }
-
-    #[test]
-    fn malformed_parameter_tag_rejected() {
-        // `<parameter=k` — no closing `>` of the parameter open tag.
-        let err = decode_err("<function=f><parameter=k</function>");
-        assert!(matches!(err, ParserError::Malformed(_)));
-    }
-
-    #[test]
-    fn missing_function_open_rejected() {
-        let err = decode_err("<parameter=k>v</parameter>");
-        assert!(matches!(err, ParserError::Malformed(m) if m.contains("<function=")));
+        let e1 = parse_function_block_with_tools("<function=></function>", None);
+        assert!(matches!(e1, Err(ParserError::MissingField("name"))));
+        let e2 = XmlFunctionCodec::default().parse("<parameter=k>v</parameter>");
+        assert!(matches!(e2, Err(ParserError::Malformed(m)) if m.contains("<function=")));
+        let bads = "\n  \n \ntext\n<function=x><parameter=k>v</parameter>\n<function=f><parameter=k</function>\n<function=f><parameter=x>1</parameter><parameter=x>2</parameter></function>\np<function=f></function>\n<function=f></function>s\n<function=f>g<parameter=x>1</parameter></function>\n<function=f><parameter=x>1</parameter>g</function>\n<function=f></function><function=g></function>";
+        for bad in bads.split('\n').chain(["  \n "]) {
+            assert!(XmlFunctionCodec::default().parse(bad).is_err(), "{bad:?}");
+        }
     }
 }

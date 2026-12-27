@@ -1,52 +1,5 @@
 // Adapted from catgrad-llm ac0e432 (MIT); model-independent chat parsing.
-//! Streaming tool-call parser contract and shared helpers.
-//!
-//! Each model architecture that supports tool calling provides one
-//! [`IncrementalToolCallParser`] implementation. The trait deliberately
-//! exposes only `feed` and `finish` — the parser is the sole owner of
-//! its state machine and of any held-back lookahead buffer.
-//!
-//! A trivial [`PassthroughParser`] handles the no-tools case so the
-//! gateway loop has a uniform shape regardless of whether tools were
-//! bound.
-
-use super::event::{DecodeEvent, StopReason};
-
-/// Streaming state machine that turns detokenized model output into
-/// structured [`DecodeEvent`]s.
-///
-/// Implementations MUST hold partial sentinel matches in an internal
-/// lookahead buffer rather than emitting them as `TextDelta` — see
-/// [`SentinelMatcher`] for the standard helper. Once a chunk is
-/// disambiguated as plain text, emit `TextDelta`; once a sentinel
-/// commits, emit the corresponding `ToolCall*` events.
-pub trait IncrementalToolCallParser: Send {
-    /// Consume a chunk of detokenized text and return any events that
-    /// became available.
-    fn feed(&mut self, text: &str) -> Vec<DecodeEvent>;
-
-    /// The model has stopped producing tokens. Flush any held lookahead
-    /// (typically as a final `TextDelta`) and emit a terminal
-    /// [`DecodeEvent::Stop`].
-    fn finish(&mut self, reason: StopReason) -> Vec<DecodeEvent>;
-}
-
-/// Pass plain text through when no tools were offered.
-pub struct PassthroughParser;
-
-impl IncrementalToolCallParser for PassthroughParser {
-    fn feed(&mut self, text: &str) -> Vec<DecodeEvent> {
-        if text.is_empty() {
-            Vec::new()
-        } else {
-            vec![DecodeEvent::TextDelta(text.to_string())]
-        }
-    }
-
-    fn finish(&mut self, reason: StopReason) -> Vec<DecodeEvent> {
-        vec![DecodeEvent::Stop { reason }]
-    }
-}
+//! Sentinel matching over streamed text.
 
 /// Streaming-safe matcher for a single literal sentinel string.
 ///

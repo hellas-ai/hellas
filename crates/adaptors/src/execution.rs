@@ -43,6 +43,10 @@ pub struct CanonicalExecution {
     /// Return reasoning items the client can send back on a later turn.
     pub replayable_reasoning: bool,
     pub previous_response_id: Option<String>,
+    /// Response details the client asked for, by their Responses selectors,
+    /// that no other field here names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
     /// Routes requests that share a prompt prefix to the same vendor cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_key: Option<String>,
@@ -61,6 +65,7 @@ impl CanonicalExecution {
             reasoning: None,
             replayable_reasoning: false,
             previous_response_id: None,
+            include: Vec::new(),
             cache_key: None,
         }
     }
@@ -116,6 +121,9 @@ pub enum InputItem {
     ToolResult {
         call_id: String,
         output: Vec<ContentPart>,
+        /// Whether the tool failed, if the client said.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        is_error: Option<bool>,
     },
     Reasoning(ReasoningItem),
     Raw(JsonValue),
@@ -133,12 +141,19 @@ pub enum ContentPart {
         uri: Option<String>,
         media_type: Option<String>,
         data: Option<String>,
+        /// How closely the model looks: `low`, `high` or `auto`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
     },
     File {
         file_id: Option<String>,
         filename: Option<String>,
         data: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uri: Option<String>,
     },
+    /// An earlier turn's refusal to answer, in the model's words.
+    Refusal(String),
     Json(JsonValue),
 }
 
@@ -154,6 +169,9 @@ pub struct SamplingOptions {
     pub parallel_tool_calls: Option<bool>,
     pub truncation: Option<String>,
     pub stop: Vec<String>,
+    /// How many alternative answers to return, if the client named a number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choices: Option<u32>,
     /// How long the answer should be: `low`, `medium` or `high`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verbosity: Option<String>,
@@ -180,6 +198,9 @@ pub struct ToolSpec {
     pub name: String,
     pub description: Option<String>,
     pub parameters: JsonValue,
+    /// Whether arguments must match `parameters` exactly, if the client said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
     pub kind: ToolKind,
     /// The namespace grouping this tool, as the client declared it.
     pub namespace: Option<ToolNamespace>,
@@ -206,7 +227,11 @@ pub enum ToolChoice {
     Auto,
     None,
     Required,
-    Tool { name: String },
+    Tool {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        namespace: Option<String>,
+    },
     Raw(JsonValue),
 }
 
@@ -253,6 +278,8 @@ pub struct ExecutionResult {
     pub output: Vec<OutputItem>,
     pub usage: Option<Usage>,
     pub stop_reason: StopReason,
+    /// The stop sequence the vendor matched, if it said.
+    pub stop_sequence: Option<String>,
     pub provenance: Option<Provenance>,
     pub error: Option<ExecutionErrorInfo>,
 }
@@ -317,12 +344,37 @@ pub struct ExecutionErrorInfo {
     pub code: Option<String>,
 }
 
+/// The stop reason for a format that cannot mark one call unfinished: a client
+/// must not run the calls it has as if the answer were whole.
+pub(crate) fn delivered_stop(stop: StopReason, unfinished_call: bool) -> StopReason {
+    match stop {
+        StopReason::EndOfText | StopReason::ToolCall if unfinished_call => {
+            StopReason::MaxOutputTokens
+        }
+        stop => stop,
+    }
+}
+
+pub(crate) fn unfinished_call(output: &[OutputItem]) -> bool {
+    output.iter().any(|item| {
+        matches!(
+            item,
+            OutputItem::ToolCall {
+                incomplete: true,
+                ..
+            }
+        )
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum OutputItem {
     Text {
         text: String,
         channel: TextChannel,
     },
+    /// The next text is another part of the same item as the text before.
+    SameItem,
     ToolCall {
         id: String,
         name: String,
@@ -336,7 +388,11 @@ pub enum OutputItem {
     Reasoning(ReasoningItem),
     Logprobs(Vec<TokenLogprob>),
     Raw(JsonValue),
-    /// A provider annotation on the output text, such as a URL citation.
+    /// An item only its own protocol has, such as a built-in tool call. It is
+    /// no part of the answer in another.
+    ProviderItem(JsonValue),
+    /// A provider annotation on the output text before it, such as a URL
+    /// citation.
     Annotation(JsonValue),
 }
 

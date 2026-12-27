@@ -1,4 +1,5 @@
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use crate::{
     AdaptorError, AdaptorResult, CacheBreakpoint, CanonicalExecution, ContentPart,
@@ -6,6 +7,7 @@ use crate::{
     OutputEvent, OutputItem, RawRequest, ReasoningItem, ReasoningOptions, RenderContext,
     StopReason, TextChannel, ToolChoice, ToolKind, ToolSpec, WireAdaptor, WireResponse,
     WireStreamEvent,
+    execution::{delivered_stop, unfinished_call},
     json::{
         attach_hellas, json_to_wire_string, optional_array, optional_bool, optional_f32,
         optional_string, required_array, required_string, structured_delta_string,
@@ -24,35 +26,49 @@ pub struct ParsedAnthropicMessageRequest {
     canonical: CanonicalExecution,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A Messages stream has one block open at a time. While that is a tool's,
+/// everything else waits for it, so calls a seller interleaves arrive whole
+/// and in order.
+#[derive(Clone, Debug, PartialEq)]
 pub struct AnthropicMessagesStreamState {
     id: String,
     model: String,
     started: bool,
     usage: Option<crate::Usage>,
     provenance: Option<crate::Provenance>,
-    next_block_index: usize,
-    open_block: Option<AnthropicOpenBlock>,
-    tool_calls: Vec<AnthropicToolCallState>,
+    /// How many blocks have begun.
+    blocks: usize,
+    open: Option<Block>,
+    /// What waits for the open tool block to end, in order.
+    waiting: VecDeque<Waiting>,
+    /// Where in `waiting` each call is, counted from the first ever to wait.
+    slots: HashMap<usize, usize>,
+    /// How many have left `waiting`.
+    released: usize,
+    /// Tool calls begun, by event index.
+    calls: BTreeSet<usize>,
+    unfinished_call: bool,
+    stop_sequence: Option<String>,
+    /// Events not yet returned.
+    events: Vec<WireStreamEvent>,
 }
 
+/// What waits for its turn to be rendered: a call with all of it that has
+/// arrived, or another event.
+#[derive(Clone, Debug, PartialEq)]
+enum Waiting {
+    Tool(usize, Vec<OutputEvent>),
+    Other(OutputEvent),
+}
+
+/// An open block and the event index it takes content from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct AnthropicOpenBlock {
-    index: usize,
-    kind: AnthropicBlockKind,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AnthropicBlockKind {
-    Text,
-    Thinking,
-    Tool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct AnthropicToolCallState {
-    parser_index: usize,
-    block_index: usize,
+enum Block {
+    Text(usize),
+    /// The model declining to answer, kept apart from any answer.
+    Refusal(usize),
+    Thinking(usize),
+    Tool(usize),
 }
 
 /// The Anthropic error type of a failure reported with HTTP `status`.
@@ -103,9 +119,15 @@ impl WireAdaptor for AnthropicMessagesAdaptor {
             started: false,
             usage: None,
             provenance: None,
-            next_block_index: 0,
-            open_block: None,
-            tool_calls: Vec::new(),
+            blocks: 0,
+            open: None,
+            waiting: VecDeque::new(),
+            slots: HashMap::new(),
+            released: 0,
+            calls: BTreeSet::new(),
+            unfinished_call: false,
+            stop_sequence: None,
+            events: Vec::new(),
         }
     }
 
@@ -130,14 +152,18 @@ impl WireAdaptor for AnthropicMessagesAdaptor {
                 ),
             ));
         }
+        let stop_reason = delivered_stop(result.stop_reason, unfinished_call(&result.output));
+        let stop = stop_json(stop_reason, result.stop_sequence.as_deref());
         let mut body = json!({
             "id": context.response_id,
             "type": "message",
             "role": "assistant",
-            "content": output_blocks_json(&result.output),
+            "content": output_blocks_json(&result.output)?,
             "model": request.model,
-            "stop_reason": stop_reason_json(result.stop_reason),
         });
+        for (field, value) in stop {
+            body[field] = value;
+        }
         if let Some(usage) = result.usage {
             body["usage"] = usage_json(usage);
         }
@@ -147,32 +173,14 @@ impl WireAdaptor for AnthropicMessagesAdaptor {
         ))
     }
 
+    /// `message_start` states the seller's input counts, so it goes with the
+    /// first event, which may bring them.
     fn render_stream_start(
         &self,
         _request: &Self::ParsedRequest,
-        state: &mut Self::StreamState,
+        _state: &mut Self::StreamState,
     ) -> AdaptorResult<Vec<WireStreamEvent>> {
-        if state.started {
-            return Ok(Vec::new());
-        }
-        state.started = true;
-        Ok(vec![WireStreamEvent::json(
-            Some("message_start".to_string()),
-            attach_hellas(
-                json!({
-                    "type": "message_start",
-                    "message": {
-                        "id": state.id,
-                        "type": "message",
-                        "role": "assistant",
-                        "content": [],
-                        "model": state.model,
-                        "usage": usage_json(crate::Usage::default()),
-                    },
-                }),
-                state.provenance.as_ref(),
-            ),
-        )])
+        Ok(Vec::new())
     }
 
     fn render_error(&self, status: u16, message: String) -> WireResponse {
@@ -193,83 +201,16 @@ impl WireAdaptor for AnthropicMessagesAdaptor {
         state: &mut Self::StreamState,
         event: OutputEvent,
     ) -> AdaptorResult<Vec<WireStreamEvent>> {
-        match event {
-            OutputEvent::TextDelta {
-                delta,
-                channel: TextChannel::Output,
-                ..
-            } => render_text_delta(state, AnthropicBlockKind::Text, delta),
-            OutputEvent::TextDelta {
-                delta,
-                channel: TextChannel::Reasoning,
-                ..
-            } => render_text_delta(state, AnthropicBlockKind::Thinking, delta),
-            OutputEvent::StructuredOutputDelta(delta) => render_text_delta(
-                state,
-                AnthropicBlockKind::Text,
-                structured_delta_string(delta),
-            ),
-            OutputEvent::ReasoningItem(ReasoningItem::Messages(block)) => {
-                Ok(render_thinking_block(state, block))
-            }
-            // Responses items, citations, Responses reasoning and log
-            // probabilities have no place in this format.
-            OutputEvent::ProviderItem(_)
-            | OutputEvent::TextAnnotation(_)
-            | OutputEvent::ReasoningItem(ReasoningItem::Responses(_))
-            | OutputEvent::Logprobs(_) => Ok(Vec::new()),
-            OutputEvent::Adaptor(_) => Err(AdaptorError::unsupported(
-                "Anthropic Messages cannot render adaptor-specific events",
-            )),
-            OutputEvent::ToolCallStart(start) => render_tool_call_start(state, start),
-            OutputEvent::ToolCallArgumentsDelta(delta) => {
-                render_tool_call_arguments_delta(state, delta.index, delta.delta)
-            }
-            OutputEvent::ToolCallEnd(end) => render_tool_call_end(state, end.index),
-            OutputEvent::Usage(usage) => {
-                state.usage = Some(usage);
-                Ok(Vec::new())
-            }
-            OutputEvent::Provenance(provenance) => {
-                self.attest(state, provenance.into());
-                Ok(Vec::new())
-            }
-            OutputEvent::Error { message, code } => {
-                let mut events = close_open_block(state);
-                events.push(WireStreamEvent::json(
-                    Some("error".to_string()),
-                    json!({
-                        "type": "error",
-                        "error": {
-                            "type": code.unwrap_or_else(|| "api_error".to_string()),
-                            "message": message,
-                        },
-                    }),
-                ));
-                Ok(events)
-            }
-            OutputEvent::Finished { stop_reason, usage } => {
-                if let Some(usage) = usage {
-                    state.usage = Some(usage);
-                }
-                let mut events = close_open_block(state);
-                events.push(WireStreamEvent::json(
-                    Some("message_delta".to_string()),
-                    json!({
-                        "type": "message_delta",
-                        "delta": {"stop_reason": stop_reason_json(stop_reason)},
-                        "usage": state.usage.map(usage_json).unwrap_or_else(|| {
-                            usage_json(crate::Usage::default())
-                        }),
-                    }),
-                ));
-                events.push(WireStreamEvent::json(
-                    Some("message_stop".to_string()),
-                    attach_hellas(json!({"type": "message_stop"}), state.provenance.as_ref()),
-                ));
-                Ok(events)
-            }
+        if let OutputEvent::Provenance(provenance) = event {
+            self.attest(state, provenance.into());
+            return Ok(Vec::new());
         }
+        if let OutputEvent::Usage(usage) = event {
+            state.usage = Some(usage);
+        }
+        state.start();
+        state.render(event)?;
+        Ok(std::mem::take(&mut state.events))
     }
 }
 
@@ -409,6 +350,23 @@ fn project_message(
         tool_calls: Vec::new(),
     };
     let start = items.len();
+    // One item holds text, then calls. Text after a call, or thinking after
+    // either, begins another item of the same turn, in its order.
+    fn next(message: &mut Message, items: &mut Vec<InputItem>) {
+        let role = message.role.clone();
+        let done = std::mem::replace(
+            message,
+            Message {
+                role,
+                content: Vec::new(),
+                name: None,
+                tool_calls: Vec::new(),
+            },
+        );
+        if !done.content.is_empty() || !done.tool_calls.is_empty() {
+            items.push(InputItem::Message(done));
+        }
+    }
     for block in blocks {
         let block = block.as_object().ok_or_else(|| {
             AdaptorError::invalid_request("Anthropic content block must be a JSON object")
@@ -416,13 +374,12 @@ fn project_message(
         match required_string(block, "type")?.as_str() {
             "text" => {
                 if !message.tool_calls.is_empty() {
-                    return Err(AdaptorError::invalid_request(
-                        "text after tool_use cannot be represented by the chat template",
-                    ));
+                    next(&mut message, items);
                 }
                 message.content.push(text_part(block)?);
             }
             "thinking" | "redacted_thinking" if message.role == "assistant" => {
+                next(&mut message, items);
                 items.push(InputItem::Reasoning(ReasoningItem::Messages(
                     JsonValue::Object(block.clone()),
                 )));
@@ -440,16 +397,17 @@ fn project_message(
                         "tool_result blocks must precede user text",
                     ));
                 }
-                let mut output = tool_result_content(block.get("content"), tools)?;
+                let is_error = optional_bool(block, "is_error")?;
+                let failed = is_error == Some(true);
+                let mut output = tool_result_content(block.get("content"), failed, tools)?;
                 // The result's breakpoint is its last part's.
                 if let Some(ContentPart::Text { cache, .. }) = output.last_mut() {
                     *cache = CacheBreakpoint::of(block).or(cache.take());
                 }
-                // Chat templates carry the result text, without an error flag.
-                optional_bool(block, "is_error")?;
                 items.push(InputItem::ToolResult {
                     call_id: required_string(block, "tool_use_id")?,
                     output,
+                    is_error,
                 });
             }
             kind => {
@@ -460,8 +418,10 @@ fn project_message(
             }
         }
     }
-    if !message.content.is_empty() || !message.tool_calls.is_empty() || items.len() == start {
+    if items.len() == start && message.content.is_empty() && message.tool_calls.is_empty() {
         items.push(InputItem::Message(message));
+    } else {
+        next(&mut message, items);
     }
     Ok(())
 }
@@ -486,6 +446,7 @@ fn project_tool(value: &JsonValue) -> AdaptorResult<(ToolSpec, bool)> {
         name: required_string(object, "name")?,
         description: optional_string(object, "description")?,
         parameters: required_object(object, "input_schema", "tool")?,
+        strict: None,
         kind: ToolKind::Function,
         namespace: None,
         cache: CacheBreakpoint::of(object),
@@ -495,9 +456,11 @@ fn project_tool(value: &JsonValue) -> AdaptorResult<(ToolSpec, bool)> {
 }
 
 /// Client-side ToolSearch returns references to definitions in this request.
-/// Load each discovered tool once and include its name in the search result.
+/// Load each discovered tool once and include its name in the search result. A
+/// search that `failed` loads nothing, and the result says so.
 fn tool_result_content(
     value: Option<&JsonValue>,
+    failed: bool,
     tools: &mut [(ToolSpec, bool)],
 ) -> AdaptorResult<Vec<ContentPart>> {
     let Some(JsonValue::Array(blocks)) = value else {
@@ -520,13 +483,14 @@ fn tool_result_content(
                             "tool_reference names unknown tool `{name}`"
                         ))
                     })?;
-                if !*loaded {
-                    *loaded = true;
-                    output.push(ContentPart::Text {
-                        text: format!("Loaded tool: {name}\n"),
-                        cache: None,
-                    });
-                }
+                let text = if failed {
+                    format!("Failed to load tool: {name}\n")
+                } else if !std::mem::replace(loaded, true) {
+                    format!("Loaded tool: {name}\n")
+                } else {
+                    continue;
+                };
+                output.push(ContentPart::Text { text, cache: None });
             }
             _ => {
                 return Err(AdaptorError::invalid_request(
@@ -563,6 +527,7 @@ fn project_tool_choice(value: &JsonValue) -> AdaptorResult<ProjectedToolChoice> 
         }
         "tool" => ToolChoice::Tool {
             name: required_string(object, "name")?,
+            namespace: None,
         },
         tool_type => {
             return Err(AdaptorError::invalid_request(format!(
@@ -691,274 +656,366 @@ fn validate_context_management(value: &JsonValue) -> AdaptorResult<()> {
     Ok(())
 }
 
-fn output_blocks_json(output: &[OutputItem]) -> Vec<JsonValue> {
-    let mut text = String::new();
-    let mut reasoning = String::new();
-    let mut blocks = Vec::new();
-    // Signed thinking blocks hold the reasoning text and open the message.
-    let thinking: Vec<JsonValue> = output
-        .iter()
-        .filter_map(|item| match item {
-            OutputItem::Reasoning(ReasoningItem::Messages(block)) => Some(block.clone()),
-            _ => None,
-        })
-        .collect();
-    for item in output {
+/// A finished call's input is an object here; other protocols take any JSON.
+fn tool_input(arguments: &JsonValue) -> AdaptorResult<&JsonValue> {
+    match arguments {
+        JsonValue::Object(_) => Ok(arguments),
+        _ => Err(AdaptorError::invalid_response(
+            "tool arguments that are not a JSON object, as Messages needs",
+        )),
+    }
+}
+
+fn output_blocks_json(output: &[OutputItem]) -> AdaptorResult<Vec<JsonValue>> {
+    let mut blocks: Vec<JsonValue> = Vec::new();
+    let mut before = None;
+    for (at, item) in output.iter().enumerate() {
+        // Parts of one item on one channel are one block, as when streamed.
+        let joins = at > 0 && output[at - 1] == OutputItem::SameItem;
+        if let OutputItem::Text { text, channel } = item
+            && let same = before.replace(channel) == Some(channel)
+            && joins
+            && same
+            && let Some(last) = blocks.last_mut()
+        {
+            let field = match channel {
+                TextChannel::Reasoning => "thinking",
+                TextChannel::Output | TextChannel::Refusal => "text",
+            };
+            if let JsonValue::String(before) = &mut last[field] {
+                before.push_str(text);
+            }
+            continue;
+        }
         match item {
-            OutputItem::Text {
-                channel: TextChannel::Reasoning,
-                ..
-            } if !thinking.is_empty() => {}
             // Unsigned reasoning becomes a thinking block, as it does when
             // streamed, rather than running into the answer text.
             OutputItem::Text {
-                text: part,
+                text,
                 channel: TextChannel::Reasoning,
-            } => reasoning.push_str(part),
+            } => blocks.push(json!({"type": "thinking", "thinking": text})),
             OutputItem::Text {
-                text: part,
-                channel: TextChannel::Output,
-            } => text.push_str(part),
-            OutputItem::StructuredJson(value) => text.push_str(&json_to_wire_string(value)),
+                text,
+                channel: TextChannel::Output | TextChannel::Refusal,
+            } => blocks.push(json!({"type": "text", "text": text})),
+            OutputItem::StructuredJson(value) => {
+                blocks.push(json!({"type": "text", "text": json_to_wire_string(value)}))
+            }
+            // A signed block holds the reasoning text before it.
+            OutputItem::Reasoning(ReasoningItem::Messages(block)) => {
+                blocks.pop_if(|last| {
+                    block["type"] == "thinking"
+                        && last["type"] == "thinking"
+                        && last.get("signature").is_none()
+                });
+                blocks.push(block.clone());
+            }
             OutputItem::ToolCall {
                 id,
                 name,
                 arguments,
+                incomplete: false,
                 ..
             } => blocks.push(json!({
                 "type": "tool_use",
                 "id": id,
                 "name": name,
-                "input": arguments,
+                "input": tool_input(arguments)?,
             })),
             OutputItem::Raw(value) => match value {
                 JsonValue::Array(values) => blocks.extend(values.clone()),
                 JsonValue::Object(_) => blocks.push(value.clone()),
-                _ => text.push_str(&json_to_wire_string(value)),
+                _ => blocks.push(json!({"type": "text", "text": json_to_wire_string(value)})),
             },
-            OutputItem::Annotation(_) | OutputItem::Reasoning(_) | OutputItem::Logprobs(_) => {}
+            OutputItem::Annotation(citation) if is_citation(citation) => {
+                if let Some(text) = blocks.last_mut().filter(|last| last["type"] == "text") {
+                    match &mut text["citations"] {
+                        JsonValue::Array(citations) => citations.push(citation.clone()),
+                        none => *none = json!([citation]),
+                    }
+                }
+            }
+            // The stop reason tells of an unfinished call.
+            OutputItem::ToolCall { .. }
+            | OutputItem::SameItem
+            | OutputItem::ProviderItem(_)
+            | OutputItem::Annotation(_)
+            | OutputItem::Reasoning(_)
+            | OutputItem::Logprobs(_) => {}
         }
     }
-    if !text.is_empty() || blocks.is_empty() && thinking.is_empty() && reasoning.is_empty() {
-        blocks.insert(0, json!({"type": "text", "text": text}));
+    if blocks.is_empty() {
+        blocks.push(json!({"type": "text", "text": ""}));
     }
-    let unsigned =
-        (!reasoning.is_empty()).then(|| json!({"type": "thinking", "thinking": reasoning}));
-    thinking.into_iter().chain(unsigned).chain(blocks).collect()
+    Ok(blocks)
 }
 
-/// A signed thinking block ends the thinking streamed so far with its
-/// signature, or stands alone.
-fn render_thinking_block(
-    state: &mut AnthropicMessagesStreamState,
-    block: JsonValue,
-) -> Vec<WireStreamEvent> {
-    let open = state
-        .open_block
-        .filter(|open| open.kind == AnthropicBlockKind::Thinking);
-    let mut events = Vec::new();
-    match (open, block["signature"].as_str()) {
-        (Some(open), Some(signature)) => events.push(WireStreamEvent::json(
-            Some("content_block_delta".to_string()),
-            json!({
-                "type": "content_block_delta",
-                "index": open.index,
-                "delta": {"type": "signature_delta", "signature": signature},
-            }),
-        )),
-        _ => {
-            events.extend(close_open_block(state));
-            let index = next_block_index(state);
-            state.open_block = Some(AnthropicOpenBlock {
-                index,
-                kind: AnthropicBlockKind::Thinking,
+impl AnthropicMessagesStreamState {
+    fn event(&mut self, name: &str, mut data: JsonValue) {
+        data["type"] = json!(name);
+        self.events
+            .push(WireStreamEvent::json(Some(name.to_string()), data));
+    }
+
+    fn start(&mut self) {
+        if !std::mem::replace(&mut self.started, true) {
+            let message = json!({
+                "id": self.id,
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "model": self.model,
+                "usage": usage_json(self.usage.unwrap_or_default()),
             });
-            events.push(WireStreamEvent::json(
-                Some("content_block_start".to_string()),
-                json!({"type": "content_block_start", "index": index, "content_block": block}),
-            ));
+            let start = attach_hellas(json!({"message": message}), self.provenance.as_ref());
+            self.event("message_start", start);
         }
     }
-    events.extend(close_open_block(state));
-    events
-}
 
-fn render_text_delta(
-    state: &mut AnthropicMessagesStreamState,
-    kind: AnthropicBlockKind,
-    delta: String,
-) -> AdaptorResult<Vec<WireStreamEvent>> {
-    let mut events = ensure_open_block(state, kind);
-    let index = state
-        .open_block
-        .as_ref()
-        .expect("ensure_open_block leaves a block open")
-        .index;
-    let delta = match kind {
-        AnthropicBlockKind::Text => json!({"type": "text_delta", "text": delta}),
-        AnthropicBlockKind::Thinking => json!({"type": "thinking_delta", "thinking": delta}),
-        AnthropicBlockKind::Tool => {
-            return Err(AdaptorError::render(
-                "tool blocks cannot render text deltas",
-            ));
+    /// Render `event`, or keep it until the open tool block ends.
+    fn render(&mut self, event: OutputEvent) -> AdaptorResult<()> {
+        if let OutputEvent::ToolCallStart(start) = &event
+            && !self.calls.insert(start.index)
+        {
+            return Err(AdaptorError::render(format!(
+                "duplicate tool call start for index {}",
+                start.index
+            )));
         }
-    };
-    events.push(WireStreamEvent::json(
-        Some("content_block_delta".to_string()),
-        json!({
-            "type": "content_block_delta",
-            "index": index,
-            "delta": delta,
-        }),
-    ));
-    Ok(events)
-}
-
-fn ensure_open_block(
-    state: &mut AnthropicMessagesStreamState,
-    kind: AnthropicBlockKind,
-) -> Vec<WireStreamEvent> {
-    if state
-        .open_block
-        .as_ref()
-        .is_some_and(|block| block.kind == kind)
-    {
-        return Vec::new();
+        let Some(Block::Tool(open)) = self.open else {
+            return self.show(event);
+        };
+        match &event {
+            OutputEvent::ToolCallStart(start) => {
+                let slot = self.released + self.waiting.len();
+                self.slots.insert(start.index, slot);
+                self.waiting
+                    .push_back(Waiting::Tool(start.index, vec![event]));
+            }
+            OutputEvent::ToolCallArgumentsDelta(crate::ToolCallArgumentsDelta {
+                index, ..
+            })
+            | OutputEvent::ToolCallEnd(crate::ToolCallEnd { index, .. })
+                if *index != open =>
+            {
+                let entry = match self.slots.get(index) {
+                    Some(slot) => self.waiting.get_mut(slot - self.released),
+                    None => None,
+                };
+                let Some(Waiting::Tool(_, events)) = entry else {
+                    return Err(not_open(*index));
+                };
+                events.push(event);
+            }
+            OutputEvent::TextDelta { .. }
+            | OutputEvent::StructuredOutputDelta(_)
+            | OutputEvent::TextAnnotation(_)
+            | OutputEvent::ReasoningItem(_) => self.waiting.push_back(Waiting::Other(event)),
+            _ => {
+                let ends = matches!(event, OutputEvent::ToolCallEnd(_));
+                self.show(event)?;
+                if ends {
+                    self.release()?;
+                }
+            }
+        }
+        Ok(())
     }
 
-    let mut events = close_open_block(state);
-    let index = next_block_index(state);
-    state.open_block = Some(AnthropicOpenBlock { index, kind });
-    events.push(WireStreamEvent::json(
-        Some("content_block_start".to_string()),
-        json!({
-            "type": "content_block_start",
-            "index": index,
-            "content_block": block_start_json(kind),
-        }),
-    ));
-    events
-}
+    fn show(&mut self, event: OutputEvent) -> AdaptorResult<()> {
+        match event {
+            OutputEvent::TextDelta {
+                index,
+                delta,
+                channel,
+            } => self.text(
+                match channel {
+                    TextChannel::Output => Block::Text(index),
+                    TextChannel::Refusal => Block::Refusal(index),
+                    TextChannel::Reasoning => Block::Thinking(index),
+                },
+                delta,
+            ),
+            OutputEvent::StructuredOutputDelta(delta) => {
+                self.text(Block::Text(0), structured_delta_string(delta))
+            }
+            OutputEvent::ReasoningItem(ReasoningItem::Messages(block)) => self.thinking(block),
+            OutputEvent::TextAnnotation(citation) if is_citation(&citation) => {
+                self.delta(json!({"type": "citations_delta", "citation": citation}))
+            }
+            // Responses items and annotations, Responses reasoning and log
+            // probabilities have no place in this format.
+            OutputEvent::ProviderItem(_)
+            | OutputEvent::TextPart { .. }
+            | OutputEvent::TextAnnotation(_)
+            | OutputEvent::ReasoningItem(ReasoningItem::Responses(_))
+            | OutputEvent::Logprobs(_) => {}
+            // Taken before the message starts.
+            OutputEvent::Usage(_) | OutputEvent::Provenance(_) => {}
+            OutputEvent::Adaptor(_) => {
+                return Err(AdaptorError::unsupported(
+                    "Anthropic Messages cannot render adaptor-specific events",
+                ));
+            }
+            OutputEvent::ToolCallStart(start) => {
+                let id = start.id.ok_or_else(|| {
+                    AdaptorError::render("Anthropic tool call start requires an id")
+                })?;
+                self.begin(
+                    Block::Tool(start.index),
+                    json!({"type": "tool_use", "id": id, "name": start.name, "input": {}}),
+                );
+            }
+            OutputEvent::ToolCallArgumentsDelta(delta) => {
+                self.require_tool(delta.index)?;
+                self.delta(json!({"type": "input_json_delta", "partial_json": delta.delta}));
+            }
+            OutputEvent::ToolCallEnd(end) => {
+                self.require_tool(end.index)?;
+                if !end.incomplete {
+                    tool_input(&end.arguments)?;
+                }
+                self.unfinished_call |= end.incomplete;
+                self.close();
+            }
+            OutputEvent::StopSequence(text) => self.stop_sequence = Some(text),
+            OutputEvent::Error { message, code } => {
+                self.release_all()?;
+                self.event(
+                    "error",
+                    json!({"error": {
+                        "type": code.unwrap_or_else(|| "api_error".to_string()),
+                        "message": message,
+                    }}),
+                );
+            }
+            OutputEvent::Finished { stop_reason, usage } => {
+                self.release_all()?;
+                self.usage = usage.or(self.usage);
+                let stop_reason = delivered_stop(stop_reason, self.unfinished_call);
+                let stop = stop_json(stop_reason, self.stop_sequence.as_deref());
+                let usage = usage_json(self.usage.unwrap_or_default());
+                self.event("message_delta", json!({"delta": stop, "usage": usage}));
+                let end = attach_hellas(json!({}), self.provenance.as_ref());
+                self.event("message_stop", end);
+            }
+        }
+        Ok(())
+    }
 
-fn block_start_json(kind: AnthropicBlockKind) -> JsonValue {
-    match kind {
-        AnthropicBlockKind::Text => json!({"type": "text", "text": ""}),
-        AnthropicBlockKind::Thinking => json!({"type": "thinking", "thinking": ""}),
-        AnthropicBlockKind::Tool => unreachable!("tool block start requires tool metadata"),
+    fn require_tool(&self, index: usize) -> AdaptorResult<()> {
+        match self.open {
+            Some(Block::Tool(open)) if open == index => Ok(()),
+            _ => Err(not_open(index)),
+        }
+    }
+
+    /// Render what waited, up to a call that has not ended.
+    fn release(&mut self) -> AdaptorResult<()> {
+        while !matches!(self.open, Some(Block::Tool(_)))
+            && let Some(waiting) = self.waiting.pop_front()
+        {
+            self.released += 1;
+            match waiting {
+                Waiting::Other(event) => self.show(event)?,
+                Waiting::Tool(index, events) => {
+                    self.slots.remove(&index);
+                    for event in events {
+                        self.show(event)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// End every block, a call's too if the seller left it open.
+    fn release_all(&mut self) -> AdaptorResult<()> {
+        self.close();
+        while !self.waiting.is_empty() {
+            self.release()?;
+            self.close();
+        }
+        Ok(())
+    }
+
+    fn begin(&mut self, block: Block, start: JsonValue) {
+        self.close();
+        self.event(
+            "content_block_start",
+            json!({"index": self.blocks, "content_block": start}),
+        );
+        self.blocks += 1;
+        self.open = Some(block);
+    }
+
+    /// An event of the open block; without one there is nothing to add to.
+    fn delta(&mut self, delta: JsonValue) {
+        if self.open.is_some() {
+            let index = self.blocks - 1;
+            self.event(
+                "content_block_delta",
+                json!({"index": index, "delta": delta}),
+            );
+        }
+    }
+
+    fn close(&mut self) {
+        if self.open.take().is_some() {
+            let index = self.blocks - 1;
+            self.event("content_block_stop", json!({"index": index}));
+        }
+    }
+
+    fn text(&mut self, block: Block, text: String) {
+        let (kind, field) = match block {
+            Block::Thinking(_) => ("thinking", "thinking"),
+            _ => ("text", "text"),
+        };
+        if self.open != Some(block) {
+            self.begin(block, json!({"type": kind, field: ""}));
+        }
+        self.delta(json!({"type": format!("{kind}_delta"), field: text}));
+    }
+
+    /// A signed thinking block ends the thinking streamed so far with its
+    /// signature, or stands alone.
+    fn thinking(&mut self, block: JsonValue) {
+        match (self.open, block["signature"].as_str()) {
+            (Some(Block::Thinking(_)), Some(signature)) => {
+                self.delta(json!({"type": "signature_delta", "signature": signature}))
+            }
+            _ => self.begin(Block::Thinking(0), block),
+        }
+        self.close();
     }
 }
 
-fn close_open_block(state: &mut AnthropicMessagesStreamState) -> Vec<WireStreamEvent> {
-    let Some(block) = state.open_block.take() else {
-        return Vec::new();
-    };
-    vec![WireStreamEvent::json(
-        Some("content_block_stop".to_string()),
-        json!({
-            "type": "content_block_stop",
-            "index": block.index,
-        }),
-    )]
+fn not_open(index: usize) -> AdaptorError {
+    AdaptorError::render(format!("tool call index {index} is not open"))
 }
 
-fn next_block_index(state: &mut AnthropicMessagesStreamState) -> usize {
-    let index = state.next_block_index;
-    state.next_block_index = state.next_block_index.saturating_add(1);
-    index
+/// Whether an annotation is a Messages citation: `char_location`,
+/// `page_location`, `web_search_result_location` and the like.
+pub(crate) fn is_citation(annotation: &JsonValue) -> bool {
+    annotation["type"]
+        .as_str()
+        .is_some_and(|kind| kind.ends_with("_location"))
 }
 
-fn render_tool_call_start(
-    state: &mut AnthropicMessagesStreamState,
-    start: crate::ToolCallStart,
-) -> AdaptorResult<Vec<WireStreamEvent>> {
-    let id = start
-        .id
-        .ok_or_else(|| AdaptorError::render("Anthropic tool call start requires an id"))?;
-    if state
-        .tool_calls
-        .iter()
-        .any(|call| call.parser_index == start.index)
-    {
-        return Err(AdaptorError::render(format!(
-            "duplicate tool call start for index {}",
-            start.index
-        )));
+/// `stop_reason`, and `stop_sequence` when the seller named the one it matched.
+fn stop_json(stop: StopReason, sequence: Option<&str>) -> JsonMap<String, JsonValue> {
+    let mut fields = JsonMap::new();
+    match sequence.filter(|_| stop == StopReason::StopSequence) {
+        Some(sequence) => {
+            fields.insert("stop_reason".into(), json!("stop_sequence"));
+            fields.insert("stop_sequence".into(), json!(sequence));
+        }
+        None => {
+            fields.insert("stop_reason".into(), stop_reason_json(stop));
+        }
     }
-
-    let mut events = close_open_block(state);
-    let block_index = next_block_index(state);
-    state.open_block = Some(AnthropicOpenBlock {
-        index: block_index,
-        kind: AnthropicBlockKind::Tool,
-    });
-    state.tool_calls.push(AnthropicToolCallState {
-        parser_index: start.index,
-        block_index,
-    });
-
-    events.push(WireStreamEvent::json(
-        Some("content_block_start".to_string()),
-        json!({
-            "type": "content_block_start",
-            "index": block_index,
-            "content_block": {
-                "type": "tool_use",
-                "id": id,
-                "name": start.name,
-                "input": {},
-            },
-        }),
-    ));
-    Ok(events)
-}
-
-fn render_tool_call_arguments_delta(
-    state: &AnthropicMessagesStreamState,
-    index: usize,
-    delta: String,
-) -> AdaptorResult<Vec<WireStreamEvent>> {
-    let block_index = tool_call_block_index(state, index)?;
-    Ok(vec![WireStreamEvent::json(
-        Some("content_block_delta".to_string()),
-        json!({
-            "type": "content_block_delta",
-            "index": block_index,
-            "delta": {
-                "type": "input_json_delta",
-                "partial_json": delta,
-            },
-        }),
-    )])
-}
-
-fn render_tool_call_end(
-    state: &mut AnthropicMessagesStreamState,
-    index: usize,
-) -> AdaptorResult<Vec<WireStreamEvent>> {
-    let block_index = tool_call_block_index(state, index)?;
-    state.tool_calls.retain(|call| call.parser_index != index);
-    if state
-        .open_block
-        .as_ref()
-        .is_some_and(|block| block.index == block_index && block.kind == AnthropicBlockKind::Tool)
-    {
-        return Ok(close_open_block(state));
-    }
-    Err(AdaptorError::render(format!(
-        "tool call index {index} is not open"
-    )))
-}
-
-fn tool_call_block_index(
-    state: &AnthropicMessagesStreamState,
-    parser_index: usize,
-) -> AdaptorResult<usize> {
-    state
-        .tool_calls
-        .iter()
-        .find(|call| call.parser_index == parser_index)
-        .map(|call| call.block_index)
-        .ok_or_else(|| AdaptorError::render(format!("unknown tool call index {parser_index}")))
+    fields
 }
 
 fn usage_json(usage: crate::Usage) -> JsonValue {

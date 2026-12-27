@@ -735,6 +735,9 @@ impl TryFrom<&OutputEvent> for FetchEventPayload {
             OutputEvent::Logprobs(tokens) => Ok(Self::Logprobs(tokens.clone())),
             OutputEvent::Usage(usage) => Ok(Self::Usage(*usage)),
             OutputEvent::Provenance(provenance) => Ok(Self::Provenance(provenance.clone())),
+            OutputEvent::StopSequence(_) | OutputEvent::TextPart { .. } => {
+                Err(FetchPayloadError::Unsigned)
+            }
             OutputEvent::Finished { .. } | OutputEvent::Error { .. } => {
                 Err(FetchPayloadError::TerminalAsEvent)
             }
@@ -807,6 +810,8 @@ pub enum FetchPayloadError {
         expected: &'static str,
         actual: String,
     },
+    #[error("a gateway-only event has no signed encoding")]
+    Unsigned,
     #[error("terminal fetch payload cannot be encoded as a stream event")]
     TerminalAsEvent,
     #[error("non-terminal fetch payload cannot be encoded as a terminal event")]
@@ -960,6 +965,28 @@ mod payload_tests {
         assert!(matches!(
             decode_fetch_terminal_payload(&bytes),
             Err(FetchPayloadError::CancelledTerminal)
+        ));
+    }
+
+    #[test]
+    fn gateway_only_detail_has_no_signed_encoding() {
+        for event in [
+            OutputEvent::StopSequence("END".into()),
+            OutputEvent::TextPart { index: 1, part: 2 },
+        ] {
+            assert!(matches!(
+                encode_fetch_event_payload(&event).unwrap_err(),
+                FetchPayloadError::Unsigned
+            ));
+        }
+        let event = OutputEvent::TextDelta {
+            index: 0,
+            delta: "no".to_string(),
+            channel: TextChannel::Refusal,
+        };
+        assert!(matches!(
+            encode_fetch_event_payload(&event).unwrap_err(),
+            FetchPayloadError::Encode(_)
         ));
     }
 

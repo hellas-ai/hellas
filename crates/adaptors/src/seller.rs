@@ -55,6 +55,13 @@ impl Seller {
         if canonical.previous_response_id.is_some() {
             return Err(refused("a stored previous response"));
         }
+        refuse_choices(canonical)?;
+        if dialect != Dialect::AnthropicMessages {
+            refuse_silent_failures(canonical)?;
+        }
+        if dialect != Dialect::OpenaiResponses {
+            refuse_includes(canonical)?;
+        }
         let mut canonical = canonical.clone();
         if client == Some(Dialect::OpenaiChat) && dialect != Dialect::OpenaiChat {
             canonical.input =
@@ -111,24 +118,47 @@ impl Decoder {
             inner,
             names,
             namespaces: BTreeMap::new(),
+            failure: None,
         }
     }
 }
 
 /// A vendor stream decoder.
 pub(crate) trait StreamDecoder: Send {
-    fn push(&mut self, bytes: &[u8]) -> AdaptorResult<Vec<OutputEvent>>;
-    /// The rest of the stream at its end, the terminal last.
-    fn finish(&mut self) -> AdaptorResult<Vec<OutputEvent>>;
-}
+    fn sse(&mut self) -> &mut crate::SseDecoder;
 
-impl StreamDecoder for crate::openai::responses::decoder::ResponsesDecoder {
-    fn push(&mut self, bytes: &[u8]) -> AdaptorResult<Vec<OutputEvent>> {
-        self.push(bytes)
+    /// Read one frame's JSON, or `None` for `[DONE]`.
+    fn frame(
+        &mut self,
+        frame: Option<JsonValue>,
+        events: &mut Vec<OutputEvent>,
+    ) -> AdaptorResult<()>;
+
+    /// Check that the stream is whole, and give its terminal.
+    fn end(&mut self, events: &mut Vec<OutputEvent>) -> AdaptorResult<()>;
+
+    /// Read `bytes`, or the end of the stream. `events` keeps what the frames
+    /// before a failure gave.
+    fn read(&mut self, bytes: Option<&[u8]>, events: &mut Vec<OutputEvent>) -> AdaptorResult<()> {
+        for frame in self.sse().read(bytes) {
+            self.frame(sse_json(frame?)?, events)?;
+        }
+        match bytes {
+            Some(_) => Ok(()),
+            None => self.end(events),
+        }
     }
 
+    #[cfg(test)]
+    fn push(&mut self, bytes: &[u8]) -> AdaptorResult<Vec<OutputEvent>> {
+        let mut events = Vec::new();
+        self.read(Some(bytes), &mut events).map(|()| events)
+    }
+
+    #[cfg(test)]
     fn finish(&mut self) -> AdaptorResult<Vec<OutputEvent>> {
-        self.finish()
+        let mut events = Vec::new();
+        self.read(None, &mut events).map(|()| events)
     }
 }
 
@@ -138,16 +168,35 @@ pub struct Decoder {
     names: BTreeMap<String, (String, String)>,
     /// The namespace of each restored call, by call index.
     namespaces: BTreeMap<usize, String>,
+    /// What ended the stream after the events last returned.
+    failure: Option<AdaptorError>,
 }
 
 impl Decoder {
     pub fn push(&mut self, bytes: &[u8]) -> AdaptorResult<Vec<OutputEvent>> {
-        let events = self.inner.push(bytes)?;
-        Ok(self.restore(events))
+        self.read(Some(bytes))
     }
 
+    /// The rest of the stream at its end, the terminal last.
     pub fn finish(&mut self) -> AdaptorResult<Vec<OutputEvent>> {
-        let events = self.inner.finish()?;
+        self.read(None)
+    }
+
+    /// The failure that followed the events last returned, if one did. One
+    /// left here fails the next call.
+    pub fn failure(&mut self) -> Option<AdaptorError> {
+        self.failure.take()
+    }
+
+    fn read(&mut self, bytes: Option<&[u8]>) -> AdaptorResult<Vec<OutputEvent>> {
+        if let Some(failure) = self.failure() {
+            return Err(failure);
+        }
+        let mut events = Vec::new();
+        match self.inner.read(bytes, &mut events) {
+            Err(failure) if events.is_empty() => return Err(failure),
+            result => self.failure = result.err(),
+        }
         Ok(self.restore(events))
     }
 
@@ -196,10 +245,29 @@ fn flatten_namespaces(
             "a flattened tool name that another tool already has",
         ));
     }
-    if let ToolChoice::Tool { name } = &mut canonical.tool_choice
-        && let Some((flat_name, _)) = names.iter().find(|(_, (_, original))| original == name)
-    {
-        *name = flat_name.clone();
+    if let ToolChoice::Tool { name, namespace } = &mut canonical.tool_choice {
+        let namespace = namespace.take();
+        // An unqualified name means the tool outside every namespace, if there
+        // is one, and never picks between namespaces.
+        let root = |tool: &crate::ToolSpec| tool.name == *name && !names.contains_key(name);
+        if namespace.is_some() || !canonical.tools.iter().any(root) {
+            let mut matching = names.iter().filter(|(_, (within, original))| {
+                original == name
+                    && namespace
+                        .as_ref()
+                        .is_none_or(|namespace| namespace == within)
+            });
+            match (matching.next(), matching.next()) {
+                (Some((flat_name, _)), None) => *name = flat_name.clone(),
+                (Some(_), Some(_)) => {
+                    return Err(refused("a tool choice that several namespaces match"));
+                }
+                (None, _) if namespace.is_some() => {
+                    return Err(refused("a tool choice outside the offered namespaces"));
+                }
+                (None, _) => {}
+            }
+        }
     }
     if let crate::Input::Items(items) = &mut canonical.input {
         for item in items {
@@ -219,12 +287,67 @@ pub(crate) fn refused(feature: &str) -> AdaptorError {
     AdaptorError::unsupported(format!("this seller's protocol cannot express {feature}"))
 }
 
-/// Tool arguments as the JSON text OpenAI protocols carry.
-pub(crate) fn arguments_text(arguments: &JsonValue) -> String {
-    match arguments {
-        JsonValue::String(text) => text.clone(),
-        other => other.to_string(),
+/// Only a response relayed as its vendor wrote it holds several answers.
+pub fn refuse_choices(canonical: &CanonicalExecution) -> AdaptorResult<()> {
+    match canonical.sampling.choices {
+        None | Some(1) => Ok(()),
+        Some(_) => Err(AdaptorError::unsupported(
+            "`n` must be 1 for a response the gateway translates or streams",
+        )),
     }
+}
+
+/// Only a Responses seller knows the details its selectors name.
+pub fn refuse_includes(canonical: &CanonicalExecution) -> AdaptorResult<()> {
+    match canonical.include.first() {
+        None => Ok(()),
+        Some(selector) => Err(refused(&format!("`include` of `{selector}`"))),
+    }
+}
+
+/// The canonical input as items.
+pub(crate) fn items(canonical: &CanonicalExecution) -> std::borrow::Cow<'_, [InputItem]> {
+    use crate::{Input, Message};
+    match &canonical.input {
+        Input::Text(text) => vec![InputItem::Message(Message::text("user", text.clone()))].into(),
+        Input::Messages(messages) => {
+            let items = messages.iter().cloned().map(InputItem::Message);
+            items.collect::<Vec<_>>().into()
+        }
+        Input::Items(items) => items.into(),
+    }
+}
+
+/// A failed tool call is told by its message where a protocol has no flag for
+/// it, as Chat, Responses and chat templates have none. A failure without a
+/// message would reach the model as a success.
+pub fn refuse_silent_failures(canonical: &CanonicalExecution) -> AdaptorResult<()> {
+    let silent = |item: &InputItem| {
+        matches!(item, InputItem::ToolResult { output, is_error: Some(true), .. }
+            if output.iter().all(|part|
+                matches!(part, ContentPart::Text { text, .. } if text.trim().is_empty())))
+    };
+    if items(canonical).iter().any(silent) {
+        return Err(AdaptorError::unsupported(
+            "a failed tool result needs a message: this model's protocol has no error flag",
+        ));
+    }
+    Ok(())
+}
+
+/// Usage without cache counts its input cannot contain. The answer was paid
+/// for whole, so an inconsistent detail costs only itself.
+pub(crate) fn consistent_usage(mut usage: crate::Usage) -> crate::Usage {
+    let (read, written) = (usage.cached_input_tokens, usage.cache_write_input_tokens);
+    let cached = read.unwrap_or(0).checked_add(written.unwrap_or(0));
+    if (read.is_some() || written.is_some())
+        && !cached.is_some_and(|cached| usage.input_tokens.is_some_and(|input| cached <= input))
+    {
+        tracing::warn!(?usage, "seller counts more cached than total input tokens");
+        usage.cached_input_tokens = None;
+        usage.cache_write_input_tokens = None;
+    }
+    usage
 }
 
 /// The text of content that must be text only, such as a tool result.
@@ -294,19 +417,27 @@ pub(crate) fn stop_reason(
         .ok_or_else(|| AdaptorError::invalid_response(format!("unknown stop reason `{reason}`")))
 }
 
-/// Streamed text, if there is any.
+/// Streamed text of the seller's block or item `index`, if there is any.
 pub(crate) fn push_text(
     events: &mut Vec<OutputEvent>,
+    index: usize,
     text: &JsonValue,
     channel: crate::TextChannel,
 ) {
     if let Some(text) = text.as_str().filter(|text| !text.is_empty()) {
         events.push(OutputEvent::TextDelta {
-            index: 0,
+            index,
             delta: text.into(),
             channel,
         });
     }
+}
+
+/// Whether a response that stopped for this reason may have broken off inside
+/// a call.
+pub(crate) fn cuts(stop: crate::StopReason) -> bool {
+    use crate::StopReason::*;
+    matches!(stop, MaxOutputTokens | ContentFilter | Cancelled)
 }
 
 /// Streamed tool calls by the vendor's key, each with its canonical index
@@ -341,16 +472,10 @@ impl ToolCalls {
         Ok(())
     }
 
-    pub(crate) fn arguments(
-        &mut self,
-        key: u64,
-        delta: Option<&JsonValue>,
-        events: &mut Vec<OutputEvent>,
-    ) {
-        let delta = delta
-            .and_then(JsonValue::as_str)
-            .filter(|delta| !delta.is_empty());
-        if let (Some((index, arguments)), Some(delta)) = (self.open.get_mut(&key), delta) {
+    pub(crate) fn arguments(&mut self, key: u64, delta: &str, events: &mut Vec<OutputEvent>) {
+        if let Some((index, arguments)) = self.open.get_mut(&key)
+            && !delta.is_empty()
+        {
             arguments.push_str(delta);
             events.push(OutputEvent::ToolCallArgumentsDelta(
                 crate::ToolCallArgumentsDelta {
@@ -361,43 +486,54 @@ impl ToolCalls {
         }
     }
 
-    pub(crate) fn end(&mut self, key: u64, events: &mut Vec<OutputEvent>) {
+    /// An open call's arguments so far.
+    pub(crate) fn sent(&self, key: u64) -> &str {
+        self.open.get(&key).map_or("", |(_, sent)| sent)
+    }
+
+    /// End a call. One that streamed no arguments has `whole`, else none, which
+    /// a client that only joins the pieces must also be told. A response that
+    /// was `cut` leaves a call without a JSON object unfinished.
+    pub(crate) fn end(
+        &mut self,
+        key: u64,
+        whole: Option<&JsonValue>,
+        cut: bool,
+        events: &mut Vec<OutputEvent>,
+    ) {
+        if self.open.get(&key).is_some_and(|(_, sent)| sent.is_empty()) && !cut {
+            let whole = whole.map_or_else(|| "{}".into(), JsonValue::to_string);
+            self.arguments(key, &whole, events);
+        }
         if let Some((index, arguments)) = self.open.remove(&key) {
+            let parsed = serde_json::from_str(&arguments).unwrap_or(JsonValue::String(arguments));
             events.push(OutputEvent::ToolCallEnd(ToolCallEnd {
                 index,
-                arguments: match arguments.as_str() {
-                    "" => JsonValue::Object(JsonMap::new()),
-                    text => serde_json::from_str(text).unwrap_or(JsonValue::String(arguments)),
-                },
+                incomplete: cut && !parsed.is_object(),
+                arguments: parsed,
                 namespace: None,
-                incomplete: false,
             }));
         }
     }
 
-    pub(crate) fn end_all(&mut self, events: &mut Vec<OutputEvent>) {
+    pub(crate) fn end_all(&mut self, stop: crate::StopReason, events: &mut Vec<OutputEvent>) {
+        let cut = cuts(stop);
         for key in self.open.keys().copied().collect::<Vec<_>>() {
-            self.end(key, events);
+            self.end(key, None, cut, events);
         }
     }
 }
 
-/// Server-sent JSON events, `[DONE]` as `None`.
-pub(crate) fn sse_json(
-    frames: Vec<crate::WireStreamEvent>,
-) -> AdaptorResult<Vec<(Option<String>, Option<JsonValue>)>> {
-    frames
-        .into_iter()
-        .map(|frame| {
-            let value = match frame.data {
-                crate::WireEventData::Text(text) if text.trim() == "[DONE]" => None,
-                crate::WireEventData::Text(text) => Some(serde_json::from_str(&text)),
-                crate::WireEventData::Bytes(bytes) => Some(serde_json::from_slice(&bytes)),
-                crate::WireEventData::Json(value) => Some(Ok(value)),
-            }
-            .transpose()
-            .map_err(|_| AdaptorError::invalid_response("invalid SSE JSON"))?;
-            Ok((frame.name, value))
-        })
-        .collect()
+/// One server-sent event's JSON, `[DONE]` as `None`.
+fn sse_json(frame: crate::WireStreamEvent) -> AdaptorResult<Option<JsonValue>> {
+    match frame.data {
+        crate::WireEventData::Text(text) if text.trim() == "[DONE]" => Ok(None),
+        crate::WireEventData::Text(text) => serde_json::from_str(&text).map(Some),
+        crate::WireEventData::Bytes(bytes) => serde_json::from_slice(&bytes).map(Some),
+        crate::WireEventData::Json(value) => Ok(Some(value)),
+    }
+    .map_err(|_| AdaptorError::invalid_response("invalid SSE JSON"))
 }
+
+#[cfg(test)]
+mod tests;
