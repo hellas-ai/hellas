@@ -928,3 +928,57 @@ fn hip_evaluator(arch: &str) -> String {
     }
     .evaluator()
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[expect(clippy::disallowed_methods, reason = "coordinates a real OS file lock")]
+fn compile_env_and_lock_isolation() {
+    use compile::*;
+    use std::{fs, os::unix::fs::PermissionsExt, path::Path, time::Duration};
+    let exe = std::env::current_exe().unwrap();
+    let (s10, hip) = (Duration::from_secs(10), GpuDialect::Hip);
+    let Some(dir) = std::env::var_os("HELLAS_TEST_CATENA_SEC") else {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new(&exe);
+        cmd.args(["--exact", "catena::tests::compile_env_and_lock_isolation"])
+            .env("HELLAS_TEST_CATENA_SEC", dir.path())
+            .env("CATENA_GPU_CACHE_DIR", dir.path().join("c"))
+            .env("CATENA_GPU_CACHE", "1")
+            .env("CATENA_HEX_CACHE", "1")
+            .env("OPENAI_API_KEY", "s");
+        assert!(cmd.status().unwrap().success());
+        return;
+    };
+    let (dir, idle) = (Path::new(&dir), super::Cancellation::default());
+    let (sh, none) = (dir.join("e.sh"), Path::new("/nonexistent"));
+    let body = "#!/bin/sh\necho \"$HELLAS_CATENA_COMPILE:${OPENAI_API_KEY-u}\" >&2\nexit 1\n";
+    fs::write(&sh, body).unwrap();
+    fs::set_permissions(&sh, fs::Permissions::from_mode(0o700)).unwrap();
+    let err = compile_cancellable(&["e".into()], &sh, &idle, hip).unwrap_err();
+    assert!(err.to_string().contains("hip:u"), "{err}");
+    let (src_b, src_a) = (complete_sources(SOURCE), vec!["a".into()]);
+    compile_cancellable(&src_a, none, &idle, hip).unwrap_err();
+    let mut ls = fs::read_dir(dir.join("c/hex"))
+        .unwrap()
+        .map(|e| e.unwrap().path());
+    let lock_a = ls.find(|p| p.extension() == Some("lock".as_ref())).unwrap();
+    let cached_b = compile_cancellable(&src_b, &exe, &idle, hip).unwrap();
+    let file_a = fs::File::open(&lock_a).unwrap();
+    file_a.lock().unwrap();
+    let (entered, ca) = (watch_worker_enter(), super::Cancellation::default());
+    let c = ca.clone();
+    let ta = std::thread::spawn(move || compile_cancellable(&src_a, none, &c, hip).is_err());
+    entered.recv_timeout(s10).unwrap();
+    assert_eq!(available_cache_slots(), MAX_CACHE_OPERATIONS - 1);
+    ca.time_out();
+    assert!(ta.join().unwrap());
+    let got = compile_cancellable(&src_b, &exe.with_file_name("missing"), &idle, hip).unwrap();
+    assert_eq!(got, cached_b);
+    drop(file_a);
+    let dl = std::time::Instant::now() + s10;
+    while available_cache_slots() != MAX_CACHE_OPERATIONS {
+        assert!(std::time::Instant::now() < dl);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!lock_a.with_extension("bin").exists());
+}
