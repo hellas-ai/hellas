@@ -817,7 +817,8 @@ impl ResponsesStreamState {
             self.done(output_index);
             return;
         };
-        if streamed == Some(output_index) {
+        let open = streamed == Some(output_index);
+        if open {
             self.close_part(output_index);
             self.open = None;
         }
@@ -836,7 +837,11 @@ impl ResponsesStreamState {
             item["id"] = before["id"].take();
         }
         *before = item;
-        self.done(output_index);
+        // One that other output followed is done already. What the vendor adds
+        // to it only now, the whole response has.
+        if open {
+            self.done(output_index);
+        }
     }
 
     fn start_call(&mut self, start: ToolCallStart) -> AdaptorResult<()> {

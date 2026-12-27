@@ -2463,7 +2463,14 @@ async fn a_cut_tool_call_ends_as_a_length_stop() {
     // One that reads as whole is still cut if the vendor says so.
     let mut stated = call.clone();
     stated["arguments"] = json!("{\"x\":1}");
+    let unclear = done_item(0, &stated);
     stated["status"] = json!("incomplete");
+    // Or if it says so only at the end.
+    let ending = limited(vec![unclear]).replace(
+        "\"incomplete_details\"",
+        &format!("\"output\":[{stated}],\"incomplete_details\""),
+    );
+    assert!(ending.contains("\"output\""));
     let stated = limited(vec![done_item(0, &stated)]);
     for (dialect, reply) in [
         (Dialect::OpenaiChat, chat),
@@ -2471,6 +2478,7 @@ async fn a_cut_tool_call_ends_as_a_length_stop() {
         (Dialect::AnthropicMessages, unsaid),
         (Dialect::OpenaiResponses, unstated),
         (Dialect::OpenaiResponses, stated),
+        (Dialect::OpenaiResponses, ending),
     ] {
         for (path, request) in clients().into_iter().filter(|c| c.0 != "/v1/completions") {
             let (router, _) = app(seller(dialect), reply.clone()).await;
@@ -2849,6 +2857,40 @@ async fn sealed_reasoning_keeps_the_summary_and_id_already_sent() {
     }
 }
 
+/// An item that was done is done once. A seal the vendor gives only in the
+/// terminal is in the whole response, under the summary already sent.
+#[tokio::test]
+async fn a_seal_after_its_item_was_done_completes_nothing_twice() {
+    let item = |text: &str| {
+        json!({"type": "reasoning", "id": "rs_1",
+               "summary": [{"type": "summary_text", "text": text}]})
+    };
+    let mut sealed = item("why now");
+    sealed["encrypted_content"] = json!("SEALED");
+    let reply = responses(vec![done_item(0, &item("why")), message(1, "so")]).replace(
+        "\"response\":{",
+        &format!("\"response\":{{\"output\":[{sealed}],"),
+    );
+    let (whole, events) = answers(&reply).await;
+    let mut done = of_type(&events, "response.output_item.done");
+    done.retain(|event| event["item"]["id"] == "rs_1");
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert_eq!(
+        of_type(&events, "response.reasoning_summary_text.done").len(),
+        1
+    );
+    for response in [&whole, &events.last().unwrap()["response"]] {
+        assert_eq!(
+            response["output"].as_array().unwrap().len(),
+            2,
+            "{response}"
+        );
+        let item = &response["output"][0];
+        assert_eq!(item["summary"][0]["text"], "why", "{item}");
+        assert_eq!(item["encrypted_content"], "SEALED", "{item}");
+    }
+}
+
 /// The log probabilities of a text go out with it, all of them again when it
 /// is done, and each once however often the vendor repeats them.
 #[tokio::test]
@@ -2919,6 +2961,12 @@ async fn text_events_carry_their_log_probabilities() {
         (
             "some, then all when done",
             [some(), vec![done("ab", both()), item(both())]].concat(),
+            vec![json!([]), json!([])],
+            both(),
+        ),
+        (
+            "some twice, then all",
+            [some(), vec![done("ab", json!([token("b")])), item(both())]].concat(),
             vec![json!([]), json!([])],
             both(),
         ),
