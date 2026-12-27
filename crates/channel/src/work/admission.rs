@@ -90,6 +90,7 @@ impl std::fmt::Debug for ReservedExecution {
 pub struct WorkPermit {
     domain: CapacityDomain,
     _permit: OwnedSemaphorePermit,
+    extra_permits: Vec<OwnedSemaphorePermit>,
     backend: Option<Arc<ReservedExecution>>,
     stop: Option<Cancellation>,
 }
@@ -98,12 +99,19 @@ impl WorkPermit {
         Self {
             domain,
             _permit: permit,
+            extra_permits: Vec::new(),
             backend: None,
             stop: None,
         }
     }
     pub fn domain(&self) -> CapacityDomain {
         self.domain
+    }
+    /// Retain an additional capacity permit (such as a gateway backend slot)
+    /// for the same lifetime as this admission permit.
+    pub fn with_permit(mut self, permit: OwnedSemaphorePermit) -> Self {
+        self.extra_permits.push(permit);
+        self
     }
     /// Retain the selected backend through physical worker teardown, even after a config swap.
     pub fn retaining(mut self, backend: Arc<ReservedExecution>) -> Self {
@@ -235,11 +243,10 @@ impl AdmittedWork {
         let stop = self.permit.stop.clone();
         async move { cancelled(cancellation, stop).await }
     }
-
-    /// Durably authorize dispatch before any backend preparation or execution.
-    /// A grant whose deadline has passed at `now` is not dispatched. A write
-    /// that outlives the deadline is refused by [`RunningWork::check_active`].
-    pub async fn dispatch(self, now: SystemTime) -> Result<RunningWork, BackendFault> {
+    /// Separate a grant's admission permit from its durable dispatch future so
+    /// capacity can be released immediately if execution is ruled out while
+    /// keeping sole ownership of an in-flight journal commit.
+    pub fn prepare_dispatch(self, now: SystemTime) -> Result<PreparedDispatch, BackendFault> {
         if self
             .permit
             .stop
@@ -248,8 +255,12 @@ impl AdmittedWork {
         {
             return Err(AdmissionError::Cancelled.into());
         }
-        let (deadline, cancellation) = match self.funding {
-            Funding::Payment => (None, None),
+        match self.funding {
+            Funding::Payment => Ok(PreparedDispatch::Immediate(RunningWork {
+                _permit: self.permit,
+                deadline: None,
+                cancellation: None,
+            })),
             Funding::Grant {
                 deadline,
                 cancellation,
@@ -261,17 +272,75 @@ impl AdmittedWork {
                 if now >= deadline {
                     return Err(AdmissionError::Deadline.into());
                 }
-                dispatch.await?;
-                if cancellation.is_cancelled() {
-                    return Err(AdmissionError::Cancelled.into());
-                }
-                (Some(deadline), Some(cancellation))
+                let stop = self.permit.stop.clone();
+                Ok(PreparedDispatch::Pending {
+                    permit: self.permit,
+                    dispatch: GrantDispatch {
+                        deadline,
+                        cancellation,
+                        stop,
+                        dispatch,
+                    },
+                })
             }
-        };
+        }
+    }
+
+    /// Durably authorize dispatch before any backend preparation or execution.
+    /// A grant whose deadline has passed at `now` is not dispatched. A write
+    /// that outlives the deadline is refused by [`RunningWork::check_active`].
+    pub async fn dispatch(self, now: SystemTime) -> Result<RunningWork, BackendFault> {
+        match self.prepare_dispatch(now)? {
+            PreparedDispatch::Immediate(running) => Ok(running),
+            PreparedDispatch::Pending {
+                permit,
+                mut dispatch,
+            } => {
+                dispatch.commit().await?;
+                dispatch.into_running(permit)
+            }
+        }
+    }
+}
+
+/// Capacity permit separated from a grant's durable dispatch transition.
+pub enum PreparedDispatch {
+    Immediate(RunningWork),
+    Pending {
+        permit: WorkPermit,
+        dispatch: GrantDispatch,
+    },
+}
+
+/// Durable grant dispatch transition owned independently of [`WorkPermit`].
+pub struct GrantDispatch {
+    deadline: SystemTime,
+    cancellation: Cancellation,
+    stop: Option<Cancellation>,
+    dispatch: Dispatch,
+}
+
+impl GrantDispatch {
+    pub fn cancellation(&self) -> Cancellation {
+        self.cancellation.clone()
+    }
+    pub fn cancelled(&self) -> impl Future<Output = ()> + Send + 'static {
+        let (authority, operator) = (Some(self.cancellation.clone()), self.stop.clone());
+        async move { cancelled(authority, operator).await }
+    }
+    pub async fn commit(&mut self) -> Result<(), BackendFault> {
+        (&mut self.dispatch).await
+    }
+    pub fn into_running(self, permit: WorkPermit) -> Result<RunningWork, BackendFault> {
+        if self.cancellation.is_cancelled()
+            || self.stop.as_ref().is_some_and(Cancellation::is_cancelled)
+        {
+            return Err(AdmissionError::Cancelled.into());
+        }
         Ok(RunningWork {
-            _permit: self.permit,
-            deadline,
-            cancellation,
+            _permit: permit,
+            deadline: Some(self.deadline),
+            cancellation: Some(self.cancellation),
         })
     }
 }

@@ -672,12 +672,25 @@ impl GrantService {
                 );
                 let service = self.clone();
                 let execution_access = access.clone();
+                let dispatch_cancel = cancellation.clone();
                 let admission =
                     WorkAdmission::grant(permit, deadline, cancellation.clone(), async move {
-                        let mut store =
-                            service.node.store.lock().await.map_err(|_| {
-                                BackendFault::caused_by(NodeStoreError::WriterPoisoned)
-                            })?;
+                        let mut store = tokio::select! {
+                            biased;
+                            () = dispatch_cancel.cancelled() => {
+                                return Err(hellas_channel::work::admission::AdmissionError::Cancelled.into());
+                            }
+                            store = service.node.store.lock() => {
+                                store.map_err(|_| {
+                                    BackendFault::caused_by(NodeStoreError::WriterPoisoned)
+                                })?
+                            }
+                        };
+                        if dispatch_cancel.is_cancelled() {
+                            return Err(
+                                hellas_channel::work::admission::AdmissionError::Cancelled.into(),
+                            );
+                        }
                         service
                             .inner
                             .lock()
