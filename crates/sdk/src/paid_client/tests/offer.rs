@@ -369,6 +369,49 @@ crate::test_support::PRICE, hellas_rpc::FetchContract::http().unwrap(), "openai"
             .unwrap()
             .connection()
             .close(0u32.into(), b"new connection");
+        {
+            use crate::{execution::*, paid_client::offer::check_quote, transact::*};
+            use hellas_channel::{model::bundle::ChannelSetup, work_store::*};
+            use hellas_kernel::{BlockHeight, CoinDelegation, Key, Parties, PartyKeys, Secp256k1Verifier, Side};
+            use hellas_rpc::{FetchContract, fetch::FetchTarget::Generic, protocol::invocation::Admission};
+            let (sgn, owner) = (signer(1), hellas_auth::test_support::actors::FRIEND.principal());
+            let (del, v3) = (CoinDelegation::Plain(sgn.party_key()), FetchContract::http_for(hellas_fetch::HttpAdaptorVersion::V0_0_3).unwrap());
+            let mut v3_pol = fixture.policy.clone();
+            let Admission::Fetch { admission } = &mut v3_pol.invocation_policy.admissions[0] else { panic!() };
+            admission.contract = v3.clone();
+            let mut terms = *fixture.proposal.terms();
+            terms.parties = Parties::new(PartyKeys::new(Key::from_bytes(*owner.as_bytes()), sgn.party_key(), del), terms.parties.get(Side::B));
+            let net = v3_pol.network;
+            let prop = ChannelSetup::offer(net, fixture.proposal.funding().clone(), terms).unwrap();
+            let fv = terms.funding_value(Side::A, BlockHeight::new(10), 2, hellas_chain::domain::KERNEL_FEES).unwrap();
+            let q = hellas_rpc::pb::work::Quote {
+                provider_channel_policy: hellas_rpc::protocol::value::encode_bounded(&v3_pol, hellas_authority::model::grant::records::MAX_OFFER_BYTES).unwrap(),
+                channel_terms: hellas_channel::model::work::encode_kernel(&terms),
+                observed_height: 10, input_count: 2, funding_value: fv,
+            };
+            let chk = || check_quote(&session.args, &q, &sgn, owner, del, None);
+            let e = chk().await.unwrap_err().to_string();
+            assert!(e.contains("http-0.0.3") && e.contains("http-0.0.4"), "{e}");
+            let (kv, qsid) = (Secp256k1Verifier::new(), prop.setup_id());
+            let po = PaidOffer { provider: imported.offer().provider.clone(), proposal: prop, policy: v3_pol.clone(), addresses: vec!["127.0.0.1:1".into()] };
+            let mut ss = SetupStore::open(&session.args.journal_root(), net, qsid, Side::A, &kv).await.unwrap();
+            ss.commit(SetupRecord::Offer { peer: [7; 32], offer: Box::new(SignedPaidOffer::sign(po, &signer(2)).unwrap()) }, &kv).await.unwrap();
+            ss.close().await;
+            assert_eq!(chk().await.unwrap().retained_setup(), Some(qsid));
+            let price = crate::test_support::PRICE;
+            let v3_job = crate::job::Job::fetch(Generic, price, v3, "openai".into(), "responses".into(), crate::test_support::BODY.to_vec(), Assurance::ProducerSigned).unwrap();
+            let path = PaidAttemptPath::new(&session.args.config.chain, session.args.provider, owner, v3_job.digest());
+            ExecutionAttempt::open_paid(&path, v3_job.input(), price).unwrap().bind_target(ExecutionTarget { network: net, provider: session.args.provider }).unwrap();
+            Purchase::open_tracked(&path, &v3_job).unwrap().begin(fixture.descriptor.channel().id(), fixture.proposal.setup_id(), 9, hellas_auth::Digest::hash(b"req")).unwrap();
+            session.policy = v3_pol;
+            let mut att = ExecutionAttempt::open_existing_paid(&path, v3_job.input(), price).unwrap();
+            let req = crate::gateway_work::WorkRequest::Job(v3_job.input().clone(), Default::default());
+            let mut es = ExecutionSession::Paid(&mut session);
+            let err = es.run(&req, ExecutionTerms::Paid { price }, &ProducerSigningKey::from_secret_bytes([1; 32]).unwrap(), Default::default(), Some(&mut att)).await.err().unwrap();
+            assert!(matches!(err, AttemptError::Committed(e) if matches!(*e, ExecutionError::RecoveryRequired)));
+            let f = es.recover(&mut att).await.unwrap();
+            assert_eq!((f.payment, f.result_available), (Payment::Pending, false));
+        }
         session.shutdown().await;
         assert!(session.client.readiness().await.is_err());
         drop(session);

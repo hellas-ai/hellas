@@ -1166,6 +1166,7 @@ fn daemon_refuses_a_quote_beyond_its_configured_payment_deadline() {
 
 struct PaidScenario<S = PaidWorkSession, Q = hellas_sdk::paid_client::PaidQuote> {
     identity: NodeIdentity,
+    admin_secret: auth::CredentialSecret,
     root: tempfile::TempDir,
     devnet: Devnet,
     /// The devnet's own executing node, which tests read the chain through;
@@ -1460,6 +1461,7 @@ async fn paid_fixture_with<Q>(
     let quote = discover(&options, &endpoint, owner.clone(), &approvals).await;
     PaidScenario {
         identity,
+        admin_secret: secret,
         root,
         devnet,
         provider_node,
@@ -1486,6 +1488,7 @@ async fn paid_setup(
 ) -> Option<PaidScenario> {
     let PaidScenario {
         identity,
+        admin_secret,
         root,
         mut devnet,
         provider_node,
@@ -1627,6 +1630,7 @@ async fn paid_setup(
     assert!(!root.path().join("client-authority").exists());
     Some(PaidScenario {
         identity,
+        admin_secret,
         root,
         devnet,
         provider_node,
@@ -1650,6 +1654,7 @@ async fn paid_setup(
 async fn paid_finish(case: PaidScenario) {
     let PaidScenario {
         identity,
+        admin_secret: _,
         root,
         mut devnet,
         provider_node: _,

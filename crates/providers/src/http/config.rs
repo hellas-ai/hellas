@@ -302,6 +302,15 @@ impl HttpProviderConfig {
         self,
         context: commonware_runtime::tokio::Context,
     ) -> Result<FetchRouteEntry, FetchProviderError> {
+        Ok(self.into_entries(context)?.swap_remove(0))
+    }
+
+    /// Build entries for every supported HTTP adaptor version (`http-0.0.4`
+    /// and legacy `http-0.0.3`), sharing one connection pool and credentials.
+    pub fn into_entries(
+        self,
+        context: commonware_runtime::tokio::Context,
+    ) -> Result<Vec<FetchRouteEntry>, FetchProviderError> {
         let mut credentials = Vec::new();
         for config in self.credentials {
             let header_value = config.source.into_secret()?;
@@ -314,7 +323,7 @@ impl HttpProviderConfig {
                 header_value,
             });
         }
-        let provider = HttpFetchProvider::new(
+        let current = HttpFetchProvider::new(
             HttpEgressPolicy {
                 allowed_hosts: self.allowed_hosts,
                 plain_http_hosts: self.plain_http_hosts,
@@ -324,14 +333,19 @@ impl HttpProviderConfig {
             context,
         )?
         .with_silence_timeout_seconds(self.silence_timeout_seconds);
-        FetchRouteEntry::new(
-            std::sync::Arc::new(provider),
-            std::sync::Arc::new(
-                super::HttpFetchAdaptorFactory::new()
-                    .map_err(|_| super::fault("invalid HTTP execution contract"))?,
-            ),
-        )
-        .map_err(|_| super::fault("invalid HTTP Fetch route"))
+        [
+            hellas_fetch::HttpAdaptorVersion::V0_0_4,
+            hellas_fetch::HttpAdaptorVersion::V0_0_3,
+        ]
+        .into_iter()
+        .map(|version| {
+            let provider = current.with_adaptor_version(version)?;
+            let factory = super::HttpFetchAdaptorFactory::new_for(version)
+                .map_err(|_| super::fault("invalid HTTP execution contract"))?;
+            FetchRouteEntry::new(std::sync::Arc::new(provider), std::sync::Arc::new(factory))
+                .map_err(|_| super::fault("invalid HTTP Fetch route"))
+        })
+        .collect()
     }
 }
 

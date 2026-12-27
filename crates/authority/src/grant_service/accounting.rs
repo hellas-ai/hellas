@@ -34,14 +34,19 @@ pub(crate) fn usage(
     let Some(selection) = facts.fetch() else {
         return UsageObservation::BackendFault;
     };
-    let Ok((_, operation)) = selection.resolve(&policy.invocation_policy) else {
+    let Ok((admission, operation)) = selection.resolve(&policy.invocation_policy) else {
+        return UsageObservation::BackendFault;
+    };
+    let Some(version) = hellas_fetch::HttpAdaptorVersion::parse(admission.contract.adaptor())
+    else {
         return UsageObservation::BackendFault;
     };
     use hellas_rpc::protocol::invocation::fetch::{ending, http_events};
     http_events(output)
         .ok()
         .and_then(|events| {
-            ExchangeReader::verified(
+            ExchangeReader::verified_for(
+                version,
                 operation.and_then(|op| op.profile.as_ref()),
                 operation.is_some_and(|op| !op.replace.is_empty()),
                 events,

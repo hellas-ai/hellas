@@ -9,14 +9,18 @@ use hellas_rpc::ContentId;
 
 /// The route table: the single source of fetch dispatch truth.
 ///
-/// A route maps `(service, method)` — the pair a caller commits to in the
-/// input transcript — to exactly one provider driver and trusted adaptor. Providers never inspect `service`/`method`;
-/// they only receive requests for the route they were registered under. The
-/// adaptor supplies its own trusted execution-environment commitment, so a
-/// route cannot advertise a different implementation or config.
+/// A route maps `(service, method, execution_environment)` — the pair and
+/// manifest a caller commits to in the input transcript — to a provider driver
+/// and trusted adaptor. Keying by exact manifest lets an upgraded provider keep
+/// serving live channels negotiated under a prior HTTP adaptor version (e.g.
+/// `http-0.0.3`) beside new offers (`http-0.0.4`) while still rejecting any
+/// unregistered manifest. Providers never inspect `service`/`method`; they only
+/// receive requests for the route they were registered under. The adaptor
+/// supplies its own trusted execution-environment commitment, so a route cannot
+/// advertise a different implementation or config.
 #[derive(Clone, Default)]
 pub struct FetchRouteRegistry {
-    routes: HashMap<FetchRoute, FetchRouteEntry>,
+    routes: HashMap<(FetchRoute, ContentId), FetchRouteEntry>,
 }
 
 #[derive(Clone)]
@@ -65,7 +69,7 @@ impl std::fmt::Debug for FetchRouteRegistry {
             .entries(
                 self.routes
                     .keys()
-                    .map(|route| format!("{}/{}", route.service, route.method)),
+                    .map(|(route, env)| format!("{}/{}@{env}", route.service, route.method)),
             )
             .finish()
     }
@@ -81,10 +85,11 @@ impl FetchRouteRegistry {
         route: FetchRoute,
         entry: FetchRouteEntry,
     ) -> Result<(), DuplicateFetchRoute> {
-        match self.routes.entry(route) {
+        let env = entry.execution_environment();
+        match self.routes.entry((route, env)) {
             Entry::Occupied(occupied) => Err(DuplicateFetchRoute {
-                service: occupied.key().service.clone(),
-                method: occupied.key().method.clone(),
+                service: occupied.key().0.service.clone(),
+                method: occupied.key().0.method.clone(),
             }),
             Entry::Vacant(vacant) => {
                 vacant.insert(entry);
@@ -93,8 +98,31 @@ impl FetchRouteRegistry {
         }
     }
 
+    /// Look up the entry for `route` whose execution environment matches
+    /// `execution_environment` exactly.
+    pub fn entry_for(
+        &self,
+        route: &FetchRoute,
+        execution_environment: ContentId,
+    ) -> Option<&FetchRouteEntry> {
+        self.routes.get(&(route.clone(), execution_environment))
+    }
+
+    /// Whether any execution environment is registered for `route`.
+    pub fn has_route(&self, route: &FetchRoute) -> bool {
+        self.routes.keys().any(|(candidate, _)| candidate == route)
+    }
+
+    /// Returns the sole entry registered for `route`, or `None` if the route
+    /// is absent or serves multiple execution environments (in which case
+    /// callers must select by exact manifest via [`Self::entry_for`]).
     pub fn entry(&self, route: &FetchRoute) -> Option<&FetchRouteEntry> {
-        self.routes.get(route)
+        let mut matches = self
+            .routes
+            .iter()
+            .filter_map(|((candidate, _), entry)| (candidate == route).then_some(entry));
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
     }
 }
 
@@ -138,5 +166,20 @@ mod tests {
         let result = FetchRouteEntry::new(provider, Arc::new(FixedAdaptor(adaptor_environment)));
 
         assert!(matches!(result, Err(FetchRouteBindingError { .. })));
+        let (v3, v4) = (provider_environment, adaptor_environment);
+        let r = FetchRoute::new("openai", "fetch");
+        let mk = |e| {
+            let p = Arc::new(MockFetchProvider::new(e));
+            FetchRouteEntry::new(p, Arc::new(FixedAdaptor(e))).unwrap()
+        };
+        let mut reg = FetchRouteRegistry::new();
+        reg.register(r.clone(), mk(v4)).unwrap();
+        reg.register(r.clone(), mk(v3)).unwrap();
+        assert!(reg.register(r.clone(), mk(v4)).is_err() && reg.has_route(&r));
+        assert!(
+            reg.entry(&r).is_none() && reg.entry_for(&r, ContentId::from_bytes([9; 32])).is_none()
+        );
+        assert_eq!(reg.entry_for(&r, v4).unwrap().execution_environment(), v4);
+        assert_eq!(reg.entry_for(&r, v3).unwrap().execution_environment(), v3);
     }
 }

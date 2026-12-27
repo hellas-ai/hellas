@@ -253,7 +253,7 @@ where
     }
 }
 
-async fn check_quote(
+pub(super) async fn check_quote(
     args: &PaidWorkOptions,
     quote: &Quote,
     signer: &Secp256k1Signer,
@@ -358,6 +358,13 @@ fn accept(
     rate: Result<&BlockRate, ChainNotReady>,
     funding_value: u64,
 ) -> Result<hellas_kernel::WorkJobDeadlines> {
+    if let Some(adaptor) = hellas_rpc::FetchContract::legacy_in_policy(&policy.invocation_policy)? {
+        return Err(crate::job::JobError::Invalid(format!(
+            "the offer's Fetch contract {adaptor} is not this node's {}; nothing was paid",
+            hellas_fetch::HTTP_ADAPTOR,
+        ))
+        .into());
+    }
     args.acceptance
         .check(hellas_channel::model::acceptance::Offered {
             terms,

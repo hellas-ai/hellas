@@ -307,6 +307,74 @@ mod tests {
         text
     }
 
+    #[cfg(feature = "usage")]
+    fn transcript_pin(v: crate::HttpAdaptorVersion) -> u64 {
+        use crate::profile::Profile::*;
+        let (s, j, z) = ("text/event-stream", "application/json", "{}");
+        let u = r#"{"usage":{"input_tokens":2,"output_tokens":4}}"#;
+        let (ok, ic, fl) = ("completed", "incomplete", "failed");
+        let ev = |k, b| format!("data: {{\"type\":\"response.{k}\",\"response\":{b}}}\n\n");
+        let t = |a, b, y| ev(a, u) + &ev(b, y);
+        let ep = "data: {\"type\":\"error\",\"error\":{\"code\":\"";
+        let er = |x| format!("{}{ep}{x}\"}}}}\n\n", ev(ok, u));
+        let jr =
+            |x| format!(r#"{{"status":"{x}","usage":{{"input_tokens":2,"output_tokens":4}}}}"#);
+        let (e0, e1) = (Ending::Complete, Ending::CallerLimit);
+        let mut out = format!("version={}\n", v.as_str());
+        let mut run = |nm: &str, p, ct: &str, end, body: &str| {
+            let mut rd = crate::usage::ExchangeReader::for_version(v, Some(&p));
+            let (k1, k2) = ("content-type".into(), "content-encoding".into());
+            rd.head(200, &[(k1, ct.into()), (k2, "identity".into())]);
+            rd.body(body.as_bytes());
+            let ex = rd.finish(end);
+            let o = classify(&ex);
+            let pay = o.payment != Payment::Zero;
+            out += &format!("{nm}: exchange={ex:?} => outcome={o:?} payable={pay}\n");
+        };
+        let r = OpenaiResponsesV1 {
+            max_output_tokens: 99,
+        };
+        let (ek, es) = (er("invalid_api_key"), er("server_error"));
+        for (k, end, b) in [
+            ("completed", e0, ev(ok, u)),
+            ("incomplete", e0, ev(ic, u)),
+            ("failed", e0, ev(fl, u)),
+            ("failed_then_completed_no_usage", e0, t(fl, ok, z)),
+            ("completed_then_failed_no_usage", e0, t(ok, fl, z)),
+            ("completed_then_completed_no_usage", e0, t(ok, ok, z)),
+            ("completed_then_completed_with_usage", e0, t(ok, ok, u)),
+            ("incomplete_then_completed_no_usage", e0, t(ic, ok, z)),
+            ("incomplete_then_incomplete_no_usage", e0, t(ic, ic, z)),
+            ("missing_usage_complete", e0, ev(ok, z)),
+            ("missing_usage_caller_limit", e1, ev(ok, z)),
+            ("failed_then_completed_caller_limit", e1, t(fl, ok, z)),
+            ("completed_then_failed_caller_limit", e1, t(ok, fl, z)),
+            ("completed_then_nonterminal_credential_error", e0, ek),
+            ("completed_then_nonterminal_server_error", e0, es),
+        ] {
+            run(&format!("responses_sse_{k}"), r.clone(), s, end, &b);
+        }
+        let c = OpenaiChatV1 {
+            max_output_tokens: 99,
+        };
+        let m = AnthropicMessagesV1 {
+            max_output_tokens: 99,
+        };
+        let ch = "data: {\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":4}}\n\ndata: [DONE]\n\ndata: [DONE]\n\n";
+        let ms = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":4}}\n\ndata: {\"type\":\"message_stop\"}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+        let (jc, jf) = (jr("completed"), jr("failed"));
+        for (k, p, ct, b) in [
+            ("responses_json_completed", r.clone(), j, jc.as_str()),
+            ("responses_json_failed", r, j, jf.as_str()),
+            ("chat_sse_repeated_done", c, s, ch),
+            ("messages_sse_repeated_stop", m, s, ms),
+        ] {
+            run(k, p, ct, e0, b);
+        }
+        let step = |h: u64, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        out.bytes().fold(0xcbf2_9ce4_8422_2325_u64, step)
+    }
+
     /// Signed policies name the adaptor version, so a classifier change is
     /// safe only under a new one. FNV-1a keeps the pin stable across
     /// toolchains.
@@ -324,6 +392,16 @@ mod tests {
              HTTP_ADAPTOR_DIGEST = {digest:#018x}. Covered:\n{text}",
             crate::HTTP_ADAPTOR,
         );
+        #[cfg(feature = "usage")]
+        {
+            use crate::HttpAdaptorVersion::{V0_0_3, V0_0_4};
+            assert_eq!(
+                transcript_pin(V0_0_4),
+                crate::HTTP_ADAPTOR_TRANSCRIPT_DIGEST
+            );
+            let d3 = crate::HTTP_ADAPTOR_V0_0_3_TRANSCRIPT_DIGEST;
+            assert_eq!(transcript_pin(V0_0_3), d3);
+        }
     }
 
     #[test]

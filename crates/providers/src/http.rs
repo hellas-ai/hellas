@@ -193,6 +193,24 @@ impl HttpFetchProvider {
         })
     }
 
+    /// Share this provider's connection pool, credentials and egress policy
+    /// under another supported HTTP adaptor version.
+    pub fn with_adaptor_version(
+        &self,
+        version: hellas_fetch::HttpAdaptorVersion,
+    ) -> Result<Self, FetchProviderError> {
+        Ok(Self {
+            environment: FetchContract::http_for(version)
+                .map_err(|_| fault("invalid HTTP execution contract"))?
+                .manifest_id(),
+            policy: self.policy.clone(),
+            credentials: Arc::clone(&self.credentials),
+            clients: Arc::clone(&self.clients),
+            silence_timeout: self.silence_timeout,
+            context: Arc::clone(&self.context),
+        })
+    }
+
     /// Override the wait for final response headers and gaps in the body.
     pub fn with_silence_timeout_seconds(mut self, seconds: Option<std::num::NonZeroU32>) -> Self {
         if let Some(seconds) = seconds {
@@ -537,8 +555,12 @@ fn public_address(ip: IpAddr) -> bool {
 pub struct HttpFetchAdaptorFactory(ContentId);
 impl HttpFetchAdaptorFactory {
     pub fn new() -> Result<Self, FetchAdaptorError> {
+        Self::new_for(hellas_fetch::HttpAdaptorVersion::CURRENT)
+    }
+
+    pub fn new_for(version: hellas_fetch::HttpAdaptorVersion) -> Result<Self, FetchAdaptorError> {
         Ok(Self(
-            FetchContract::http()
+            FetchContract::http_for(version)
                 .map_err(|_| FetchAdaptorError::failed("invalid HTTP execution contract"))?
                 .manifest_id(),
         ))

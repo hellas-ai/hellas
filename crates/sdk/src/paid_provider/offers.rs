@@ -445,7 +445,17 @@ impl OfferAllocator {
         let Some(current) = current else {
             return refused(OfferRefusal::NoPolicy);
         };
-        if !current.enabled && registry.is_empty() {
+        let legacy_fetch =
+            hellas_rpc::FetchContract::legacy_in_policy(&current.policy.invocation_policy)
+                .map_err(unavailable)?;
+        if (!current.enabled || legacy_fetch.is_some()) && registry.is_empty() {
+            if let Some(adaptor) = legacy_fetch {
+                tracing::warn!(
+                    adaptor,
+                    current = hellas_fetch::HTTP_ADAPTOR,
+                    "declining paid offer: persisted paid policy names a legacy Fetch contract; reissue it before accepting fresh purchases"
+                );
+            }
             return refused(OfferRefusal::NoPolicy);
         }
         current.policy.check().map_err(unavailable)?;
@@ -521,7 +531,14 @@ impl OfferAllocator {
         }
         // Retained offers above remain resumable under their signed terms
         // while the policy is enabled.
-        if !current.enabled {
+        if !current.enabled || legacy_fetch.is_some() {
+            if let Some(adaptor) = legacy_fetch {
+                tracing::warn!(
+                    adaptor,
+                    current = hellas_fetch::HTTP_ADAPTOR,
+                    "declining new paid offer: persisted paid policy names a legacy Fetch contract; reissue it before accepting fresh purchases"
+                );
+            }
             return refused(OfferRefusal::NoPolicy);
         }
         let quoted = if request.quoted_terms.is_empty() {

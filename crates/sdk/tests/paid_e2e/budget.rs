@@ -273,8 +273,52 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                 BTreeMap::from([([7; 16], CLIENT_FUNDING)])
             );
             assert_eq!(case.approvals.0.lock().unwrap().len(), 1);
-            case.endpoint.close().await;
+            use hellas_authority::model::grant::admin::WorkControlCommand::SetPaidPolicy;
+            use hellas_channel::model::offer::OfferRefusal::NoPolicy;
+            let (v4, mut v3) = (paid_policy(), paid_policy());
+            let hellas_rpc::protocol::invocation::Admission::Fetch { admission } =
+                &mut v3.invocation_policy.admissions[0]
+            else {
+                panic!()
+            };
+            admission.resource = None;
+            let ver = hellas_fetch::HttpAdaptorVersion::V0_0_3;
+            admission.contract = hellas_rpc::FetchContract::http_for(ver).unwrap();
+            let a = case.provider.administration().unwrap();
+            let c = hellas_authority::test_support::session(&a.node(), &case.admin_secret).await;
+            let cmd = SetPaidPolicy {
+                expected_revision: hellas_admission::Revision(1),
+                policy: Box::new(v3),
+            };
+            a.execute(&c, auth::GrantId([0; 16]), cmd).await.unwrap();
             case.provider.shutdown().await.unwrap();
+            case.provider_content.close().await;
+            let cfg = case.provider_config.clone();
+            let (up, _, up_c) = start_provider(case.root.path(), cfg, &case.identity).await;
+            case.options.provider_addrs = addresses(&up);
+            let (s, ep, own) = (client_settlement(), &case.endpoint, case.owner.principal());
+            let (opt, co) = (case.options.clone(), case.owner.clone());
+            let (any, def) = (SessionOpenMode::Any, Default::default());
+            let o0 = PaidWorkSession::open(opt, ep.clone(), s.clone(), co, any, def).await;
+            assert!(matches!(o0, Err(PaidClientError::OfferRefused(NoPolicy))));
+            assert_eq!(case.approvals.0.lock().unwrap().len(), 1);
+            let a = up.administration().unwrap();
+            let c = hellas_authority::test_support::session(&a.node(), &case.admin_secret).await;
+            let cmd = SetPaidPolicy {
+                expected_revision: hellas_admission::Revision(2),
+                policy: Box::new(v4),
+            };
+            a.execute(&c, auth::GrantId([0; 16]), cmd).await.unwrap();
+            let q = hellas_sdk::paid_client::request_paid_quote(&case.options, ep, &s, own, None)
+                .await
+                .unwrap();
+            let qb = q.policy.invocation_policy.canonical_bytes().unwrap();
+            assert!(
+                qb.windows(7).any(|w| w == b"http_v3") && !qb.windows(7).any(|w| w == b"http_v2")
+            );
+            case.endpoint.close().await;
+            up.shutdown().await.unwrap();
+            up_c.close().await;
             case.relays.shutdown().await;
             case.devnet.shutdown().await;
         })
