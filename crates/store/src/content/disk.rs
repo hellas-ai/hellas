@@ -178,6 +178,24 @@ impl Disk {
     fn index(&self, path: &FsPath, mode: IndexMode) -> Result<(Indexed, Entry)> {
         self.records.index_entry(path, mode, &self.ram, false)
     }
+    /// Index an owned file, whose name is its content ID, and say whether its
+    /// bytes match that name. A remembered hash can confirm the name but never
+    /// refute it: callers delete on a mismatch, so only the bytes decide one.
+    fn index_named(&self, path: &FsPath) -> Result<(Indexed, Entry, bool)> {
+        let named = |indexed: &Indexed| {
+            path.file_name().and_then(|name| name.to_str())
+                == Some(indexed.object().id().to_string().as_str())
+        };
+        let (indexed, entry) = self.index(path, IndexMode::Resume)?;
+        if named(&indexed) {
+            return Ok((indexed, entry, true));
+        }
+        let (indexed, entry) =
+            self.records
+                .index_entry(path, IndexMode::Resume, &self.ram, true)?;
+        let matches = named(&indexed);
+        Ok((indexed, entry, matches))
+    }
     fn discard_corrupt_upper(&self, path: &FsPath) -> Result<bool> {
         if path.parent() != Some(self.root.join("objects").as_path()) {
             return Err(Error::Invalid("conflicting owned backing"));
@@ -229,17 +247,19 @@ impl Disk {
             if crate::fastresume::is_cache_debris(path) {
                 return Ok(());
             }
-            let (indexed, location) =
-                self.index(path, if lower { mode } else { IndexMode::Resume })?;
+            let (indexed, location) = if lower {
+                self.index(path, mode)?
+            } else {
+                let (indexed, location, named) = self.index_named(path)?;
+                if !named {
+                    self.records.forget(location.identity);
+                    self.discard_corrupt_upper(path)?;
+                    return Ok(());
+                }
+                (indexed, location)
+            };
             let object = indexed.object();
             let id = object.id();
-            if !lower
-                && path.file_name().and_then(|name| name.to_str()) != Some(id.to_string().as_str())
-            {
-                self.records.forget(location.identity);
-                self.discard_corrupt_upper(path)?;
-                return Ok(());
-            }
             if let Some(stored) = objects.get(&id) {
                 if let Data::File(file) = &stored.data {
                     file.entries.lock().unwrap().push(location);
@@ -525,14 +545,13 @@ impl FileObject {
         self.link_temp(destination.parent().unwrap())
     }
     fn verify_upper(&self, path: &FsPath) -> Result<Option<Entry>> {
-        let released = match self.disk.index(path, IndexMode::Resume) {
-            Ok((indexed, entry))
-                if indexed.id == self.object.id().digest()
-                    && indexed.len == self.object.bytes() =>
-            {
+        let released = match self.disk.index_named(path) {
+            Ok((indexed, entry, true)) if indexed.object() == self.object => {
                 return Ok(Some(entry));
             }
-            Ok(_) => self.disk.discard_corrupt_upper(path)?,
+            // The bytes are what the name says, so this reference is wrong.
+            Ok((_, _, true)) => false,
+            Ok((_, _, false)) => self.disk.discard_corrupt_upper(path)?,
             Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => return Err(error),
         };
@@ -962,10 +981,10 @@ impl Disk {
             if !entry.file_type()?.is_file() {
                 continue;
             }
-            let (indexed, location) = self.index(&entry.path(), IndexMode::Resume)?;
+            let (indexed, location, named) = self.index_named(&entry.path())?;
             let object = indexed.object();
             let id = object.id();
-            if entry.file_name().to_str() != Some(id.to_string().as_str()) {
+            if !named {
                 let path = entry.path();
                 let shared =
                     Self::same_file(&path, &self.root.join("objects").join(entry.file_name()));

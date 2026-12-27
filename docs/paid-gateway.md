@@ -145,9 +145,15 @@ caller waits.
 
 Execution limits are A's: a job over the upload limit is refused before it
 runs, and a job that exceeds `execution_timeout_ms` is killed with its worker
-process group and is not paid. Catena jobs run in a separate worker process;
+process group and is not paid. That timeout starts when the compiled program
+begins to load. Opening content and compiling before it have a separate, fixed
+limit of 30 minutes, or the grant's deadline if that is sooner; a paid job that
+exceeds it ends with the same signed timeout, unpaid. Catena jobs run in a separate worker process;
 that isolation is crash/timeout containment, not a sandbox, and there is no
-memory metering. Before paying, the client checks that each result is signed
+memory metering. The compiler and worker processes receive only a fixed list of
+environment variables (`WORKER_ENVIRONMENT` in
+`crates/executor/src/catena/process.rs`), so a GPU tuning variable not on it has
+no effect on them. Before paying, the client checks that each result is signed
 by the provider and matches this job; Hellas does not re-run it.
 
 Compute terms should allow at least 4 MiB of upload for Whisper. The faucet

@@ -461,7 +461,13 @@ fn setup(args: SetupArgs) -> Result<(), ValidatorError> {
         )));
     }
 
-    if seed.is_none() {
+    if seed.is_some() {
+        eprintln!(
+            "WARNING: --seed makes every validator key and threshold share PREDICTABLE.\n\
+             WARNING: Anyone who knows or guesses the seed can sign as the whole committee.\n\
+             WARNING: Use --seed only for tests and local development, never on a network with real value."
+        );
+    } else {
         eprintln!(
             "warning: generating cryptographically random keys without --seed; configs will not be reproducible"
         );

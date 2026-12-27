@@ -629,6 +629,184 @@ impl Repo {
         Ok(())
     }
 }
+
+/// The first `rel=next` target among a response's `Link` fields (RFC 8288).
+/// A field that cannot be parsed is an error, because reading it as "no next
+/// page" would pass off a partial listing as the whole.
+fn next_link(headers: &ureq::http::HeaderMap) -> Result<Option<String>> {
+    let mut next = None;
+    for header in headers.get_all("link") {
+        let found = header
+            .to_str()
+            .ok()
+            .and_then(parse_links)
+            .ok_or_else(|| FetchError::Malformed("Link header".into()))?;
+        next = next.or(found);
+    }
+    Ok(next)
+}
+
+fn is_http_token(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+fn is_reg_rel_type(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+}
+
+fn is_ext_rel_type(value: &str) -> bool {
+    let Some((scheme, rest)) = value.split_once(':') else {
+        return false;
+    };
+    let mut sb = scheme.bytes();
+    if !sb.next().is_some_and(|b| b.is_ascii_alphabetic())
+        || !sb.all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+    {
+        return false;
+    }
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if bytes
+                .get(i + 1..i + 3)
+                .is_none_or(|h| !h.iter().all(u8::is_ascii_hexdigit))
+            {
+                return false;
+            }
+            i += 3;
+            continue;
+        }
+        if !bytes[i].is_ascii_alphanumeric() && !b"-._~:/?#[]@!$&'()*+,;=".contains(&bytes[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    let (before_frag, frag) = rest.split_once('#').map_or((rest, ""), |(a, b)| (a, b));
+    let (hier, query) = before_frag
+        .split_once('?')
+        .map_or((before_frag, ""), |(a, b)| (a, b));
+    if frag.contains(['#', '[', ']']) || query.contains(['[', ']']) {
+        return false;
+    }
+    let non_host = match hier.strip_prefix("//") {
+        Some(after) => {
+            let (auth, path) = after.split_once('/').map_or((after, ""), |(a, p)| (a, p));
+            if let Some((user, host_port)) = auth.split_once('@')
+                && (user.contains(['[', ']']) || host_port.contains('@'))
+            {
+                return false;
+            }
+            path
+        }
+        None => hier,
+    };
+    !non_host.contains(['[', ']']) && url::Url::parse(value).is_ok()
+}
+
+fn is_valid_quoted_relation_list(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with(' ')
+        && !value.ends_with(' ')
+        && value
+            .split(' ')
+            .filter(|part| !part.is_empty())
+            .all(|rel| is_reg_rel_type(rel) || is_ext_rel_type(rel))
+}
+
+/// Parse one `Link` field value; `None` means it is malformed, and
+/// `Some(None)` that no unanchored link in it has the `next` relation.
+fn parse_links(field: &str) -> Option<Option<String>> {
+    const SPACE: [char; 2] = [' ', '\t'];
+    let mut next = None;
+    let mut rest = field;
+    loop {
+        rest = rest.trim_start_matches([' ', '\t', ',']);
+        if rest.is_empty() {
+            return Some(next);
+        }
+        let (target, mut params) = rest.strip_prefix('<')?.split_once('>')?;
+        // RFC 8288 §3.3 (first `rel` wins) & §3.2 (ignore anchored links).
+        let mut relation: Option<Option<(String, bool)>> = None;
+        let mut anchored = false;
+        loop {
+            params = params.trim_start_matches(SPACE);
+            if params.is_empty() || params.starts_with(',') {
+                break;
+            }
+            params = params.strip_prefix(';')?.trim_start_matches(SPACE);
+            if params.is_empty() || params.starts_with(',') {
+                break;
+            }
+            let end = params
+                .find([' ', '\t', '=', ';', ',', '"', '<', '>'])
+                .unwrap_or(params.len());
+            let name;
+            (name, params) = params.split_at(end);
+            params = params.trim_start_matches(SPACE);
+            if name.is_empty() {
+                if params.starts_with(';') {
+                    continue;
+                }
+                return None;
+            }
+            if !is_http_token(name) {
+                return None;
+            }
+            let value = if let Some(after) = params.strip_prefix('=') {
+                let after = after.trim_start_matches(SPACE);
+                if let Some(quoted) = after.strip_prefix('"') {
+                    let mut val = String::new();
+                    let mut chars = quoted.chars();
+                    loop {
+                        match chars.next()? {
+                            '"' => break,
+                            '\\' => val.push(chars.next()?),
+                            c => val.push(c),
+                        }
+                    }
+                    params = chars.as_str();
+                    Some((val, true))
+                } else {
+                    let end = after
+                        .find([' ', '\t', ';', ',', '"', '<', '>'])
+                        .unwrap_or(after.len());
+                    if end == 0 {
+                        return None;
+                    }
+                    params = &after[end..];
+                    Some((after[..end].to_owned(), false))
+                }
+            } else {
+                None
+            };
+            if name.eq_ignore_ascii_case("rel") {
+                relation.get_or_insert(value);
+            } else if name.eq_ignore_ascii_case("anchor") {
+                anchored = true;
+            }
+        }
+        let (rel, quoted) = relation??;
+        let valid = if quoted {
+            is_valid_quoted_relation_list(&rel)
+        } else {
+            is_reg_rel_type(&rel)
+        };
+        if !valid {
+            return None;
+        }
+        if !anchored && next.is_none() && rel.split(' ').any(|r| r.eq_ignore_ascii_case("next")) {
+            next = Some(target.to_owned());
+        }
+        rest = params;
+    }
+}
+
 impl HfCas {
     fn repo_error(&self, error: FetchError) -> FetchError {
         match error {
@@ -696,6 +874,17 @@ impl HfCas {
         Vec<RepoFile>,
         Vec<std::sync::Arc<crate::content::reservation::Reservation>>,
     )> {
+        self.files_with(pool, |url| authenticated_get(url, None))
+    }
+
+    fn files_with(
+        &self,
+        pool: &crate::content::Reservations,
+        get: impl Fn(&str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody>,
+    ) -> Result<(
+        Vec<RepoFile>,
+        Vec<std::sync::Arc<crate::content::reservation::Reservation>>,
+    )> {
         self.repo.validate()?;
         let mut initial = self.hub_url(true, &["tree", &self.repo.revision])?;
         initial.set_query(Some("recursive=true"));
@@ -710,20 +899,21 @@ impl HfCas {
             let charge = pool
                 .reserve(RECONSTRUCTION_BODY_LIMIT)
                 .map_err(|_| FetchError::Capacity)?;
-            let mut response = authenticated_get(&url, None).call().map_err(|source| {
+            let mut response = get(&url).call().map_err(|source| {
                 self.repo_error(FetchError::Http {
                     context: format!("GET {url}"),
                     source: Box::new(source),
                 })
             })?;
-            let next = response
-                .headers()
-                .get("link")
-                .and_then(|header| header.to_str().ok())
-                .and_then(|links| links.split(',').find(|link| link.contains("rel=\"next\"")))
-                .and_then(|link| link.trim().strip_prefix('<'))
-                .and_then(|link| link.split_once('>'))
-                .map(|(url, _)| url.to_owned());
+            let effective = {
+                use ureq::ResponseExt as _;
+                url::Url::parse(&response.get_uri().to_string())
+                    .map_err(|_| FetchError::Malformed("Hub response URL".into()))?
+            };
+            if effective.as_str() != url && !seen.insert(effective.to_string()) {
+                return Err(FetchError::Malformed("cyclic Hub pagination".into()));
+            }
+            let next = next_link(response.headers())?;
             let body = read_body(response.body_mut(), &url, RECONSTRUCTION_BODY_LIMIT).map_err(
                 |error| match error {
                     FetchError::TooLarge { .. } => FetchError::Capacity,
@@ -746,12 +936,13 @@ impl HfCas {
                 Some(next) => {
                     let origin = url::Url::parse(&self.hub)
                         .map_err(|_| FetchError::Malformed("Hub URL".into()))?;
-                    let parsed = url::Url::parse(&next)
+                    let next = effective
+                        .join(&next)
                         .map_err(|_| FetchError::Malformed("Hub next URL".into()))?;
-                    if parsed.origin() != origin.origin() {
+                    if next.origin() != origin.origin() {
                         return Err(FetchError::Malformed("cross-origin Hub pagination".into()));
                     }
-                    url = next;
+                    url = next.into();
                 }
                 None => return Ok((files, charges)),
             }
@@ -1168,5 +1359,18 @@ mod credentials_tests {
         );
         drop(done);
         serving.join().unwrap();
+    }
+
+    #[test]
+    fn link_fields_follow_rfc_8288() {
+        let ok = "|</a>;rel=next=>/a|</a>; rel=\"https://e.org/r#x%23y  NEXT\"=>/a|</o>; anchor=\"/o\"; rel=next, </t>; rel=next=>/t";
+        for c in ok.split('|') {
+            let (f, want) = c
+                .split_once("=>")
+                .map_or((c, None), |(f, t)| (f, Some(t.into())));
+            assert_eq!(parse_links(f), Some(want));
+        }
+        let bad = "</a>|</a>; rel|</a>; rel=\"\"|</a>; rel=\" prev \"|</a>; rel=https://e.org/r|</a>; rel=\"https://e.org/r#x#y\"|</a>; rel=\"https://e.org/r[1]\"";
+        assert!(bad.split('|').all(|b| parse_links(b).is_none()));
     }
 }

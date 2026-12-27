@@ -1944,3 +1944,36 @@ mod signed_resource_cutover {
         );
     }
 }
+
+#[test]
+fn compute_plan_bounds() {
+    use compute::{Arg::*, Bind::Name, Call, MAX_PLAN_CALLS as MC, MAX_ZEROED_BUFFER_BYTES as B};
+    let (g, z) = (1u64 << 30, |bytes| Zeroed { bytes });
+    let ft = |first, then| compute::StepArg::FirstThen { first, then };
+    let run = |nc, setup, steps, args, bind: &[&str]| {
+        let mut p = step_plan();
+        let args_c = if setup > 0 { vec![z(setup)] } else { vec![] };
+        p.calls = vec![
+            Call {
+                entry: "s".into(),
+                args: args_c,
+                bind: vec![]
+            };
+            nc
+        ];
+        let s = p.step.as_mut().unwrap();
+        (s.stop.max_steps, s.args) = (steps, args);
+        s.bind = bind.iter().map(|n| Name((*n).into())).collect();
+        let pol = policy();
+        pol.admit(&compute_prepared(&pol, &p), &caller()).is_ok()
+    };
+    assert!(run(MC, 0, 1, vec![], &["t"]) && !run(MC + 1, 0, 1, vec![], &["t"]));
+    assert!(run(1, B, 1, vec![], &["t"]) && !run(1, B + 1, 1, vec![], &["t"]));
+    assert!(!run(2, u64::MAX, 1, vec![], &["t"]) && !run(3, B, 1, vec![], &["t"]));
+    let m4 = vec![ft(z(g), z(20 * g)); 2];
+    let ov = vec![ft(z(g), z(20 * g))];
+    assert!(run(0, 0, 2, m4.clone(), &["a", "b", "t"]) && !run(0, 0, 3, m4, &["a", "b", "t"]));
+    assert!(run(1, 24 * g, 3, ov.clone(), &["b", "t"]) && !run(1, 24 * g + 1, 3, ov, &["b", "t"]));
+    let kv = vec![ft(z(B), Slot { name: "k".into() })];
+    assert!(run(0, 0, 1024, kv, &["k", "t"]));
+}

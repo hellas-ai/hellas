@@ -597,7 +597,7 @@ impl WorkService {
         let opening_connection = connection.clone();
         // Admission and map insertion outlive a cancelled RPC together; dropping
         // the detached result then runs cleanup for the actual completed scope.
-        let (authorization, manifest, policy, facts, store, scope, fresh, cleanup) =
+        let (authorization, manifest, policy, facts, store, scope, fresh, cleanup, generation) =
             tokio::spawn(async move {
                 endpoint
                     .check_upload_authority(&authorization)
@@ -658,6 +658,7 @@ impl WorkService {
                     .await
                     .map_err(status)?;
                 let cleanup = host.pending_content_cleanup(&scope);
+                let generation = endpoint.store.next_upload_generation();
                 let (_, _, upload) = endpoint
                     .store
                     .contents
@@ -665,6 +666,7 @@ impl WorkService {
                     .ok_or_else(|| status(Error::Denied))?;
                 *upload = Some(UploadState {
                     exporter,
+                    generation,
                     active: true,
                     refused: false,
                 });
@@ -677,6 +679,7 @@ impl WorkService {
                     scope,
                     fresh,
                     cleanup,
+                    generation,
                 ))
             })
             .await
@@ -717,7 +720,7 @@ impl WorkService {
                     let _changed = host.endpoint.announce();
                     let mut endpoint = host.endpoint().await.map_err(status)?;
                     endpoint.check_upload_authority(&authorization).map_err(status)?;
-                    if !endpoint.store.has_content_scope(id,reservation) {Err(status(Error::Denied))?;}
+                    if endpoint.store.upload_generation(id) != Some(generation) {Err(status(Error::Denied))?;}
                     let (_, scope) = endpoint.store.widen_content(id, closure, policy.limits.max_upload_bytes).await.map_err(status)?;
                     if authorization.retention.should_retain() { endpoint.store.reserve_retained(id, facts.max_spool_bytes).await.map_err(status)?; }
                     service.replace_scope(host.bound_content_scope(scope, authorization, Some(connection.clone())))?;
@@ -730,7 +733,7 @@ impl WorkService {
                 let mut endpoint = host.endpoint().await.map_err(status)?;
                 let (local, scope) = endpoint.store.invocation_content(id).map_err(status)?;
                 local.require_complete(&scope, None).await.map_err(status)?;
-                if !endpoint.store.has_content_scope(id, reservation) { Err(status(Error::Denied))?; }
+                if endpoint.store.upload_generation(id) != Some(generation) { Err(status(Error::Denied))?; }
                 endpoint.store.contents.get_mut(&id).and_then(|content|content.2.as_mut()).ok_or_else(||status(Error::Denied))?.active = false;
             }
             cleanup.0.clear();

@@ -121,8 +121,9 @@ impl WorkBackend for IrohBackend {
         let permit = inner
             .executor_handle()?
             .try_admit(key, caller)?
+            .with_permit(slot)
             .cancellable(job.cancellation());
-        Ok(permit.retaining(reserved(inner, job, slot)))
+        Ok(permit.retaining(reserved(inner, job)))
     }
 
     async fn execute(&self, input: Admitted) -> Result<Vec<OutputEventEnvelope>, BackendFault> {
@@ -156,25 +157,22 @@ impl WorkBackend for IrohBackend {
                 .executor_handle()?
                 .reserve(&key)
                 .await?
+                .with_permit(slot)
                 .cancellable(job.cancellation());
-            let permit = permit.retaining(reserved(inner, job, slot));
+            let permit = permit.retaining(reserved(inner, job));
             input.with_admission(WorkAdmission::reserved(permit))
         };
         let selected = input.admission().backend().ok_or(AdmissionError::Closed)?;
         (selected.execute)(input, progress).await
     }
 }
-fn reserved(
-    inner: Arc<Backend>,
-    job: Arc<Job>,
-    slot: tokio::sync::OwnedSemaphorePermit,
-) -> Arc<ReservedExecution> {
-    let selected = Arc::new((inner, job, slot));
+fn reserved(inner: Arc<Backend>, job: Arc<Job>) -> Arc<ReservedExecution> {
+    let selected = Arc::new((inner, job));
     Arc::new(ReservedExecution {
         execute: Box::new(move |input, progress| {
             let selected = selected.clone();
             Box::pin(async move {
-                let (inner, job, _) = &*selected;
+                let (inner, job) = &*selected;
                 job.running(&inner.id);
                 job.accepted();
                 let result = inner

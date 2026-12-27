@@ -50,6 +50,7 @@ pub use store::ChannelStore;
 #[derive(Clone, Copy)]
 pub(crate) struct UploadState {
     pub(crate) exporter: [u8; 32],
+    pub(crate) generation: u64,
     pub(crate) active: bool,
     pub(crate) refused: bool,
 }

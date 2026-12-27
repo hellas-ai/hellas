@@ -8,7 +8,7 @@ use futures_util::StreamExt;
 use hellas_auth::ProducerSigningKey;
 use hellas_channel::work::{
     Admitted, BackendFault, PaidProgress, WorkBackend,
-    admission::{AdmissionError, CapacityDomain, RunningWork, WorkPermit},
+    admission::{AdmissionError, CapacityDomain, PreparedDispatch, RunningWork, WorkPermit},
 };
 use hellas_rpc::{
     OutputEventEnvelope,
@@ -27,6 +27,12 @@ use tokio::sync::Semaphore;
 pub const DEFAULT_GPU_SESSION_PROGRAMS: usize = 8;
 #[cfg(feature = "compute")]
 pub const DEFAULT_GPU_SESSION_ASSET_BYTES: u64 = 128 * 1024 * 1024 * 1024;
+/// How long one job may hold the GPU before its program starts to load: opening
+/// content, waiting for the program cache and compiling. `execution_timeout_ms`
+/// starts after that, so a cold compile does not use up the time a buyer paid
+/// for. The slowest cold compile recorded for a supported model is ten minutes.
+#[cfg(feature = "compute")]
+pub const DEFAULT_PREPARATION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 #[cfg(feature = "compute")]
 #[derive(Clone, Debug)]
 pub struct GpuConfig {
@@ -56,6 +62,8 @@ pub struct ExecutorSpawnConfig {
     /// The GPU this executor runs Compute on; without one, Fetch only.
     #[cfg(feature = "compute")]
     pub gpu_config: Option<GpuConfig>,
+    #[cfg(feature = "compute")]
+    pub preparation_timeout: Duration,
 }
 impl ExecutorSpawnConfig {
     pub fn capacity_total(active: usize, queued: usize) -> Result<usize, ExecutorError> {
@@ -76,13 +84,15 @@ impl ExecutorSpawnConfig {
             fetch_queue_capacity: hellas_rpc::DEFAULT_FETCH_QUEUE_CAPACITY,
             #[cfg(feature = "compute")]
             gpu_config: None,
+            #[cfg(feature = "compute")]
+            preparation_timeout: DEFAULT_PREPARATION_TIMEOUT,
         }
     }
 }
 pub struct Executor {
     config: ExecutorSpawnConfig,
     /// Arms each execution's deadline.
-    context: commonware_runtime::tokio::Context,
+    clock: ExecutorClock,
     fetch_capacity: Arc<Semaphore>,
     #[cfg(feature = "compute")]
     gpu_capacity: Arc<Semaphore>,
@@ -111,6 +121,13 @@ impl Executor {
     pub async fn spawn_configured(
         config: ExecutorSpawnConfig,
         context: commonware_runtime::tokio::Context,
+    ) -> Result<ExecutorHandle, ExecutorError> {
+        Self::spawn_configured_with_clock(config, ExecutorClock::Runtime(Arc::new(context))).await
+    }
+
+    async fn spawn_configured_with_clock(
+        config: ExecutorSpawnConfig,
+        clock: ExecutorClock,
     ) -> Result<ExecutorHandle, ExecutorError> {
         if config.fetch_max_in_flight == 0 {
             return Err(ExecutorError::ResourceExhausted(
@@ -142,7 +159,7 @@ impl Executor {
                 #[cfg(feature = "compute")]
                 compute,
                 config,
-                context,
+                clock,
             }),
         })
     }
@@ -227,15 +244,73 @@ impl ExecutorHandle {
             CapacityDomain::Gpu => self.inner.gpu_active.clone(),
             CapacityDomain::Fetch => self.inner.fetch_active.clone(),
         };
-        let context = &self.inner.context;
-        let expired = sleep_until(context, admission.deadline());
+        let clock = &self.inner.clock;
+        let expired = sleep_until(clock, admission.deadline());
         let active = tokio::select! {
             permit = active.acquire_owned() => permit.map_err(|_| AdmissionError::Closed)?,
             () = admission.cancelled() => return Err(AdmissionError::Cancelled.into()),
             () = expired => return Err(AdmissionError::Deadline.into()),
         };
-        let running = Arc::new(admission.dispatch(context.current()).await?);
-        running.check_active(context.current())?;
+        // Capture the absolute preparation deadline at permit acquisition,
+        // capped by the grant deadline, so grant dispatch waits and preparation
+        // share one bounded budget.
+        let acquired_at = clock.current();
+        let grant_deadline = admission.deadline();
+        #[cfg(feature = "compute")]
+        let preparation_deadline = match domain {
+            CapacityDomain::Gpu => execution_deadline(
+                acquired_at,
+                grant_deadline,
+                self.inner.config.preparation_timeout,
+            )
+            .or(grant_deadline),
+            CapacityDomain::Fetch => grant_deadline,
+        };
+        #[cfg(not(feature = "compute"))]
+        let preparation_deadline = grant_deadline;
+        let running = match admission.prepare_dispatch(acquired_at)? {
+            PreparedDispatch::Immediate(running) => {
+                running.check_active(clock.current())?;
+                Arc::new(running)
+            }
+            PreparedDispatch::Pending {
+                permit,
+                mut dispatch,
+            } => {
+                if preparation_deadline.is_some_and(|deadline| acquired_at >= deadline) {
+                    dispatch.cancellation().cancel();
+                    drop((active, permit));
+                    return Err(AdmissionError::Deadline.into());
+                }
+                // Supervise grant dispatch from permit acquisition. On cancel
+                // or expiry, free BOTH the active permit and WorkPermit (with
+                // any gateway slot) immediately while draining the journal
+                // commit under this same owner.
+                let cancelled = dispatch.cancelled();
+                let stop = tokio::select! {
+                    biased;
+                    () = cancelled => Some(AdmissionError::Cancelled),
+                    () = sleep_until(clock, preparation_deadline) => Some(AdmissionError::Deadline),
+                    result = dispatch.commit() => {
+                        result?;
+                        None
+                    }
+                };
+                if let Some(error) = stop {
+                    dispatch.cancellation().cancel();
+                    drop((active, permit));
+                    let _ = dispatch.commit().await;
+                    return Err(error.into());
+                }
+                let running = dispatch.into_running(permit)?;
+                let now = clock.current();
+                running.check_active(now)?;
+                if preparation_deadline.is_some_and(|deadline| now >= deadline) {
+                    return Err(AdmissionError::Deadline.into());
+                }
+                Arc::new(running)
+            }
+        };
         let grant = running.deadline();
         let timeout = Duration::from_millis(limits.execution_timeout_ms);
         match domain {
@@ -251,10 +326,14 @@ impl ExecutorHandle {
                 let executor = self.inner.clone();
                 let physical = running.clone();
                 let control = cancel.clone();
-                // The execution timeout starts when the module load starts;
-                // compiling has no deadline and is bounded only by the grant.
-                let (load_starts, load_started) = tokio::sync::oneshot::channel();
-                let mut task = tokio::spawn(async move {
+                // The execution timeout starts at the agreed transition into
+                // module load; everything from permit acquisition until then
+                // shares `preparation_deadline` (capped by any grant deadline).
+                let (phase, load_started) =
+                    PreparationPhase::new(preparation_deadline, grant, timeout, cancel.clone());
+                let worker_phase = phase.clone();
+                let worker_clock = clock.clone();
+                let task = tokio::spawn(async move {
                     let opened = {
                         let opening = async {
                             catena::program::BoundProgram::open(
@@ -266,16 +345,21 @@ impl ExecutorHandle {
                             .await
                             .map_err(|error| error.to_string())
                         };
-                        tokio::pin!(opening);
                         // The caller below cancels on admission cancellation or
-                        // the deadline, and the drop guard if the caller goes away.
+                        // a deadline, and the drop guard if the caller goes away.
+                        // Dropping `opening` abandons its wait for authority or
+                        // storage; a disk read it already started finishes on
+                        // its own and never touches the GPU.
                         tokio::select! {
-                            result = &mut opening => result,
-                            () = control.cancelled() => opening.await,
+                            biased;
+                            () = control.cancelled() => {
+                                Err("compute preparation cancelled".into())
+                            }
+                            result = opening => result,
                         }
                     };
-                    // The owned task retains admission and the GPU slot through
-                    // every outstanding preparation worker, including cancellation.
+                    // The owned task retains admission and the GPU slot until the
+                    // compile child and the runtime worker have stopped.
                     tokio::task::spawn_blocking(move || {
                         let _active = active;
                         let _physical = physical;
@@ -297,6 +381,7 @@ impl ExecutorHandle {
                                 let worker = compute
                                     .pool
                                     .lease_cancellable(program.module(), control.clone())?;
+                                worker_phase.enter_execution(worker_clock.current())?;
                                 Ok::<_, Box<dyn std::error::Error>>((program, worker, readers))
                             })();
                             let (program, mut worker, mut readers) = match loaded {
@@ -305,8 +390,8 @@ impl ExecutorHandle {
                                     // Accepted work owes B a signed terminal, an
                                     // invalid plan included: B retires it unpaid.
                                     tracing::warn!(%error, "compute preparation failed");
-                                    let reason = control
-                                        .interruption()
+                                    let reason = worker_phase
+                                        .finish_failed(worker_clock.current())
                                         .map_or(FailureReason::Compilation, |i| i.reason());
                                     let (_, events) = OutputStream::new(
                                         &prepared.request,
@@ -320,8 +405,7 @@ impl ExecutorHandle {
                                     return Ok(events);
                                 }
                             };
-                            let _ = load_starts.send(());
-                            catena::driver::execute_signed(
+                            catena::driver::execute_signed_with_check(
                                 &mut worker,
                                 &program,
                                 &prepared,
@@ -330,6 +414,7 @@ impl ExecutorHandle {
                                 &setup_entries,
                                 &mut readers,
                                 &executor.config.producer_key,
+                                || worker_phase.check_execution_deadline(worker_clock.current()),
                                 |event| {
                                     if let Some(progress) = &progress {
                                         progress(event)?;
@@ -346,22 +431,8 @@ impl ExecutorHandle {
                     .await
                     .map_err(|error| ExecutorError::Execution(error.to_string()))?
                 });
-                // Until the load starts only the grant bounds the run; from then
-                // the one deadline, which is never later than the grant.
-                let expired = async {
-                    tokio::select! {
-                        () = sleep_until(context, grant) => {}
-                        Ok(()) = load_started => {
-                            let deadline = execution_deadline(context.current(), grant, timeout);
-                            sleep_until(context, deadline.or(grant)).await;
-                        }
-                    }
-                };
-                let result = tokio::select! {
-                    result = &mut task => result,
-                    () = running.cancelled() => { cancel.cancel(); task.await },
-                    () = expired => { cancel.time_out(); task.await },
-                };
+                let result =
+                    supervise_compute(clock, &phase, load_started, running.cancelled(), task).await;
                 result
                     .map_err(BackendFault::caused_by)?
                     .map_err(|e| BackendFault::caused_by(ExecutorError::Execution(e.to_string())))
@@ -369,7 +440,7 @@ impl ExecutorHandle {
             CapacityDomain::Fetch => {
                 let _active = active;
                 let deadline =
-                    execution_deadline(context.current(), grant, timeout).ok_or_else(|| {
+                    execution_deadline(clock.current(), grant, timeout).ok_or_else(|| {
                         BackendFault::caused_by(ExecutorError::InvalidInput(
                             "execution deadline overflow".into(),
                         ))
@@ -485,7 +556,7 @@ impl ExecutorHandle {
         let mut heap = 0u64;
         let mut largest_frame = 0u64;
         let mut payload_bytes = 0u64;
-        let expired = self.inner.context.sleep_until(deadline);
+        let expired = self.inner.clock.sleep_until(deadline);
         tokio::pin!(expired);
         let mut payloads = Vec::new();
         let mut offset = 0;
@@ -581,6 +652,215 @@ impl ExecutorHandle {
         Ok(events)
     }
 }
+#[derive(Clone)]
+enum ExecutorClock {
+    Runtime(Arc<commonware_runtime::tokio::Context>),
+    #[cfg(all(test, feature = "compute"))]
+    Manual(ManualClock),
+}
+
+impl ExecutorClock {
+    fn current(&self) -> SystemTime {
+        match self {
+            Self::Runtime(context) => context.current(),
+            #[cfg(all(test, feature = "compute"))]
+            Self::Manual(clock) => clock.current(),
+        }
+    }
+
+    fn sleep_until(&self, deadline: SystemTime) -> impl Future<Output = ()> + Send + 'static {
+        let runtime = match self {
+            Self::Runtime(context) => Some(context.sleep_until(deadline)),
+            #[cfg(all(test, feature = "compute"))]
+            Self::Manual(_) => None,
+        };
+        #[cfg(all(test, feature = "compute"))]
+        let manual = match self {
+            Self::Manual(clock) => Some(clock.sleep_until(deadline)),
+            Self::Runtime(_) => None,
+        };
+        async move {
+            if let Some(sleep) = runtime {
+                sleep.await;
+            }
+            #[cfg(all(test, feature = "compute"))]
+            if let Some(sleep) = manual {
+                sleep.await;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "compute")]
+enum PhaseState {
+    Preparing(Option<tokio::sync::oneshot::Sender<Option<SystemTime>>>),
+    Executing(Option<SystemTime>),
+    Done,
+}
+
+/// Coordinates the single agreed preparation-to-load transition and absolute
+/// deadlines across worker and supervisor even when supervision is descheduled.
+#[cfg(feature = "compute")]
+struct PreparationPhase {
+    deadline: Option<SystemTime>,
+    grant: Option<SystemTime>,
+    execution_timeout: Duration,
+    cancel: catena::Cancellation,
+    state: std::sync::Mutex<PhaseState>,
+}
+
+#[cfg(feature = "compute")]
+impl PreparationPhase {
+    fn new(
+        deadline: Option<SystemTime>,
+        grant: Option<SystemTime>,
+        execution_timeout: Duration,
+        cancel: catena::Cancellation,
+    ) -> (
+        Arc<Self>,
+        tokio::sync::oneshot::Receiver<Option<SystemTime>>,
+    ) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let phase = Arc::new(Self {
+            deadline,
+            grant,
+            execution_timeout,
+            cancel,
+            state: std::sync::Mutex::new(PhaseState::Preparing(Some(tx))),
+        });
+        (phase, rx)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, PhaseState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn enter_execution(
+        &self,
+        now: SystemTime,
+    ) -> Result<Option<SystemTime>, catena::driver::Interruption> {
+        let mut state = self.lock();
+        if let Some(interruption) = self.cancel.interruption() {
+            if matches!(*state, PhaseState::Preparing(_)) {
+                *state = PhaseState::Done;
+            }
+            return Err(interruption);
+        }
+        match &mut *state {
+            PhaseState::Preparing(tx) => {
+                if self.deadline.is_some_and(|d| now >= d) {
+                    *state = PhaseState::Done;
+                    self.cancel.time_out();
+                    return Err(catena::driver::Interruption::TimedOut);
+                }
+                let exec =
+                    execution_deadline(now, self.grant, self.execution_timeout).or(self.grant);
+                if let Some(tx) = tx.take() {
+                    let _ = tx.send(exec);
+                }
+                *state = PhaseState::Executing(exec);
+                Ok(exec)
+            }
+            PhaseState::Executing(exec) => Ok(*exec),
+            PhaseState::Done => Err(catena::driver::Interruption::TimedOut),
+        }
+    }
+
+    fn expire_preparation(&self) -> Result<Option<SystemTime>, bool> {
+        let mut state = self.lock();
+        match *state {
+            PhaseState::Preparing(_) => {
+                *state = PhaseState::Done;
+                self.cancel.time_out();
+                Err(true)
+            }
+            PhaseState::Executing(exec) => Ok(exec),
+            PhaseState::Done => Err(self.cancel.is_cancelled()),
+        }
+    }
+
+    fn check_execution_deadline(&self, now: SystemTime) -> Option<catena::driver::Interruption> {
+        let mut state = self.lock();
+        if let Some(interruption) = self.cancel.interruption() {
+            return Some(interruption);
+        }
+        if let PhaseState::Executing(Some(deadline)) = *state
+            && now >= deadline
+        {
+            *state = PhaseState::Done;
+            self.cancel.time_out();
+            return Some(catena::driver::Interruption::TimedOut);
+        }
+        None
+    }
+
+    fn finish_failed(&self, now: SystemTime) -> Option<catena::driver::Interruption> {
+        let mut state = self.lock();
+        if let Some(interruption) = self.cancel.interruption() {
+            if matches!(*state, PhaseState::Preparing(_)) {
+                *state = PhaseState::Done;
+            }
+            return Some(interruption);
+        }
+        if matches!(*state, PhaseState::Preparing(_)) {
+            *state = PhaseState::Done;
+            if self.deadline.is_some_and(|d| now >= d) {
+                self.cancel.time_out();
+                return Some(catena::driver::Interruption::TimedOut);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(feature = "compute")]
+async fn supervise_compute<T>(
+    clock: &ExecutorClock,
+    phase: &PreparationPhase,
+    load_started: tokio::sync::oneshot::Receiver<Option<SystemTime>>,
+    cancelled: impl Future<Output = ()>,
+    mut task: tokio::task::JoinHandle<T>,
+) -> Result<T, tokio::task::JoinError> {
+    let expired = async {
+        let exec = tokio::select! {
+            () = sleep_until(clock, phase.deadline) => match phase.expire_preparation() {
+                Ok(exec) => exec,
+                Err(true) => return,
+                Err(false) => std::future::pending().await,
+            },
+            started = load_started => match started {
+                Ok(exec) => exec,
+                Err(_) => std::future::pending().await,
+            },
+        };
+        sleep_until(clock, exec).await;
+    };
+    tokio::select! {
+        result = &mut task => result,
+        () = cancelled => { phase.cancel.cancel(); task.await }
+        () = expired => { phase.cancel.time_out(); task.await }
+    }
+}
+
+#[cfg(all(test, feature = "compute"))]
+#[derive(Clone)]
+struct ManualClock(tokio::sync::watch::Sender<SystemTime>);
+
+#[cfg(all(test, feature = "compute"))]
+impl ManualClock {
+    fn current(&self) -> SystemTime {
+        *self.0.borrow()
+    }
+    fn sleep_until(&self, dl: SystemTime) -> impl Future<Output = ()> + Send + 'static {
+        let mut rx = self.0.subscribe();
+        async move {
+            let _ = rx.wait_for(|now| *now >= dl).await;
+        }
+    }
+}
+
 /// One execution's deadline: the grant's, or `timeout` from `now`, whichever
 /// comes first. `None` when `now + timeout` is not a representable time.
 fn execution_deadline(
@@ -594,10 +874,10 @@ fn execution_deadline(
 
 /// Waits until `deadline`; forever without one.
 fn sleep_until(
-    context: &commonware_runtime::tokio::Context,
+    clock: &ExecutorClock,
     deadline: Option<SystemTime>,
 ) -> impl Future<Output = ()> + Send + 'static {
-    let expired = deadline.map(|deadline| context.sleep_until(deadline));
+    let expired = deadline.map(|deadline| clock.sleep_until(deadline));
     async move {
         match expired {
             Some(expired) => expired.await,
@@ -745,5 +1025,37 @@ mod content_tests {
         }
         .await;
         assert_eq!(executor.inner.gpu_active.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn agreed_deadlines_prevent_late_execution_and_false_cancellation() {
+        use catena::driver::Interruption::TimedOut;
+        let ms = Duration::from_millis;
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(9);
+        let clock = ManualClock(tokio::sync::watch::channel(t0).0);
+        let clk = ExecutorClock::Manual(clock.clone());
+        let cancel = catena::Cancellation::default();
+        let (p0, g0) = (Some(t0 + ms(100)), Some(t0 + ms(250)));
+        let (ph, rx) = PreparationPhase::new(p0, g0, ms(200), cancel.clone());
+        let task = tokio::spawn(async move {
+            cancel.cancelled().await;
+            cancel.interruption()
+        });
+        let mut sup = Box::pin(supervise_compute(
+            &clk,
+            &ph,
+            rx,
+            std::future::pending(),
+            task,
+        ));
+        assert!(futures_util::poll!(&mut sup).is_pending());
+        assert_eq!(ph.enter_execution(t0 + ms(99)), Ok(g0));
+        clock.0.send_replace(t0 + ms(249));
+        assert!(futures_util::poll!(&mut sup).is_pending());
+        clock.0.send_replace(t0 + ms(250));
+        assert_eq!(sup.await.unwrap(), Some(TimedOut));
+        let p = PreparationPhase::new(p0, None, ms(200), Default::default()).0;
+        assert_eq!(p.enter_execution(t0 + ms(100)), Err(TimedOut));
+        assert_eq!(p.finish_failed(t0 + ms(100)), Some(TimedOut));
     }
 }

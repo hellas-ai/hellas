@@ -80,6 +80,9 @@ let
     (pkgs.writeShellScriptBin "hellas" ''
       set -eu
 
+      if [ "$1" = --home ]; then
+        shift 2
+      fi
       test "$1" = chain
       test "$2" = validator
       action="$3"
@@ -97,6 +100,9 @@ let
         check-config)
           test "$1" = --config
           test -s "$2"
+          ;;
+        state-key)
+          printf '%s\n' "''${TEST_STATE_KEY-${lib.concatStrings (lib.genList (_: "a") 64)}}"
           ;;
         *)
           exit 64
@@ -118,6 +124,7 @@ let
           services.hellas-chain-validators.devnet = {
             enable = true;
             package = validatorPackageFixture;
+            allowInsecureStoreConfigs = true;
           }
           // validator;
         }
@@ -172,6 +179,14 @@ let
       basePort = 31900;
     };
   };
+  runtimeValidators =
+    runtimeConfigFiles:
+    evalValidators {
+      nodes = 1;
+      inherit runtimeConfigFiles;
+      allowInsecureStoreConfigs = false;
+    };
+  runtimeValidator = runtimeValidators [ "/run/hellas/validator.toml" ];
   unconfiguredRuntimeRpc = evalValidators {
     nodes = 1;
     runtimeConfigFiles = [ "/run/hellas/validator.toml" ];
@@ -201,6 +216,13 @@ let
     lib.findFirst (
       assertion: lib.hasInfix message assertion.message
     ) (throw "missing validator assertion containing: ${message}") evaluation.config.assertions;
+  failedValidatorAssertions =
+    evaluation:
+    map (assertion: assertion.message) (
+      lib.filter (
+        assertion: !assertion.assertion && lib.hasInfix "hellas-chain-validators" assertion.message
+      ) evaluation.config.assertions
+    );
   validatorConfigPath =
     service:
     let
@@ -508,6 +530,29 @@ in
     assert validatorsWithoutRpc.config.networking.firewall.interfaces.wg0.allowedUDPPorts == [ ];
     assert !(validatorAssertion "chainSync port range exceeds 65535" overflowingChainSync).assertion;
     assert !(validatorAssertion "chainSync.openFirewall requires" unopenedChainSync).assertion;
+    assert
+      !(validatorAssertion "world-readable Nix store" (evalValidators {
+        nodes = 1;
+        seed = 7;
+        allowInsecureStoreConfigs = false;
+      })).assertion;
+    assert
+      !(validatorAssertion "require a seed" (evalValidators {
+        nodes = 2;
+      })).assertion;
+    assert
+      !(validatorAssertion "outside the Nix store" (runtimeValidators [ "${builtins.storeDir}/v.toml" ]))
+      .assertion;
+    assert failedValidatorAssertions runtimeValidator == [ ];
+    assert failedValidatorAssertions paidWorkValidators == [ ];
+    assert runtimeValidator.config.warnings == [ ];
+    assert lib.any (lib.hasInfix "world-readable Nix store") paidWorkValidators.config.warnings;
+    assert
+      validatorConfigPath runtimeValidator.config.systemd.services."hellas-validator-devnet-node0"
+      == "%d/validator-config";
+    assert
+      runtimeValidator.config.systemd.services."hellas-validator-devnet-node0".serviceConfig.LoadCredential
+      == [ "validator-config:/run/hellas/validator.toml" ];
     assert lib.hasSuffix "chain validator run --config ${validatorConfig2}"
       paidWorkValidatorServices."hellas-validator-devnet-node2".serviceConfig.ExecStart;
     pkgs.runCommand "hellas-validator-module-eval" { } ''
@@ -555,6 +600,18 @@ in
       ! ${pkgs.gnugrep}/bin/grep -F -- '--chain-sync-bind' "$disabled_config"
       ! ${pkgs.gnugrep}/bin/grep -F -- '--chain-sync-bind' "$loopback_config"
       ! ${pkgs.gnugrep}/bin/grep -F -- '--archive-blocks' "$disabled_config"
+
+      # The unit's own ExecStartPre script, against scratch homes.
+      ${pkgs.runtimeShell} ${./validator-state-generation.sh} ${
+        lib.escapeShellArg (
+          builtins.head (
+            lib.splitString " " (
+              builtins.head
+                validatorsWithoutRpc.config.systemd.services."hellas-validator-devnet-node0".serviceConfig.ExecStartPre
+            )
+          )
+        )
+      }
 
       touch "$out"
     '';

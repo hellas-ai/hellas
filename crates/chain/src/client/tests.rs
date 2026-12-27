@@ -21,3 +21,6 @@ fn protobuf_zero_submit_outcome_is_an_error() {
             if message == "submit response contained an unspecified outcome"
     ));
 }
+
+#[cfg(all(feature = "validator", feature = "client"))]
+mod sec_chain;

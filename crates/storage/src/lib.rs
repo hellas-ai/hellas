@@ -27,6 +27,7 @@ pub trait Storage: MaybeSend + MaybeSync {
     where
         Self: 'a;
 
+    /// Every query on one read handle sees the state committed when it was opened.
     fn read(&self) -> impl Future<Output = Result<Self::Read<'_>, Self::Error>> + MaybeSend;
     fn write(&self) -> impl Future<Output = Result<Self::Write<'_>, Self::Error>> + MaybeSend;
 }

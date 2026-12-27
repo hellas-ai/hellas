@@ -71,17 +71,30 @@ pub(crate) async fn connect_recent(
         context,
         deadline,
         |client| async move {
-            let tip = certified_tip(&client, context)
-                .await?
-                .filter(|tip| tip.recent(context.current()))
-                .ok_or_else(|| QueryError::StateUnavailable("no recent certified tip".into()))?;
-            if tip.height < floor {
+            // Check freshness and floor from the latest applied tip alone so
+            // optional historical rate gaps cannot block source selection.
+            let (height, stamp) =
+                certified_stamp(&client, hellas_chain::FinalizedBlockQuery::Latest)
+                    .await?
+                    .filter(|&(_, stamp)| {
+                        hellas_channel::work::certified_recent(stamp, context.current())
+                    })
+                    .ok_or_else(|| {
+                        QueryError::StateUnavailable("no recent certified tip".into())
+                    })?;
+            if height < floor {
                 return Err(QueryError::StateUnavailable(format!(
-                    "chain is at height {} but funding requires {floor}",
-                    tip.height
+                    "chain is at height {height} but funding requires {floor}"
                 )));
             }
-            Ok((client, tip))
+            Ok((
+                client,
+                CertifiedTip {
+                    height,
+                    certified_at_ms: stamp,
+                    rate: Err(ChainNotReady::MissingBlocks),
+                },
+            ))
         },
     ))
     .await
@@ -280,7 +293,7 @@ pub(crate) async fn observed_block_ms_at<C: hellas_chain::LightClient>(
     chain: &C,
     query: hellas_chain::FinalizedBlockQuery,
 ) -> Result<Result<u64, ChainNotReady>, QueryError> {
-    let Some((tip, end)) = certified_stamp(chain, query).await? else {
+    let Some((tip, end)) = optional_stamp(chain, query).await? else {
         return Ok(Err(ChainNotReady::MissingBlocks));
     };
     Ok(rate_below(chain, tip, end)
@@ -311,6 +324,17 @@ impl BlockRate {
     }
 }
 
+async fn optional_stamp<C: hellas_chain::LightClient>(
+    chain: &C,
+    query: hellas_chain::FinalizedBlockQuery,
+) -> Result<Option<(u64, u64)>, QueryError> {
+    match certified_stamp(chain, query).await {
+        Ok(stamp) => Ok(stamp),
+        Err(error) if waiting_for_state(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 async fn rate_below<C: hellas_chain::LightClient>(
     chain: &C,
     tip: u64,
@@ -322,12 +346,12 @@ async fn rate_below<C: hellas_chain::LightClient>(
         return Ok(Err(ChainNotReady::TooYoung { height: tip }));
     }
     let Some((_, start)) =
-        certified_stamp(chain, FinalizedBlockQuery::Height(tip - 2 * half_span)).await?
+        optional_stamp(chain, FinalizedBlockQuery::Height(tip - 2 * half_span)).await?
     else {
         return Ok(Err(ChainNotReady::MissingBlocks));
     };
     let Some((_, middle)) =
-        certified_stamp(chain, FinalizedBlockQuery::Height(tip - half_span)).await?
+        optional_stamp(chain, FinalizedBlockQuery::Height(tip - half_span)).await?
     else {
         return Ok(Err(ChainNotReady::MissingBlocks));
     };
@@ -350,7 +374,6 @@ fn certified_stamp<C: hellas_chain::LightClient>(
         let block = match block {
             Ok(Some(block)) => block,
             Ok(None) | Err(QueryError::FinalityProofUnavailable { .. }) => return Ok(None),
-            Err(error) if waiting_for_state(&error) => return Ok(None),
             Err(error) => return Err(error),
         };
         let view = hellas_chain::FinalizedBlockView::decode(&block).map_err(invalid)?;
@@ -387,5 +410,44 @@ mod tests {
         assert!(ahead.mean_ms > ordinary.mean_ms);
         assert!(BlockRate::measured(1_000, 1_000, 9_000, 8).is_none());
         assert!(BlockRate::measured(1_000, 9_000, 999_000, 8).is_none());
+    }
+    #[tokio::test]
+    async fn latest_tip_errors_propagate_while_pruned_rate_history_degrades() {
+        use hellas_chain::{
+            ConsensusInfo, FinalizedBlock as Fb, FinalizedBlockQuery as Q, LatestBlock,
+            LightClient, ObjectSnapshot as Os, QueryError as E, SubmitTxOutcome, Verified,
+            domain::{Digest, ObjectKey as Ok_, SettlementKey, Transaction},
+        };
+        use hellas_rpc::pb::chain::{
+            GetObjectProofsRequest as Req, GetObjectProofsResponse as Pr, GetObjectsResponse as Or,
+        };
+        #[derive(Clone)]
+        struct Stub;
+        macro_rules! unimpl {
+            ($($m:ident($($t:ty),*) -> $o:ty;)*) => {$(
+                async fn $m(&self, $(_: $t),*) -> Result<$o, E> { unreachable!() }
+            )*};
+        }
+        impl LightClient for Stub {
+            unimpl! {
+                get_object_proofs(Req) -> Pr; get_plain_objects(Req) -> Or;
+                get_objects(Vec<Ok_>) -> Option<Verified<Os>>;
+                get_holdings(SettlementKey, Option<Ok_>) -> Option<Verified<Os>>;
+                get_finalization(Digest) -> Option<Vec<u8>>; get_latest_block() -> Option<LatestBlock>;
+                submit_tx(Transaction) -> SubmitTxOutcome; get_validators() -> Vec<String>;
+                get_consensus_info() -> ConsensusInfo;
+            }
+            async fn get_finalized_block(&self, _: Q) -> Result<Option<Fb>, E> {
+                Err(E::StateUnavailable("pruned".into()))
+            }
+            async fn get_applied_finalized_block(&self, _: Q) -> Result<Option<Fb>, E> {
+                Err(E::StateUnavailable("down".into()))
+            }
+        }
+        let ctx = hellas_channel::test_support::context();
+        let tip = super::certified_tip(&Stub, &ctx).await;
+        assert!(matches!(tip, Err(E::StateUnavailable(_))));
+        let rate = super::rate_below(&Stub, 100, 100_000).await;
+        assert!(matches!(rate, Ok(Err(super::ChainNotReady::MissingBlocks))));
     }
 }

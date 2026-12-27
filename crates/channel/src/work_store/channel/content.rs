@@ -44,6 +44,13 @@ impl ChannelStore {
         self.state.restore_input(work, input)?;
         Ok(())
     }
+    pub(crate) fn next_upload_generation(&mut self) -> u64 {
+        self.upload_generation += 1;
+        self.upload_generation
+    }
+    pub(crate) fn upload_generation(&self, work: Digest) -> Option<u64> {
+        Some(self.contents.get(&work)?.2?.generation)
+    }
     pub(crate) fn content_reservation(&self, work: Digest) -> Option<u64> {
         match self.contents.get(&work)?.1.kind {
             ScopeKind::Work { reservation, .. } => Some(reservation),

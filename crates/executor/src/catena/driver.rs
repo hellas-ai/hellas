@@ -116,6 +116,35 @@ pub fn execute(
     assets: &Assets,
     approval: Option<(hellas_rpc::ContentId, &BTreeSet<String>)>,
     readers: &mut BTreeMap<hellas_rpc::ContentId, VerifiedReader>,
+    emit: impl FnMut(u64) -> Result<()>,
+) -> Result<Completed> {
+    execute_with_check(
+        device,
+        module,
+        env,
+        inputs,
+        plan,
+        limits,
+        assets,
+        approval,
+        readers,
+        || None,
+        emit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_with_check(
+    device: &mut impl Device,
+    module: &RuntimeModule,
+    env: &Environment,
+    inputs: &BTreeMap<String, Vec<u8>>,
+    plan: &Plan,
+    limits: &Limits,
+    assets: &Assets,
+    approval: Option<(hellas_rpc::ContentId, &BTreeSet<String>)>,
+    readers: &mut BTreeMap<hellas_rpc::ContentId, VerifiedReader>,
+    check_deadline: impl Fn() -> Option<Interruption>,
     mut emit: impl FnMut(u64) -> Result<()>,
 ) -> Result<Completed> {
     let descriptors = inputs
@@ -125,12 +154,15 @@ pub fn execute(
     let empty = BTreeSet::new();
     let entries = approval.map_or(&empty, |(_, entries)| entries);
     validate::validate_setup(module, env, &descriptors, plan, limits, entries)?;
+    if let Some(interruption) = check_deadline() {
+        return Err(interruption.into());
+    }
     let cancel = device.load(module)?;
     let check_time = || -> Result<()> {
-        match cancel.interruption() {
-            Some(interruption) => Err(interruption.into()),
-            None => Ok(()),
+        if let Some(interruption) = cancel.interruption().or_else(&check_deadline) {
+            return Err(interruption.into());
         }
+        Ok(())
     };
     let execution = (|| -> Result<Completed> {
         let mut resident = BTreeMap::new();
@@ -425,12 +457,7 @@ pub fn execute_signed(
     hellas_rpc::protocol::invocation::output::InvocationOutput,
     Vec<hellas_rpc::OutputEventEnvelope>,
 )> {
-    let stream = hellas_rpc::protocol::invocation::output::OutputStream::new(
-        &prepared.request,
-        key,
-        hellas_rpc::protocol::invocation::MAX_INVOCATION_BYTES,
-    )?;
-    execute_signed_in(
+    execute_signed_with_check(
         device,
         program,
         prepared,
@@ -439,13 +466,13 @@ pub fn execute_signed(
         setup_entries,
         readers,
         key,
-        stream,
+        || None,
         publish,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn execute_signed_in(
+pub(crate) fn execute_signed_with_check(
     device: &mut impl Device,
     program: &super::program::BoundProgram,
     prepared: &hellas_rpc::protocol::invocation::PreparedInvocation,
@@ -454,12 +481,17 @@ pub(crate) fn execute_signed_in(
     setup_entries: &BTreeSet<String>,
     readers: &mut BTreeMap<hellas_rpc::ContentId, VerifiedReader>,
     key: &hellas_auth::ProducerSigningKey,
-    mut stream: hellas_rpc::protocol::invocation::output::OutputStream<'_>,
+    check_deadline: impl Fn() -> Option<Interruption>,
     mut publish: impl FnMut(hellas_rpc::OutputEventEnvelope) -> Result<()>,
 ) -> Result<(
     hellas_rpc::protocol::invocation::output::InvocationOutput,
     Vec<hellas_rpc::OutputEventEnvelope>,
 )> {
+    let mut stream = hellas_rpc::protocol::invocation::output::OutputStream::new(
+        &prepared.request,
+        key,
+        hellas_rpc::protocol::invocation::MAX_INVOCATION_BYTES,
+    )?;
     let (plan, inputs) = program.input(prepared)?;
     let plan = &plan;
     let request = &prepared.request;
@@ -472,7 +504,7 @@ pub(crate) fn execute_signed_in(
     }
     let mut offset = 0;
     let mut publish_error = None;
-    let execution = execute(
+    let execution = execute_with_check(
         device,
         program.module(),
         program.environment(),
@@ -482,7 +514,11 @@ pub(crate) fn execute_signed_in(
         assets,
         Some((request.execution_environment, setup_entries)),
         readers,
+        &check_deadline,
         |value| {
+            if let Some(interruption) = check_deadline() {
+                return Err(interruption.into());
+            }
             let event = stream.push("emitted", "catena.u64le.v1", offset, &value.to_le_bytes())?;
             if let Err(error) = publish(event) {
                 publish_error = Some(error);
@@ -498,7 +534,11 @@ pub(crate) fn execute_signed_in(
             if let Some(error) = publish_error {
                 return Err(error);
             }
-            let reason = match error.downcast_ref::<Interruption>() {
+            let reason = match error
+                .downcast_ref::<Interruption>()
+                .copied()
+                .or_else(&check_deadline)
+            {
                 Some(interruption) => interruption.reason(),
                 None if error
                     .downcast_ref::<OutputError>()
@@ -515,6 +555,12 @@ pub(crate) fn execute_signed_in(
         }
     };
     let cancel = completed.cancel;
+    let interrupted = || cancel.interruption().or_else(&check_deadline);
+    if let Some(reason) = interrupted().map(Interruption::reason) {
+        let (output, events) = stream.fail(reason)?;
+        publish(events.last().unwrap().clone())?;
+        return Ok((output, events));
+    }
     let metadata = RunMetadata {
         steps: completed.emitted.len() as u64,
         stop: completed.stop,
@@ -547,10 +593,13 @@ pub(crate) fn execute_signed_in(
         return Ok((output, events));
     }
     let maximum_payload_bytes = stream.maximum_payload_bytes();
-    let (output, mut events) = stream.finish_or_fail(output, 64 << 10)?;
+    let (output, mut events) = stream
+        .finish_or_fail_checked(output, 64 << 10, || interrupted().map(Interruption::reason))?;
     let mut published = offset as usize / 8;
     while published < events.len() {
-        if let Some(reason) = cancel.interruption().map(Interruption::reason) {
+        if output.is_success()
+            && let Some(reason) = interrupted().map(Interruption::reason)
+        {
             events.truncate(published);
             let (output, events) =
                 OutputStream::resume(request, key, events, maximum_payload_bytes)?.fail(reason)?;
