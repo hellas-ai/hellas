@@ -1,13 +1,14 @@
 //! WAL readers and a single, long-lived writer.
 use super::{Storage, Transaction};
 use sqlx::{
-    Connection, Error, SqlStr, Sqlite, SqliteConnection, SqlitePool,
+    Connection, Error, Executor as _, SqlStr, Sqlite, SqliteConnection, SqlitePool,
     pool::PoolConnection,
     sqlite::{
         SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteTransactionManager,
     },
 };
 use sqlx_core::transaction::TransactionManager;
+use std::ops::{Deref, DerefMut};
 use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard};
 
 #[derive(Debug)]
@@ -23,6 +24,8 @@ impl Database {
             .foreign_keys(true);
         let writer = SqliteConnection::connect_with(&options).await?;
         let readers = SqlitePoolOptions::new()
+            // A rollback that failed must not leave its snapshot to the next reader.
+            .before_acquire(|reader, _| Box::pin(async { Ok(!reader.is_in_transaction()) }))
             .connect_lazy_with(options.create_if_missing(false).read_only(true));
         Ok(Self {
             readers,
@@ -50,7 +53,32 @@ impl Database {
     }
 }
 
-pub type Read = PoolConnection<Sqlite>;
+/// One snapshot of the database, taken when the handle was opened. Dropping
+/// it ends the read transaction before the connection returns to the pool.
+/// Hold it briefly: an open snapshot keeps the WAL from being truncated.
+pub struct Read(PoolConnection<Sqlite>);
+
+impl Deref for Read {
+    type Target = SqliteConnection;
+
+    fn deref(&self) -> &SqliteConnection {
+        &self.0
+    }
+}
+
+impl DerefMut for Read {
+    fn deref_mut(&mut self) -> &mut SqliteConnection {
+        &mut self.0
+    }
+}
+
+impl Drop for Read {
+    fn drop(&mut self) {
+        // Queued ahead of the pool's own check of the returned connection.
+        // Without an open transaction this does nothing.
+        SqliteTransactionManager::start_rollback(&mut self.0);
+    }
+}
 
 // SQLx's borrowed Transaction cannot own the mutex guard. Keep the guard
 // through commit or rollback, including the rollback queued on cancellation.
@@ -71,7 +99,15 @@ impl Storage for Database {
     type Write<'a> = Write<'a>;
 
     async fn read(&self) -> Result<Read, Error> {
-        self.readers.acquire().await
+        // Own the connection first, so an error or a cancelled call rolls back too.
+        let mut reader = Read(self.readers.acquire().await?);
+        SqliteTransactionManager::begin(&mut reader, Some(SqlStr::from_static("BEGIN DEFERRED")))
+            .await?;
+        // A deferred transaction takes its snapshot at the first read, not at BEGIN.
+        reader
+            .execute("SELECT 1 FROM sqlite_schema LIMIT 1")
+            .await?;
+        Ok(reader)
     }
 
     async fn write(&self) -> Result<Write<'_>, Error> {

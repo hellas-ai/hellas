@@ -74,7 +74,10 @@ macro_rules! check_transactions {
         assert!(!visible().await);
         let mut $tx = db.write().await.unwrap();
         $write;
+        let mut $read = db.read().await.unwrap();
         $tx.commit().await.unwrap();
+        assert!(!$visible, "a read handle keeps the state it was opened on");
+        drop($read);
         assert!(visible().await);
     }};
 }
