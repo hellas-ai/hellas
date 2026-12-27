@@ -60,12 +60,19 @@ impl MessagePipe for WsPipe {
 /// Connect to `url` (wss:// or ws://) and return a `MuxTransport`
 /// ready for outbound RPCs. The handshake and the mux driver run as
 /// `spawn_local` tasks on the wasm task queue, so the returned future is
-/// `Send` even though `ws_stream_wasm`'s connect future is not.
+/// `Send` even though `ws_stream_wasm`'s connect future is not. Dropping it
+/// also drops the pending handshake, which closes the browser's socket.
+/// The caller bounds the wait: this crate has no timer in the browser.
 pub async fn connect(url: &str) -> Result<MuxTransport, WsError> {
-    let (reply, connected) = futures::channel::oneshot::channel();
+    let (mut reply, connected) = futures::channel::oneshot::channel();
     let url = url.to_owned();
     wasm_bindgen_futures::spawn_local(async move {
-        let _ = reply.send(WsMeta::connect(url, None).await);
+        let connect = std::pin::pin!(WsMeta::connect(url, None));
+        let opened = match futures::future::select(connect, reply.cancellation()).await {
+            futures::future::Either::Left((opened, _)) => opened,
+            futures::future::Either::Right(_) => return,
+        };
+        let _ = reply.send(opened);
     });
     let (_meta, stream) = connected
         .await

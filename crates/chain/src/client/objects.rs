@@ -33,9 +33,10 @@ pub(super) async fn read(
     owner: OwnerCursor,
 ) -> Result<Option<Verified<ObjectSnapshot>>, QueryError> {
     let keys = key_set(keys)?;
-    let source = client.sources.connection();
-    let response = source
-        .read(|client| {
+    let asked = client.sources.ask();
+    let response = asked
+        .source
+        .read_within(client.read_limit(&asked.source), |client| {
             let request = request(&keys, owner);
             async move {
                 client
@@ -44,10 +45,28 @@ pub(super) async fn read(
                     .map_err(QueryError::from)
             }
         })
-        .await?;
-    if response.block.is_none() {
-        return Ok(None);
-    }
+        .await;
+    let verified = match response {
+        Ok(response) if response.block.is_none() => Ok(None),
+        Ok(response) => verify(client, response, keys, owner).await.map(Some),
+        Err(error) => Err(error),
+    };
+    client.sources.commit(
+        &asked,
+        Tip::Applied,
+        true,
+        client.lag_limit(&asked.source),
+        verified,
+        |verified| verified.block.height,
+    )
+}
+
+async fn verify(
+    client: &RemoteLightClient,
+    response: GetObjectProofsResponse,
+    keys: BTreeSet<ObjectId>,
+    owner: OwnerCursor,
+) -> Result<Verified<ObjectSnapshot>, QueryError> {
     let verifier = client.proof_verifier.clone();
     let verify = move || {
         verifier.verify_objects(
@@ -64,13 +83,7 @@ pub(super) async fn read(
         .map_err(|error| QueryError::Remote(format!("object proof task failed: {error}")))?;
     #[cfg(any(not(feature = "client"), target_family = "wasm"))]
     let checked = verify();
-    let verified = checked.map_err(|error| QueryError::Remote(error.to_string()))?;
-    record_progress(
-        &mut client.sources.verified(&source)?.applied,
-        verified.block.height,
-        true,
-    )?;
-    Ok(Some(verified))
+    checked.map_err(|error| QueryError::Remote(error.to_string()))
 }
 
 /// Unproven object reads from a peer the operator configured as trusted.
@@ -91,7 +104,9 @@ impl TrustedReader {
         network: hellas_kernel::NetworkId,
     ) -> Result<Self, QueryError> {
         Ok(Self {
-            connection: std::sync::Arc::new(Connection::open(addr.into()).await?),
+            connection: std::sync::Arc::new(
+                Connection::open_with_limits(addr.into(), Limits::default()).await?,
+            ),
             network,
         })
     }
