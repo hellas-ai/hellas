@@ -11,6 +11,58 @@ it, or `services.hellas-chain-validators.<name>.metricsBindAddress` in NixOS.
 For the devnet's VictoriaMetrics WireGuard scrape, set that option to each
 validator host's WireGuard IP before deploying this change.
 
+## Validator keys on NixOS
+
+A validator TOML holds the node's private key and threshold share. Supply one
+runtime path per local node in
+`services.hellas-chain-validators.<name>.runtimeConfigFiles` (normally from
+sops-nix); systemd loads each as a private credential. Put `light_client_bind`,
+`chain_sync_bind`, `relay_urls` and `metrics_bind_address` in those files and
+open those firewall ports yourself (the module's `lightClientRpc`, `chainSync`
+and `relayUrls` options apply to generated configs only).
+
+- **Existing committee** (for example, the compiled `devnet`): supply each
+  node's committee validator TOML and verify before deploying with
+  `hellas chain validator check-config --config validator-0.toml` (adding
+  `--chain-config chain.json` for a custom chain).
+- **New committee**: `chain validator generate-network` creates `genesis.json`
+  and random `validator-N.toml` files that do not match the compiled `devnet`.
+  Export epoch-zero trust and build a matching `chain.json` profile as in
+  [docs/proof-verify.md](proof-verify.md#run-the-native-origin), point
+  `services.hellas-chain-validators.<name>.chainConfig` at that runtime file
+  (outside the Nix store) alongside `runtimeConfigFiles`, and check with
+  `hellas --chain-config chain.json chain validator check-config --config validator-0.toml`.
+  Replacing the compiled `devnet` requires updating
+  `crates/genesis/networks/devnet/` and rebuilding.
+
+Without `runtimeConfigFiles` the module refuses to evaluate so keys never enter
+the world-readable Nix store. Test networks can opt in with
+`allowInsecureStoreConfigs = true` and a deterministic `seed` (anyone who knows
+the seed can derive every key).
+
+## Resetting validator state on NixOS
+
+Changing `stateGeneration` to another positive number deletes the selected
+chain's validator state once on the next start while keeping other chains in
+the home. Each chain's generation is stored in `.state-generation-<state-key>`
+in the validator's home (outside `chains/`). Use the exact marker path printed
+in the refusal message, or resolve `<state-key>` with
+`hellas chain validator state-key` passing the service's `--chain-config` or
+`--chain` flag (without those flags it selects the compiled default chain).
+
+A legacy `.state-generation` file is migrated only when no other chain exists
+in the home and it matches the configured generation (or no validator state
+exists yet); a mismatched legacy marker never deletes retained state. If the
+marker is unreadable, malformed, ambiguous, mismatched against a legacy marker,
+or missing while the selected chain has state, the service refuses to start and
+deletes nothing. Write the configured `stateGeneration` to that chain's
+`.state-generation-<state-key>` to keep existing state, or `0` to reset it on
+the next start under a positive `stateGeneration`. Deploying with
+`stateGeneration = 0` first records `0` only when no positive legacy
+`.state-generation` marker is present (generation `0` leaves an existing
+positive legacy marker untouched, so write `0` to
+`.state-generation-<state-key>` directly to reset from one).
+
 `chain query --rpc URL` supports `latest-block`, `state-root`, `finalization`,
 `finalized-block`, `coin`, `edge`, `validators`, `coins-by-owner`, and
 `edges-by-owner`. `latest-block` describes the newest certified block in the
