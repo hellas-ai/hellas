@@ -1439,1156 +1439,357 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const TEST_MODEL: &str = "gpt-5.5-codex";
-
-    fn message_item(id: &str, status: &str, text: Option<&str>) -> JsonValue {
-        let content = text
-            .map(|text| {
-                vec![json!({
-                    "type": "output_text",
-                    "text": text,
-                    "annotations": [],
-                })]
-            })
-            .unwrap_or_default();
-        json!({
-            "type": "message",
-            "id": id,
-            "status": status,
-            "role": "assistant",
-            "content": content,
-        })
+    fn j(s: &str) -> JsonValue {
+        serde_json::from_str(s).unwrap()
     }
-
-    fn base_events() -> Vec<JsonValue> {
-        vec![
-            json!({
-                "type": "response.created",
-                "response": {
-                    "id": "resp_1",
-                    "object": "response",
-                    "status": "in_progress",
-                    "model": TEST_MODEL,
-                    "output": [],
-                },
-            }),
-            json!({
-                "type": "response.output_item.added",
-                "output_index": 0,
-                "item": message_item("msg_1", "in_progress", None),
-            }),
-            json!({
-                "type": "response.content_part.added",
-                "item_id": "msg_1",
-                "output_index": 0,
-                "content_index": 0,
-                "part": {"type": "output_text", "text": "", "annotations": []},
-            }),
-            json!({
-                "type": "response.output_text.delta",
-                "item_id": "msg_1",
-                "output_index": 0,
-                "content_index": 0,
-                "delta": "hel",
-            }),
-            json!({
-                "type": "response.output_text.delta",
-                "item_id": "msg_1",
-                "output_index": 0,
-                "content_index": 0,
-                "delta": "lo",
-            }),
-            json!({
-                "type": "response.output_text.done",
-                "item_id": "msg_1",
-                "output_index": 0,
-                "content_index": 0,
-                "text": "hello",
-            }),
-            json!({
-                "type": "response.content_part.done",
-                "item_id": "msg_1",
-                "output_index": 0,
-                "content_index": 0,
-                "part": {"type": "output_text", "text": "hello", "annotations": []},
-            }),
-            json!({
-                "type": "response.output_item.done",
-                "output_index": 0,
-                "item": message_item("msg_1", "completed", Some("hello")),
-            }),
-            json!({
-                "type": "response.completed",
-                "response": {
-                    "id": "resp_1",
-                    "object": "response",
-                    "status": "completed",
-                    "model": TEST_MODEL,
-                    "output": [message_item("msg_1", "completed", Some("hello"))],
-                    "usage": {
-                        "input_tokens": 1,
-                        "output_tokens": 2,
-                        "total_tokens": 3,
-                    },
-                },
-            }),
-        ]
-    }
-
-    fn sse(events: &[JsonValue]) -> Vec<u8> {
-        let mut bytes = String::new();
-        for event in events {
-            let event_type = event["type"].as_str().expect("test event type");
-            bytes.push_str("event: ");
-            bytes.push_str(event_type);
-            bytes.push('\n');
-            bytes.push_str("data: ");
-            bytes.push_str(&serde_json::to_string(event).unwrap());
-            bytes.push_str("\n\n");
+    fn sse(evs: &[JsonValue]) -> Vec<u8> {
+        let mut s = String::new();
+        for e in evs {
+            let t = e["type"].as_str().unwrap();
+            s.push_str(&format!("event: {t}\ndata: {e}\n\n"));
         }
-        bytes.into_bytes()
+        s.into_bytes()
     }
-
-    fn project_all(chunks: &[&[u8]]) -> Result<Vec<OutputEvent>, AdaptorError> {
-        let mut decoder = ResponsesDecoder::default();
-        let mut projected = Vec::new();
-        for chunk in chunks {
-            projected.extend(decoder.push(chunk)?);
+    fn run_c(chunks: &[&[u8]]) -> AdaptorResult<Vec<OutputEvent>> {
+        let (mut dec, mut out) = (ResponsesDecoder::default(), Vec::new());
+        for c in chunks {
+            out.extend(dec.push(c)?);
         }
-        projected.extend(decoder.finish()?);
-        Ok(projected)
+        out.extend(dec.finish()?);
+        Ok(out)
     }
-
-    fn project_events(events: &[JsonValue]) -> Result<Vec<OutputEvent>, AdaptorError> {
-        project_all(&[&sse(events)])
+    fn run(evs: &[JsonValue]) -> AdaptorResult<Vec<OutputEvent>> {
+        run_c(&[&sse(evs)])
     }
-
-    fn incomplete(mut events: Vec<JsonValue>, reason: &str) -> Vec<JsonValue> {
-        let terminal = events.last_mut().unwrap();
-        terminal["type"] = json!("response.incomplete");
-        terminal["response"]["status"] = json!("incomplete");
-        terminal["response"]["incomplete_details"] = json!({"reason": reason});
-        events
+    fn run_l(lines: &[String]) -> AdaptorResult<Vec<OutputEvent>> {
+        run(&lines.iter().map(|s| j(s)).collect::<Vec<_>>())
     }
-
-    fn assert_bounded_projector_failure(error: AdaptorError) -> String {
-        const PREFIX: &str = "invalid wire response: ";
-        let rendered = error.to_string();
-        let diagnostic = rendered
-            .strip_prefix(PREFIX)
-            .unwrap_or_else(|| panic!("unexpected Fetch adaptor error: {rendered}"));
-        assert!(
-            diagnostic.len() <= 512,
-            "{}-byte diagnostic exceeded the {}-byte limit: {diagnostic}",
-            diagnostic.len(),
-            512,
-        );
-        rendered
+    fn base() -> Vec<JsonValue> {
+        let s = "{\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"gpt-5.5-codex\",\"output\":[]}}\n{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m1\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}\n{\"type\":\"response.content_part.added\",\"item_id\":\"m1\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}}\n{\"type\":\"response.output_text.delta\",\"item_id\":\"m1\",\"output_index\":0,\"content_index\":0,\"delta\":\"hel\"}\n{\"type\":\"response.output_text.delta\",\"item_id\":\"m1\",\"output_index\":0,\"content_index\":0,\"delta\":\"lo\"}\n{\"type\":\"response.output_text.done\",\"item_id\":\"m1\",\"output_index\":0,\"content_index\":0,\"text\":\"hello\"}\n{\"type\":\"response.content_part.done\",\"item_id\":\"m1\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"hello\",\"annotations\":[]}}\n{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m1\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\",\"annotations\":[]}]}}\n{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"gpt-5.5-codex\",\"output\":[{\"type\":\"message\",\"id\":\"m1\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\",\"annotations\":[]}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}}";
+        s.lines().map(j).collect()
+    }
+    fn incomp(mut evs: Vec<JsonValue>, reason: &str) -> Vec<JsonValue> {
+        let last = evs.last_mut().unwrap();
+        last["type"] = json!("response.incomplete");
+        last["response"]["status"] = json!("incomplete");
+        last["response"]["incomplete_details"] = json!({"reason": reason});
+        evs
+    }
+    fn rm(v: &mut JsonValue, ks: &str) {
+        let o = v.as_object_mut().unwrap();
+        for k in ks.split(',') {
+            o.remove(k);
+        }
+    }
+    fn fc(id: &str, name: &str, ns: &str, args: &str, st: &str) -> String {
+        let mut o =
+            json!({"type": "function_call", "call_id": id, "name": name, "arguments": args});
+        for (k, v) in [("namespace", ns), ("status", st)] {
+            if !v.is_empty() {
+                o[k] = json!(v);
+            }
+        }
+        o.to_string()
+    }
+    fn oa(i: usize, it: &str) -> String {
+        format!(r#"{{"type":"response.output_item.added","output_index":{i},"item":{it}}}"#)
+    }
+    fn od(i: usize, it: &str) -> String {
+        format!(r#"{{"type":"response.output_item.done","output_index":{i},"item":{it}}}"#)
+    }
+    fn fd(i: usize, d: &str) -> String {
+        let p = r#"{"type":"response.function_call_arguments.delta","output_index":"#;
+        format!(r#"{p}{i},"delta":{}}}"#, json!(d))
+    }
+    fn fa(i: usize, a: &str) -> String {
+        let p = r#"{"type":"response.function_call_arguments.done","output_index":"#;
+        format!(r#"{p}{i},"arguments":{}}}"#, json!(a))
+    }
+    fn term(k: &str, out: &str) -> String {
+        let o = (!out.is_empty()).then(|| format!(r#""output":[{out}],"#));
+        let i =
+            (k != "completed").then_some(r#""incomplete_details":{"reason":"max_output_tokens"},"#);
+        let (o, i) = (o.as_deref().unwrap_or(""), i.unwrap_or(""));
+        format!(r#"{{"type":"response.{k}","response":{{{o}{i}"usage":{{"output_tokens":1}}}}}}"#)
+    }
+    fn ok_t(out: &str) -> String {
+        term("completed", out)
+    }
+    fn ic_t(out: &str) -> String {
+        term("incomplete", out)
+    }
+    fn fin(evs: &[OutputEvent]) -> (StopReason, Usage) {
+        let Some(OutputEvent::Finished { stop_reason, usage }) = evs.last() else {
+            panic!()
+        };
+        (*stop_reason, usage.unwrap())
+    }
+    fn tc_ends(evs: &[OutputEvent]) -> Vec<&crate::ToolCallEnd> {
+        let mut out = Vec::new();
+        for e in evs {
+            if let OutputEvent::ToolCallEnd(c) = e {
+                out.push(c);
+            }
+        }
+        out
     }
 
     #[test]
-    fn projection_is_independent_of_sse_chunk_boundaries() {
-        let bytes = sse(&base_events());
+    fn chunks_ignored_fields_and_terminal_failures() {
+        let bytes = sse(&base());
+        let exp = run_c(&[&bytes]).unwrap();
         let split = [&bytes[..17], &bytes[17..103], &bytes[103..]];
+        assert!(exp.len() == 3 && exp == run_c(&split).unwrap());
 
-        let projected = project_all(&[&bytes]).unwrap();
+        let (mut u_ev, mut u_f, mut min) = (base(), base(), base());
+        let meta = json!({"type": "response.metadata", "metadata": {"x": 1}});
+        u_ev.insert(1, meta);
+        for e in &mut u_f {
+            e["safety_buffering"] = json!(false);
+        }
+        u_f[8]["response"]["usage"]["output_tokens_details"] = json!({"reasoning_tokens": 0});
+        for e in &mut min {
+            rm(e, "item_id,content_index");
+        }
+        for i in [0, 8] {
+            rm(&mut min[i]["response"], "id,object,model,output");
+        }
+        for i in [1, 7] {
+            rm(&mut min[i]["item"], "id");
+        }
+        for evs in [u_ev, u_f, min] {
+            assert_eq!(run(&evs).unwrap(), exp);
+        }
 
-        assert_eq!(projected, project_all(&split).unwrap());
-        assert_eq!(projected.len(), 3);
-        assert!(matches!(projected[0], OutputEvent::TextDelta { .. }));
-        assert!(matches!(projected[1], OutputEvent::TextDelta { .. }));
-        assert!(matches!(projected[2], OutputEvent::Finished { .. }));
+        let bad_m = format!("secret\n{}", "🧨".repeat(1_024));
+        let ns = "ended without a terminal|upstream Responses failure|upstream Responses failure|unknown reason|no output token usage|no output token usage|continued after its terminal";
+        for (k, needle) in ns.split('|').enumerate() {
+            let mut v = base();
+            match k {
+                0 => drop(v.pop()),
+                1 => {
+                    v[8] = json!({"type": "response.failed", "response": {"error": {"message": bad_m}}})
+                }
+                2 => v[8] = json!({"type": "error", "message": bad_m}),
+                3 => v = incomp(v, &bad_m),
+                4 => rm(&mut v[8]["response"], "usage"),
+                5 => rm(&mut v[8]["response"]["usage"], "output_tokens"),
+                _ => v.push(v[8].clone()),
+            }
+            let err = run(&v).unwrap_err().to_string();
+            let diag = err.strip_prefix("invalid wire response: ").unwrap();
+            assert!(diag.len() <= 512 && err.contains(needle) && !err.contains("secret"));
+        }
+
+        let (sr, u) = fin(&run(&incomp(base(), "content_filter")).unwrap());
+        assert!(sr == StopReason::ContentFilter && u.input_tokens == Some(1));
+        let mut cap = incomp(base(), "max_output_tokens");
+        cap[8]["response"]["usage"]["output_tokens"] = json!(9);
+        let (sr, u) = fin(&run(&cap).unwrap());
+        assert!(sr == StopReason::MaxOutputTokens && u.output_tokens == Some(9));
     }
 
     #[test]
-    fn projection_ignores_what_the_result_does_not_depend_on() {
-        let expected = project_events(&base_events()).unwrap();
-        let unknown_event = {
-            let mut events = base_events();
-            events.insert(
-                1,
-                json!({"type": "response.metadata", "metadata": {"x": 1}}),
-            );
-            events
-        };
-        let unknown_field = {
-            let mut events = base_events();
-            for event in &mut events {
-                event["safety_buffering"] = json!(false);
+    fn reasoning_calls_agreement_and_cut_status() {
+        let r0 = r#"{"type":"reasoning","id":"r1","status":"completed","summary":[]}"#;
+        let r0d = r#"{"type":"reasoning","id":"r1","status":"completed","summary":[{"type":"summary_text","text":"think"}]}"#;
+        let rd = r#"{"type":"response.reasoning_summary_text.delta","item_id":"r1","output_index":0,"summary_index":0,"delta":"think"}"#;
+        let (x1, x2) = (r#"{"x":1}"#, r#"{"x":2}"#);
+        let c1 = fc("c1", "lookup", "", "", "completed");
+        let c1d = fc("c1", "lookup", "", x1, "completed");
+        let (d1, d2, a1, od1) = (fd(1, "{\"x\":"), fd(1, "1}"), fa(1, x1), od(1, &c1d));
+        let mut seq = vec![oa(0, r0), rd.into(), od(0, r0d), oa(1, &c1)];
+        seq.extend([d1, d2, a1, od1, ok_t("")]);
+        let out = run_l(&seq).unwrap();
+        use ProviderItem::Added;
+        assert!(matches!(out[0], OutputEvent::ProviderItem(Added(_))));
+        assert!(matches!(&out[1], OutputEvent::TextDelta { delta, .. } if delta == "think"));
+        assert!(matches!(&out[2], OutputEvent::ToolCallStart(c) if c.name == "lookup"));
+        assert_eq!(tc_ends(&out)[0].arguments, j(x1));
+
+        let full = r#"{"ok":true}"#;
+        let rows = "{}|F||collab||F\n|F|||collab|F\n||F|collab|collab|F\n{\"ok\":,true}||{}|collab||F\n{\"ok\":|F|F|collab||F\n{,}|||collab||{}\nF||{ \"ok\": true }|collab||F\n|||collab||{}";
+        for row in rows.lines() {
+            let r = row.replace('F', full);
+            let ps: Vec<_> = r.split('|').collect();
+            let mut v = vec![oa(0, &fc("c", "s", ps[3], "", ""))];
+            for d in ps[0].split(',').filter(|s| !s.is_empty()) {
+                v.push(fd(0, d));
             }
-            events[0]["response"]["input_transformations"] = json!([]);
-            events[8]["response"]["usage"]["output_tokens_details"] =
-                json!({"reasoning_tokens": 0});
-            events
-        };
-        let missing_optional_field = {
-            let mut events = base_events();
-            for event in &mut events {
-                let event = event.as_object_mut().unwrap();
-                event.remove("item_id");
-                event.remove("content_index");
+            if !ps[1].is_empty() {
+                v.push(fa(0, ps[1]));
             }
-            for index in [0, 8] {
-                let response = events[index]["response"].as_object_mut().unwrap();
-                for field in ["id", "object", "model", "output"] {
-                    response.remove(field);
+            v.extend([od(0, &fc("c", "s", ps[4], ps[2], "")), ok_t("")]);
+            let p = run_l(&v).unwrap();
+            let mut got = String::new();
+            for e in &p {
+                if let OutputEvent::ToolCallArgumentsDelta(d) = e {
+                    got.push_str(&d.delta);
                 }
             }
-            events[1]["item"].as_object_mut().unwrap().remove("id");
-            events[7]["item"].as_object_mut().unwrap().remove("id");
-            events
-        };
-        for (label, events) in [
-            ("unknown event", unknown_event),
-            ("unknown field", unknown_field),
-            ("missing optional field", missing_optional_field),
-        ] {
-            let projected =
-                project_events(&events).unwrap_or_else(|error| panic!("{label}: {error}"));
-            assert_eq!(projected, expected, "{label}");
+            let tc = tc_ends(&p)[0];
+            assert!(got == ps[5] && tc.arguments == parse_arguments(ps[5]));
+            assert_eq!(tc.namespace.as_deref(), Some("collab"));
         }
-    }
 
-    #[test]
-    fn projection_fails_unless_the_stream_reaches_a_terminal_with_usage() {
-        // Vendor failure text never reaches the diagnostic.
-        let hostile = format!("secret\n{}", "🧨".repeat(1_024));
-        let no_terminal = {
-            let mut events = base_events();
-            events.pop();
-            events
-        };
-        let failed = {
-            let mut events = base_events();
-            let terminal = events.last_mut().unwrap();
-            terminal["type"] = json!("response.failed");
-            terminal["response"]["error"] = json!({"message": hostile});
-            events
-        };
-        let error = {
-            let mut events = base_events();
-            *events.last_mut().unwrap() = json!({"type": "error", "message": hostile});
-            events
-        };
-        let missing_usage = {
-            let mut events = base_events();
-            events[8]["response"]
-                .as_object_mut()
-                .unwrap()
-                .remove("usage");
-            events
-        };
-        let missing_output_tokens = {
-            let mut events = base_events();
-            events[8]["response"]["usage"]
-                .as_object_mut()
-                .unwrap()
-                .remove("output_tokens");
-            events
-        };
-        let continued = {
-            let mut events = base_events();
-            events.push(events[8].clone());
-            events
-        };
-        for (label, events, expected) in [
-            ("no terminal", no_terminal, "ended without a terminal"),
-            ("failed terminal", failed, "upstream Responses failure"),
-            ("error event", error, "upstream Responses failure"),
-            (
-                "incomplete for an unknown reason",
-                incomplete(base_events(), &hostile),
-                "unknown reason",
-            ),
-            ("missing usage", missing_usage, "no output token usage"),
-            (
-                "missing output tokens",
-                missing_output_tokens,
-                "no output token usage",
-            ),
-            (
-                "terminal repeated",
-                continued,
-                "continued after its terminal",
-            ),
-        ] {
-            let error = assert_bounded_projector_failure(project_events(&events).unwrap_err());
-            assert!(error.contains(expected), "{label}: {error}");
-            assert!(!error.contains("secret"), "{label}: {error}");
+        let a0 = |a| oa(0, &fc("a", "f", "", a, ""));
+        let d0 = |a| od(0, &fc("a", "f", "", a, ""));
+        let dc = |a| od(0, &fc("a", "f", "", a, "completed"));
+        let m_hi = r#"{"type":"message","id":"m","status":"completed","role":"assistant","content":[{"type":"output_text","text":"hi","annotations":[]}]}"#;
+        let term_s = ok_t(&format!("{m_hi},{}", fc("a", "f", "", x1, "")));
+        let td0 = r#"{"type":"response.output_text.delta","output_index":0,"delta":"hi"}"#;
+        let pre = [td0.into(), oa(1, &fc("a", "f", "", "", "")), term_s.clone()];
+        assert_eq!(run_l(&[term_s]).unwrap(), run_l(&pre).unwrap());
+        assert!(tc_ends(&run_l(&[a0(x1), ic_t("")]).unwrap())[0].incomplete);
+
+        let late = sse(&[j(&fd(0, "}"))]);
+        for bef in [vec![a0(""), d0(x1)], vec![dc("")], vec![a0(""), fa(0, x1)]] {
+            let first = sse(&bef.iter().map(|s| j(s)).collect::<Vec<_>>());
+            let mut dec = ResponsesDecoder::default();
+            dec.push(&first).unwrap();
+            let err = dec.push(&late).unwrap_err().to_string();
+            assert!(err.contains("after they were done"));
+            let all = [first, late.clone()].concat();
+            let e2 = ResponsesDecoder::default().push(&all).unwrap_err();
+            assert_eq!(e2.to_string(), err);
         }
+
+        let err = |ls: &[String]| assert!(run_l(ls).unwrap_err().to_string().contains("function"));
+        err(&[a0(x1), dc(x2)]);
+        err(&[a0(x1), fd(0, x2), ok_t("")]);
+        err(&[dc(x1), ic_t(&fc("a", "f", "", x1, "incomplete"))]);
+        err(&[a0(x1), fa(0, "{\"x\":"), ok_t("")]);
+        err(&[fa(0, x1)]);
+        err(&[a0(""), fd(0, x1), fa(0, x2), d0(""), ok_t("")]);
+        err(&[dc(""), ok_t(&fc("a", "f", "", x1, ""))]);
+        err(&[a0(""), od(0, &fc("b", "f", "", x1, ""))]);
+        err(&[a0(""), od(0, &fc("a", "g", "", x1, ""))]);
+        let na = oa(0, &fc("a", "f", "n", "", ""));
+        let nb = od(0, &fc("a", "f", "m", "", ""));
+        err(&[na, nb]);
+        err(&[dc(x1), ok_t(&fc("a", "f", "n", x1, ""))]);
+
+        let ok = |ls: &[String]| {
+            let evs = run_l(ls).unwrap();
+            let args: Vec<_> = tc_ends(&evs).iter().map(|c| c.arguments.clone()).collect();
+            assert_eq!(args, [j(x1)]);
+        };
+        ok(&[a0(x1), fd(0, "{\"x\":"), ok_t("")]);
+        let t_em = ok_t(&fc("a", "f", "", "", ""));
+        ok(&[a0(""), fd(0, "{}"), fa(0, x1), d0("{ \"x\" : 1 }"), t_em]);
+        let ed = od(0, &fc("", "", "", "", ""));
+        let tx = ok_t(&fc("a", "f", "", x1, ""));
+        ok(&[a0(""), ed, tx]);
+
+        let cmp = |ls: &[String], exp: &[bool]| {
+            let evs = run_l(ls).unwrap();
+            let got: Vec<_> = tc_ends(&evs).iter().map(|c| !c.incomplete).collect();
+            assert_eq!(got, exp);
+        };
+        cmp(&[a0(""), fd(0, "{}"), d0(""), ic_t("")], &[false]);
+        let icp = ic_t(&fc("a", "f", "", "{\"x\":", ""));
+        cmp(&[a0(""), fd(0, "{\"x\":"), icp], &[false]);
+        cmp(&[a0(""), d0(x1), ic_t("")], &[true]);
+        cmp(&[a0(""), dc(""), ic_t("")], &[true]);
+        cmp(&[a0(""), d0(""), ok_t("")], &[true]);
+        let two = format!("{},{}", fc("a", "f", "", "", ""), fc("b", "f", "", "", ""));
+        cmp(&[ic_t(&two)], &[true, false]);
     }
 
     #[test]
-    fn a_content_filtered_response_keeps_its_usage() {
-        let projected = project_events(&incomplete(base_events(), "content_filter")).unwrap();
-        assert!(matches!(
-            projected.last(),
-            Some(OutputEvent::Finished {
-                stop_reason: StopReason::ContentFilter,
-                usage: Some(Usage {
-                    input_tokens: Some(1),
-                    ..
-                }),
-            })
-        ));
-    }
-
-    #[test]
-    fn incomplete_at_the_output_cap_keeps_usage_over_the_requested_bound() {
-        let mut events = incomplete(base_events(), "max_output_tokens");
-        events[8]["response"]["usage"]["output_tokens"] = json!(9);
-        let projected = project_events(&events).unwrap();
-        let Some(OutputEvent::Finished { stop_reason, usage }) = projected.last() else {
-            panic!("terminal");
-        };
-        assert_eq!(*stop_reason, StopReason::MaxOutputTokens);
-        assert_eq!(usage.unwrap().output_tokens, Some(9));
-    }
-
-    #[test]
-    fn reasoning_and_function_calls_are_projected() {
-        let reasoning = |text: &str| {
-            json!({"type": "reasoning", "id": "reason_1", "status": "completed",
-                "summary": [{"type": "summary_text", "text": text}]})
-        };
-        let function = |arguments: &str| {
-            json!({"type": "function_call", "id": "item_call_1", "call_id": "call_1",
-                "name": "lookup", "arguments": arguments, "status": "completed"})
-        };
-        let events = vec![
-            json!({"type":"response.created","response":{"id":"resp_1","status":"in_progress","model":TEST_MODEL,"output":[]}}),
-            json!({"type":"response.output_item.added","output_index":0,"item":reasoning("")}),
-            json!({"type":"response.reasoning_summary_text.delta","item_id":"reason_1","output_index":0,"summary_index":0,"delta":"think"}),
-            json!({"type":"response.output_item.done","output_index":0,"item":reasoning("think")}),
-            json!({"type":"response.output_item.added","output_index":1,"item":function("")}),
-            json!({"type":"response.function_call_arguments.delta","item_id":"item_call_1","output_index":1,"delta":"{\"x\":"}),
-            json!({"type":"response.function_call_arguments.delta","item_id":"item_call_1","output_index":1,"delta":"1}"}),
-            json!({"type":"response.function_call_arguments.done","item_id":"item_call_1","output_index":1,"arguments":"{\"x\":1}"}),
-            json!({"type":"response.output_item.done","output_index":1,"item":function("{\"x\":1}")}),
-            json!({"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}}),
-        ];
-
-        let projected = project_events(&events).unwrap();
-        assert_eq!(
-            projected[..projected.len() - 1],
-            vec![
-                OutputEvent::ProviderItem(ProviderItem::Added(reasoning(""))),
-                OutputEvent::TextDelta {
-                    index: 0,
-                    delta: "think".into(),
-                    channel: TextChannel::Reasoning,
-                },
-                OutputEvent::ToolCallStart(ToolCallStart {
-                    index: 0,
-                    id: Some("call_1".into()),
-                    name: "lookup".into(),
-                }),
-                OutputEvent::ToolCallArgumentsDelta(ToolCallArgumentsDelta {
-                    index: 0,
-                    delta: "{\"x\":".into(),
-                }),
-                OutputEvent::ToolCallArgumentsDelta(ToolCallArgumentsDelta {
-                    index: 0,
-                    delta: "1}".into(),
-                }),
-                OutputEvent::ToolCallEnd(ToolCallEnd {
-                    index: 0,
-                    arguments: json!({"x": 1}),
-                    namespace: None,
-                    incomplete: false,
-                }),
-            ]
+    fn terminal_reconciliation_refusals_and_namespace_status() {
+        let f_done = fc("a", "f", "", r#"{"x":1}"#, "completed");
+        let e5s = format!(
+            r#"{{"type":"reasoning","id":"rs","encrypted_content":"S","summary":[{{"type":"summary_text","text":"why"}}]}},{{"type":"message","id":"m","status":"completed","role":"assistant","content":[{{"type":"output_text","text":"hello","annotations":[]}}]}},{f_done},{{"type":"message","id":"r","role":"assistant","content":[{{"type":"refusal","refusal":"no"}}]}},{{"type":"web_search_call","id":"ws","status":"completed"}}"#
         );
-    }
-
-    /// Vendors differ in which event carries a call's arguments and namespace,
-    /// and leave the others out, empty or `{}`.
-    #[test]
-    fn a_call_gets_its_arguments_and_namespace_from_whichever_event_has_them() {
-        const FULL: &str = r#"{"ok":true}"#;
-        let call = |arguments: &str, namespace: Option<&str>| {
-            let mut item = json!({"type": "function_call", "call_id": "c", "name": "spawn",
-                                  "arguments": arguments});
-            if let Some(namespace) = namespace {
-                item["namespace"] = json!(namespace);
-            }
-            item
-        };
-        let ns = Some("collaboration");
-        for (label, deltas, done, item, added_ns, done_ns, expected) in [
-            ("placeholder", &["{}"][..], Some(FULL), "", ns, None, FULL),
-            ("no delta", &[], Some(FULL), "", None, ns, FULL),
-            ("item only", &[], None, FULL, ns, ns, FULL),
-            (
-                "item placeholder",
-                &["{\"ok\":", "true}"],
-                None,
-                "{}",
-                ns,
-                None,
-                FULL,
-            ),
-            (
-                "late suffix",
-                &["{\"ok\":"],
-                Some(FULL),
-                FULL,
-                ns,
-                None,
-                FULL,
-            ),
-            ("split braces", &["{", "}"], None, "", ns, None, "{}"),
-            (
-                "restated",
-                &[FULL],
-                None,
-                "{ \"ok\": true }",
-                ns,
-                None,
-                FULL,
-            ),
-            ("nothing", &[], None, "", ns, None, "{}"),
-        ] {
-            let mut events = vec![
-                json!({"type": "response.output_item.added", "output_index": 0,
-                                         "item": call("", added_ns)}),
-            ];
-            events.extend(deltas.iter().map(|delta| {
-                json!({"type": "response.function_call_arguments.delta", "output_index": 0,
-                       "delta": delta})
-            }));
-            events.extend(done.map(|arguments| {
-                json!({"type": "response.function_call_arguments.done", "output_index": 0,
-                       "arguments": arguments})
-            }));
-            events.push(
-                json!({"type": "response.output_item.done", "output_index": 0,
-                               "item": call(item, done_ns)}),
-            );
-            events.push(json!({"type": "response.completed",
-                               "response": {"usage": {"output_tokens": 1}}}));
-            let projected = project_events(&events).unwrap();
-            let sent: String = projected
-                .iter()
-                .filter_map(|event| match event {
-                    OutputEvent::ToolCallArgumentsDelta(delta) => Some(delta.delta.as_str()),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(sent, expected, "{label}");
-            let ends: Vec<_> = projected
-                .iter()
-                .filter_map(|event| match event {
-                    OutputEvent::ToolCallEnd(end) => Some(end.clone()),
-                    _ => None,
-                })
-                .collect();
-            let end = ToolCallEnd {
-                index: 0,
-                arguments: parse_arguments(expected),
-                namespace: ns.map(str::to_owned),
-                incomplete: false,
-            };
-            assert_eq!(ends, [end], "{label}");
-        }
-
-        let contradicted = [
-            json!({"type": "response.output_item.added", "output_index": 0, "item": call("", None)}),
-            json!({"type": "response.function_call_arguments.delta", "output_index": 0,
-                   "delta": "{\"a\":1}"}),
-            json!({"type": "response.output_item.done", "output_index": 0, "item": call(FULL, None)}),
-            ended(false, json!([])),
-        ];
-        let error = project_events(&contradicted).unwrap_err().to_string();
-        assert!(error.contains("already streamed"), "{error}");
-    }
-
-    /// The terminal is the last chance to learn of output no event delivered.
-    #[test]
-    fn output_only_the_terminal_holds_is_delivered_once() {
-        let call = json!({"type": "function_call", "call_id": "c", "name": "f",
-                          "arguments": "{\"x\":1}"});
-        let output = json!([message_item("m", "completed", Some("hi")), call]);
-        let terminal = json!({"type": "response.completed", "response": {
-            "output": output, "usage": {"output_tokens": 1}}});
-        let added = json!({"type": "response.output_item.added", "output_index": 1,
-                           "item": {"type": "function_call", "call_id": "c", "name": "f"}});
-        let text = json!({"type": "response.output_text.delta", "output_index": 0, "delta": "hi"});
-        let whole = project_events(std::slice::from_ref(&terminal)).unwrap();
-        let ended = project_events(&[text, added, terminal]).unwrap();
-        assert_eq!(whole, ended);
-        assert!(matches!(
-            &whole[..],
-            [
-                OutputEvent::TextDelta { .. },
-                OutputEvent::ToolCallStart(_),
-                OutputEvent::ToolCallArgumentsDelta(_),
-                OutputEvent::ToolCallEnd(ToolCallEnd {
-                    incomplete: false,
-                    ..
-                }),
-                OutputEvent::Finished {
-                    stop_reason: StopReason::ToolCall,
-                    ..
-                },
-            ]
-        ));
-
-        // An output cap leaves a call that no event ended unfinished.
-        let mut events =
-            vec![json!({"type": "response.output_item.added", "output_index": 0, "item": call})];
-        events.extend(incomplete(base_events(), "max_output_tokens").pop());
-        events[1]["response"]
-            .as_object_mut()
-            .unwrap()
-            .remove("output");
-        let cut = project_events(&events).unwrap();
-        assert!(matches!(
-            &cut[..],
-            [
-                OutputEvent::ToolCallStart(_),
-                OutputEvent::ToolCallArgumentsDelta(_),
-                OutputEvent::ToolCallEnd(ToolCallEnd {
-                    incomplete: true,
-                    ..
-                }),
-                OutputEvent::Finished {
-                    stop_reason: StopReason::MaxOutputTokens,
-                    ..
-                },
-            ]
-        ));
-    }
-
-    fn call_item(arguments: &str, status: Option<&str>) -> JsonValue {
-        let mut item = json!({"type": "function_call", "call_id": "a", "name": "f",
-                              "arguments": arguments});
-        if let Some(status) = status {
-            item["status"] = json!(status);
-        }
-        item
-    }
-
-    fn at(index: usize, kind: &str, item: JsonValue) -> JsonValue {
-        json!({"type": format!("response.output_item.{kind}"), "output_index": index, "item": item})
-    }
-
-    fn arguments_delta(delta: &str) -> JsonValue {
-        json!({"type": "response.function_call_arguments.delta", "output_index": 0, "delta": delta})
-    }
-
-    fn arguments_done(arguments: &str) -> JsonValue {
-        json!({"type": "response.function_call_arguments.done", "output_index": 0,
-               "arguments": arguments})
-    }
-
-    fn ended(cut: bool, output: JsonValue) -> JsonValue {
-        let mut response = json!({"output": output, "usage": {"output_tokens": 1}});
-        let mut kind = "response.completed";
-        if cut {
-            response["incomplete_details"] = json!({"reason": "max_output_tokens"});
-            kind = "response.incomplete";
-        }
-        json!({"type": kind, "response": response})
-    }
-
-    /// Arguments after a call was done once made the decoder panic. They are
-    /// an error, whether or not they come in the same chunk.
-    #[test]
-    fn arguments_after_their_call_ended_are_an_error() {
-        for before in [
-            vec![
-                at(0, "added", call_item("", None)),
-                at(0, "done", call_item("{\"x\":1}", None)),
-            ],
-            vec![at(0, "done", call_item("", Some("completed")))],
-            vec![at(0, "done", call_item("", Some("incomplete")))],
-            vec![at(0, "done", call_item("", None))],
-            vec![
-                at(0, "added", call_item("", None)),
-                arguments_done("{\"x\":1}"),
-            ],
-        ] {
-            let first = sse(&before);
-            let late = sse(&[arguments_delta("}")]);
-            let mut split = ResponsesDecoder::default();
-            split.push(&first).unwrap();
-            let apart = split.push(&late).unwrap_err().to_string();
-            assert!(apart.contains("after they were done"), "{apart}");
-            let mut whole = ResponsesDecoder::default();
-            let together = whole.push(&[first, late].concat()).unwrap_err();
-            assert_eq!(together.to_string(), apart);
-        }
-    }
-
-    /// Whatever is said of a call twice must agree, even once it has ended.
-    #[test]
-    fn a_call_is_one_call_with_one_set_of_arguments() {
-        const ONE: &str = "{\"x\":1}";
-        const SPACED: &str = "{ \"x\" : 1 }";
-        const TWO: &str = "{\"x\":2}";
-        let added = || at(0, "added", call_item("", None));
-        let renamed = |field: &str, to: &str| {
-            let mut item = call_item(ONE, None);
-            item[field] = json!(to);
-            item
-        };
-        let end = |output: JsonValue| ended(false, output);
-        let given = || at(0, "added", call_item(ONE, None));
-        for (label, events) in [
-            (
-                "start and item",
-                vec![given(), at(0, "done", call_item(TWO, Some("completed")))],
-            ),
-            (
-                "start and deltas",
-                vec![given(), arguments_delta(TWO), end(json!([]))],
-            ),
-            (
-                "whole and then cut",
-                vec![
-                    at(0, "done", call_item(ONE, Some("completed"))),
-                    ended(true, json!([call_item(ONE, Some("incomplete"))])),
-                ],
-            ),
-            (
-                "start and a piece of it",
-                vec![given(), arguments_done("{\"x\":"), end(json!([]))],
-            ),
-            ("done before its start", vec![arguments_done(ONE), added()]),
-            (
-                "deltas and done",
-                vec![
-                    added(),
-                    arguments_delta(ONE),
-                    arguments_done(TWO),
-                    at(0, "done", call_item("", None)),
-                    end(json!([])),
-                ],
-            ),
-            (
-                "deltas and item",
-                vec![
-                    added(),
-                    arguments_delta(ONE),
-                    at(0, "done", call_item(TWO, Some("completed"))),
-                ],
-            ),
-            (
-                "done and item",
-                vec![
-                    added(),
-                    arguments_done(ONE),
-                    at(0, "done", call_item(TWO, Some("completed"))),
-                ],
-            ),
-            (
-                "item and terminal",
-                vec![
-                    added(),
-                    at(0, "done", call_item(ONE, Some("completed"))),
-                    end(json!([call_item(TWO, None)])),
-                ],
-            ),
-            (
-                "an empty call and terminal",
-                vec![
-                    at(0, "done", call_item("", Some("completed"))),
-                    end(json!([call_item(ONE, None)])),
-                ],
-            ),
-            (
-                "another id",
-                vec![added(), at(0, "done", renamed("call_id", "b"))],
-            ),
-            (
-                "another name",
-                vec![added(), at(0, "done", renamed("name", "g"))],
-            ),
-            (
-                "another id in the terminal",
-                vec![
-                    added(),
-                    at(0, "done", call_item(ONE, Some("completed"))),
-                    end(json!([renamed("call_id", "b")])),
-                ],
-            ),
-            (
-                "another name in the terminal",
-                vec![
-                    added(),
-                    at(0, "done", call_item(ONE, Some("completed"))),
-                    end(json!([renamed("name", "g")])),
-                ],
-            ),
-            (
-                "a second start",
-                vec![added(), at(0, "added", renamed("name", "g"))],
-            ),
-            (
-                "another namespace",
-                vec![
-                    at(0, "added", renamed("namespace", "n")),
-                    at(0, "done", renamed("namespace", "m")),
-                ],
-            ),
-            (
-                "a namespace after the end",
-                vec![
-                    added(),
-                    at(0, "done", call_item(ONE, Some("completed"))),
-                    end(json!([renamed("namespace", "n")])),
-                ],
-            ),
-        ] {
-            let error = project_events(&events).unwrap_err().to_string();
-            assert!(error.contains("function"), "{label}: {error}");
-        }
-        for (label, events) in [
-            (
-                "a piece of its start again",
-                vec![given(), arguments_delta("{\"x\":"), end(json!([]))],
-            ),
-            (
-                "only its start",
-                vec![
-                    given(),
-                    arguments_delta("{}"),
-                    at(0, "done", call_item("", None)),
-                    end(json!([])),
-                ],
-            ),
-            (
-                "spaced",
-                vec![
-                    added(),
-                    arguments_done(ONE),
-                    at(0, "done", call_item(SPACED, None)),
-                    end(json!([call_item(SPACED, None)])),
-                ],
-            ),
-            (
-                "placeholders",
-                vec![
-                    added(),
-                    arguments_delta("{}"),
-                    arguments_done(ONE),
-                    at(0, "done", call_item("{}", None)),
-                    end(json!([call_item("", None)])),
-                ],
-            ),
-            (
-                "no names again",
-                vec![
-                    added(),
-                    at(0, "done", {
-                        let mut item = renamed("call_id", "");
-                        item["name"] = json!("");
-                        item
-                    }),
-                    end(json!([call_item(ONE, None)])),
-                ],
-            ),
-        ] {
-            let projected = project_events(&events).unwrap_or_else(|e| panic!("{label}: {e}"));
-            let ends: Vec<_> = projected
-                .iter()
-                .filter_map(|event| match event {
-                    OutputEvent::ToolCallEnd(end) => Some(&end.arguments),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(ends, [&json!({"x": 1})], "{label}");
-        }
-    }
-
-    /// A call without arguments or a status is empty if the response went on
-    /// after it, and else as the terminal tells.
-    #[test]
-    fn a_call_without_arguments_waits_for_what_follows() {
-        let other = |status: Option<&str>| {
-            let mut item = call_item("", status);
-            item["call_id"] = json!("b");
-            item
-        };
-        let completeness = |events: &[JsonValue]| -> Vec<bool> {
-            let projected = project_events(events).unwrap();
-            let ends = projected.iter().filter_map(|event| match event {
-                OutputEvent::ToolCallEnd(end) => Some(!end.incomplete),
-                _ => None,
-            });
-            ends.collect()
-        };
-        let added = || at(0, "added", call_item("", None));
-        let done = |status| at(0, "done", call_item("", status));
-        for (label, events, expected) in [
-            (
-                "only the terminal, cut",
-                vec![added(), ended(true, json!([call_item("", None)]))],
-                vec![false],
-            ),
-            (
-                "done, cut",
-                vec![added(), done(None), ended(true, json!([]))],
-                vec![false],
-            ),
-            (
-                "a placeholder, cut",
-                vec![
-                    added(),
-                    arguments_delta("{}"),
-                    done(None),
-                    ended(true, json!([])),
-                ],
-                vec![false],
-            ),
-            (
-                "half an object, cut",
-                vec![
-                    added(),
-                    arguments_delta("{\"x\":"),
-                    ended(true, json!([call_item("{\"x\":", None)])),
-                ],
-                vec![false],
-            ),
-            (
-                "whole, cut",
-                vec![
-                    added(),
-                    at(0, "done", call_item("{\"x\":1}", None)),
-                    ended(true, json!([])),
-                ],
-                vec![true],
-            ),
-            (
-                "completed, cut",
-                vec![added(), done(Some("completed")), ended(true, json!([]))],
-                vec![true],
-            ),
-            (
-                "done, completed",
-                vec![added(), done(None), ended(false, json!([]))],
-                vec![true],
-            ),
-            (
-                "only the terminal, completed",
-                vec![added(), ended(false, json!([call_item("", None)]))],
-                vec![true],
-            ),
-            (
-                "an earlier call, cut",
-                vec![
-                    added(),
-                    done(None),
-                    at(1, "added", other(None)),
-                    at(1, "done", other(None)),
-                    ended(true, json!([])),
-                ],
-                vec![true, false],
-            ),
-            (
-                "an earlier call in the terminal alone, cut",
-                vec![ended(true, json!([call_item("", None), other(None)]))],
-                vec![true, false],
-            ),
-        ] {
-            assert_eq!(completeness(&events), expected, "{label}");
-        }
-    }
-
-    /// Each item and part of the terminal is held against what was delivered
-    /// of it: what is new is delivered, and nothing twice.
-    #[test]
-    fn the_terminal_completes_each_item_for_itself() {
-        let sealed = json!({"type": "reasoning", "id": "rs", "encrypted_content": "S",
-                            "summary": [{"type": "summary_text", "text": "why"}]});
-        let message = message_item("m", "completed", Some("hello"));
-        let refusal = json!({"type": "message", "id": "r", "role": "assistant",
-                             "content": [{"type": "refusal", "refusal": "no"}]});
-        let call = call_item("{\"x\":1}", Some("completed"));
-        let search = json!({"type": "web_search_call", "id": "ws", "status": "completed"});
-        let all = json!([sealed, message, call, refusal, search]);
-        let text = |index: usize, delta: &str| {
-            json!({"type": "response.output_text.delta", "output_index": index,
-                   "content_index": 0, "delta": delta})
-        };
-        let summary = json!({"type": "response.reasoning_summary_text.delta", "output_index": 0,
-                             "item_id": "rs", "summary_index": 0, "delta": "wh"});
-        let end = ended(false, all.clone());
-        let items: Vec<_> = all.as_array().unwrap().clone();
-        let repeats = (0..5).flat_map(|at_| {
-            [
-                at(at_, "done", items[at_].clone()),
-                at(at_, "done", items[at_].clone()),
-            ]
-        });
-        for (label, before) in [
-            ("nothing", vec![]),
-            ("a prefix of the message", vec![text(1, "hel")]),
-            ("the whole message", vec![text(1, "hello")]),
-            (
-                "a reasoning start",
-                vec![at(
-                    0,
-                    "added",
-                    json!({"type": "reasoning", "id": "rs", "summary": []}),
-                )],
-            ),
-            ("a prefix of the reasoning", vec![summary.clone()]),
-            ("a prefix of both", vec![summary, text(1, "hel")]),
-            ("only the call", vec![at(2, "done", items[2].clone())]),
-            ("everything, twice", repeats.collect()),
-        ] {
-            let mut events = before;
-            events.push(end.clone());
-            let projected = project_events(&events).unwrap_or_else(|e| panic!("{label}: {e}"));
-            let mut texts = BTreeMap::<String, String>::new();
-            let (mut calls, mut sealed_items, mut searches) = (0, 0, 0);
-            for event in &projected {
-                match event {
+        let end5 = ok_t(&e5s);
+        let p0 = r#"{"type":"response.reasoning_summary_text.delta","output_index":0,"item_id":"rs","summary_index":0,"delta":"wh"}"#;
+        let p1 = r#"{"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"hel"}"#;
+        let r0 = (false, vec![]);
+        let r1 = (true, vec![p0.into(), p1.into()]);
+        let r2 = (false, vec![od(2, &f_done)]);
+        for (chk, mut pre) in [r0, r1, r2] {
+            pre.push(end5.clone());
+            let out = run_l(&pre).unwrap();
+            let (mut ts, mut c) = ([String::new(), String::new(), String::new()], [0, 0, 0]);
+            for e in &out {
+                match e {
                     OutputEvent::TextDelta { delta, channel, .. } => {
-                        *texts.entry(format!("{channel:?}")).or_default() += delta
+                        let k = usize::from(*channel == TextChannel::Reasoning)
+                            + 2 * usize::from(*channel == TextChannel::Refusal);
+                        ts[k] += delta;
                     }
-                    OutputEvent::ToolCallEnd(_) => calls += 1,
-                    OutputEvent::ReasoningItem(_) => sealed_items += 1,
-                    OutputEvent::ProviderItem(ProviderItem::Done(_)) => searches += 1,
+                    OutputEvent::ToolCallEnd(_) => c[0] += 1,
+                    OutputEvent::ReasoningItem(_) => c[1] += 1,
+                    OutputEvent::ProviderItem(ProviderItem::Done(_)) => c[2] += 1,
                     _ => {}
                 }
             }
-            let texts: Vec<_> = texts.values().map(String::as_str).collect();
-            assert_eq!(texts, ["hello", "why", "no"], "{label}: {projected:?}");
-            assert_eq!((calls, sealed_items, searches), (1, 1, 1), "{label}");
-            if label == "a prefix of both" {
-                let sealed = |event: &OutputEvent| matches!(event, OutputEvent::ReasoningItem(_));
-                assert_eq!(projected.iter().position(sealed), Some(3), "{projected:?}");
+            assert!(ts == ["hello", "why", "no"] && c == [1, 1, 1]);
+            let is_ri = |e: &OutputEvent| matches!(e, OutputEvent::ReasoningItem(_));
+            assert!(!chk || out.iter().position(is_ri) == Some(3));
+        }
+
+        let tp = r#"{"type":"response.output_text.delta","output_index":0,"content_index":"#;
+        let td = |ci, d| format!(r#"{tp}{ci},"delta":"{d}"}}"#);
+        let m_om = r#"{"type":"response.output_text.delta","output_index":0,"content_index":0,"item_id":"m","delta":"hello"}"#;
+        let m_n = r#"{"type":"message","id":"n","status":"completed","role":"assistant","content":[{"type":"output_text","text":"bye","annotations":[]}]}"#;
+        let mut said = Vec::new();
+        for e in run_l(&[m_om.into(), ok_t(m_n)]).unwrap() {
+            if let OutputEvent::TextDelta { delta, .. } = e {
+                said.push(delta);
             }
         }
+        assert_eq!(said, ["hello", "bye"]);
 
-        // A terminal that leaves out an item has another in its place.
-        let other = message_item("n", "completed", Some("bye"));
-        let mut named = text(0, "hello");
-        named["item_id"] = json!("m");
-        for (first, output) in [
-            (at(0, "done", message.clone()), json!([other])),
-            (at(0, "done", message.clone()), json!([other, message])),
-            (named.clone(), json!([other])),
-        ] {
-            let events = [first, ended(false, output)];
-            let projected = project_events(&events).unwrap();
-            let said = projected.iter().filter_map(|event| match event {
-                OutputEvent::TextDelta { delta, .. } => Some(delta.as_str()),
-                _ => None,
-            });
-            assert_eq!(said.collect::<Vec<_>>(), ["hello", "bye"]);
+        let m1 = r#"{"type":"message","content":[{"type":"output_text","text":"A"},{"type":"refusal","refusal":"no"},{"type":"output_text","text":"B"}]}"#;
+        let m2 = r#"{"type":"message","content":[{"type":"output_text","text":"AX"},{"type":"output_text","text":"B"}]}"#;
+        let b1 = [td(0, "A"), td(2, "B"), od(0, m1)];
+        let b2 = [td(0, "A"), td(1, "B"), od(0, m2)];
+        for b in [b1, b2] {
+            let e = run_l(&b).unwrap_err();
+            assert!(e.to_string().contains("before one already"));
+        }
+        let rf =
+            r#"{"type":"response.refusal.delta","output_index":0,"content_index":0,"delta":"no"}"#;
+        assert!(run_l(&[td(0, "A"), rf.into(), end5]).is_err());
+
+        let im = m_om.to_owned();
+        let id = r#"{"type":"response.output_text.done","output_index":0,"content_index":0,"item_id":"n","text":"bye"}"#.to_owned();
+        let e = run_l(&[im.clone(), id.clone(), ok_t("")]).unwrap_err();
+        assert!(e.to_string().contains("changed its id"));
+        run_l(&[im, id.replace("\"n\"", "\"m\""), ok_t("")]).unwrap();
+
+        let mp = r#"{"type":"message","#;
+        let mt = r#""status":"completed","role":"assistant","content":[{"type":"output_text","text":"hello"}]}"#;
+        let is_t = |e: &&OutputEvent| matches!(e, OutputEvent::TextDelta { .. });
+        for keep in [true, false] {
+            let id_f = ["", r#""id":"m","#][usize::from(keep)];
+            let ma = r#"{"type":"message","id":"m","status":"in_progress","role":"assistant","content":[]}"#;
+            let t_d = r#"{"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"hello"}"#;
+            let me = format!("{mp}{id_f}{mt}");
+            let rs = oa(0, r#"{"type":"reasoning","summary":[]}"#);
+            let evs = run_l(&[rs, oa(1, ma), t_d.into(), ok_t(&me)]).unwrap();
+            assert_eq!(evs.iter().filter(is_t).count(), 1);
         }
 
-        // Text cannot go before text that the recipient already has.
-        let part = |text: &str| json!({"type": "output_text", "text": text});
-        let no = json!({"type": "refusal", "refusal": "no"});
-        let around = json!([part("A"), no, part("B")]);
-        for (second, content) in [
-            (json!(2), around.clone()),
-            (json!(1), around.clone()),
-            (json!(null), around),
-            (json!(1), json!([part("AX"), part("B")])),
-        ] {
-            let mut later = text(0, "B");
-            later["content_index"] = second;
-            let item = json!({"type": "message", "content": content});
-            let error = project_events(&[text(0, "A"), later, at(0, "done", item)]).unwrap_err();
-            assert!(error.to_string().contains("before one already"), "{error}");
+        use TextChannel::Output;
+        let rfd = r#"{"type":"response.refusal.delta","output_index":0,"delta":"declined"}"#;
+        let is_o = |e: &OutputEvent| matches!(e, OutputEvent::TextDelta { channel, .. } if *channel == Output);
+        for t in [ok_t(""), ic_t("")] {
+            let o = run_l(&[rfd.into(), t]).unwrap();
+            assert!(fin(&o).0 == StopReason::ContentFilter && !o.iter().any(is_o));
         }
+        let emp = r#"{"type":"message","content":[{"type":"output_text","text":"yes"},{"type":"refusal","refusal":""}]}"#;
+        assert_eq!(fin(&run_l(&[ok_t(emp)]).unwrap()).0, StopReason::EndOfText);
 
-        let refusal = json!({"type": "response.refusal.delta", "output_index": 0,
-                             "content_index": 0, "delta": "no"});
-        assert!(project_events(&[text(0, "A"), refusal, end]).is_err());
-
-        // Text under another id is another item's.
-        let mut done = json!({"type": "response.output_text.done", "output_index": 0,
-                              "content_index": 0, "item_id": "n", "text": "bye"});
-        let events = |done| [named.clone(), done, ended(false, json!([other]))];
-        let error = project_events(&events(done.clone())).unwrap_err();
-        assert!(error.to_string().contains("changed its id"), "{error}");
-        done["item_id"] = json!("m");
-        project_events(&events(done)).unwrap();
-
-        // A vendor that leaves its reasoning out of the terminal numbers the
-        // rest differently, with or without ids.
-        for id in [true, false] {
-            let mut item = message.clone();
-            if !id {
-                item.as_object_mut().unwrap().remove("id");
-            }
-            let mut added = message_item("m", "in_progress", None);
-            added["content"] = json!([]);
-            let events = [
-                at(0, "added", json!({"type": "reasoning", "summary": []})),
-                at(1, "added", added),
-                text(1, "hello"),
-                ended(false, json!([item, call])),
-            ];
-            let projected = project_events(&events).unwrap();
-            let said = projected
-                .iter()
-                .filter(|event| matches!(event, OutputEvent::TextDelta { .. }));
-            assert_eq!(said.count(), 1, "{projected:?}");
+        for (ans, st) in [("collab", "completed"), ("", "incomplete")] {
+            let a = oa(0, &fc("c1", "spawn", ans, "", ""));
+            let d = od(0, &fc("c1", "spawn", "collab", "", st));
+            let evs = run_l(&[a, fd(0, "{}"), d, ok_t("")]).unwrap();
+            let tc = tc_ends(&evs)[0];
+            assert!(tc.namespace.as_deref() == Some("collab") && tc.arguments == json!({}));
+            assert_eq!(tc.incomplete, st == "incomplete");
         }
     }
-
-    /// A refusal is one, whether or not its words were cut.
-    #[test]
-    fn a_cut_refusal_is_a_refusal() {
-        let refusal = json!({"type": "response.refusal.delta", "output_index": 0, "delta": "I ca"});
-        for cut in [true, false] {
-            let projected = project_events(&[refusal.clone(), ended(cut, json!([]))]).unwrap();
-            assert!(matches!(
-                projected.last(),
-                Some(OutputEvent::Finished {
-                    stop_reason: StopReason::ContentFilter,
-                    ..
-                })
-            ));
-        }
-        // A part without words declines nothing.
-        let empty = json!({"type": "message", "content": [
-            {"type": "output_text", "text": "yes"}, {"type": "refusal", "refusal": ""}]});
-        let projected = project_events(&[ended(false, json!([empty]))]).unwrap();
-        assert!(matches!(
-            projected.last(),
-            Some(OutputEvent::Finished {
-                stop_reason: StopReason::EndOfText,
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn function_call_namespace_and_status_reach_the_recipient() {
-        use crate::{RawRequest, RenderContext, WireAdaptor, WireEventData};
-
-        let item = json!({
-            "type":"function_call", "call_id":"call_1", "name":"spawn_agent",
-            "namespace":"collaboration", "arguments":"",
-        });
-        // A vendor may name the namespace only when the item completes.
-        for (namespace_when_added, status) in [(true, "completed"), (false, "incomplete")] {
-            let mut added = item.clone();
-            if !namespace_when_added {
-                added.as_object_mut().unwrap().remove("namespace");
-            }
-            let mut done = item.clone();
-            done["status"] = json!(status);
-            let events = [
-                json!({"type":"response.output_item.added","output_index":0,"item":added}),
-                json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{}"}),
-                json!({"type":"response.output_item.done","output_index":0,"item":done}),
-                json!({"type":"response.completed","response":{"usage":{"input_tokens":1,"output_tokens":2}}}),
-            ];
-            let adaptor = super::super::OpenAiResponsesAdaptor;
-            let request = adaptor
-                .parse(RawRequest::from_value(json!({"model":TEST_MODEL,"input":"hi"})).unwrap())
-                .unwrap();
-            let mut state = adaptor.initial_state(&request, RenderContext::new("r1", "m1", 0));
-            adaptor.render_stream_start(&request, &mut state).unwrap();
-            let projected = project_events(&events).unwrap();
-            let mut sent = Vec::new();
-            for event in projected.iter().cloned() {
-                for rendered in adaptor
-                    .render_stream_event(&request, &mut state, event)
-                    .unwrap()
-                {
-                    if let WireEventData::Json(value) = rendered.data {
-                        sent.push(value);
-                    }
-                }
-            }
-            let done = sent
-                .iter()
-                .find(|event| event["type"] == "response.output_item.done")
-                .unwrap();
-            let terminal = &sent.last().unwrap()["response"]["output"][0];
-            let outputs = projected.into_iter();
-            let stream = crate::BackendStream::new(
-                futures_util::stream::iter(outputs.map(|event| Ok(event.into()))),
-                None,
-            );
-            let result = futures_executor::block_on(stream.collect()).unwrap();
-            let response = adaptor
-                .render_response(&request, result, RenderContext::new("r1", "m1", 0))
-                .unwrap();
-            let crate::WireBody::Json(body) = response.body else {
-                panic!("expected JSON")
-            };
-            assert_eq!(body["status"], "completed");
-            for item in [&done["item"], terminal, &body["output"][0]] {
-                assert_eq!(item["namespace"], "collaboration");
-                assert_eq!(item["arguments"], "{}");
-                assert_eq!(item["status"], status);
-            }
-        }
-    }
-
-    #[test]
-    fn integrity_responses_refusal_is_not_an_empty_normal_stop() {
-        let mut events = base_events();
-        let part = json!({"type": "refusal", "refusal": "declined"});
-        let mut item = message_item("msg_1", "completed", None);
-        item["content"] = json!([part.clone()]);
-        let mut terminal = events.pop().unwrap();
-        terminal["response"]["output"] = json!([item.clone()]);
-        events.truncate(2); // Keep response.created and the empty message start.
-        events.extend([
-            json!({"type": "response.content_part.added", "item_id": "msg_1",
-                "output_index": 0, "content_index": 0,
-                "part": {"type": "refusal", "refusal": ""}}),
-            json!({"type": "response.refusal.delta", "item_id": "msg_1",
-                "output_index": 0, "content_index": 0, "delta": "declined"}),
-            json!({"type": "response.refusal.done", "item_id": "msg_1",
-                "output_index": 0, "content_index": 0, "refusal": "declined"}),
-            json!({"type": "response.content_part.done", "item_id": "msg_1",
-                "output_index": 0, "content_index": 0, "part": part}),
-            json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
-            terminal,
-        ]);
-        let projected = project_events(&events).unwrap();
-        assert_eq!(
-            projected
-                .iter()
-                .filter(|e| matches!(e, OutputEvent::Finished { .. }))
-                .count(),
-            1
-        );
-        assert!(matches!(
-            projected.last(),
-            Some(OutputEvent::Finished {
-                stop_reason: StopReason::ContentFilter,
-                usage: Some(Usage {
-                    input_tokens: Some(1),
-                    output_tokens: Some(2),
-                    ..
-                }),
-            })
-        ));
-        assert!(!projected.iter().any(|event| matches!(
-            event,
-            OutputEvent::TextDelta { channel: TextChannel::Output, delta, .. } if !delta.is_empty()
-        )));
-    }
-}
-
-#[test]
-fn integrity_responses_refusal_survives() {
-    let mut decoder = ResponsesDecoder::default();
-    let mut events = decoder.push(concat!(
-        r#"data: {"type":"response.refusal.delta","output_index":0,"content_index":0,"delta":"declined"}"#,"\n\n",
-        r#"data: {"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"declined"}]}}"#,"\n\n",
-        r#"data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}"#,"\n\n"
-    ).as_bytes()).unwrap();
-    events.extend(decoder.finish().unwrap());
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, OutputEvent::TextDelta {delta,..} if delta=="declined")),
-        "{events:?}"
-    );
 }

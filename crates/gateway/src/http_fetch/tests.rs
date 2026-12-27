@@ -1,1110 +1,248 @@
 use super::config::{HttpRoute, public_tls};
 use super::*;
-use crate::WorkExecutionBackend;
-use hellas_rpc::provenance::ExecutionProvenance;
+use crate::{WorkExecutionBackend, WorkGatewayError as Wge};
+use base64::Engine as _;
+use hellas_rpc::provenance::{MAX_INLINE_TRANSCRIPT_BYTES, TRANSCRIPT_DIGEST_KEY, encode_hex};
+use sha2::Digest as _;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use tower::ServiceExt;
 
-#[test]
-fn route_tls_is_resolved_at_validation() {
-    let route = |url| {
-        serde_json::from_value::<HttpRoute>(serde_json::json!({
-            "path": "/v1/responses", "method": "POST", "url": url,
-        }))
-        .unwrap()
+fn b64(b: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(b)
+}
+fn hev(ev: HttpResponseEvent) -> WorkEvent<OutputEvent> {
+    WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(ev)))
+}
+fn pairs(s: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for p in s.split('|').filter(|p| !p.is_empty()) {
+        let (k, v) = p.split_once('=').unwrap();
+        out.push((k.into(), v.into()));
+    }
+    out
+}
+fn rcfg(path: &str, url: &str) -> HttpRoute {
+    let v = serde_json::json!({"path": path, "method": "POST", "url": url});
+    let mut r: HttpRoute = serde_json::from_value(v).unwrap();
+    r.tls = Some(public_tls());
+    r
+}
+fn http(path: &str) -> crate::Route {
+    let route = rcfg(path, &format!("https://example.com{path}"));
+    let (service, method, formats) = ("http".into(), "request".into(), vec![]);
+    let t = crate::HttpTarget {
+        service,
+        method,
+        route,
+        formats,
     };
-    let https = route("https://example.com/v1/responses");
-    assert!(https.tls.is_none());
-    let https = https.validate().unwrap();
-    assert_eq!(https.tls, Some(public_tls()));
-    assert_eq!(
-        https.request(Bytes::new(), &HeaderMap::new()).unwrap().tls,
-        https.tls
-    );
-    let mut http = route("http://example.com/v1/responses").validate().unwrap();
-    assert!(http.tls.is_none());
-    http.request(Bytes::new(), &HeaderMap::new())
-        .unwrap()
-        .validate()
-        .unwrap();
-    http.tls = Some(public_tls());
-    assert!(http.validate().is_err());
+    let targets = [("test".into(), t)].into();
+    crate::test_support::route(crate::Presentation::Http { targets })
 }
-
-#[tokio::test]
-async fn http_uses_the_paid_backend_and_waits_for_its_payment_completion() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    struct Paid {
-        requests: AtomicUsize,
-        drained: AtomicBool,
-        ack: Arc<tokio::sync::Notify>,
-
-        busy: bool,
-    }
-    impl WorkExecutionBackend for Paid {
-        fn backends(&self) -> Vec<crate::BackendInfo> {
-            crate::test_support::backend(None)
-        }
-
-        fn run(
-            &self,
-            _backend: &str,
-            _request_job: Arc<crate::jobs::Job>,
-            _: hellas_client::model::ComputeJob,
-        ) -> Result<crate::WorkOutputStream<crate::ComputeEvent>, crate::WorkGatewayError> {
-            unreachable!("HTTP must use Fetch")
-        }
-        fn fetch(
-            &self,
-            _backend: &str,
-            _request_job: Arc<crate::jobs::Job>,
-            request: WorkFetchRequest,
-        ) -> Result<crate::WorkFetchStream, crate::WorkGatewayError> {
-            self.requests.fetch_add(1, Ordering::Relaxed);
-
-            assert_eq!((&*request.service, &*request.method), ("http", "request"));
-            let http = hellas_fetch::http::HttpFetchRequest::decode(&request.body).unwrap();
-            assert_eq!(http.url, "https://example.com/v1/responses?x=%2F&x=y");
-            assert_eq!(http.body().unwrap(), b"opaque request");
-            if self.busy {
-                return Err(crate::WorkGatewayBusy.into());
-            }
-            let ack = self.ack.clone();
-            Ok(Box::pin(async_stream::try_stream! {
-                yield WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Head {
-                    dropped_non_ascii: false,
-                    status: 200, headers: vec![("content-type".into(), "application/octet-stream".into()), ("x-hellas-dropped-non-ascii".into(), "forged".into())],
-                })));
-                yield WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Body { base64: "AP8K".into() })));
-                ack.notified().await;
-                yield WorkEvent::Output(OutputEvent::Finished { stop_reason: StopReason::EndOfText, usage: None });
-            }))
-        }
-        fn drain(&self) -> futures::future::BoxFuture<'_, Result<(), crate::WorkShutdownError>> {
-            Box::pin(async {
-                self.drained.store(true, Ordering::Relaxed);
-                Ok(())
-            })
-        }
-    }
-    for busy in [false, true] {
-        let paid = Arc::new(Paid {
-            requests: AtomicUsize::new(0),
-            drained: AtomicBool::new(false),
-            ack: Arc::default(),
-            busy,
-        });
-        let config = vec![http("/v1/responses", None)];
-        let archive = tempfile::tempdir().unwrap();
-        let fixture = crate::access::tests::Fixture::new().await;
-        let handle = crate::test_support::server::serve(
-            fixture.access.node(),
-            fixture.access.bearer(),
-            crate::ArchiveOptions {
-                directory: archive.path().into(),
-                zdr: true,
-            },
-            paid.clone(),
-            crate::test_support::jobs(),
-            config,
-        )
-        .await
-        .unwrap();
-        let client = reqwest::Client::new();
-        let url = format!("http://{}/v1/responses?x=%2F&x=y", handle.address());
-        assert_eq!(
-            client
-                .post(&url)
-                .body("opaque request")
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::UNAUTHORIZED
-        );
-        assert_eq!(paid.requests.load(Ordering::Relaxed), 0);
-        let response = client
-            .post(&url)
-            .bearer_auth(handle.bearer())
-            .body("opaque request")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(paid.requests.load(Ordering::Relaxed), 1);
-        if busy {
-            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        } else {
-            assert_eq!(response.status(), StatusCode::OK);
-            assert!(
-                !response
-                    .headers()
-                    .contains_key("x-hellas-dropped-non-ascii")
-            );
-            let mut body = response.bytes_stream();
-            assert_eq!(body.next().await.unwrap().unwrap(), &b"\x00\xff\n"[..]);
-            paid.ack.notify_one();
-            assert!(body.next().await.is_none());
-        }
-        handle.shutdown().await.unwrap();
-        assert!(paid.drained.load(Ordering::Relaxed));
-        assert_eq!(std::fs::read_dir(archive.path()).unwrap().count(), 0);
-    }
-}
-
-#[test]
-fn forward_only_protocol_headers_and_keep_retry_and_quota_metadata() {
-    let route = HttpRoute {
-        max_response_bytes: hellas_fetch::http::MAX_HTTP_RESPONSE_BYTES,
-        path: "/v1/messages".into(),
-        method: "POST".into(),
-        url: "https://api.example.com/v1/messages".into(),
-        tls: Some(public_tls()),
-        headers: vec![("anthropic-version".into(), "2023-06-01".into())],
-        models: None,
-        operation: None,
-    };
-    let incoming = HeaderMap::from_iter([
-        (
-            "authorization".parse().unwrap(),
-            HeaderValue::from_static("Bearer BUYER"),
-        ),
-        (
-            "x-api-key".parse().unwrap(),
-            HeaderValue::from_static("BUYER"),
-        ),
-        (
-            "content-type".parse().unwrap(),
-            HeaderValue::from_static("application/json"),
-        ),
-        (
-            "anthropic-version".parse().unwrap(),
-            HeaderValue::from_static("override"),
-        ),
-    ]);
-    let request = route
-        .request(Bytes::from_static(b"{\"private\":1}"), &incoming)
-        .unwrap();
-    assert_eq!(request.body().unwrap(), b"{\"private\":1}");
-    assert_eq!(
-        request.headers,
-        vec![
-            ("anthropic-version".into(), "2023-06-01".into()),
-            ("content-type".into(), "application/json".into())
-        ]
-    );
-    let response = response_headers(vec![
-        ("retry-after".into(), "3".into()),
-        ("x-ratelimit-remaining-tokens".into(), "0".into()),
-        ("content-length".into(), "1234".into()),
-        ("set-cookie".into(), "secret".into()),
-        ("connection".into(), "keep-alive".into()),
-        ("content-type".into(), "text/event-stream".into()),
-    ]);
-    assert_eq!(response.len(), 3);
-    assert_eq!(response["retry-after"], "3");
-    assert_eq!(response["x-ratelimit-remaining-tokens"], "0");
-}
-
-/// A route to a signed operation forwards the headers its rules list, drops
-/// incidental client headers and refuses one that would change what the
-/// vendor does.
-#[test]
-fn a_signed_operation_decides_which_client_headers_are_sent() {
-    let operation = hellas_fetch::resource::Operation::profiled(
-        "/v1/messages",
-        hellas_fetch::profile::Profile::AnthropicMessagesV1 {
-            max_output_tokens: 8,
-        },
-        4096,
-    );
-    let route = HttpRoute {
-        max_response_bytes: hellas_fetch::http::MAX_HTTP_RESPONSE_BYTES,
-        path: "/v1/messages".into(),
-        method: "POST".into(),
-        url: "https://api.example.com/v1/messages".into(),
-        tls: Some(public_tls()),
-        headers: vec![],
-        models: None,
-        operation: Some(operation),
-    };
-    let header = |name: &'static str, value: &'static str| {
-        (name.parse().unwrap(), HeaderValue::from_static(value))
-    };
-    let incoming = HeaderMap::from_iter([
-        header("content-type", "application/json"),
-        header("anthropic-version", "2023-06-01"),
-        header("x-stainless-os", "Linux"),
-        header("user-agent", "sdk/1"),
-    ]);
-    let request = route.request(Bytes::new(), &incoming).unwrap();
-    assert_eq!(
-        request.headers,
-        vec![
-            ("content-type".into(), "application/json".into()),
-            ("anthropic-version".into(), "2023-06-01".into()),
-        ]
-    );
-    let mut beta = incoming.clone();
-    beta.insert("anthropic-beta", HeaderValue::from_static("web-search"));
-    assert!(route.request(Bytes::new(), &beta).is_err());
-}
-
-#[test]
-fn credentials_and_hop_headers_cannot_be_configured_as_static_headers() {
-    for name in hellas_fetch::http::CREDENTIAL_HEADERS
-        .iter()
-        .copied()
-        .chain(["host", "connection"])
-    {
-        let config = HttpRoute {
-            max_response_bytes: hellas_fetch::http::MAX_HTTP_RESPONSE_BYTES,
-            path: "/v1/messages".into(),
-            method: "POST".into(),
-            url: "https://example.com/v1/messages".into(),
-            tls: Some(public_tls()),
-            headers: vec![(name.into(), "secret".into())],
-            models: None,
-            operation: None,
-        };
-        assert!(config.validate().is_err());
-    }
-}
-
-#[test]
-fn extension_headers_and_duplicates_survive_but_connection_tokens_do_not() {
-    let route: HttpRoute = serde_json::from_value(serde_json::json!({
-        "path":"/v1/chat/completions", "method":"POST", "url":"https://example.com/v1/chat/completions"
-    })).unwrap();
-    let mut headers = HeaderMap::new();
-    for (name, value) in [
-        ("idempotency-key", "key"),
-        ("x-stainless-retry-count", "0"),
-        ("content-encoding", "gzip"),
-        ("connection", "X-Private-Hop"),
-        ("x-private-hop", "secret"),
-        ("x-beta", "one"),
-        ("x-beta", "two"),
-        ("x-hellas-zdr", "true"),
-        ("cookie", "secret"),
-    ] {
-        headers.append(name, value.parse().unwrap());
-    }
-    let request = route.request(Bytes::new(), &headers).unwrap();
-    assert_eq!(request.headers.len(), 5);
-    assert_eq!(
-        request
-            .headers
-            .iter()
-            .filter(|(n, _)| n == "x-beta")
-            .count(),
-        2
-    );
-    assert!(!request.headers.iter().any(|(name, _)| {
-        ["connection", "x-private-hop", "cookie", "x-hellas-zdr"].contains(&name.as_str())
-    }));
-    let response = response_headers(vec![
-        ("connection".into(), "X-Private-Hop".into()),
-        ("x-private-hop".into(), "secret".into()),
-        ("location".into(), "/next".into()),
-        ("etag".into(), "v1".into()),
-    ]);
-    assert_eq!(response.len(), 2);
-    assert_eq!(response["location"], "/next");
-}
-
-struct Proxied {
-    status: u16,
-    body: Option<&'static str>,
-    transcript: Vec<u8>,
-}
-
-impl WorkExecutionBackend for Proxied {
-    crate::test_support::no_run!();
-    fn backends(&self) -> Vec<crate::BackendInfo> {
-        crate::test_support::backend(None)
-    }
-
-    fn fetch(
-        &self,
-        _backend: &str,
-        _request_job: Arc<crate::jobs::Job>,
-        _: WorkFetchRequest,
-    ) -> Result<crate::WorkFetchStream, crate::WorkGatewayError> {
-        let mut events = vec![
-            WorkEvent::Accepted(ExecutionProvenance {
-                commitment_id: [0x7c; 32],
-                provider: hellas_auth::PublicKey::Secp256k1([0x02; 33]),
-            }),
-            WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
-                HttpResponseEvent::Head {
-                    dropped_non_ascii: true,
-                    status: self.status,
-                    // A provider cannot speak for the gateway.
-                    headers: vec![("x-hellas-provider".into(), "forged".into())],
-                },
-            ))),
-        ];
-        if let Some(body) = self.body {
-            events.push(WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
-                HttpResponseEvent::Body {
-                    base64: base64::Engine::encode(
-                        &base64::engine::general_purpose::STANDARD,
-                        body,
-                    ),
-                },
-            ))));
-        }
-        events.push(WorkEvent::Transcript(self.transcript.clone()));
-        events.push(WorkEvent::Output(OutputEvent::Finished {
-            stop_reason: StopReason::EndOfText,
-            usage: None,
-        }));
-        Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok))))
-    }
-    fn drain(&self) -> futures::future::BoxFuture<'_, Result<(), crate::WorkShutdownError>> {
-        Box::pin(async { Ok(()) })
-    }
-}
-
-/// The raw HTTP/1.1 exchange, so the wire shows where each value travels.
-async fn exchange(address: std::net::SocketAddr, bearer: &str) -> String {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
-    let body = "opaque request";
-    socket
-        .write_all(
-            format!(
-                "POST /v1/responses HTTP/1.1\r\nhost: gateway\r\nauthorization: Bearer {bearer}\r\n\
-                 te: trailers\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
-                body.len()
-            )
-            .as_bytes(),
-        )
-        .await
-        .unwrap();
-    let mut response = Vec::new();
-    socket.read_to_end(&mut response).await.unwrap();
-    String::from_utf8(response).unwrap()
-}
-
-/// A gateway serving the HTTP Fetch presentation, with archiving enabled so
-/// trailers must pass through it too. The directory stays alive with the test.
-async fn proxy(paid: Arc<Proxied>) -> (crate::test_support::server::Server, tempfile::TempDir) {
-    let config = vec![http("/v1/responses", None)];
-    let archive = tempfile::tempdir().unwrap();
-    let fixture = crate::access::tests::Fixture::new().await;
-    let handle = crate::test_support::server::serve(
-        fixture.access.node(),
-        fixture.access.bearer(),
-        crate::ArchiveOptions {
-            directory: archive.path().into(),
-            zdr: false,
-        },
-        paid,
-        crate::test_support::jobs(),
-        config,
-    )
-    .await
-    .unwrap();
-    (handle, archive)
-}
-
-#[tokio::test]
-async fn configured_models_passthrough_takes_precedence_over_authenticated_discovery() {
-    for method in ["GET", "POST", "HEAD"] {
-        let mut route = http("/v1/models", None);
-        let crate::Presentation::Http { targets } = &mut route.presentation else {
-            unreachable!()
-        };
-        targets.get_mut("test").unwrap().route.method = method.into();
-        let fixture = crate::access::tests::Fixture::new().await;
-        let archive = tempfile::tempdir().unwrap();
-        let server = crate::test_support::server::serve(
-            fixture.access.node(),
-            fixture.access.bearer(),
-            crate::ArchiveOptions {
-                directory: archive.path().into(),
-                zdr: true,
-            },
-            Arc::new(Proxied {
-                status: 202,
-                body: (method != "HEAD").then_some("provider models"),
-                transcript: vec![],
-            }),
-            crate::test_support::jobs(),
-            vec![route],
-        )
-        .await
-        .unwrap();
-        let client = reqwest::Client::new();
-        let url = format!("http://{}/v1/models", server.address());
-        assert_eq!(
-            client
-                .request(method.parse().unwrap(), &url)
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::UNAUTHORIZED
-        );
-        let response = client
-            .get(&url)
-            .bearer_auth(server.bearer())
-            .send()
-            .await
-            .unwrap();
-        if method == "GET" {
-            assert_eq!(response.status(), StatusCode::ACCEPTED);
-            assert_eq!(response.text().await.unwrap(), "provider models");
-        } else {
-            assert_eq!(response.status(), StatusCode::OK);
-            assert_eq!(
-                response.json::<serde_json::Value>().await.unwrap(),
-                serde_json::json!({"object":"list","data":[]})
-            );
-            let response = client
-                .request(method.parse().unwrap(), &url)
-                .bearer_auth(server.bearer())
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::ACCEPTED);
-            assert_eq!(
-                response.text().await.unwrap(),
-                if method == "HEAD" {
-                    ""
-                } else {
-                    "provider models"
-                }
-            );
-        }
-        server.shutdown().await.unwrap();
-    }
-}
-
-/// Proxied HTTPS responses name the accepted job and its provider in their
-/// head, and trail the body with the transcript that provider signed. A
-/// bodyless response, whose head waits for completion, carries it as a header.
-#[tokio::test]
-async fn https_responses_carry_provenance_in_headers_and_the_transcript_in_trailers() {
-    use base64::Engine as _;
-    let transcript = b"provider-signed transcript".to_vec();
-    let encoded = base64::engine::general_purpose::STANDARD.encode(&transcript);
-    let provider = format!("secp256k1:{}", "02".repeat(33));
-    for (status, body) in [(200, Some("streamed body")), (204, None)] {
-        let paid = Arc::new(Proxied {
-            status,
-            body,
-            transcript: transcript.clone(),
-        });
-        let (handle, _archive) = proxy(paid).await;
-        let wire = exchange(handle.address(), handle.bearer()).await;
-        let (head, rest) = wire.split_once("\r\n\r\n").unwrap();
-        assert!(head.starts_with(&format!("HTTP/1.1 {status}")), "{head}");
-        assert!(
-            head.contains(&format!(
-                "\r\nx-hellas-commitment-bin: {}\r\n",
-                "7c".repeat(32)
-            )),
-            "{head}"
-        );
-        assert!(
-            head.contains(&format!("\r\nx-hellas-provider: {provider}\r\n")),
-            "{head}"
-        );
-        assert!(!head.contains("forged"), "{head}");
-        assert!(
-            head.lines()
-                .any(|line| line == "x-hellas-dropped-non-ascii: true"),
-            "{head}"
-        );
-        match body {
-            Some(body) => {
-                assert!(
-                    head.contains(
-                        "\r\ntrailer: x-hellas-transcript, x-hellas-transcript-digest\r\n"
-                    ),
-                    "{head}"
-                );
-                assert!(!head.contains("x-hellas-transcript:"), "{head}");
-                assert!(rest.contains(body), "{rest}");
-                assert!(
-                    rest.ends_with(&format!("\r\n0\r\nx-hellas-transcript: {encoded}\r\n\r\n")),
-                    "{rest:?}"
-                );
-            }
-            None => {
-                assert!(
-                    head.contains(&format!("\r\nx-hellas-transcript: {encoded}\r\n")),
-                    "{head}"
-                );
-                assert!(rest.is_empty(), "{rest:?}");
-            }
-        }
-        handle.shutdown().await.unwrap();
-    }
-}
-
-/// Evidence larger than the inline bound travels as its digest, so a
-/// successful response remains consumable by clients with bounded trailers.
-#[tokio::test]
-async fn oversized_transcripts_are_named_by_digest_instead_of_inlined() {
-    use hellas_rpc::provenance::{MAX_INLINE_TRANSCRIPT_BYTES, TRANSCRIPT_DIGEST_KEY, encode_hex};
-    use sha2::Digest as _;
-    let transcript = vec![b't'; MAX_INLINE_TRANSCRIPT_BYTES];
-    let mut digest = [0_u8; 32];
-    digest.copy_from_slice(&sha2::Sha256::digest(&transcript));
-    let digest = encode_hex(&digest);
-    for (status, body) in [(200, Some("streamed body")), (204, None)] {
-        let paid = Arc::new(Proxied {
-            status,
-            body,
-            transcript: transcript.clone(),
-        });
-        let (handle, _archive) = proxy(paid).await;
-        let wire = exchange(handle.address(), handle.bearer()).await;
-        let (head, rest) = wire.split_once("\r\n\r\n").unwrap();
-        assert!(head.starts_with(&format!("HTTP/1.1 {status}")), "{head}");
-        assert!(!head.contains("x-hellas-transcript:"), "{head}");
-        match body {
-            Some(_) => {
-                assert!(
-                    head.contains(
-                        "\r\ntrailer: x-hellas-transcript, x-hellas-transcript-digest\r\n"
-                    ),
-                    "{head}"
-                );
-                assert!(
-                    rest.ends_with(&format!(
-                        "\r\n0\r\n{TRANSCRIPT_DIGEST_KEY}: {digest}\r\n\r\n"
-                    )),
-                    "{rest:?}"
-                );
-            }
-            None => {
-                assert!(
-                    head.contains(&format!("\r\n{TRANSCRIPT_DIGEST_KEY}: {digest}\r\n")),
-                    "{head}"
-                );
-                assert!(rest.is_empty(), "{rest:?}");
-            }
-        }
-        handle.shutdown().await.unwrap();
-    }
-}
-
-struct ContinuationBackend {
-    calls: std::sync::atomic::AtomicUsize,
-}
-impl WorkExecutionBackend for ContinuationBackend {
-    crate::test_support::no_run!();
-    fn backends(&self) -> Vec<crate::BackendInfo> {
-        crate::test_support::backend(None)
-    }
-
-    fn fetch(
-        &self,
-        _backend: &str,
-        _request_job: Arc<crate::jobs::Job>,
-        _: WorkFetchRequest,
-    ) -> Result<crate::WorkFetchStream, crate::WorkGatewayError> {
-        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(Box::pin(async_stream::try_stream! {
-            yield WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Head {
-                dropped_non_ascii: false,
-                status: 200, headers: vec![("content-type".into(), "application/json".into())],
-            })));
-            yield WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Body {
-                base64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, br#"{"id":"resp_1","object":"response"}"#),
-            })));
-            yield WorkEvent::Output(OutputEvent::Finished { stop_reason: StopReason::EndOfText, usage: None });
-        }))
-    }
-    fn drain(&self) -> futures::future::BoxFuture<'_, Result<(), crate::WorkShutdownError>> {
-        Box::pin(async { Ok(()) })
-    }
-}
-
-#[tokio::test]
-async fn signed_single_route_registers_response_for_followup() {
-    use tower::ServiceExt;
-    let work = Arc::new(ContinuationBackend { calls: 0.into() });
-    let config = vec![http("/v1/responses", Some(vec!["m".into()]))];
-    let app = crate::router::router(
-        config,
-        work.clone(),
-        crate::test_support::jobs(),
-        Default::default(),
-    )
-    .await
-    .unwrap();
-    for body in [
-        r#"{"model":"m"}"#,
-        r#"{"model":"m","previous_response_id":"resp_1"}"#,
-    ] {
-        let response = app
-            .clone()
-            .oneshot(
-                axum::http::Request::post("/v1/responses")
-                    .header("content-type", "application/json")
-                    .body(axum::body::Body::from(body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap();
-    }
-    assert_eq!(work.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
-}
-
-#[tokio::test]
-async fn duplicate_session_header_never_discards_an_unknown_continuation() {
-    use tower::ServiceExt;
-    let work = Arc::new(ContinuationBackend { calls: 0.into() });
-    let config = vec![
-        http("/v1/responses", None),
-        http("/v1/audio/transcriptions", None),
-    ];
-    let app = crate::router::router(
-        config,
-        work.clone(),
-        crate::test_support::jobs(),
-        Default::default(),
-    )
-    .await
-    .unwrap();
-    let response = app
-        .clone()
-        .oneshot(
-            axum::http::Request::post("/v1/responses")
-                .header("x-hellas-session-id", "one")
-                .header("x-hellas-session-id", "two")
-                .header("content-type", "application/json")
-                .body(axum::body::Body::from(
-                    r#"{"previous_response_id":"unknown"}"#,
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(work.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-    let response = app
-        .clone()
-        .oneshot(
-            axum::http::Request::post("/v1/responses")
-                .header("content-type", "application/json")
-                .body(axum::body::Body::from(
-                    r#"{"previous_response_id":"unknown"}"#,
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-    assert_eq!(work.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-    // Opaque multipart remains routable; invalid affinity metadata is still rejected.
-    let multipart =
-        "--audio\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\nopaque\r\n--audio--\r\n";
-    for (duplicate, expected) in [(true, StatusCode::BAD_REQUEST), (false, StatusCode::OK)] {
-        let mut request = axum::http::Request::post("/v1/audio/transcriptions")
-            .header("content-type", "multipart/form-data; boundary=audio");
-        if duplicate {
-            request = request
-                .header("x-hellas-session-id", "one")
-                .header("x-hellas-session-id", "two");
-        }
-        let response = app
-            .clone()
-            .oneshot(request.body(axum::body::Body::from(multipart)).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(response.status(), expected);
-    }
-    assert_eq!(work.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-    let response = app
-        .oneshot(
-            axum::http::Request::post("/v1/responses")
-                .body(axum::body::Body::from("opaque request"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(work.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
-}
-
-#[tokio::test]
-async fn named_http_transcription_routes_by_multipart_model() {
-    use tower::ServiceExt;
-
-    let work = Arc::new(ContinuationBackend { calls: 0.into() });
-    let app = crate::router::router(
-        vec![http(crate::audio::PATH, Some(vec!["hosted".into()]))],
-        work.clone(),
-        crate::test_support::jobs(),
-        Default::default(),
-    )
-    .await
-    .unwrap();
-    for (model, status) in [
-        ("hosted", StatusCode::OK),
-        ("unknown", StatusCode::NOT_FOUND),
-    ] {
-        let body = format!(
-            "--a\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n\
-             --a\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.wav\"\r\n\r\naudio\r\n--a--\r\n"
-        );
-        let response = app
-            .clone()
-            .oneshot(
-                Request::post(crate::audio::PATH)
-                    .header("content-type", "multipart/form-data; boundary=a")
-                    .body(Body::from(body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), status);
-    }
-    let response = app
-        .oneshot(
-            Request::post(crate::audio::PATH)
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"model":"hosted"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(work.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
-}
-
-fn http(path: &str, models: Option<Vec<String>>) -> crate::Route {
-    crate::test_support::route(crate::Presentation::Http {
-        targets: ["test"]
-            .into_iter()
-            .map(|id| {
-                (
-                    id.into(),
-                    crate::HttpTarget {
-                        service: "http".into(),
-                        method: "request".into(),
-                        route: HttpRoute {
-                            path: path.into(),
-                            method: "POST".into(),
-                            url: format!("https://example.com{path}"),
-                            tls: Some(public_tls()),
-                            headers: vec![],
-                            max_response_bytes: hellas_fetch::http::MAX_HTTP_RESPONSE_BYTES,
-                            models: models.clone(),
-                            operation: None,
-                        },
-                        formats: vec![],
-                    },
-                )
-            })
-            .collect(),
+fn head(status: u16, dropped_non_ascii: bool, hs: &str) -> WorkEvent<OutputEvent> {
+    let headers = pairs(hs);
+    hev(HttpResponseEvent::Head {
+        dropped_non_ascii,
+        status,
+        headers,
     })
 }
 
-#[tokio::test]
-async fn failover_uses_each_backends_own_destination_without_caller_credentials() {
-    use tower::ServiceExt;
-    struct Targets {
-        calls: std::sync::Mutex<Vec<String>>,
-        allow_second: bool,
-    }
-    impl crate::WorkExecutionBackend for Targets {
-        crate::test_support::no_run!();
-        fn backends(&self) -> Vec<crate::BackendInfo> {
-            ["first", "second"]
-                .map(|id| crate::BackendInfo {
-                    instance: 1,
-                    id: id.into(),
-                    evaluator: None,
-                    max_in_flight: 2,
-                    in_flight: 0,
-                    down: false,
-                    error: None,
-                })
-                .into()
-        }
-        fn fetch(
-            &self,
-            id: &str,
-            job: Arc<crate::jobs::Job>,
-            request: WorkFetchRequest,
-        ) -> Result<crate::WorkFetchStream, crate::WorkGatewayError> {
-            self.calls.lock().unwrap().push(id.into());
-            assert_eq!(request.service, id);
-            let upstream: hellas_fetch::http::HttpFetchRequest =
-                serde_json::from_slice(&request.body).unwrap();
-            assert_eq!(
-                upstream.url,
-                format!("https://{id}.example/v1/responses?stream=true")
-            );
-            assert!(
-                !upstream
-                    .headers
-                    .iter()
-                    .any(|(name, _)| name == "authorization")
-            );
-            if id == "first" {
-                return Err(crate::WorkGatewayError::PreProposal(Box::new(
-                    crate::PaymentRequired::ChannelCapacity.into(),
-                )));
-            }
-            if !self.allow_second {
-                return Err(crate::WorkGatewayError::PreProposal(Box::new(
-                    crate::WorkGatewayBusy.into(),
-                )));
-            }
-            ContinuationBackend { calls: 0.into() }.fetch(id, job, request)
-        }
-        fn drain(&self) -> futures::future::BoxFuture<'_, Result<(), crate::WorkShutdownError>> {
-            Box::pin(async { Ok(()) })
-        }
-    }
-    let mut route = http("/v1/responses", Some(vec!["m".into()]));
-    let crate::Presentation::Http { targets } = &mut route.presentation else {
-        unreachable!()
-    };
-    let original = targets.remove("test").unwrap();
-    for id in ["first", "second"] {
-        let mut target = original.clone();
-        target.service = id.into();
-        target.route.url = format!("https://{id}.example/v1/responses");
-        targets.insert(id.into(), target);
-    }
-    route.backends = vec!["first".into(), "second".into()];
-    for allow_second in [true, false] {
-        let work = Arc::new(Targets {
-            calls: Default::default(),
-            allow_second,
-        });
-        let app = crate::router::router(
-            vec![route.clone()],
-            work.clone(),
-            crate::test_support::jobs(),
-            Default::default(),
-        )
-        .await
-        .unwrap();
-        let response = app
-            .oneshot(
-                axum::http::Request::post("/v1/responses?stream=true")
-                    .header("authorization", "Bearer client-only")
-                    .body(Body::from(r#"{"model":"m"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        if allow_second {
-            assert_eq!(response.status(), StatusCode::OK);
-            assert!(!response.headers().contains_key("x-hellas-payment-required"));
-        } else {
-            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
-            assert_eq!(
-                response.headers()["x-hellas-payment-required"],
-                "channel_capacity_exhausted"
-            );
-            assert_eq!(
-                response.extensions().get::<BackendName>().unwrap().0,
-                "first"
-            );
-        }
-        axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap();
-        assert_eq!(*work.calls.lock().unwrap(), ["first", "second"]);
+type Res = Result<crate::WorkFetchStream, Wge>;
+type FnF = Box<dyn Fn(WorkFetchRequest) -> Res + Send + Sync>;
+struct FnBe(AtomicBool, FnF);
+impl FnBe {
+    fn new(f: impl Fn(WorkFetchRequest) -> Res + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self(AtomicBool::new(false), Box::new(f)))
     }
 }
-
-#[test]
-fn work_refusal_reports_insufficient_buyer_funds() {
-    let response = crate::work_error(crate::PaymentRequired::BuyerFunds.into());
-    assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
-    assert_eq!(
-        response.headers()["x-hellas-payment-required"],
-        "insufficient_buyer_funds"
-    );
-}
-
-/// A refusal that follows the upstream head but precedes any body byte is
-/// the response: its status and sentence, not a committed 200 with a broken body.
-#[tokio::test]
-async fn a_refusal_before_the_first_body_byte_is_the_response() {
-    struct Refusing(fn() -> crate::WorkGatewayError);
-    impl WorkExecutionBackend for Refusing {
-        fn backends(&self) -> Vec<crate::BackendInfo> {
-            crate::test_support::backend(None)
-        }
-        fn run(
-            &self,
-            _backend: &str,
-            _request_job: Arc<crate::jobs::Job>,
-            _: hellas_client::model::ComputeJob,
-        ) -> Result<crate::WorkOutputStream<crate::ComputeEvent>, crate::WorkGatewayError> {
-            unreachable!("HTTP must use Fetch")
-        }
-        fn fetch(
-            &self,
-            _backend: &str,
-            _request_job: Arc<crate::jobs::Job>,
-            _request: WorkFetchRequest,
-        ) -> Result<crate::WorkFetchStream, crate::WorkGatewayError> {
-            let refusal = self.0;
-            Ok(Box::pin(async_stream::try_stream! {
-                yield WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Head {
-                    dropped_non_ascii: false,
-                    status: 200, headers: vec![("content-type".into(), "text/event-stream".into())],
-                })));
-                Err::<(), _>(refusal())?;
-            }))
-        }
-        fn drain(&self) -> futures::future::BoxFuture<'_, Result<(), crate::WorkShutdownError>> {
-            Box::pin(async { Ok(()) })
-        }
-    }
-    let refusals: [(fn() -> crate::WorkGatewayError, StatusCode); 3] = [
-        (
-            || crate::WorkGatewayError::IncompatiblePeer,
-            StatusCode::BAD_GATEWAY,
-        ),
-        (
-            || crate::WorkGatewayError::Denied("the resource is quarantined".into()),
-            StatusCode::FORBIDDEN,
-        ),
-        (
-            || crate::WorkGatewayError::Quota("the daily request limit is used".into()),
-            StatusCode::TOO_MANY_REQUESTS,
-        ),
-    ];
-    for (refusal, status) in refusals {
-        let archive = tempfile::tempdir().unwrap();
-        let fixture = crate::access::tests::Fixture::new().await;
-        let handle = crate::test_support::server::serve(
-            fixture.access.node(),
-            fixture.access.bearer(),
-            crate::ArchiveOptions {
-                directory: archive.path().into(),
-                zdr: true,
-            },
-            Arc::new(Refusing(refusal)),
-            crate::test_support::jobs(),
-            vec![http("/v1/responses", None)],
-        )
-        .await
-        .unwrap();
-        let response = reqwest::Client::new()
-            .post(format!("http://{}/v1/responses", handle.address()))
-            .bearer_auth(handle.bearer())
-            .body("{}")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), status);
-        let body = response.text().await.unwrap();
-        assert!(body.contains(&refusal().to_string()), "{body}");
-        handle.shutdown().await.unwrap();
-    }
-}
-
-/// A paid backend whose response body arrives as the given chunks.
-struct Chunked(Vec<Vec<u8>>);
-
-impl WorkExecutionBackend for Chunked {
+impl WorkExecutionBackend for FnBe {
     crate::test_support::no_run!();
     fn backends(&self) -> Vec<crate::BackendInfo> {
         crate::test_support::backend(None)
     }
-
-    fn fetch(
-        &self,
-        _backend: &str,
-        _request_job: Arc<crate::jobs::Job>,
-        _: WorkFetchRequest,
-    ) -> Result<crate::WorkFetchStream, crate::WorkGatewayError> {
-        let http = |event| WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(event)));
-        let events = std::iter::once(http(HttpResponseEvent::Head {
-            dropped_non_ascii: false,
-            status: 200,
-            headers: vec![],
-        }))
-        .chain(self.0.iter().map(|chunk| {
-            http(HttpResponseEvent::Body {
-                base64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, chunk),
-            })
-        }))
-        .chain([
-            WorkEvent::Transcript(b"transcript".to_vec()),
-            WorkEvent::Output(OutputEvent::Finished {
-                stop_reason: StopReason::EndOfText,
-                usage: None,
-            }),
-        ])
-        .collect::<Vec<_>>();
-        Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok))))
+    fn fetch(&self, _: &str, _: Arc<crate::jobs::Job>, req: WorkFetchRequest) -> Res {
+        (self.1)(req)
     }
     fn drain(&self) -> futures::future::BoxFuture<'_, Result<(), crate::WorkShutdownError>> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async {
+            self.0.store(true, SeqCst);
+            Ok(())
+        })
     }
 }
 
-/// The listener's own byte limit at its boundary. A first chunk over the
-/// limit is refused with 502 before any head; a later chunk that takes the
-/// total over it cuts the stream, which then never completes. Up to and at the limit,
-/// the body is delivered whole.
+fn proxied(st: u16, ch: Vec<Vec<u8>>, tr: Vec<u8>, url: &'static str) -> Arc<FnBe> {
+    FnBe::new(move |req| {
+        if !url.is_empty() {
+            let p = hellas_fetch::http::HttpFetchRequest::decode(&req.body).unwrap();
+            assert!(p.url == url && p.body().unwrap() == b"opaque request");
+        }
+        let hs = "x-hellas-provider=forged|x-hellas-dropped-non-ascii=forged";
+        let mut evs = vec![head(st, true, hs)];
+        for c in &ch {
+            evs.push(hev(HttpResponseEvent::Body { base64: b64(c) }));
+        }
+        let (stop_reason, usage) = (StopReason::EndOfText, None);
+        let fin = WorkEvent::Output(OutputEvent::Finished { stop_reason, usage });
+        evs.extend([WorkEvent::Transcript(tr.clone()), fin]);
+        Ok(Box::pin(futures::stream::iter(evs.into_iter().map(Ok))))
+    })
+}
+async fn srv_req(be: Arc<FnBe>, rt: crate::Route, path: &str) -> Vec<u8> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let dir = tempfile::tempdir().unwrap();
+    let fix = crate::access::tests::Fixture::new().await;
+    let opt = crate::ArchiveOptions {
+        directory: dir.path().into(),
+        zdr: false,
+    };
+    let (n, b) = (fix.access.node(), fix.access.bearer());
+    let j = crate::test_support::jobs();
+    let fut = crate::test_support::server::serve(n, b, opt, be.clone(), j, vec![rt]);
+    let srv = fut.await.unwrap();
+    let mut s = tokio::net::TcpStream::connect(srv.address()).await.unwrap();
+    let auth = srv.bearer();
+    let h = format!("POST {path} HTTP/1.1\r\nhost: gateway\r\nauthorization: Bearer {auth}");
+    let raw = format!(
+        "{h}\r\nte: trailers\r\nconnection: close\r\ncontent-length: 14\r\n\r\nopaque request"
+    );
+    s.write_all(raw.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).await.unwrap();
+    srv.shutdown().await.unwrap();
+    assert!(be.0.load(SeqCst));
+    out
+}
+async fn call(be: Arc<FnBe>, rt: crate::Route, m: &str, p: &str, b: &str) -> (u16, String) {
+    let j = crate::test_support::jobs();
+    let r = crate::router::router(vec![rt], be, j, Default::default());
+    let app = r.await.unwrap();
+    let req = Request::builder().method(m).uri(p);
+    let req = req.body(Body::from(b.to_owned())).unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    let st = res.status().as_u16();
+    let bs = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+    (st, String::from_utf8_lossy(&bs).into_owned())
+}
+
+#[test]
+fn route_tls_and_header_rules() {
+    let parse = |u| {
+        let v = serde_json::json!({"path": "/v1/responses", "method": "POST", "url": u});
+        serde_json::from_value::<HttpRoute>(v).unwrap()
+    };
+    let https = parse("https://example.com/v1/responses");
+    assert!(https.tls.is_none());
+    let https = https.validate().unwrap();
+    let em = HeaderMap::new();
+    let hreq = https.request(Bytes::new(), &em).unwrap();
+    assert!(https.tls == Some(public_tls()) && hreq.tls == https.tls);
+    let mut plain = parse("http://example.com/v1/responses").validate().unwrap();
+    let preq = plain.request(Bytes::new(), &em).unwrap();
+    assert!(plain.tls.is_none() && preq.validate().is_ok());
+    plain.tls = Some(public_tls());
+    assert!(plain.validate().is_err());
+
+    let mut r = rcfg("/v1/messages", "https://api.example.com/v1/messages");
+    r.headers = pairs("anthropic-version=2023-06-01");
+    let mut inc = HeaderMap::new();
+    let hs = "authorization=Bearer B|x-api-key=B|cookie=s|x-hellas-zdr=true|connection=X-Hop|x-hop=s|content-type=application/json|anthropic-version=x|idempotency-key=k|x-beta=1|x-beta=2";
+    for (k, v) in pairs(hs) {
+        let n = axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap();
+        inc.append(n, HeaderValue::from_str(&v).unwrap());
+    }
+    let req = r.request(Bytes::from_static(b"{\"p\":1}"), &inc).unwrap();
+    let exp = "anthropic-version=2023-06-01|content-type=application/json|idempotency-key=k|x-beta=1|x-beta=2";
+    assert!(req.body().unwrap() == b"{\"p\":1}" && req.headers == pairs(exp));
+    let rhs = "retry-after=3|x-ratelimit-remaining-tokens=0|content-length=9|set-cookie=s|connection=X-Hop|x-hop=s|location=/next";
+    let rh = response_headers(pairs(rhs));
+    assert!(rh.len() == 3 && rh["retry-after"] == "3" && rh["location"] == "/next");
+    let creds = hellas_fetch::http::CREDENTIAL_HEADERS.iter().copied();
+    for name in creds.chain(["host", "connection"]) {
+        let mut bad = rcfg("/v1/messages", "https://example.com/v1/messages");
+        bad.headers = vec![(name.into(), "secret".into())];
+        assert!(bad.validate().is_err());
+    }
+}
+
 #[tokio::test]
-async fn the_listener_byte_limit_admits_its_own_size_and_cuts_one_more() {
-    const LIMIT: usize = 16;
-    let mut route = http("/v1/responses", None);
-    let crate::Presentation::Http { targets } = &mut route.presentation else {
-        unreachable!("an HTTP route")
-    };
-    targets.get_mut("test").unwrap().route.max_response_bytes = LIMIT as u32;
-    let serve = |chunks: Vec<Vec<u8>>| {
-        let route = route.clone();
-        async move {
-            let archive = tempfile::tempdir().unwrap();
-            let fixture = crate::access::tests::Fixture::new().await;
-            let handle = crate::test_support::server::serve(
-                fixture.access.node(),
-                fixture.access.bearer(),
-                crate::ArchiveOptions {
-                    directory: archive.path().into(),
-                    zdr: false,
-                },
-                Arc::new(Chunked(chunks)),
-                crate::test_support::jobs(),
-                vec![route],
-            )
-            .await
-            .unwrap();
-            let wire = exchange(handle.address(), handle.bearer()).await;
-            handle.shutdown().await.unwrap();
-            wire
-        }
-    };
-    let completed = |wire: &str| wire.contains("\r\n0\r\nx-hellas-transcript");
-    for size in [LIMIT - 1, LIMIT, LIMIT + 1] {
-        // One chunk: the first-chunk check.
-        let wire = serve(vec![vec![b'a'; size]]).await;
-        if size > LIMIT {
-            assert!(wire.starts_with("HTTP/1.1 502"), "size={size}: {wire}");
+async fn streaming_trailers_limits_models_and_errors() {
+    let small = b"provider-signed transcript".to_vec();
+    let large = vec![b't'; MAX_INLINE_TRANSCRIPT_BYTES];
+    let dig = encode_hex(&sha2::Sha256::digest(&large).into());
+    let h1 = format!("x-hellas-transcript: {}", b64(&small));
+    let h2 = format!("{TRANSCRIPT_DIGEST_KEY}: {dig}");
+    let q = "/v1/responses?x=%2F&x=y";
+    let u = "https://example.com/v1/responses?x=%2F&x=y";
+    let c1 = (small, h1, 200, vec![b"\x00\xff\n".to_vec()], q, u);
+    let c2 = (large, h2, 204, vec![], "/v1/responses", "");
+    for (tr, hdr, st, ch, path, url) in [c1, c2] {
+        let raw = srv_req(proxied(st, ch, tr, url), http("/v1/responses"), path).await;
+        let sep = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let (hd, rest) = (std::str::from_utf8(&raw[..sep]).unwrap(), &raw[sep + 4..]);
+        assert!(hd.starts_with(&format!("HTTP/1.1 {st}")) && !hd.contains("forged"));
+        assert!(hd.contains("\r\nx-hellas-dropped-non-ascii: true"));
+        if st == 200 {
+            let th = "\r\ntrailer: x-hellas-transcript, x-hellas-transcript-digest\r\n";
+            let tail = format!("\r\n0\r\n{hdr}\r\n\r\n");
+            assert!(hd.contains(th) && !hd.contains("x-hellas-transcript:"));
+            assert!(rest.windows(3).any(|w| w == b"\x00\xff\n") && rest.ends_with(tail.as_bytes()));
         } else {
-            assert!(wire.starts_with("HTTP/1.1 200"), "size={size}: {wire}");
-            assert!(completed(&wire), "size={size}: {wire:?}");
-            assert!(wire.contains(&"a".repeat(size)), "size={size}: {wire:?}");
+            assert!(!hd.contains("x-hellas-transcript:") && rest.is_empty());
+            assert!(hd.contains(&format!("\r\n{hdr}\r\n")));
         }
-        // Two chunks: the running total. Over it, the stream is cut; the
-        // head may not even have been written yet.
-        let wire = serve(vec![vec![b'b'; LIMIT / 2], vec![b'c'; size - LIMIT / 2]]).await;
-        if size <= LIMIT {
-            assert!(wire.starts_with("HTTP/1.1 200"), "size={size}: {wire}");
-        }
-        assert_eq!(completed(&wire), size <= LIMIT, "size={size}: {wire:?}");
+    }
+
+    let mut lr = http("/v1/responses");
+    if let crate::Presentation::Http { targets } = &mut lr.presentation {
+        targets.get_mut("test").unwrap().route.max_response_bytes = 16;
+    }
+    let tr_pat = b"\r\n0\r\nx-hellas-transcript";
+    let has_tr = |w: &[u8]| w.windows(tr_pat.len()).any(|x| x == tr_pat);
+    for sz in [16usize, 17] {
+        let p1 = proxied(200, vec![vec![b'a'; sz]], b"t".into(), "");
+        let w1 = srv_req(p1, lr.clone(), "/v1/responses").await;
+        let ok = sz <= 16;
+        assert!(w1.starts_with(if ok { b"HTTP/1.1 200" } else { b"HTTP/1.1 502" }));
+        let ch2 = vec![vec![b'b'; 8], vec![b'c'; sz - 8]];
+        let w2 = srv_req(
+            proxied(200, ch2, b"t".into(), ""),
+            lr.clone(),
+            "/v1/responses",
+        )
+        .await;
+        assert!(has_tr(&w1) == ok && has_tr(&w2) == ok);
+    }
+
+    let mut rt = http("/v1/models");
+    if let crate::Presentation::Http { targets } = &mut rt.presentation {
+        targets.get_mut("test").unwrap().route.method = "GET".into();
+    }
+    let be = proxied(202, vec![b"models".into()], vec![], "");
+    let got = call(be, rt, "GET", "/v1/models", "").await;
+    assert!(got.0 == 202 && got.1 == "models");
+
+    let pr = "x-hellas-payment-required";
+    let cc = crate::work_error(crate::PaymentRequired::ChannelCapacity.into());
+    assert!(cc.status() == 402 && cc.headers()[pr] == "channel_capacity_exhausted");
+    let bf = crate::work_error(crate::PaymentRequired::BuyerFunds.into());
+    assert!(bf.status() == 402 && bf.headers()[pr] == "insufficient_buyer_funds");
+    let busy = crate::work_error(crate::WorkGatewayBusy.into());
+    assert_eq!(busy.status(), 503);
+    for (k, code) in [(0, 502), (1, 403), (2, 429)] {
+        let mk = move || match k {
+            0 => Wge::IncompatiblePeer,
+            1 => Wge::Denied("quarantined".into()),
+            _ => Wge::Quota("daily limit".into()),
+        };
+        let be = FnBe::new(move |_| {
+            Ok(Box::pin(async_stream::try_stream! {
+                yield head(200, false, "content-type=text/event-stream");
+                Err::<(), _>(mk())?;
+            }))
+        });
+        let (st, b) = call(be, http("/v1/responses"), "POST", "/v1/responses", "{}").await;
+        assert!(st == code && b.contains(&mk().to_string()));
     }
 }

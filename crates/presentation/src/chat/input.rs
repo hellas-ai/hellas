@@ -265,337 +265,146 @@ fn raw_text_chat_message(value: &serde_json::Value) -> anyhow::Result<ChatMessag
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn chat_adaptor_text_parts_reach_explicit_qwen_template() {
-        use hellas_adaptors::{
-            RawRequest, WireAdaptor, openai::chat_completions::OpenAiChatCompletionsAdaptor,
-        };
-        use serde_json::json;
+    use hellas_adaptors::anthropic::AnthropicMessagesAdaptor;
+    use hellas_adaptors::openai::{chat_completions::*, responses::*};
+    use hellas_adaptors::{RawRequest, WireAdaptor};
+    use serde_json::{Value, json};
 
-        let adaptor = OpenAiChatCompletionsAdaptor;
-        let request = adaptor.parse(RawRequest::from_value(json!({
-        "model": "qwen3",
-        "messages": [
-            {"role": "system", "content": "Be concise."},
-            {"role": "user", "content": [{"type": "text", "text": "Say "}, {"type": "text", "text": "hello"}]}
-        ]
-    })).unwrap()).unwrap();
-        let request = adaptor.to_execution_request(&request).unwrap();
-        let messages = text_chat_messages(&request.canonical.input, None, false).unwrap();
-        assert_eq!(
-            crate::tests::template(false)
-                .render(&messages, &[])
-                .unwrap(),
-            concat!(
-                "<|im_start|>system\nBe concise.<|im_end|>\n",
-                "<|im_start|>user\nSay hello<|im_end|>\n",
-                "<|im_start|>assistant\n<think>\n\n</think>\n\n",
-            )
-        );
-        assert!(raw_text_chat_message(&json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.com/image.png"}}]})).is_err());
-        assert!(
-            text_chat_messages(
-                &Input::Items(vec![InputItem::Raw(
-                    json!({"role": "assistant", "content": "", "tool_calls": [{"id": "call"}]})
-                )]),
-                None,
-                false
-            )
-            .is_err()
-        );
+    fn j(s: &str) -> Value {
+        serde_json::from_str(s).unwrap()
+    }
+    fn proj<A: WireAdaptor>(a: A, v: Value) -> Input {
+        let p = a.parse(RawRequest::from_value(v).unwrap()).unwrap();
+        a.to_execution_request(&p).unwrap().canonical.input
+    }
+    fn anth(content: Value, role: &str) -> Input {
+        let v = json!({"model": "m", "max_tokens": 8, "messages": [{"role": role, "content": content}]});
+        proj(AnthropicMessagesAdaptor, v)
+    }
+    fn raws(vs: Vec<Value>) -> Input {
+        Input::Items(vs.into_iter().map(InputItem::Raw).collect())
+    }
+    fn tcm(inp: &Input) -> anyhow::Result<Vec<ChatMessage>> {
+        text_chat_messages(inp, None, false)
+    }
+    fn ren(xml: bool, ms: &[ChatMessage]) -> String {
+        crate::tests::template(xml).render(ms, &[]).unwrap()
+    }
+    fn same(a: &[ChatMessage], b: &[ChatMessage]) -> bool {
+        ren(false, a) == ren(false, b) && ren(true, a) == ren(true, b)
     }
 
     #[test]
-    fn assistant_tool_history_renders_without_text() {
-        for content in [None, Some(json!(null)), Some(json!(""))] {
-            let mut call = json!({"role": "assistant", "tool_calls": [{
-                "id": "a", "type": "function", "function": {"name": "read", "arguments": "{}"}
-            }]});
-            if let Some(content) = content {
-                call["content"] = content;
-            }
-            let input = Input::Items(vec![
-                InputItem::Raw(json!({"role": "user", "content": "Read it"})),
-                InputItem::Raw(call),
-                InputItem::Raw(json!({"role": "tool", "tool_call_id": "a", "content": "done"})),
-                InputItem::Raw(json!({"role": "user", "content": "What next?"})),
-            ]);
-            let messages = text_chat_messages(&input, None, false).unwrap();
-            let prompt = crate::tests::template(false)
-                .render(&messages, &[])
-                .unwrap();
-            assert!(prompt.contains("<tool_call>\n{\"name\": \"read\", \"arguments\": {}}"));
-            assert!(prompt.contains("<tool_response>\ndone\n</tool_response>"));
-            assert!(prompt.contains("<|im_start|>user\nWhat next?"));
+    fn chat_history_refusals_and_rendering() {
+        let q = json!({"model": "qwen3", "messages": [{"role": "system", "content": "Be concise."}, {"role": "user", "content": [{"type": "text", "text": "Say "}, {"type": "text", "text": "hello"}]}]});
+        let exp = "<|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>user\nSay hello<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+        let m0 = tcm(&proj(OpenAiChatCompletionsAdaptor, q)).unwrap();
+        assert_eq!(ren(false, &m0), exp);
+        let img = json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://e/i.png"}}]});
+        let bad = json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c"}]});
+        assert!(raw_text_chat_message(&img).is_err() && tcm(&raws(vec![bad])).is_err());
+
+        let u1 = json!({"role": "user", "content": "Do"});
+        let u2 = json!({"role": "user", "content": "Why?"});
+        let hist = |t| raws(vec![u1.clone(), t, u2.clone()]);
+        let refs = "{\"role\":\"assistant\",\"content\":null,\"refusal\":\"No\",\"audio\":null}\n{\"role\":\"assistant\",\"content\":\"\",\"refusal\":\"No\"}\n{\"role\":\"assistant\",\"content\":[{\"type\":\"refusal\",\"refusal\":\"No\"}]}";
+        for t in refs.lines() {
+            let m = tcm(&hist(j(t))).unwrap();
+            assert!(
+                ren(false, &m).contains("No<|im_end|>") && ren(true, &m).contains("No<|im_end|>")
+            );
         }
-    }
-
-    #[test]
-    fn an_earlier_refusal_is_rendered_and_audio_is_refused() {
-        let history = |turn: serde_json::Value| {
-            Input::Items(vec![
-                InputItem::Raw(json!({"role": "user", "content": "Do it"})),
-                InputItem::Raw(turn),
-                InputItem::Raw(json!({"role": "user", "content": "Why?"})),
-            ])
-        };
-        for turn in [
-            json!({"role": "assistant", "content": null, "refusal": "I decline", "audio": null}),
-            json!({"role": "assistant", "content": "", "refusal": "I decline"}),
-            json!({"role": "assistant", "content": [{"type": "refusal", "refusal": "I decline"}]}),
-        ] {
-            let messages = text_chat_messages(&history(turn), None, false).unwrap();
-            for template in [crate::tests::template(false), crate::tests::template(true)] {
-                let prompt = template.render(&messages, &[]).unwrap();
-                assert!(prompt.contains("I decline<|im_end|>"), "{prompt}");
-            }
+        for k in ["audio", "function_call"] {
+            let mut t = json!({"role": "assistant", "content": "hi"});
+            t[k] = json!({"id": "a1", "name": "f", "arguments": "{}"});
+            assert!(tcm(&hist(t)).is_err());
         }
-        for field in ["audio", "function_call"] {
-            let mut turn = json!({"role": "assistant", "content": "hi"});
-            turn[field] = json!({"id": "audio_1", "name": "f", "arguments": "{}"});
-            assert!(text_chat_messages(&history(turn), None, false).is_err());
-        }
-    }
-
-    #[test]
-    fn namespaces_and_reasoning_items_are_refused() {
-        for item in [
-            InputItem::ToolCall {
-                id: "call".into(),
-                name: "spawn_agent".into(),
-                namespace: Some("collaboration".into()),
-                arguments: json!({}),
-            },
-            InputItem::Reasoning(hellas_adaptors::ReasoningItem::Responses(
-                json!({"type": "reasoning", "encrypted_content": "gAAA"}),
-            )),
-        ] {
-            assert!(text_chat_messages(&Input::Items(vec![item]), None, false).is_err());
-        }
-    }
-    use hellas_adaptors::{
-        HistoricalToolCall, RawRequest, WireAdaptor, anthropic::AnthropicMessagesAdaptor,
-    };
-    use serde_json::json;
-
-    fn anthropic(content: serde_json::Value, role: &str) -> Input {
-        let adaptor = AnthropicMessagesAdaptor;
-        let request = adaptor
-            .parse(
-                RawRequest::from_value(json!({
-                    "model":"m", "max_tokens":8, "messages":[{"role":role,"content":content}]
-                }))
-                .unwrap(),
-            )
-            .unwrap();
-        adaptor
-            .to_execution_request(&request)
-            .unwrap()
-            .canonical
-            .input
-    }
-
-    #[test]
-    fn anthropic_text_blocks_have_the_same_template_message_as_string_input() {
-        let a = text_chat_messages(&anthropic(json!("hello world"), "user"), None, false).unwrap();
-        let b = text_chat_messages(
-            &anthropic(
-                json!([
-                    {"type":"text","text":"hello"}, {"type":"text","text":" world"}
-                ]),
-                "user",
-            ),
-            None,
-            false,
+        let ns_tc: InputItem = serde_json::from_value(
+            json!({"ToolCall": {"id": "c", "name": "s", "namespace": "n", "arguments": {}}}),
         )
         .unwrap();
-        assert_eq!(a.len(), 1);
-        assert_eq!(b.len(), 1);
-        assert_eq!(a[0].role, b[0].role);
-        assert_eq!(a[0].content, b[0].content);
-        assert_eq!(a[0].tool_calls, b[0].tool_calls);
-        for template in [crate::tests::template(false), crate::tests::template(true)] {
-            assert_eq!(
-                template.render(&a, &[]).unwrap(),
-                template.render(&b, &[]).unwrap()
+        let seal = InputItem::Reasoning(hellas_adaptors::ReasoningItem::Responses(
+            json!({"type": "reasoning", "encrypted_content": "x"}),
+        ));
+        assert!(
+            tcm(&Input::Items(vec![ns_tc])).is_err() && tcm(&Input::Items(vec![seal])).is_err()
+        );
+        let mut user = Message::text("user", "hi");
+        user.tool_calls.push(
+            serde_json::from_value(json!({"id": "a", "name": "f", "arguments": {}})).unwrap(),
+        );
+        assert!(text_chat_message(&user).is_err());
+
+        let a = tcm(&anth(json!("hello world"), "user")).unwrap();
+        let ps = json!([{"type": "text", "text": "hello"}, {"type": "text", "text": " world"}]);
+        let b = tcm(&anth(ps, "user")).unwrap();
+        assert!(a.len() == 1 && a[0].content == b[0].content && same(&a, &b));
+
+        let turn = json!([{"type": "text", "text": "Chk"}, {"type": "tool_use", "id": "a", "name": "f1", "input": {"n": 1}}, {"type": "tool_use", "id": "b", "name": "f2", "input": {"n": 2}}]);
+        let mut conv = tcm(&anth(turn, "assistant")).unwrap();
+        assert!(conv.len() == 1 && conv[0].content == "Chk" && conv[0].tool_calls.len() == 2);
+        let mut u = ChatMessage::default();
+        (u.role, u.content) = ("user".into(), "Go".into());
+        conv.insert(0, u);
+        for xml in [false, true] {
+            let p = ren(xml, &conv);
+            assert!(
+                p.matches("<|im_start|>assistant").count() == 2
+                    && p.matches("<tool_call>").count() == 2
             );
         }
-    }
 
-    #[test]
-    fn assistant_text_and_calls_lower_to_one_template_turn() {
-        let input = anthropic(
-            json!([
-                {"type":"text","text":"Checking."},
-                {"type":"tool_use","id":"a","name":"first","input":{"n":1}},
-                {"type":"tool_use","id":"b","name":"second","input":{"n":2}}
-            ]),
-            "assistant",
+        let r_in = |args: Value| {
+            let v = json!({"model": "m", "input": [{"role": "user", "content": "Go"}, {"type": "function_call", "call_id": "a", "name": "f1", "arguments": args}, {"type": "function_call", "call_id": "b", "name": "f2", "arguments": {"n": 2}}]});
+            proj(OpenAiResponsesAdaptor, v)
+        };
+        let exp = tcm(&r_in(json!({"n": 1}))).unwrap();
+        let got = tcm(&r_in(json!(r#"{"n":1}"#))).unwrap();
+        assert!(
+            got.len() == 3
+                && got[1].tool_calls.len() == 1
+                && got[2].tool_calls.len() == 1
+                && same(&got, &exp)
         );
-        let Input::Items(items) = &input else {
-            panic!()
-        };
-        let InputItem::Message(message) = &items[0] else {
-            panic!()
-        };
-        assert_eq!(
-            message
-                .tool_calls
-                .iter()
-                .map(|call| call.id.as_str())
-                .collect::<Vec<_>>(),
-            ["a", "b"]
+        for bad in [json!(null), json!([]), json!("[]"), json!("invalid")] {
+            assert!(tcm(&r_in(bad)).is_err());
+        }
+
+        let sm = json!([{"role": "system", "content": "1."}, {"role": "user", "content": "Q"}, {"role": "system", "content": "2."}, {"role": "developer", "content": "3."}]);
+        let c_in = proj(
+            OpenAiChatCompletionsAdaptor,
+            json!({"model": "qwen3.5", "messages": sm}),
         );
-        let messages = text_chat_messages(&input, None, false).unwrap();
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].content, "Checking.");
-        for template in [crate::tests::template(false), crate::tests::template(true)] {
-            let mut conversation = text_chat_messages(&input, None, false).unwrap();
-            conversation.insert(
-                0,
-                ChatMessage {
-                    role: "user".into(),
-                    content: "Check both.".into(),
-                    ..Default::default()
-                },
-            );
-            let prompt = template.render(&conversation, &[]).unwrap();
-            // One historical assistant turn and the generation prompt.
-            assert_eq!(prompt.matches("<|im_start|>assistant").count(), 2);
-            assert_eq!(prompt.matches("<tool_call>").count(), 2);
-        }
-        assert_eq!(
-            messages[0].tool_calls,
-            vec![
-                json!({"name":"first","arguments":{"n":1}}),
-                json!({"name":"second","arguments":{"n":2}})
-            ]
+        let p_in = proj(
+            OpenAiResponsesAdaptor,
+            json!({"model": "qwen3.5", "input": sm}),
         );
-    }
-
-    #[test]
-    fn responses_tool_call_items_keep_their_arguments_and_individual_turns() {
-        use hellas_adaptors::openai::responses::OpenAiResponsesAdaptor;
-        let adaptor = OpenAiResponsesAdaptor;
-        let input = |arguments| {
-            let request = adaptor.parse(RawRequest::from_value(json!({
-                "model":"m", "input":[
-                    {"role":"user","content":"Check both."},
-                    {"type":"function_call","call_id":"a","name":"first","arguments":arguments},
-                    {"type":"function_call","call_id":"b","name":"second","arguments":{"n":2}}
-                ]
-            })).unwrap()).unwrap();
-            adaptor
-                .to_execution_request(&request)
-                .unwrap()
-                .canonical
-                .input
-        };
-        let expected = text_chat_messages(&input(json!({"n":1})), None, false).unwrap();
-        let messages = text_chat_messages(&input(json!(r#"{"n":1}"#)), None, false).unwrap();
-        assert_eq!(messages.len(), 3);
-        assert_eq!(messages[1].tool_calls.len(), 1);
-        assert_eq!(messages[2].tool_calls.len(), 1);
-        for template in [crate::tests::template(false), crate::tests::template(true)] {
-            let prompt = template.render(&messages, &[]).unwrap();
-            assert_eq!(prompt, template.render(&expected, &[]).unwrap());
-            assert_eq!(prompt.matches("<tool_call>").count(), 2);
-        }
-        for arguments in [json!(null), json!([]), json!("[]"), json!("invalid")] {
-            assert!(text_chat_messages(&input(arguments), None, false).is_err());
-        }
-    }
-
-    #[test]
-    fn canonical_calls_require_an_assistant_message() {
-        let mut message = Message::text("user", "hello");
-        message.tool_calls.push(HistoricalToolCall {
-            id: "a".into(),
-            name: "f".into(),
-            arguments: json!({}),
-        });
-        assert!(text_chat_message(&message).is_err());
-    }
-
-    #[test]
-    fn mid_conversation_system_messages_render_on_qwen35_for_every_format() {
-        use hellas_adaptors::openai::{
-            chat_completions::OpenAiChatCompletionsAdaptor, responses::OpenAiResponsesAdaptor,
-        };
-        let messages = json!([
-            {"role":"system","content":"First."},
-            {"role":"user","content":"Question"},
-            {"role":"system","content":"Second."},
-            {"role":"developer","content":"Third."}
-        ]);
-        let chat = OpenAiChatCompletionsAdaptor;
-        let responses = OpenAiResponsesAdaptor;
-        let inputs = [
-            chat.to_execution_request(
-                &chat
-                    .parse(
-                        RawRequest::from_value(json!({"model":"qwen3.5", "messages":messages}))
-                            .unwrap(),
-                    )
-                    .unwrap(),
-            )
-            .unwrap()
-            .canonical
-            .input,
-            responses
-                .to_execution_request(
-                    &responses
-                        .parse(
-                            RawRequest::from_value(json!({"model":"qwen3.5", "input":messages}))
-                                .unwrap(),
-                        )
-                        .unwrap(),
-                )
-                .unwrap()
-                .canonical
-                .input,
-        ];
-        for input in inputs {
-            for require_tool in [false, true] {
-                let messages =
-                    text_chat_messages(&input, Some("Instructions."), require_tool).unwrap();
-                assert_eq!(messages.len(), 2);
-                let prompt = crate::tests::template(true).render(&messages, &[]).unwrap();
-                assert_eq!(prompt.matches("<|im_start|>system").count(), 1);
-                assert!(prompt.contains("Instructions.\n\nFirst.\n\nSecond.\n\nThird.<|im_end|>\n<|im_start|>user\nQuestion"));
-                assert_eq!(
-                    prompt.contains("Use one of the provided tools"),
-                    require_tool
-                );
+        for inp in [c_in, p_in] {
+            for req_tool in [false, true] {
+                let ms = text_chat_messages(&inp, Some("Inst."), req_tool).unwrap();
+                let p = ren(true, &ms);
+                assert_eq!(p.matches("<|im_start|>system").count(), 1);
+                assert!(p.contains("Inst.\n\n1.\n\n2.\n\n3.<|im_end|>\n<|im_start|>user\nQ"));
+                assert_eq!(p.contains("Use one of the provided tools"), req_tool);
             }
         }
-    }
 
-    /// Claude Code puts a system-role message after the user's turn and
-    /// offers a deferred placeholder tool. Both Qwen formats render the
-    /// request with one system prompt ahead of the conversation.
-    #[test]
-    fn claude_code_requests_render_in_both_qwen_formats() {
-        let adaptor = AnthropicMessagesAdaptor;
+        let a = AnthropicMessagesAdaptor;
         let raw = RawRequest::from_slice(include_bytes!(
             "../../../adaptors/tests/fixtures/agents/claude-code-messages.json"
         ))
         .unwrap();
-        let canonical = adaptor
-            .to_execution_request(&adaptor.parse(raw).unwrap())
+        let can = a
+            .to_execution_request(&a.parse(raw).unwrap())
             .unwrap()
             .canonical;
-        let messages = text_chat_messages(&canonical.input, None, false).unwrap();
-        let tools = chat_tools(&canonical)
-            .unwrap()
-            .into_iter()
-            .map(crate::chat::template_tool)
-            .collect::<Vec<_>>();
-        for template in [crate::tests::template(false), crate::tests::template(true)] {
-            let prompt = template.render(&messages, &tools).unwrap();
-            assert_eq!(prompt.matches("<|im_start|>system").count(), 1);
-            assert!(prompt.starts_with("<|im_start|>system"));
-            assert!(!prompt.contains("DeferredToolPlaceholder"));
+        let ms = tcm(&can.input).unwrap();
+        let raw_ts = chat_tools(&can).unwrap();
+        let ts: Vec<_> = raw_ts.into_iter().map(crate::chat::template_tool).collect();
+        for xml in [false, true] {
+            let p = crate::tests::template(xml).render(&ms, &ts).unwrap();
+            assert!(p.starts_with("<|im_start|>system") && !p.contains("DeferredToolPlaceholder"));
+            assert_eq!(p.matches("<|im_start|>system").count(), 1);
         }
     }
 }

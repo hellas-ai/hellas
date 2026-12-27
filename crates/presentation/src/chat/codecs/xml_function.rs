@@ -191,160 +191,40 @@ fn parse_scalar(text: &str) -> JsonValue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
-    fn parse_function_block(payload: &str) -> Result<(String, JsonValue), ParserError> {
-        parse_function_block_with_tools(payload, None)
+    fn j(s: &str) -> JsonValue {
+        serde_json::from_str(s).unwrap()
+    }
+    fn one(s: &str) -> (String, JsonValue) {
+        let mut c = XmlFunctionCodec::default().parse(s).unwrap();
+        assert_eq!(c.len(), 1);
+        let call = c.remove(0);
+        (call.name, call.args)
     }
 
     #[test]
-    fn parse_scalar_promotes_json_values() {
-        assert_eq!(parse_scalar("42"), json!(42));
-        assert_eq!(parse_scalar("3.125"), json!(3.125));
-        assert_eq!(parse_scalar("true"), json!(true));
-        assert_eq!(parse_scalar("null"), json!(null));
-        assert_eq!(parse_scalar("\"hi\""), json!("hi"));
-        assert_eq!(parse_scalar("[1, 2, 3]"), json!([1, 2, 3]));
-        assert_eq!(parse_scalar(r#"{"a": 1}"#), json!({"a": 1}));
-    }
-
-    #[test]
-    fn parse_scalar_falls_back_to_string() {
-        assert_eq!(parse_scalar("div"), json!("div"));
-        // Space around a scalar is not part of it; around text, it is.
-        assert_eq!(parse_scalar(" 42\n"), json!(42));
-        assert_eq!(parse_scalar("  hello world  "), json!("  hello world  "));
-        assert_eq!(parse_scalar("not json"), json!("not json"));
-    }
-
-    #[test]
-    fn parse_function_block_extracts_name_and_args() {
-        let (name, args) = parse_function_block(
-            "<function=add><parameter=a>1</parameter><parameter=b>2</parameter></function>",
-        )
-        .unwrap();
-        assert_eq!(name, "add");
-        assert_eq!(args["a"], json!(1));
-        assert_eq!(args["b"], json!(2));
-    }
-
-    #[test]
-    fn parse_function_block_errors_on_missing_function_open() {
-        assert!(parse_function_block("just text").is_err());
-    }
-
-    #[test]
-    fn parse_function_block_errors_on_unclosed_function() {
-        assert!(parse_function_block("<function=x><parameter=k>v</parameter>").is_err());
-    }
-
-    #[test]
-    fn parse_function_block_errors_on_empty_name() {
-        assert!(matches!(
-            parse_function_block("<function=></function>"),
-            Err(ParserError::MissingField("name"))
-        ));
-    }
-
-    /// Decode through the codec, returning the single (name, args).
-    fn decode_one(payload: &str) -> (String, JsonValue) {
-        let mut calls = XmlFunctionCodec::default().parse(payload).unwrap();
-        assert_eq!(calls.len(), 1, "expected one call");
-        let c = calls.remove(0);
-        (c.name, c.args)
-    }
-
-    fn decode_err(payload: &str) -> ParserError {
-        XmlFunctionCodec::default().parse(payload).unwrap_err()
-    }
-
-    #[test]
-    fn valid_call_with_multiple_parameters() {
-        let (name, args) = decode_one(
-            "<function=greet>\n<parameter=name>\"Alice\"</parameter>\n<parameter=times>3</parameter>\n</function>",
-        );
-        assert_eq!(name, "greet");
-        assert_eq!(args["name"], json!("Alice"));
-        assert_eq!(args["times"], json!(3));
-    }
-
-    #[test]
-    fn parameter_value_falls_back_to_bare_string() {
-        // Unquoted string value — should fall back to bare-string
-        // rather than raise a JSON parse error.
-        let (_, args) = decode_one("<function=op><parameter=mode>div</parameter></function>");
-        assert_eq!(args["mode"], json!("div"));
-    }
-
-    #[test]
-    fn only_one_paired_line_feed_frames_a_value() {
-        for (written, value) in [
-            ("", ""),
-            ("\n", "\n"),
-            ("\n\n", ""),
-            ("\n\n\n", "\n"),
-            ("\nx", "\nx"),
-            ("x\n", "x\n"),
-            ("\n  a\n\tb  \n", "  a\n\tb  "),
-            ("\n\u{a0}é \n", "\u{a0}é "),
-        ] {
-            let (_, args) = decode_one(&format!(
-                "<function=f><parameter=x>{written}</parameter></function>"
-            ));
-            assert_eq!(args["x"], json!(value), "{written:?}");
+    fn scalar_blocks_whitespace_and_errors() {
+        let sc = "42|42;3.125|3.125;true|true;null|null;\"hi\"|\"hi\";[1,2]|[1,2];{\"a\":1}|{\"a\":1};div|\"div\"; 42\n|42;  hello  |\"  hello  \";not json|\"not json\"";
+        for (raw, exp) in sc.split(';').map(|p| p.split_once('|').unwrap()) {
+            assert_eq!(parse_scalar(raw), j(exp));
+        }
+        let ok = "<function=add><parameter=a>1</parameter><parameter=b>2</parameter></function>|add|{\"a\":1,\"b\":2};<function=g>\n<parameter=n>\"A\"</parameter>\n<parameter=k>3</parameter>\n</function>|g|{\"n\":\"A\",\"k\":3};<function=op><parameter=m>div</parameter></function>|op|{\"m\":\"div\"};<function=empty></function>|empty|{};<function=W><parameter=c>    return 42\n</parameter></function>|W|{\"c\":\"    return 42\\n\"}";
+        for row in ok.split(';') {
+            let ps: Vec<_> = row.split('|').collect();
+            assert_eq!(one(ps[0]), (ps[1].into(), j(ps[2])));
+        }
+        let lfs = "|;\n|\n;\n\n|;\n\n\n|\n;\nx|\nx;x\n|x\n;\n  a\n\tb  \n|  a\n\tb  ;\n\u{a0}é \n|\u{a0}é ";
+        for (raw, exp) in lfs.split(';').map(|p| p.split_once('|').unwrap()) {
+            let xml = format!("<function=f><parameter=x>{raw}</parameter></function>");
+            assert_eq!(one(&xml).1["x"], exp);
+        }
+        let e1 = parse_function_block_with_tools("<function=></function>", None);
+        assert!(matches!(e1, Err(ParserError::MissingField("name"))));
+        let e2 = XmlFunctionCodec::default().parse("<parameter=k>v</parameter>");
+        assert!(matches!(e2, Err(ParserError::Malformed(m)) if m.contains("<function=")));
+        let bads = "\n  \n \ntext\n<function=x><parameter=k>v</parameter>\n<function=f><parameter=k</function>\n<function=f><parameter=x>1</parameter><parameter=x>2</parameter></function>\np<function=f></function>\n<function=f></function>s\n<function=f>g<parameter=x>1</parameter></function>\n<function=f><parameter=x>1</parameter>g</function>\n<function=f></function><function=g></function>";
+        for bad in bads.split('\n').chain(["  \n "]) {
+            assert!(XmlFunctionCodec::default().parse(bad).is_err(), "{bad:?}");
         }
     }
-
-    #[test]
-    fn duplicate_parameters_and_unconsumed_content_are_rejected() {
-        for payload in [
-            "<function=f><parameter=x>1</parameter><parameter=x>2</parameter></function>",
-            "prefix<function=f></function>",
-            "<function=f></function>suffix",
-            "<function=f>garbage<parameter=x>1</parameter></function>",
-            "<function=f><parameter=x>1</parameter>garbage</function>",
-            "<function=f></function><function=g></function>",
-        ] {
-            assert!(
-                XmlFunctionCodec::default().parse(payload).is_err(),
-                "accepted {payload}"
-            );
-        }
-    }
-
-    #[test]
-    fn empty_payload_rejected() {
-        assert!(matches!(decode_err(""), ParserError::Malformed(_)));
-        assert!(matches!(decode_err("   \n  "), ParserError::Malformed(_)));
-    }
-
-    #[test]
-    fn no_parameters_yields_empty_args() {
-        let (name, args) = decode_one("<function=do_thing></function>");
-        assert_eq!(name, "do_thing");
-        assert_eq!(args, json!({}));
-    }
-
-    #[test]
-    fn malformed_parameter_tag_rejected() {
-        // `<parameter=k` — no closing `>` of the parameter open tag.
-        let err = decode_err("<function=f><parameter=k</function>");
-        assert!(matches!(err, ParserError::Malformed(_)));
-    }
-
-    #[test]
-    fn missing_function_open_rejected() {
-        let err = decode_err("<parameter=k>v</parameter>");
-        assert!(matches!(err, ParserError::Malformed(m) if m.contains("<function=")));
-    }
-}
-
-#[test]
-fn integrity_xml_preserves_spaces_and_newline() {
-    let (_, args) = parse_function_block_with_tools(
-        "<function=Write><parameter=content>    return 42\n</parameter></function>",
-        None,
-    )
-    .unwrap();
-    assert_eq!(args["content"], "    return 42\n");
 }
