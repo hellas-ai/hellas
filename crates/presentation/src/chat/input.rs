@@ -1,6 +1,7 @@
 use crate::ChatMessage;
 use anyhow::Context;
 use hellas_adaptors::{ContentPart, Input, InputItem, Message, ToolChoice};
+use std::collections::HashMap;
 
 pub(super) fn chat_tools(
     request: &hellas_adaptors::CanonicalExecution,
@@ -41,82 +42,229 @@ pub(super) fn chat_tools(
     Ok(tools)
 }
 
+#[derive(Default)]
+struct PendingCalls {
+    ids: Vec<Option<String>>,
+    index: HashMap<String, usize>,
+}
+
+impl PendingCalls {
+    fn push(&mut self, id: Option<String>) -> anyhow::Result<()> {
+        if let Some(id) = &id {
+            anyhow::ensure!(
+                self.index.insert(id.clone(), self.ids.len()).is_none(),
+                "duplicate tool call id {id:?} in assistant turn"
+            );
+        }
+        self.ids.push(id);
+        Ok(())
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn correlate(
+        self,
+        mut results: Vec<(Option<String>, ChatMessage)>,
+    ) -> anyhow::Result<Vec<ChatMessage>> {
+        anyhow::ensure!(
+            !self.ids.is_empty(),
+            "tool result has no preceding assistant tool call"
+        );
+        if self.ids.len() == 1 && results.len() == 1 {
+            let (actual, message) = results.pop().expect("single pending result");
+            match (self.ids[0].as_deref(), actual.as_deref()) {
+                (Some(expected), Some(actual)) => anyhow::ensure!(
+                    expected == actual,
+                    "tool result call_id {actual:?} does not match pending tool call {expected:?}"
+                ),
+                (None, Some(actual)) => anyhow::bail!(
+                    "tool result call_id {actual:?} cannot be matched to an id-less tool call"
+                ),
+                (Some(_), None) | (None, None) => {}
+            }
+            return Ok(vec![message]);
+        }
+        anyhow::ensure!(
+            self.index.len() == self.ids.len(),
+            "every tool call requires an id when multiple tool calls or results are present"
+        );
+        let mut slots: Vec<Option<ChatMessage>> = (0..self.ids.len()).map(|_| None).collect();
+        for (id, message) in results {
+            let id = id.context(
+                "tool result requires tool_call_id when multiple tool calls or results are present",
+            )?;
+            let &pos = self
+                .index
+                .get(&id)
+                .with_context(|| format!("unmatched tool result call_id {id:?}"))?;
+            anyhow::ensure!(
+                slots[pos].replace(message).is_none(),
+                "duplicate tool result for call_id {id:?}"
+            );
+        }
+        self.ids
+            .into_iter()
+            .zip(slots)
+            .map(|(id, message)| {
+                message.with_context(|| {
+                    format!("missing tool result for call_id {:?}", id.expect("checked"))
+                })
+            })
+            .collect()
+    }
+}
+
+#[derive(Default)]
+struct Transcript {
+    system: Vec<String>,
+    messages: Vec<ChatMessage>,
+    calls: PendingCalls,
+    results: Vec<(Option<String>, ChatMessage)>,
+}
+
+impl Transcript {
+    fn push(
+        &mut self,
+        msg: ChatMessage,
+        call_ids: Vec<Option<String>>,
+        result_id: Option<String>,
+    ) -> anyhow::Result<()> {
+        if matches!(msg.role.as_str(), "system" | "developer") {
+            if !msg.content.is_empty() {
+                self.system.push(msg.content);
+            }
+            return Ok(());
+        }
+        if msg.role == "tool" {
+            self.results.push((result_id, msg));
+            return Ok(());
+        }
+        if !self.results.is_empty() {
+            let calls = std::mem::take(&mut self.calls);
+            let results = std::mem::take(&mut self.results);
+            self.messages.extend(calls.correlate(results)?);
+        }
+        if msg.role == "assistant" {
+            for id in call_ids {
+                self.calls.push(id)?;
+            }
+        } else {
+            self.calls.clear();
+        }
+        self.messages.push(msg);
+        Ok(())
+    }
+
+    fn finish(mut self) -> anyhow::Result<Vec<ChatMessage>> {
+        if !self.results.is_empty() {
+            self.messages.extend(self.calls.correlate(self.results)?);
+        }
+        if !self.system.is_empty() {
+            self.messages.insert(
+                0,
+                ChatMessage {
+                    role: "system".into(),
+                    content: self.system.join("\n\n"),
+                    ..Default::default()
+                },
+            );
+        }
+        Ok(self.messages)
+    }
+}
+
 pub(super) fn text_chat_messages(
     input: &Input,
     instructions: Option<&str>,
     require_tool: bool,
 ) -> anyhow::Result<Vec<ChatMessage>> {
-    let mut messages = Vec::new();
-    if let Some(instructions) = instructions {
-        messages.push(ChatMessage {
-            role: "system".into(),
-            content: instructions.into(),
-            ..Default::default()
-        });
+    let mut out = Transcript::default();
+    if require_tool {
+        out.system
+            .push("Use one of the provided tools to answer this turn.".to_owned());
     }
+    if let Some(instructions) = instructions
+        && !instructions.is_empty()
+    {
+        out.system.push(instructions.to_owned());
+    }
+    let push_msg = |out: &mut Transcript, m: &Message| {
+        let ids = m.tool_calls.iter().map(|c| Some(c.id.clone())).collect();
+        out.push(text_chat_message(m)?, ids, None)
+    };
+    let push_raw = |out: &mut Transcript, v: &serde_json::Value| {
+        let (msg, ids, res_id) = raw_text_chat_message(v)?;
+        out.push(msg, ids, res_id)
+    };
     match input {
-        Input::Text(text) => messages.push(ChatMessage {
-            role: "user".into(),
-            content: text.clone(),
-            ..Default::default()
-        }),
+        Input::Text(text) => out.push(
+            ChatMessage {
+                role: "user".into(),
+                content: text.clone(),
+                ..Default::default()
+            },
+            Vec::new(),
+            None,
+        )?,
         Input::Messages(input) => {
             for message in input {
-                messages.push(text_chat_message(message)?);
+                push_msg(&mut out, message)?;
             }
         }
         Input::Items(items) => {
             for item in items {
-                messages.push(match item {
-                    InputItem::Message(message) => text_chat_message(message)?,
-                    InputItem::Raw(value) => raw_text_chat_message(value)?,
+                match item {
+                    InputItem::Message(message) => push_msg(&mut out, message)?,
+                    InputItem::Raw(value) => push_raw(&mut out, value)?,
                     InputItem::ToolCall {
                         namespace: Some(_), ..
                     } => anyhow::bail!("Qwen chat does not support tool namespaces"),
                     InputItem::ToolCall {
-                        name, arguments, ..
-                    } => raw_text_chat_message(&serde_json::json!({
-                        "role": "assistant", "content": null,
-                        "tool_calls": [{"function": {"name": name, "arguments": arguments}}]
-                    }))?,
-                    InputItem::ToolResult { output, .. } => text_chat_message(&Message {
-                        role: "tool".into(),
-                        content: output.clone(),
-                        name: None,
-                        tool_calls: Vec::new(),
-                    })?,
+                        id,
+                        name,
+                        arguments,
+                        ..
+                    } => push_raw(
+                        &mut out,
+                        &serde_json::json!({
+                            "role": "assistant", "content": null,
+                            "tool_calls": [{"id": id, "function": {"name": name, "arguments": arguments}}]
+                        }),
+                    )?,
+                    InputItem::ToolResult { call_id, output } => {
+                        anyhow::ensure!(
+                            !call_id.is_empty(),
+                            "tool result call_id must not be empty"
+                        );
+                        let msg = text_chat_message(&Message {
+                            role: "tool".into(),
+                            content: output.clone(),
+                            name: None,
+                            tool_calls: Vec::new(),
+                        })?;
+                        out.push(msg, Vec::new(), Some(call_id.clone()))?;
+                    }
                     InputItem::Reasoning(_) => {
                         anyhow::bail!("Qwen chat does not replay reasoning items")
                     }
-                });
+                }
             }
         }
     }
-    let mut system = Vec::new();
-    if require_tool {
-        system.push("Use one of the provided tools to answer this turn.".to_owned());
-    }
-    messages.retain(|message| {
-        if matches!(message.role.as_str(), "system" | "developer") {
-            if !message.content.is_empty() {
-                system.push(message.content.clone());
-            }
-            false
-        } else {
-            true
-        }
-    });
-    if !system.is_empty() {
-        messages.insert(
-            0,
-            ChatMessage {
-                role: "system".into(),
-                content: system.join("\n\n"),
-                ..Default::default()
-            },
-        );
-    }
-    Ok(messages)
+    out.finish()
+}
+
+fn optional_id(value: Option<&serde_json::Value>, field: &str) -> anyhow::Result<Option<String>> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let id = value
+        .as_str()
+        .with_context(|| format!("{field} must be a string"))?;
+    anyhow::ensure!(!id.is_empty(), "{field} must not be empty");
+    Ok(Some(id.to_owned()))
 }
 
 fn text_chat_message(message: &Message) -> anyhow::Result<ChatMessage> {
@@ -143,6 +291,10 @@ fn text_chat_message(message: &Message) -> anyhow::Result<ChatMessage> {
             .all(|call| call.arguments.is_object()),
         "tool call arguments must be an object"
     );
+    anyhow::ensure!(
+        message.tool_calls.iter().all(|call| !call.id.is_empty()),
+        "tool call id must not be empty"
+    );
     let mut content = String::new();
     for part in &message.content {
         match part {
@@ -165,7 +317,9 @@ fn text_chat_message(message: &Message) -> anyhow::Result<ChatMessage> {
     })
 }
 
-fn raw_text_chat_message(value: &serde_json::Value) -> anyhow::Result<ChatMessage> {
+fn raw_text_chat_message(
+    value: &serde_json::Value,
+) -> anyhow::Result<(ChatMessage, Vec<Option<String>>, Option<String>)> {
     let message = value
         .as_object()
         .context("chat input must be a message object")?;
@@ -192,6 +346,11 @@ fn raw_text_chat_message(value: &serde_json::Value) -> anyhow::Result<ChatMessag
             "system" | "developer" | "user" | "assistant" | "tool"
         ),
         "unsupported chat role {role:?}"
+    );
+    let tool_call_id = optional_id(message.get("tool_call_id"), "tool_call_id")?;
+    anyhow::ensure!(
+        tool_call_id.is_none() || role == "tool",
+        "only tool messages may set tool_call_id"
     );
     let value = hellas_adaptors::openai::chat_completions::message_content(message)?;
     let content = if value.is_null() {
@@ -234,7 +393,9 @@ fn raw_text_chat_message(value: &serde_json::Value) -> anyhow::Result<ChatMessag
         tool_calls.is_empty() || role == "assistant",
         "only assistant messages may call tools"
     );
+    let mut call_ids = Vec::with_capacity(tool_calls.len());
     for call in &mut tool_calls {
+        call_ids.push(optional_id(call.get("id"), "tool call id")?);
         let function = call
             .get_mut("function")
             .context("tool call requires a function")?;
@@ -253,11 +414,15 @@ fn raw_text_chat_message(value: &serde_json::Value) -> anyhow::Result<ChatMessag
             "tool call arguments must be an object"
         );
     }
-    Ok(ChatMessage {
-        role,
-        content,
-        tool_calls,
-    })
+    Ok((
+        ChatMessage {
+            role,
+            content,
+            tool_calls,
+        },
+        call_ids,
+        tool_call_id,
+    ))
 }
 
 #[cfg(test)]
@@ -564,5 +729,166 @@ mod tests {
             assert!(prompt.starts_with("<|im_start|>system"));
             assert!(!prompt.contains("DeferredToolPlaceholder"));
         }
+    }
+
+    #[test]
+    fn qa_parallel_results_keep_their_call_association() {
+        use hellas_adaptors::openai::{
+            chat_completions::OpenAiChatCompletionsAdaptor, responses::OpenAiResponsesAdaptor,
+        };
+        fn to_in<A: WireAdaptor>(ad: A, v: serde_json::Value) -> Input {
+            let p = ad.parse(RawRequest::from_value(v).unwrap()).unwrap();
+            ad.to_execution_request(&p).unwrap().canonical.input
+        }
+        let inputs = |(i1, v1): (&str, &str), (i2, v2): (&str, &str)| {
+            [
+                to_in(
+                    OpenAiChatCompletionsAdaptor,
+                    json!({"model":"qwen3","messages":[{"role":"user","content":"Compare."},{"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"get_a","arguments":"{}"}},{"id":"b","type":"function","function":{"name":"get_b","arguments":"{}"}}]},{"role":"tool","tool_call_id":i1,"content":v1},{"role":"tool","tool_call_id":i2,"content":v2}]}),
+                ),
+                to_in(
+                    OpenAiResponsesAdaptor,
+                    json!({"model":"qwen3","input":[{"role":"user","content":"Compare."},{"type":"function_call","call_id":"a","name":"get_a","arguments":"{}"},{"type":"function_call","call_id":"b","name":"get_b","arguments":"{}"},{"type":"function_call_output","call_id":i1,"output":v1},{"type":"function_call_output","call_id":i2,"output":v2}]}),
+                ),
+                to_in(
+                    AnthropicMessagesAdaptor,
+                    json!({"model":"qwen3","max_tokens":16,"messages":[{"role":"user","content":"Compare."},{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"get_a","input":{}},{"type":"tool_use","id":"b","name":"get_b","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":i1,"content":v1},{"type":"tool_result","tool_use_id":i2,"content":v2}]}]}),
+                ),
+            ]
+        };
+        let (ords, comps, swaps) = (
+            inputs(("a", "100"), ("b", "200")),
+            inputs(("b", "200"), ("a", "100")),
+            inputs(("b", "100"), ("a", "200")),
+        );
+        for i in 0..3 {
+            for q35 in [false, true] {
+                let render = |inp| {
+                    let m = text_chat_messages(inp, None, false).unwrap();
+                    crate::tests::template(q35).render(&m, &[]).unwrap()
+                };
+                let (ord, swap) = (render(&ords[i]), render(&swaps[i]));
+                assert_eq!(ord, render(&comps[i]));
+                assert_ne!(ord, swap);
+                assert!(ord.contains(
+                    "<tool_response>\n100\n</tool_response>\n<tool_response>\n200\n</tool_response>"
+                ));
+                assert!(swap.contains(
+                    "<tool_response>\n200\n</tool_response>\n<tool_response>\n100\n</tool_response>"
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_tool_correlation_scales_reuses_ids_and_validates_boundaries() {
+        let tc = |id: &str| InputItem::ToolCall {
+            id: id.into(),
+            name: "f".into(),
+            namespace: None,
+            arguments: json!({}),
+        };
+        let tr = |id: &str, out: &str| InputItem::ToolResult {
+            call_id: id.into(),
+            output: vec![ContentPart::Text {
+                text: out.into(),
+                cache: None,
+            }],
+        };
+        let asst = |ids: &[Option<&str>]| {
+            let calls: Vec<_> = ids.iter().map(|id| json!({"id":id,"type":"function","function":{"name":"f","arguments":"{}"}})).collect();
+            InputItem::Raw(json!({"role":"assistant","tool_calls":calls}))
+        };
+        let tool = |id: Option<&str>, out: &str| {
+            InputItem::Raw(json!({"role":"tool","tool_call_id":id,"content":out}))
+        };
+        let u = || InputItem::Message(Message::text("user", "hi"));
+        let run = |items| text_chat_messages(&Input::Items(items), None, false);
+
+        // 256-call reversed batch + round-2 ID reuse + mixed raw/canonical + hoisted system.
+        let ids: Vec<_> = (0..256).map(|i| format!("c{i}")).collect();
+        let refs: Vec<_> = ids.iter().map(|s| Some(s.as_str())).collect();
+        let mut items = vec![u(), asst(&refs)];
+        items.extend(
+            (0..256)
+                .rev()
+                .map(|i| tool(Some(&ids[i]), &format!("v{i}"))),
+        );
+        items.extend([
+            asst(&[Some("c0")]),
+            InputItem::Message(Message::text("system", "Hoist.")),
+            tc("c1"),
+            tr("c1", "canon"),
+            tool(Some("c0"), "raw"),
+        ]);
+        let msgs = run(items).unwrap();
+        assert_eq!(
+            (msgs[0].role.as_str(), msgs[0].content.as_str()),
+            ("system", "Hoist.")
+        );
+        let outs: Vec<_> = msgs
+            .iter()
+            .filter(|m| m.role == "tool")
+            .map(|m| m.content.as_str())
+            .collect();
+        let exp: Vec<_> = (0..256)
+            .map(|i| format!("v{i}"))
+            .chain(["raw".into(), "canon".into()])
+            .collect();
+        assert_eq!(outs, exp);
+
+        // Unambiguous single ID-less legacy, Input::Messages, and unanswered groups pass.
+        assert_eq!(
+            run(vec![u(), asst(&[None]), tool(None, "ok")]).unwrap()[2].content,
+            "ok"
+        );
+        let mut a_msg = Message::text("assistant", "");
+        a_msg.tool_calls.push(HistoricalToolCall {
+            id: "x".into(),
+            name: "f".into(),
+            arguments: json!({}),
+        });
+        let m_in = Input::Messages(vec![
+            Message::text("user", "hi"),
+            a_msg,
+            Message::text("tool", "ok"),
+        ]);
+        assert_eq!(
+            text_chat_messages(&m_in, None, false).unwrap()[2].content,
+            "ok"
+        );
+        assert_eq!(run(vec![u(), tc("a"), tc("b"), u()]).unwrap().len(), 4);
+
+        // Reject unmatched, stray, stale, duplicate, partial, missing-ID, and empty-ID cases.
+        let (a, b, c) = (Some("a"), Some("b"), Some("c"));
+        for bad in [
+            vec![u(), asst(&[a]), tool(b, "1")],
+            vec![u(), asst(&[a, b]), tool(a, "1"), tool(c, "2")],
+            vec![u(), tool(a, "1")],
+            vec![u(), asst(&[a]), u(), tool(a, "1")],
+            vec![u(), asst(&[a]), tool(a, "1"), tool(a, "2")],
+            vec![u(), asst(&[a, b]), tool(a, "1"), tool(a, "2")],
+            vec![u(), asst(&[a, a]), tool(a, "1")],
+            vec![u(), tc("dup"), tc("dup")],
+            vec![u(), tc("a"), tc("b"), tr("b", "2")],
+            vec![u(), tc("a"), tc("b"), tr("a", "1"), u()],
+            vec![u(), asst(&[a, None]), tool(a, "1"), tool(b, "2")],
+            vec![u(), asst(&[a, b]), tool(a, "1"), tool(None, "2")],
+            vec![u(), asst(&[None]), tool(a, "1")],
+            vec![u(), asst(&[Some("")]), tool(Some(""), "1")],
+        ] {
+            assert!(run(bad).is_err());
+        }
+
+        // Discarding a large unanswered batch releases PendingCalls capacity.
+        let mut pending = PendingCalls::default();
+        for i in 0..256 {
+            pending.push(Some(format!("big_{i}"))).unwrap();
+        }
+        assert!(pending.index.capacity() >= 256);
+        pending.clear();
+        assert_eq!((pending.ids.capacity(), pending.index.capacity()), (0, 0));
+        pending.push(Some("small".into())).unwrap();
+        assert!(pending.index.capacity() < 32);
     }
 }
