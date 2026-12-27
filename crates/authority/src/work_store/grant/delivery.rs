@@ -36,6 +36,14 @@ impl DeliveryEntry {
 }
 
 const MAX_DELIVERIES: usize = 1024;
+/// The last slots go only to subjects holding fewer than `RESERVED_EACH`, so
+/// filling them takes at least `RESERVED_DELIVERIES / RESERVED_EACH` = 32
+/// subjects however many streams each opens. The rest still covers every open
+/// job at once: a result stream, an upload scope and an execution scope each.
+const RESERVED_DELIVERIES: usize = 256;
+const _: () = assert!(MAX_DELIVERIES - RESERVED_DELIVERIES == 3 * super::store::MAX_OPEN_JOBS);
+/// Enough for a job, its content scopes and a few reads or reconnects.
+const RESERVED_EACH: usize = 8;
 impl DeliveryEntry {
     fn per_subject(&self) -> usize {
         match self {
@@ -60,22 +68,36 @@ impl NodeStore {
         entry: DeliveryEntry,
         now: UnixMillis,
     ) -> Result<(), NodeStoreError> {
-        self.refresh_deliveries(now);
-        if self.deliveries.len() >= MAX_DELIVERIES
-            || self
-                .deliveries
-                .iter()
-                .filter(|(owner, other)| {
-                    *owner == subject
-                        && std::mem::discriminant(other) == std::mem::discriminant(&entry)
-                })
-                .count()
-                >= entry.per_subject()
-        {
-            return Err(GrantError::StateCapacity.into());
+        self.prune_deliveries();
+        if !self.has_room(subject, &entry) {
+            // Only a refusal needs the authority of every held response
+            // rechecked: those that lost theirs give up their slots.
+            self.refresh_deliveries(now);
+            if !self.has_room(subject, &entry) {
+                return Err(GrantError::StateCapacity.into());
+            }
         }
         self.deliveries.push((subject, entry));
         Ok(())
+    }
+
+    fn has_room(&self, subject: PrincipalId, entry: &DeliveryEntry) -> bool {
+        let kind = std::mem::discriminant(entry);
+        let (mut held, mut same_kind) = (0, 0);
+        for (_, other) in self
+            .deliveries
+            .iter()
+            .filter(|(owner, _)| *owner == subject)
+        {
+            held += 1;
+            same_kind += usize::from(std::mem::discriminant(other) == kind);
+        }
+        let limit = if held < RESERVED_EACH {
+            MAX_DELIVERIES
+        } else {
+            MAX_DELIVERIES - RESERVED_DELIVERIES
+        };
+        self.deliveries.len() < limit && same_kind < entry.per_subject()
     }
 
     pub(crate) fn refresh_deliveries(&mut self, now: UnixMillis) {

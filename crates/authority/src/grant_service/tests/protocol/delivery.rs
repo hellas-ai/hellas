@@ -464,3 +464,29 @@ async fn rpc_revocation_blocks_stream_body_and_end_at_the_carrier() {
         }
     }
 }
+
+#[tokio::test]
+async fn sec_pay_sec_03_delivery_reservation_protects_light_tenants() {
+    use crate::work_store::grant::delivery::DeliveryEntry::Work;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut st, _, _, lasting, req) = expiring_access(dir.path(), AccessTarget::Credential).await;
+    let now = UnixMillis(1000);
+    let mut open = |s, lim| -> Vec<_> {
+        let sub = hellas_channel::test_support::principal(s).0;
+        let f = |_| {
+            let d = Arc::new(Delivery::verify(&st, &lasting, &req, now).unwrap());
+            st.register_delivery(sub, Work(Arc::downgrade(&d)), now)
+                .ok()
+                .map(|()| d)
+        };
+        (0..lim).map_while(f).collect()
+    };
+    let mut heavy: Vec<_> = (1..=3).map(|s| open(s, 300)).collect();
+    let light: Vec<_> = (4..=34).map(|s| open(s, 300)).collect();
+    assert!(heavy.iter().all(|h| h.len() == 256) && open(1, 1).is_empty());
+    assert!(light.iter().all(|l| l.len() == 8));
+    let (_n, _l) = (open(35, 1), open(36, 300));
+    assert_eq!((_n.len(), _l.len(), open(37, 1).len()), (1, 7, 0));
+    heavy.pop();
+    assert_eq!(open(37, 300).len(), 8);
+}
