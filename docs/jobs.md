@@ -229,6 +229,14 @@ buffer) or `input:NAME`, where `--input FILE` supplies the bytes of input
 most you accept for the provider's flat per-job price. The provider checks the arguments against the
 program signature before calling it.
 
+A plan may make at most 1,024 calls before its step loop, and may name at most
+32 GiB in one zeroed buffer and 64 GiB in conservative peak live zeroed memory
+before step-output rebinding (accounting for surviving setup buffers,
+first-to-later and later-to-later step overlap, and buffers carried across
+steps in rebound slots). The requester and the provider both refuse a larger
+plan before any payment is signed. These are protocol limits, not a promise
+that the provider's GPU has that much memory.
+
 Sources must be self-contained: include every stdlib definition the program
 uses. The provider compiles exactly the shipped sources with the named
 evaluator, including on a cache miss or preflight; it supplies no implicit
