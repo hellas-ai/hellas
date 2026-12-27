@@ -426,9 +426,9 @@ impl<const N: usize, P: MessagePipe> MuxDriver<N, P> {
             }
             Command::Consumed { key, bytes } => {
                 if let Some(slot) = self.live(key)
-                    && let Err(error) = self.mux.consume(slot, bytes)
+                    && let Err(error) = self.mux.consume_body(slot, bytes)
                 {
-                    tracing::warn!("mux consume error: {error}");
+                    tracing::warn!("mux consume_body error: {error}");
                 }
             }
         }

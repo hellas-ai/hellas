@@ -925,10 +925,7 @@ pub(crate) async fn run_paid(
             session.assurance(),
             true,
         )
-        .map_err(pre)?;
-    let job = Job::from_input(price, input)
-        .map_err(pre)?
-        .with_source_hints(request.source_hints());
+        .map_err(pre);
     let tracked = attempt.is_some();
     let mut purchase = match attempt.as_deref_mut() {
         Some(attempt) => {
@@ -940,6 +937,10 @@ pub(crate) async fn run_paid(
         }
         None => None,
     };
+    // Fresh admission runs only after any prior proposal intent is routed to recovery.
+    let job = Job::from_input(price, input?)
+        .map_err(pre)?
+        .with_source_hints(request.source_hints());
     // An untracked request first resumes the channel's retained work; it
     // never proposes this request, so its failure leaves fallback open. A
     // tracked attempt recovers only itself.

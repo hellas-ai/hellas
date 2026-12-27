@@ -49,7 +49,10 @@ it pays the request fee. A metered 2xx is cut when its stream ends before the pr
 terminal; only complete, ordered usage reports before the cut are billed.
 Usage that is missing, repeated, malformed or over its bound at a terminal
 is an accounting fault: it pays nothing and counts against the grant's
-unverified allowance. The seller signs response fields on the operation's
+unverified allowance. Under `http-0.0.4`, any second Responses terminal event
+(`response.completed`, `response.incomplete` or `response.failed`), even
+without usage, is also an accounting fault; contracts signed under `http-0.0.3`
+retain their original parser rules during verification. The seller signs response fields on the operation's
 allowlist, which must include Content-Type and Retry-After for metered
 operations. Generic egress signs all end-to-end response fields. Both products
 exclude credentials, account fields, Set-Cookie, hop-by-hop and Connection-nominated

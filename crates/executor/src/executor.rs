@@ -489,15 +489,19 @@ impl ExecutorHandle {
             .filter(|s| s.input == prepared.request.input)
             .ok_or_else(|| invalid(&"missing accepted Fetch selection"))?;
         let (admission, credentials) = selection.dispatch(&policy).map_err(|e| invalid(&e))?;
+        let route = FetchRoute::new(&request.service, &request.method);
         let entry = self
             .inner
             .config
             .fetch_routes
-            .entry(&FetchRoute::new(&request.service, &request.method))
-            .ok_or_else(|| invalid(&"Fetch route unavailable"))?;
-        if entry.execution_environment() != prepared.request.execution_environment {
-            return Err(invalid(&"Fetch route manifest mismatch"));
-        }
+            .entry_for(&route, prepared.request.execution_environment)
+            .ok_or_else(|| {
+                if self.inner.config.fetch_routes.has_route(&route) {
+                    invalid(&"Fetch route manifest mismatch")
+                } else {
+                    invalid(&"Fetch route unavailable")
+                }
+            })?;
         let call = FetchCall::new(
             request.service,
             request.method,

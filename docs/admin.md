@@ -206,11 +206,14 @@ and submits it against the observed daemon revision. Set paid policy through
 
 Each Fetch admission in a resource's `invocation_policy` carries a required
 `contract` descriptor. The descriptor selects a compiled request/result
-schema and commits the adapter, driver and egress terms. The only schema is
-`http_v2`; unsupported schemas deny. Its contract is:
+schema and commits the adapter, driver and egress terms. New offers and jobs
+use `http_v3` (`http-0.0.4`); `http_v2` is retained only for verifying and
+draining legacy `http-0.0.3` contracts (excluding interim unversioned
+`491b0f5a` peers); unsupported schemas or mismatched pairs deny. The current
+contract is:
 
 ```json
-{"adaptor":"http-0.0.3","schema":"http_v2","driver":"https-request-roots-and-spki-no-redirect-0.0.2","egress":"request_url"}
+{"adaptor":"http-0.0.4","schema":"http_v3","driver":"https-request-roots-and-spki-no-redirect-0.0.2","egress":"request_url"}
 ```
 
 `"egress":"request_url"` takes the URL and, for HTTPS, the TLS terms from the
@@ -328,7 +331,7 @@ resource kind, `openai_responses` or `external_responses` upstream,
 gateway presentation. A document that names them is refused. A Responses share
 is an HTTP resource with an `openai-responses-v1` operation, as
 `backend add-responses` writes (below).
-The HTTP wire rules use the `http_v2` schema and a new manifest ID. Reissue contracts and policies that name a previous HTTP manifest or a fixed endpoint. The Fetch input transcript now signs a product event. Buyers must sign fresh requests, and operators must reissue resource policies with materialised response headers. New paid and grant journals record the accepted Fetch selection, and paid authorizations commit to that selection. For incompatible journals, see [Node home format](nix.md#node-home-format).
+The HTTP wire rules use the `http_v3` schema (`http-0.0.4`) and a new manifest ID. Reissue contracts and policies that name a previous HTTP manifest or a fixed endpoint; upgraded providers decline fresh paid offers while a persisted `http-0.0.3` (`http_v2`) policy remains installed, while continuing to serve existing live channels. The Fetch input transcript now signs a product event. Buyers must sign fresh requests, and operators must reissue resource policies with materialised response headers. New paid and grant journals record the accepted Fetch selection, and paid authorizations commit to that selection. For incompatible journals, see [Node home format](nix.md#node-home-format).
 
 `hellas fetch` runs only under the HTTPS contract its caller names with
 `--contract`: `http`, the contract built into the release, or an exact
@@ -511,9 +514,15 @@ terms with checked revisions, preserving usage and reservations. It resumes afte
 an interrupted creation. With the same validity duration, an unchanged live grant
 keeps its original expiry, so a second device's share does not invalidate the
 first. A changed duration or an expired grant starts a new validity period on the
-same grant. A revoked grant stays revoked. Concurrent edits fail their revision
-check; inspect and rerun. Each successful call issues a new credential for the
-contact's device, so use a new output path.
+same grant. A revoked grant stays revoked. A share is refused while a different
+grant in force already gives the recipient one of its allowances, such as an
+embedder sharing `A` and then `A` with `B`: the two would overwrite each other’s
+terms. Share the same resources to change a derived grant, or revoke it first.
+A legacy grant created with a custom grant ID cannot be updated in place even
+for the exact same resource selection: revoke it first, re-run the share to
+migrate to the derived grant ID, and replace the recipient's credential bundle.
+Concurrent edits fail their revision check; inspect and rerun. Each successful
+call issues a new credential for the contact's device, so use a new output path.
 
 ## Access files
 
@@ -661,6 +670,8 @@ Embedders use `hellas_share::SharedUpstream::configure` to attach an HTTP
 resource to a daemon document, then open `hellas_sdk::daemon::Core`.
 `hellas_share::prepare_grant` configures the recipient’s budgets and allowances
 and returns a device-bound bundle to store before issuing its credential.
+Prepare shares for one recipient one at a time: the check for overlapping grants
+is not atomic with issuing.
 `hellas admin work publish --resource NAME --terms terms.json --expected-revision N`
 approves a fixed-price job offer for that named resource. Every paid Fetch offer
 names a configured resource and carries exactly its invocation policy, operations

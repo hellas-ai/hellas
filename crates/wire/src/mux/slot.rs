@@ -60,6 +60,9 @@ pub struct StreamSlot {
     pub local_recv_credit: u32,
     /// Maximum unconsumed body bytes accepted from the peer.
     pub local_credit_high_water: u32,
+    /// Remaining unread Body frames accepted before resetting the stream.
+    pub local_recv_frames: u32,
+    pub local_recv_frames_max: u32,
     /// Per-slot outbound staging queue. Bounded at SLOT_QUEUE_CAP.
     /// Credit frames are pushed to the FRONT so they ship ahead of
     /// any queued Body frames — otherwise a slot with a backed-up
@@ -77,6 +80,19 @@ pub struct StreamSlot {
     pub local_terminal: bool,
 }
 
+/// Bodies one stream may hold unread, given its byte window.
+///
+/// Credit counts payload bytes, so it bounds neither empty bodies nor the
+/// queue overhead of tiny ones. This limit is the receiver's own: credit is an
+/// agreement with the peer, and charging a body more than its length would
+/// reset senders that count only bytes. A sender reaches it only by leaving
+/// this many bodies unread that average under 16 bytes; at 16 bytes or more
+/// its credit runs out first. The floor keeps small windows usable.
+const fn unread_body_limit(stream_window: u32) -> u32 {
+    let limit = stream_window / 16;
+    if limit < 256 { 256 } else { limit }
+}
+
 impl StreamSlot {
     /// A freshly-opened slot. Local vs remote origin is not tracked — it
     /// drives no logic and never survived hibernation. `generation` is
@@ -88,6 +104,8 @@ impl StreamSlot {
             peer_recv_credit: stream_window,
             local_recv_credit: stream_window,
             local_credit_high_water: stream_window,
+            local_recv_frames: unread_body_limit(stream_window),
+            local_recv_frames_max: unread_body_limit(stream_window),
             send_queue: std::collections::VecDeque::with_capacity(SLOT_QUEUE_CAP),
             peer_terminal: false,
             local_terminal: false,

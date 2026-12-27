@@ -1,11 +1,14 @@
 use std::str::FromStr;
 
-use hellas_xet::{Chunk, XetHash, file_hash, xorb_hash};
+use hellas_xet::XetHash;
+#[cfg(feature = "std")]
+use hellas_xet::{Chunk, file_hash, xorb_hash};
 #[cfg(feature = "chunking")]
 use hellas_xet::{chunk, chunk_hash};
 
 // Published by xet-team/xet-spec-reference-files at
 // c4aa3a3f15b1395fff5ce934784bf6c8f2d62de8.
+#[cfg(feature = "std")]
 const CHUNK_LIST: &str =
     include_str!("vectors/Electric_Vehicle_Population_Data_20250917.csv.chunks");
 
@@ -51,6 +54,7 @@ fn published_chunk_data_and_boundaries_match() {
 }
 
 #[test]
+#[cfg(feature = "std")]
 fn published_file_and_xorb_hashes_match() {
     let chunks: Vec<_> = CHUNK_LIST
         .lines()

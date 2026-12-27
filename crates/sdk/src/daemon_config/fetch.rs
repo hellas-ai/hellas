@@ -62,9 +62,10 @@ impl super::Backend {
         let executor = context.child("executor");
         let policy = self.fetch_policy()?;
         let route = FetchRoute::new(service, method);
-        let entry = upstream.entry(context)?;
         let mut routes = FetchRouteRegistry::new();
-        routes.register(route, entry)?;
+        for entry in upstream.entries(context)? {
+            routes.register(route.clone(), entry)?;
+        }
         let mut config = ExecutorSpawnConfig::new(signer, routes);
         config.fetch_max_in_flight = self.max_in_flight.get();
         config.fetch_queue_capacity = 0;
@@ -102,10 +103,14 @@ impl Upstream {
         Ok(())
     }
 
-    fn entry(
+    /// Register both current (`http-0.0.4`) and legacy (`http-0.0.3`) entries
+    /// sharing one provider instance so restored live `http-0.0.3` channels
+    /// keep running after upgrade, while `Backend::fetch_policy()` advertises
+    /// only `http-0.0.4` for new offers.
+    fn entries(
         &self,
         context: commonware_runtime::tokio::Context,
-    ) -> Result<FetchRouteEntry, crate::daemon::Error> {
+    ) -> Result<Vec<FetchRouteEntry>, crate::daemon::Error> {
         let Self::Http {
             allowed_hosts,
             plain_http_hosts,
@@ -125,20 +130,26 @@ impl Upstream {
                 })
             })
             .collect::<Result<_, Box<dyn std::error::Error + Send + Sync>>>()?;
-        Ok(FetchRouteEntry::new(
-            Arc::new(
-                hellas_providers::HttpFetchProvider::new(
-                    hellas_providers::HttpEgressPolicy {
-                        allowed_hosts: allowed_hosts.clone(),
-                        plain_http_hosts: plain_http_hosts.clone(),
-                        allow_private_addresses: *allow_private_addresses,
-                    },
-                    credentials,
-                    context,
-                )?
-                .with_silence_timeout_seconds(*silence_timeout_seconds),
-            ),
-            Arc::new(hellas_providers::HttpFetchAdaptorFactory::new()?),
-        )?)
+        let current = hellas_providers::HttpFetchProvider::new(
+            hellas_providers::HttpEgressPolicy {
+                allowed_hosts: allowed_hosts.clone(),
+                plain_http_hosts: plain_http_hosts.clone(),
+                allow_private_addresses: *allow_private_addresses,
+            },
+            credentials,
+            context,
+        )?
+        .with_silence_timeout_seconds(*silence_timeout_seconds);
+        let mut entries = Vec::with_capacity(2);
+        for version in [
+            hellas_fetch::HttpAdaptorVersion::V0_0_4,
+            hellas_fetch::HttpAdaptorVersion::V0_0_3,
+        ] {
+            entries.push(FetchRouteEntry::new(
+                Arc::new(current.with_adaptor_version(version)?),
+                Arc::new(hellas_providers::HttpFetchAdaptorFactory::new_for(version)?),
+            )?);
+        }
+        Ok(entries)
     }
 }

@@ -1,6 +1,7 @@
 //! Bounded extraction shared by telemetry and quota settlement. Parsing never
 //! changes forwarded bytes. Strict accounting requires a complete profile;
 //! telemetry keeps cumulative maxima from partial, imperfect vendor streams.
+use crate::HttpAdaptorVersion;
 use crate::dialect::Dialect;
 use crate::outcome::{Ending, Exchange, Reported, Tokens};
 use crate::profile::Profile;
@@ -71,6 +72,7 @@ pub struct Usage {
     pub cache_write: Option<u64>,
     pub overflow: bool,
     mode: Mode,
+    version: HttpAdaptorVersion,
     /// A non-SSE body, held whole until EOF.
     pending: Vec<u8>,
     frames: crate::sse::SseDecoder,
@@ -89,8 +91,12 @@ pub struct Usage {
 }
 impl Usage {
     pub fn new(mode: Mode) -> Self {
+        Self::with_version(HttpAdaptorVersion::CURRENT, mode)
+    }
+    pub fn with_version(version: HttpAdaptorVersion, mode: Mode) -> Self {
         Self {
             mode,
+            version,
             ..Default::default()
         }
     }
@@ -289,6 +295,23 @@ impl Usage {
             observer(&value);
         }
         let kind = value.get("type").and_then(Value::as_str);
+        let responses_terminal = self.mode == Mode::Strict(Dialect::OpenaiResponses)
+            && self.sse
+            && matches!(
+                kind,
+                Some("response.completed" | "response.incomplete" | "response.failed")
+            );
+        // Under http-0.0.4, the first terminal decides billing. A second, even
+        // without usage, contradicts it, so neither can be trusted. Under
+        // legacy http-0.0.3, a second terminal without usage replaced
+        // `self.terminal` while keeping the first terminal's counters.
+        if self.version.rejects_duplicate_responses_terminal()
+            && responses_terminal
+            && self.terminal.is_some()
+        {
+            self.fail(UsageFault::Malformed);
+            return;
+        }
         if let Some(profile) = self.error_profile
             && bytes.len() <= MAX_ERROR_BYTES
             && let Some(code) = vendor_error(profile, self.sse, &value)
@@ -312,10 +335,7 @@ impl Usage {
             Mode::Strict(Dialect::OpenaiChat) => value.get("usage"),
             Mode::Strict(_) if !self.sse => value.get("usage"),
             Mode::Strict(Dialect::OpenaiResponses) => {
-                if matches!(
-                    kind,
-                    Some("response.completed" | "response.incomplete" | "response.failed")
-                ) {
+                if responses_terminal {
                     // Usage counts only from the terminal event.
                     self.sentinel = true;
                     self.terminal = Some(kind != Some("response.failed"));
@@ -468,7 +488,15 @@ impl std::ops::Deref for UsageDecoder {
 }
 impl UsageDecoder {
     pub fn new(mode: Mode, content_type: Option<&str>, encoding: Option<&str>) -> Self {
-        let mut usage = Usage::new(mode);
+        Self::with_version(HttpAdaptorVersion::CURRENT, mode, content_type, encoding)
+    }
+    pub fn with_version(
+        version: HttpAdaptorVersion,
+        mode: Mode,
+        content_type: Option<&str>,
+        encoding: Option<&str>,
+    ) -> Self {
+        let mut usage = Usage::with_version(version, mode);
         usage.sse = content_type.is_some_and(|v| {
             v.split(';')
                 .next()
@@ -737,10 +765,14 @@ pub struct ExchangeReader {
 impl ExchangeReader {
     /// A reader that never decodes a body: a profile operation requests the
     /// identity encoding, and every endpoint must read the same evidence
-    /// whatever codecs it was built with.
+    /// whatever codecs it was built with. Uses [`HttpAdaptorVersion::CURRENT`].
     pub fn new(profile: Option<&Profile>) -> Self {
+        Self::for_version(HttpAdaptorVersion::CURRENT, profile)
+    }
+    /// A reader bound to a specific negotiated [`HttpAdaptorVersion`].
+    pub fn for_version(version: HttpAdaptorVersion, profile: Option<&Profile>) -> Self {
         let dialect = profile.and_then(Profile::dialect);
-        let mut usage = Usage::new(dialect.map_or(Mode::Telemetry, Mode::Strict));
+        let mut usage = Usage::with_version(version, dialect.map_or(Mode::Telemetry, Mode::Strict));
         usage.error_profile = profile.map(Profile::error_dialect);
         Self {
             dialect,
@@ -751,14 +783,36 @@ impl ExchangeReader {
             malformed: false,
         }
     }
+    /// Verify a signed exchange under [`HttpAdaptorVersion::CURRENT`].
+    ///
+    /// Settlement verifiers that can replay jobs negotiated under an earlier
+    /// contract version should call [`Self::verified_for`] with the contract's
+    /// parsed adaptor version.
     pub fn verified<E>(
         profile: Option<&Profile>,
         credentialed: bool,
         events: impl Iterator<Item = Result<crate::http::HttpResponseEvent, E>>,
         ending: Ending,
     ) -> Option<ClassifiedExchange> {
+        Self::verified_for(
+            HttpAdaptorVersion::CURRENT,
+            profile,
+            credentialed,
+            events,
+            ending,
+        )
+    }
+    /// Verify a signed exchange under an explicit negotiated
+    /// [`HttpAdaptorVersion`].
+    pub fn verified_for<E>(
+        version: HttpAdaptorVersion,
+        profile: Option<&Profile>,
+        credentialed: bool,
+        events: impl Iterator<Item = Result<crate::http::HttpResponseEvent, E>>,
+        ending: Ending,
+    ) -> Option<ClassifiedExchange> {
         use crate::http::HttpResponseEvent;
-        let mut reader = Self::new(profile);
+        let mut reader = Self::for_version(version, profile);
         let mut retry_after = None;
         for event in events {
             match event.ok()? {

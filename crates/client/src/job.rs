@@ -438,6 +438,38 @@ impl Job {
                 policy.fixed_price, self.price
             )));
         }
+        if let JobInput::Fetch { contract, .. } = self.input.as_ref() {
+            let local = FetchContract::http()?.manifest_id();
+            if contract.manifest_id() != local {
+                return Err(invalid(format!(
+                    "Fetch contract {} is not this node's {}; nothing was signed or paid.",
+                    contract.adaptor(),
+                    hellas_fetch::HTTP_ADAPTOR,
+                )));
+            }
+            let offered: Vec<_> = policy
+                .invocation_policy
+                .admissions
+                .iter()
+                .filter_map(|e| match e {
+                    hellas_rpc::protocol::invocation::Admission::Fetch { admission } => {
+                        Some(&admission.contract)
+                    }
+                    _ => None,
+                })
+                .collect();
+            if !offered.is_empty() && !offered.iter().any(|c| c.manifest_id() == local) {
+                let names = offered
+                    .iter()
+                    .map(|c| c.adaptor())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(invalid(format!(
+                    "the offer's Fetch contract ({names}) is not this node's {}; nothing was signed or paid.",
+                    hellas_fetch::HTTP_ADAPTOR,
+                )));
+            }
+        }
         self.input.admits(&policy.invocation_policy, true)
     }
     pub fn canonical_bytes(&self) -> Vec<u8> {
