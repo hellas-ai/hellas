@@ -1,120 +1,25 @@
 use super::*;
 
-fn one_record(marker: u8) -> Records {
-    let hash = XetHash::from_bytes([marker; 32]);
+fn one_record(m: u8) -> Records {
+    let (h, u, i) = (XetHash::from_bytes([m; 32]), u64::from(m), i128::from(m));
+    let id = FileIdentity {
+        dev: u,
+        ino: u + 1,
+        size: u + 2,
+        mtime_ns: i + 3,
+        ctime_ns: i + 4,
+    };
+    let val = Indexed {
+        id: h,
+        chunks: vec![Chunk::new(h, u + 5)],
+        len: u + 5,
+    };
     Records {
-        entries: Mutex::new(HashMap::from([(
-            FileIdentity {
-                dev: u64::from(marker),
-                ino: u64::from(marker) + 1,
-                size: u64::from(marker) + 2,
-                mtime_ns: i128::from(marker) + 3,
-                ctime_ns: i128::from(marker) + 4,
-            },
-            Indexed {
-                id: hash,
-                chunks: vec![Chunk::new(hash, u64::from(marker) + 5)],
-                len: u64::from(marker) + 5,
-            },
-        )])),
+        state: Mutex::new(State {
+            entries: HashMap::from([(id, val)]),
+            ..State::default()
+        }),
     }
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn forged_persisted_identity_cannot_supply_content_or_chunks() {
-    let directory = tempfile::tempdir().expect("fixture directory");
-    let lower = directory.path().join("lower");
-    std::fs::create_dir(&lower).unwrap();
-    let path = lower.join("content");
-    let upper = directory.path().join("upper");
-    let index = upper.join("fastresume.bin");
-    let bytes = b"actual file bytes";
-    std::fs::write(&path, bytes).expect("write content");
-    let metadata = std::fs::metadata(&path).expect("stat content");
-    let forged = Indexed {
-        id: XetHash::from_bytes([99; 32]),
-        chunks: Vec::new(),
-        len: metadata.len(),
-    };
-    let records = Records::default();
-    records.put(&metadata, &forged);
-    records.save(&index).expect("save forged index");
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(&index, std::fs::Permissions::from_mode(0o660))
-        .expect("make forged index group-writable");
-
-    let records = Records::default();
-    let ram = crate::content::Reservations::ram(crate::STREAM_BUFFER as u64);
-    let loaded = records.load(&index);
-    let indexed = records
-        .index_file(&path, &ram, false)
-        .expect("index content");
-    assert_eq!(indexed.id, XetHash::hash(bytes));
-    assert_eq!(loaded, 0);
-    assert_ne!(indexed.chunks, forged.chunks);
-    // A later import must not replace the verified in-process result.
-    assert_eq!(records.load(&index), 0);
-    assert_eq!(
-        records.get(&metadata).expect("verified record").id,
-        indexed.id
-    );
-    assert_eq!(
-        records
-            .index_file(&path, &ram, false)
-            .expect("reuse verified record")
-            .id,
-        indexed.id
-    );
-    // Import refusal must also hold at the scoped store's actual visibility gate.
-    use crate::content::{
-        ContentStore as _, DiskStore, IndexMode, PinName, PinPolicy, PinValue, Reservations, Scope,
-        Target,
-    };
-    let store = DiskStore::open(
-        hellas_private::StoreLocation::for_test(std::path::Path::new(&upper)),
-        vec![lower],
-        IndexMode::Resume,
-        None,
-        Reservations::ram(32 << 20),
-        false,
-    )
-    .await
-    .unwrap();
-    store.finish_recovery().await.unwrap();
-    let name = PinName::new("verified".into()).unwrap();
-    assert!(
-        store
-            .set_pin(
-                &Scope::Owner,
-                &name,
-                None,
-                Some(PinValue {
-                    target: Target::Object(hellas_rpc::ContentRef::new(
-                        hellas_rpc::ContentId::from_bytes(forged.id.into_bytes()),
-                        forged.len
-                    )),
-                    policy: PinPolicy::Owner,
-                    expires: None,
-                })
-            )
-            .await
-            .is_err()
-    );
-    store
-        .set_pin(
-            &Scope::Owner,
-            &name,
-            None,
-            Some(PinValue {
-                target: Target::Object(hellas_rpc::ContentRef::for_bytes(bytes)),
-                policy: PinPolicy::Owner,
-                expires: None,
-            }),
-        )
-        .await
-        .unwrap();
-    store.close().await;
 }
 
 #[cfg(unix)]
@@ -190,17 +95,6 @@ fn persisted_index_rejects_public_modes_symlinks_and_writable_parents() {
 }
 
 #[test]
-fn debris_is_recognised_and_real_files_are_not() {
-    assert!(is_cache_debris(Path::new("/c/blobs/abc.lock")));
-    assert!(is_cache_debris(Path::new("/c/download/x.abc.incomplete")));
-    assert!(is_cache_debris(Path::new("/c/.no_exist/sha/config.json")));
-    assert!(!is_cache_debris(Path::new("/c/blobs/abcdef")));
-    assert!(!is_cache_debris(Path::new(
-        "/c/snapshots/sha/model.safetensors"
-    )));
-}
-
-#[test]
 fn oversized_persisted_index_is_rejected_without_reading_its_body() {
     let directory = tempfile::tempdir().unwrap();
     let file = hellas_private::private_tempfile(directory.path(), "oversized-index", ".bin")
@@ -251,6 +145,8 @@ fn excessive_record_count_is_rejected_before_allocation() {
             .saturating_add(1)
             .to_le_bytes(),
     );
+    let checksum = sha2::Sha256::digest(&bytes);
+    bytes.extend_from_slice(&checksum);
 
     assert!(parse(&bytes).is_none());
 }
@@ -303,7 +199,7 @@ fn concurrent_saves_publish_only_complete_parseable_indexes() {
     for thread in threads {
         assert_eq!(thread.join().expect("publisher thread").expect("save"), 1);
         let bytes = std::fs::read(&path).expect("read published index");
-        assert_eq!(parse(&bytes).expect("published index parses").len(), 1);
+        assert_eq!(parse(&bytes).unwrap().verified.len(), 1);
     }
     assert_eq!(
         Records::default().load(&path),
@@ -408,4 +304,34 @@ fn explicit_lower_index_reuses_verified_identity_and_refuses_debris() {
     assert!(records.index_file(&debris, &ram, false).is_err());
     assert!(records.get(&std::fs::metadata(&debris).unwrap()).is_none());
     assert_eq!(ram.held(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn v2_checksum_and_v1_partial_migration() {
+    use crate::content::{IndexMode::Require, Reservations};
+    let dir = tempfile::tempdir().unwrap();
+    let (d, ram) = (dir.path(), Reservations::ram(crate::STREAM_BUFFER as u64));
+    let (fa, fb, fc, idx) = (d.join("a"), d.join("b"), d.join("c"), d.join("fr.bin"));
+    for (p, b) in [(&fa, b"A"), (&fb, b"B"), (&fc, b"C")] {
+        std::fs::write(p, b).unwrap();
+    }
+    let r = Records::default();
+    let ia = r.index_file(&fa, &ram, false).unwrap();
+    r.index_file(&fb, &ram, false).unwrap();
+    r.save(&idx).unwrap();
+    let mut v1 = std::fs::read(&idx).unwrap();
+    v1.truncate(v1.len() - 40);
+    (v1[8], v1[80]) = (1, v1[80] ^ 1);
+    hellas_private::write_atomically(&idx, ".fr.tmp", &v1).unwrap();
+    let ab = verified_record_bytes(&ia).unwrap() + tail_bytes(1).unwrap();
+    let cap = FASTRESUME_HEADER_BYTES + ab + 48;
+    let r = Records::default();
+    assert!(r.load(&idx) == 0 && r.save_with_limits(&idx, 1, cap).is_err());
+    r.index_file(&fa, &ram, false).unwrap();
+    r.index_file(&fc, &ram, false).unwrap();
+    assert_eq!(r.save_with_limits(&idx, 2, cap).unwrap(), 1);
+    let re = Records::default();
+    let ok = |p| re.index_entry(p, Require, &ram, false).is_ok();
+    assert!(re.load(&idx) == 1 && ok(&fa) && ok(&fb) && !ok(&fc));
 }

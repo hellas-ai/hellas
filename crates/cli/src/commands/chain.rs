@@ -384,6 +384,8 @@ pub enum ValidatorCommand {
         #[arg(long)]
         config: PathBuf,
     },
+    /// Print the selected chain's state key, the name of its directory under `chains` in the home
+    StateKey,
     /// Validate a validator TOML config
     CheckConfig {
         /// Path to validator TOML config
@@ -1054,6 +1056,10 @@ async fn run_validator(
     home: &hellas_private::StoreLocation,
 ) -> CliResult {
     let command = match command {
+        ValidatorCommand::StateKey => {
+            println!("{}", profile.state_key());
+            return Ok(());
+        }
         ValidatorCommand::ExportTrust { config, genesis } => {
             hellas_chain::validator::Command::ExportTrust { config, genesis }
         }
