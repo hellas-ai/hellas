@@ -26,6 +26,18 @@ pub const MAX_ENVIRONMENT_BYTES: usize = 1 << 20;
 pub const MAX_ENVIRONMENT_REFERENCES: usize = MAX_ENVIRONMENT_BYTES / 32;
 pub const MAX_SOURCE_BYTES: u64 = 16 << 20;
 
+// A plan names zeroed memory and calls in a few bytes each, so its encoding
+// does not bound the memory or work it asks for. These do. They are part of
+// plan validity, not of any signed policy: caller and provider both check them.
+/// Calls before the step loop. The largest plan a shipped model renders makes
+/// 128: two for each of 64 decision prompts.
+pub const MAX_PLAN_CALLS: usize = 1024;
+/// One zeroed buffer. The largest state a supported model could ask for, a
+/// Qwen3.6-35B-A3B KV cache at its full 262,144-token context, is 20 GiB.
+pub const MAX_ZEROED_BUFFER_BYTES: u64 = 32 << 30;
+/// Every zeroed buffer a plan could hold at once; see [`Plan::validate_bounds`].
+pub const MAX_ZEROED_BYTES: u64 = 64 << 30;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Environment {
@@ -473,7 +485,101 @@ fn decode_ref(
     decoder.expect_str("bytes")?;
     Ok(ContentRef::new(id, decoder.u64()?))
 }
+
+/// Keep up to `limit` items with the largest values from `(value, count)` runs.
+fn top_runs(mut runs: Vec<(u64, u64)>, mut limit: u64) -> Vec<(u64, u64)> {
+    runs.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+    let mut out = Vec::new();
+    for (bytes, count) in runs {
+        let take = count.min(limit);
+        if take > 0 {
+            out.push((bytes, take));
+            limit -= take;
+        }
+    }
+    out
+}
 impl Plan {
+    /// Zeroed buffers a run could hold at once: surviving setup slots plus the
+    /// live peak before rebinding across every step (including step 2+
+    /// later-to-later overlap and buffers carried via rebound `Arg::Slot`s).
+    fn validate_zeroed(&self) -> Result<(), crate::value::CanonicalDecodeError> {
+        use std::collections::BTreeSet;
+
+        let limit = || super::error("compute zeroed memory exceeds protocol limit");
+        let add = |a: u64, b: u64| {
+            a.checked_add(b)
+                .filter(|total| *total <= MAX_ZEROED_BYTES)
+                .ok_or_else(limit)
+        };
+        let collect = |args: &mut dyn Iterator<Item = &Arg>| {
+            let (mut sum, mut bufs) = (0u64, Vec::new());
+            for arg in args {
+                let Arg::Zeroed { bytes } = arg else { continue };
+                if *bytes > MAX_ZEROED_BUFFER_BYTES {
+                    return Err(super::error("compute zeroed buffer exceeds protocol limit"));
+                }
+                sum = add(sum, *bytes)?;
+                if *bytes > 0 {
+                    bufs.push(*bytes);
+                }
+            }
+            Ok((sum, bufs))
+        };
+
+        let (setup, _) = collect(&mut self.calls.iter().flat_map(|c| &c.args))?;
+        let Some(step) = &self.step else {
+            return Ok(());
+        };
+        if step.stop.max_steps == 0 {
+            return Ok(());
+        }
+        let (first, first_bufs) = collect(&mut step.args.iter().map(|a| a.at(0)))?;
+        add(setup, first)?;
+        if step.stop.max_steps == 1 {
+            return Ok(());
+        }
+        let (then, then_bufs) = collect(&mut step.args.iter().map(|a| a.at(1)))?;
+        add(add(setup, first)?, then)?;
+        if step.stop.max_steps == 2 {
+            return Ok(());
+        }
+        add(add(setup, then)?, then)?;
+
+        let rebound: BTreeSet<&str> = step
+            .bind
+            .iter()
+            .filter_map(|b| match b {
+                Bind::Name(name) => Some(name.as_str()),
+                Bind::Discard => None,
+            })
+            .collect();
+        let carry = step
+            .args
+            .iter()
+            .filter_map(|a| match a.at(1) {
+                Arg::Slot { name } if rebound.contains(name.as_str()) => Some(name.as_str()),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>()
+            .len() as u64;
+        if carry > 0 {
+            let extra = step.stop.max_steps - 3;
+            let mut pool: Vec<(u64, u64)> = first_bufs.into_iter().map(|b| (b, 1)).collect();
+            if extra > 0 {
+                pool.extend(then_bufs.iter().map(|&b| (b, extra)));
+            }
+            let mut retained = top_runs(pool, carry);
+            retained.extend(then_bufs.iter().map(|&b| (b, 1)));
+            let retained_sum = top_runs(retained, rebound.len() as u64)
+                .into_iter()
+                .try_fold(0u64, |sum, (bytes, count)| {
+                    add(sum, bytes.checked_mul(count).ok_or_else(limit)?)
+                })?;
+            add(add(setup, retained_sum)?, then)?;
+        }
+        Ok(())
+    }
     /// Bounds decidable before program acquisition or native compilation.
     pub fn validate_bounds(
         &self,
@@ -482,6 +588,10 @@ impl Plan {
         use super::{MAX_ARTIFACTS, error, label};
         use std::collections::BTreeSet;
         limits.validate()?;
+        if self.calls.len() > MAX_PLAN_CALLS {
+            return Err(error("compute plan makes too many calls"));
+        }
+        self.validate_zeroed()?;
         if self
             .outputs
             .len()

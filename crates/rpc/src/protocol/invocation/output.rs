@@ -522,7 +522,7 @@ impl<'a> OutputStream<'a> {
         output: &InvocationOutput,
         chunk_size: usize,
     ) -> Result<Vec<OutputEventEnvelope>, OutputError> {
-        self.append_completion(output, chunk_size)?;
+        self.append_completion(output, chunk_size, &mut || None)?;
         Ok(self
             .inner
             .finish()
@@ -533,43 +533,53 @@ impl<'a> OutputStream<'a> {
     /// Finish one execution, or authenticate its failure after the previously
     /// published prefix. Locally signed but unpublished tails are discarded.
     pub fn finish_or_fail(
-        mut self,
+        self,
         output: InvocationOutput,
         chunk_size: usize,
     ) -> Result<(InvocationOutput, Vec<OutputEventEnvelope>), OutputError> {
+        self.finish_or_fail_checked(output, chunk_size, || None)
+    }
+
+    /// Finish one execution, checking `before_terminal` during chunk assembly
+    /// and immediately before signing the success terminal so an expired or
+    /// cancelled execution never signs a local `Outcome::Succeeded`.
+    pub fn finish_or_fail_checked(
+        mut self,
+        output: InvocationOutput,
+        chunk_size: usize,
+        mut before_terminal: impl FnMut() -> Option<FailureReason>,
+    ) -> Result<(InvocationOutput, Vec<OutputEventEnvelope>), OutputError> {
         let published = self.inner.event_count();
-        match self.append_completion(&output, chunk_size) {
-            Ok(()) => Ok((
-                output,
-                self.inner
-                    .finish()
-                    .map_err(|e| stream_error(e.to_string()))?
-                    .0,
-            )),
-            Err(cause) => {
-                drop(output);
-                let reason = if matches!(cause, OutputError::Limit) {
-                    FailureReason::OutputLimit
-                } else {
-                    FailureReason::Execution
-                };
-                let mut events = match self.inner.finish() {
-                    Ok((events, _)) => events,
-                    Err(crate::StreamVerifyError::EmptyTranscript) => Vec::new(),
-                    Err(e) => return Err(stream_error(e.to_string())),
-                };
-                events.truncate(published);
-                Self::resume(&self.request, self.key, events, self.maximum_payload_bytes)?
-                    .fail(reason)
+        let reason = match self.append_completion(&output, chunk_size, &mut before_terminal) {
+            Ok(None) => {
+                return Ok((
+                    output,
+                    self.inner
+                        .finish()
+                        .map_err(|e| stream_error(e.to_string()))?
+                        .0,
+                ));
             }
-        }
+            Ok(Some(reason)) => reason,
+            Err(OutputError::Limit) => FailureReason::OutputLimit,
+            Err(_) => FailureReason::Execution,
+        };
+        drop(output);
+        let mut events = match self.inner.finish() {
+            Ok((events, _)) => events,
+            Err(crate::StreamVerifyError::EmptyTranscript) => Vec::new(),
+            Err(e) => return Err(stream_error(e.to_string())),
+        };
+        events.truncate(published);
+        Self::resume(&self.request, self.key, events, self.maximum_payload_bytes)?.fail(reason)
     }
 
     fn append_completion(
         &mut self,
         output: &InvocationOutput,
         chunk_size: usize,
-    ) -> Result<(), OutputError> {
+        before_terminal: &mut dyn FnMut() -> Option<FailureReason>,
+    ) -> Result<Option<FailureReason>, OutputError> {
         if !output.is_success() {
             return Err(stream_error(
                 "failed invocation cannot have a success terminal",
@@ -596,6 +606,9 @@ impl<'a> OutputStream<'a> {
         for artifact in &output.artifacts {
             let mut offset = self.artifacts.get(&artifact.name).map(|a| a.bytes.0.len());
             while offset.is_none() || offset.is_some_and(|n| n < artifact.bytes.0.len()) {
+                if let Some(reason) = before_terminal() {
+                    return Ok(Some(reason));
+                }
                 let start = offset.unwrap_or(0);
                 let end = artifact.bytes.0.len().min(start + chunk_size);
                 self.push_inner(
@@ -610,10 +623,13 @@ impl<'a> OutputStream<'a> {
         }
         let payload = encode(&(TERMINAL, terminal))?;
         self.reserve(payload.len())?;
+        if let Some(reason) = before_terminal() {
+            return Ok(Some(reason));
+        }
         self.inner
             .push(TERMINAL, payload)
             .map_err(|e| stream_error(e.to_string()))?;
-        Ok(())
+        Ok(None)
     }
 }
 

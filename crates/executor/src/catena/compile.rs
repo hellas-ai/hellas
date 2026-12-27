@@ -12,18 +12,106 @@ use super::process::{Cancellation, isolate_child};
 use {
     super::process::Watchdog,
     catena_lang::runtime::ModuleCache,
+    sha2::{Digest, Sha256},
     std::{
+        collections::HashMap,
         io::Write,
+        path::PathBuf,
         process::{Command, Stdio},
+        sync::{Arc, OnceLock, Weak},
     },
-    tokio::sync::{Mutex, oneshot},
+    tokio::sync::{Mutex, Semaphore, oneshot},
 };
 
-// Compilation runs in a child process so it can be killed. It has no
-// deadline of its own, only explicit cancellation.
+// Compilation runs in a child process so it can be killed. It reads no clock:
+// the executor cancels it when the job's preparation timeout or grant ends.
 const COMPILE_ENV: &str = "HELLAS_CATENA_COMPILE";
 #[cfg(target_os = "linux")]
 const MAX_MODULE_BYTES: u64 = 256 << 20;
+#[cfg(target_os = "linux")]
+pub(crate) const MAX_CACHE_OPERATIONS: usize = 16;
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CacheKey {
+    root: Option<PathBuf>,
+    dialect: &'static str,
+    sources_hash: [u8; 32],
+}
+
+#[cfg(target_os = "linux")]
+impl CacheKey {
+    fn new(sources: &[String], dialect: GpuDialect) -> Self {
+        let root = std::env::var_os("CATENA_GPU_CACHE_DIR")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("XDG_CACHE_HOME")
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache"))
+                    })
+                    .map(|path| path.join("catena/gpu"))
+            });
+        let mut hash = Sha256::new();
+        hash.update((sources.len() as u64).to_le_bytes());
+        for source in sources {
+            hash.update((source.len() as u64).to_le_bytes());
+            hash.update(source.as_bytes());
+        }
+        Self {
+            root,
+            dialect: name(dialect),
+            sources_hash: hash.finalize().into(),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct CacheCoordinator {
+    keys: std::sync::Mutex<HashMap<CacheKey, Weak<Mutex<()>>>>,
+    slots: Arc<Semaphore>,
+}
+
+#[cfg(target_os = "linux")]
+impl CacheCoordinator {
+    fn global() -> &'static Self {
+        static COORDINATOR: OnceLock<CacheCoordinator> = OnceLock::new();
+        COORDINATOR.get_or_init(|| Self {
+            keys: std::sync::Mutex::new(HashMap::new()),
+            slots: Arc::new(Semaphore::new(MAX_CACHE_OPERATIONS)),
+        })
+    }
+
+    fn key_lock(&self, key: CacheKey) -> Arc<Mutex<()>> {
+        let mut keys = self
+            .keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(lock) = keys.get(&key).and_then(Weak::upgrade) {
+            return lock;
+        }
+        keys.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(Mutex::new(()));
+        keys.insert(key, Arc::downgrade(&lock));
+        lock
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+static WORKER_ENTER_HOOK: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn available_cache_slots() -> usize {
+    CacheCoordinator::global().slots.available_permits()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn watch_worker_enter() -> std::sync::mpsc::Receiver<()> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    *WORKER_ENTER_HOOK.lock().unwrap() = Some(tx);
+    rx
+}
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -56,6 +144,8 @@ pub fn child_main() -> Result<bool> {
         bincode::serialize_into(std::io::stdout().lock(), &module)?;
         return Ok(true);
     }
+    #[cfg(target_os = "linux")]
+    super::process::scrub_worker_environment()?;
     Ok(catena_lang::safe_runtime::run_safe_runtime_child_if_requested()?)
 }
 
@@ -91,7 +181,6 @@ pub fn compile_cancellable(
     cancel: &Cancellation,
     dialect: GpuDialect,
 ) -> Result<RuntimeModule> {
-    static CACHE: Mutex<()> = Mutex::const_new(());
     let check_cancelled = || -> Result<()> {
         if cancel.is_cancelled() {
             return Err("Catena frontend compile cancelled".into());
@@ -113,19 +202,32 @@ pub fn compile_cancellable(
         check_cancelled()?;
         return result;
     };
-    // ModuleCache takes a blocking OS file lock. One bounded background operation
-    // keeps a lock held by another process from blocking the executor or creating
-    // an unbounded number of abandoned threads.
-    let guard = cancel
-        .block_on(CACHE.lock())
+    // ModuleCache takes a blocking per-key OS file lock. Coordinate per key so
+    // an abandoned wait on key A never serializes unrelated key B, while a
+    // bounded semaphore caps total background cache threads across all keys.
+    let coordinator = CacheCoordinator::global();
+    let key_lock = coordinator.key_lock(CacheKey::new(sources, dialect));
+    let key_guard = cancel
+        .block_on(key_lock.lock_owned())
         .map_err(|_| "Catena frontend compile cancelled")?;
+    let slot = cancel
+        .block_on(coordinator.slots.clone().acquire_owned())
+        .map_err(|_| "Catena frontend compile cancelled")?
+        .map_err(|_| "Catena cache coordinator closed")?;
     let sources = sources.to_vec();
     let executable = executable.to_owned();
     check_cancelled()?;
     let (send, receive) = oneshot::channel();
     let child_cancel = cancel.clone();
     std::thread::spawn(move || {
-        let _guard = guard;
+        let _key_guard = key_guard;
+        let _slot = slot;
+        #[cfg(test)]
+        if let Ok(mut hook) = WORKER_ENTER_HOOK.lock()
+            && let Some(tx) = hook.take()
+        {
+            let _ = tx.send(());
+        }
         let result = cache
             .get_or_compile(|| {
                 if child_cancel.is_cancelled() {
@@ -152,13 +254,21 @@ fn compile_child(
     dialect: GpuDialect,
 ) -> Result<RuntimeModule> {
     use std::os::unix::process::CommandExt;
+    if cancel.is_cancelled() {
+        return Err("Catena frontend compile cancelled".into());
+    }
     let input = bincode::serialize(sources)?;
     if input.len() as u64 > MAX_SOURCE_BYTES {
         return Err("sources exceed compile limit".into());
     }
+    // The frontend parses a buyer's sources, starts no other program and leaves
+    // caching to this process, so it needs nothing from the environment but
+    // where the loader finds the GPU libraries this executable links.
+    let libraries = std::env::var_os("LD_LIBRARY_PATH");
     let mut child = Command::new(executable)
+        .env_clear()
+        .envs(libraries.map(|path| ("LD_LIBRARY_PATH", path)))
         .env(COMPILE_ENV, name(dialect))
-        .env_remove("CATENA_SAFE_RUNTIME_CHILD")
         .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

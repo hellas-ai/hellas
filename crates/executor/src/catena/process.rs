@@ -93,6 +93,86 @@ pub fn isolate_child() -> io::Result<()> {
     }
 }
 
+/// All a runtime worker, and the GPU compilers it starts, may read from the
+/// provider's environment. The provider's own variables name its credentials
+/// and API keys, so this lists exact names: a prefix such as `HIP_` or `NV`
+/// could admit a secret nobody reviewed.
+#[cfg(target_os = "linux")]
+pub(super) const WORKER_ENVIRONMENT: &[&str] = &[
+    // Selects worker mode; also how `pool` recognizes the process.
+    "CATENA_SAFE_RUNTIME_CHILD",
+    // Finds hipcc, nvcc and the tools they run, and the GPU libraries.
+    "PATH",
+    "LD_LIBRARY_PATH",
+    // Compiler scratch space, and the compiled-kernel caches.
+    "TMPDIR",
+    "HOME",
+    "XDG_CACHE_HOME",
+    "CATENA_GPU_CACHE",
+    "CATENA_GPU_CACHE_DIR",
+    "CATENA_NATIVE_CACHE",
+    "CUDA_CACHE_DISABLE",
+    "CUDA_CACHE_MAXSIZE",
+    "CUDA_CACHE_PATH",
+    "AMD_COMGR_CACHE",
+    "AMD_COMGR_CACHE_DIR",
+    "AMD_COMGR_CACHE_POLICY",
+    // HIP toolkit location and flags, some set by this repository's Nix files.
+    "DEVICE_LIB_PATH",
+    "HCC_AMDGPU_TARGET",
+    "HIPCC_COMPILE_FLAGS_APPEND",
+    "HIPCC_LINK_FLAGS_APPEND",
+    "HIP_CLANG_PATH",
+    "HIP_COMPILER",
+    "HIP_DEVICE_LIB_PATH",
+    "HIP_FLAGS",
+    "HIP_LIB_PATH",
+    "HIP_PATH",
+    "HIP_PLATFORM",
+    "HIP_RUNTIME",
+    "HSA_PATH",
+    "ROCM_PATH",
+    // CUDA toolkit location and flags; the flags are how operators target
+    // newer cards (docs/machine-provider-config.md).
+    "CUDA_HOME",
+    "CUDA_PATH",
+    "NVCC_APPEND_FLAGS",
+    "NVCC_CCBIN",
+    "NVCC_PREPEND_FLAGS",
+    // Which GPU, and how the runtime drives it. The worker shares memory with
+    // the provider, so both must number and address devices alike.
+    "CUDA_DEVICE_ORDER",
+    "CUDA_VISIBLE_DEVICES",
+    "GPU_DEVICE_ORDINAL",
+    "HIP_VISIBLE_DEVICES",
+    "HSA_ENABLE_SDMA",
+    "HSA_OVERRIDE_GFX_VERSION",
+    "HSA_XNACK",
+    "ROCR_VISIBLE_DEVICES",
+];
+
+/// Replaces this worker's image with itself, keeping only
+/// [`WORKER_ENVIRONMENT`]. Catena starts the worker with the provider's whole
+/// environment and takes no list; removing variables in place would leave them
+/// readable in `/proc/self/environ`. Returns once nothing else is left. The
+/// process keeps its id, group, parent-death signal and pipes.
+#[cfg(target_os = "linux")]
+pub(super) fn scrub_worker_environment() -> io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    let (kept, dropped): (Vec<_>, Vec<_>) = std::env::vars_os()
+        .partition(|(name, _)| WORKER_ENVIRONMENT.iter().any(|allowed| name == allowed));
+    if dropped.is_empty() {
+        return Ok(());
+    }
+    let mut args = std::env::args_os();
+    Err(std::process::Command::new("/proc/self/exe")
+        .arg0(args.next().unwrap_or_default())
+        .args(args)
+        .env_clear()
+        .envs(kept)
+        .exec())
+}
+
 pub(crate) fn kill_group(pid: i32) {
     #[cfg(not(unix))]
     unreachable!("Catena process isolation cannot create child {pid} on this platform");
