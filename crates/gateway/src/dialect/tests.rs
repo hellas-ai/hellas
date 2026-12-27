@@ -473,7 +473,7 @@ async fn a_request_without_a_cap_reaches_messages_only_with_the_operations() {
     assert!(vendor.requests.lock().unwrap().is_empty());
 
     // Another backend's operation may have one, whichever is asked first.
-    for ids in [["test", "other"], ["other", "test"]] {
+    for reversed in [false, true] {
         let vendor = Arc::new(Vendor {
             status: 200,
             content_type: "text/event-stream",
@@ -481,13 +481,23 @@ async fn a_request_without_a_cap_reaches_messages_only_with_the_operations() {
             requests: Mutex::default(),
         });
         let capped = target(vec![seller(messages)], |_, route| {
-            production(messages, route)
+            production(messages, route);
+            route.url = "https://capped.example/v1/messages".into();
         });
-        let targets = vec![(ids[0], target(sellers(), mixed)), (ids[1], capped)];
+        let mut targets = vec![("test", target(sellers(), mixed)), ("other", capped)];
+        if reversed {
+            targets.reverse();
+        }
         let router = serve_targets(vendor.clone(), targets).await;
         let (status, body) = post(router, path(Dialect::OpenaiChat), request.clone()).await;
-        assert_eq!(status, 200, "{ids:?}: {body}");
-        assert_eq!(sent(&vendor, messages)["max_tokens"], 16);
+        assert_eq!(status, 200, "{reversed}: {body}");
+        let requests = vendor.requests.lock().unwrap();
+        let [request] = &requests[..] else {
+            panic!("{requests:?}");
+        };
+        assert_eq!(request.url, "https://capped.example/v1/messages");
+        let body: Value = serde_json::from_slice(&request.body().unwrap()).unwrap();
+        assert_eq!(body["max_tokens"], 16);
     }
 }
 
