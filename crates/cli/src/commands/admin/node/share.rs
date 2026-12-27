@@ -21,7 +21,6 @@ where
         generation,
         now,
         FriendGrant {
-            id: None,
             contact: hellas_sdk::contact::Contact::decode(&request.to)?,
             resources: vec![ResourceGrant {
                 name: request.resource,

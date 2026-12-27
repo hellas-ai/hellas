@@ -173,7 +173,14 @@ impl ShareFixtureBuilder {
         let upstream = tls_fixture(self.upstream).await;
         let content = hellas_channel::test_support::channel::content_store(root.path()).await;
         content.finish_recovery().await.unwrap();
-        let document = share_document("fixture-secret", &upstream.origin, &upstream.roots).unwrap();
+        let mut document =
+            share_document("fixture-secret", &upstream.origin, &upstream.roots).unwrap();
+        let mut second = document.resources[0].clone();
+        second.name = "responses-2".into();
+        second.resource = hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"r2"));
+        second.account = hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"a2"));
+        document.budgets.push((second.account, unlimited()));
+        document.resources.push(second);
         let configuration = hellas_sdk::daemon::testing::configuration(&document).await;
         let mut routes = FetchRouteRegistry::new();
         let entry = hellas_providers::HttpProviderConfig {
@@ -195,7 +202,7 @@ impl ShareFixtureBuilder {
             .unwrap();
         let now = hellas_channel::test_support::now();
         let mut allowance = Allowance::chat(ALLOWANCE, FRIEND);
-        allowance.definition.policies = configuration.resources().to_vec();
+        allowance.definition.policies = configuration.resources()[..1].to_vec();
         allowance.definition.max_job_millis = NonZeroU64::new(60_000).unwrap();
         let location = StoreLocation::for_test(root.path());
         let world = Node::bootstrap(&location.child("provider").child("authority"))
@@ -392,7 +399,96 @@ async fn controlled_gateway_projects_the_shared_tls_response() {
     assert_eq!(value["output"][0]["content"][0]["text"], "hello");
     assert_eq!(value["status"], "completed");
     assert_eq!(fixture.upstream.calls.load(Ordering::SeqCst) - before, 1);
+    check_overlap_and_legacy_grant(&fixture).await;
     fixture.shutdown().await;
+}
+
+async fn check_overlap_and_legacy_grant(fx: &ShareFixture) {
+    use hellas_auth::authority::{GrantCommand::*, *};
+    use hellas_authority::grant_service::{WORK_EXECUTE, allowance_resource};
+    use hellas_sdk::node_control::{NodeControl, connect_tls, profile};
+    let now = hellas_channel::test_support::now();
+    let node = fx.provider.core.node().clone();
+    let svc = NodeControl::new(node.clone())
+        .with_core(fx.provider.core.clone())
+        .unwrap();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+    let der = cert.cert.der().clone();
+    let srv = profile::server_tls(der.clone(), key).unwrap();
+    let (trust, nm) = profile::local_trust(der, "localhost".into()).unwrap();
+    let (near, far) = tokio::io::duplex(1 << 20);
+    tokio::spawn(async move { svc.serve_tls(far, srv).await });
+    let pk = ROOT.passkey();
+    let sk = hellas_authority::node::SessionKey::Passkey(&pk);
+    let conn = connect_tls(near, trust, nm, authority(), &fx.administrator, sk)
+        .await
+        .unwrap();
+    let CredentialHolder::Node(holder) = FRIEND.holder() else {
+        panic!()
+    };
+    let sig = FRIEND.assert(ContactCard::digest(FRIEND.principal(), "friend"));
+    let card = ContactCard::new(FRIEND.principal(), "friend".into(), sig).unwrap();
+    let n1 = NonZeroU64::MIN;
+    let q = Some(crate::MeteredQuota {
+        requests_per_day: n1,
+        input_tokens_per_day: n1,
+        cached_input_tokens_per_day: n1,
+        cache_write_tokens_per_day: n1,
+    });
+    let share = |res: &[&str]| {
+        let mk = |n: &&str| crate::ResourceGrant {
+            name: Some((*n).into()),
+            limits: vec![],
+            quota: q,
+            max_in_flight: std::num::NonZeroU16::MIN,
+            max_job: None,
+        };
+        let fg = crate::FriendGrant {
+            contact: hellas_sdk::contact::Contact {
+                card: card.clone(),
+                holder,
+            },
+            resources: res.iter().map(mk).collect(),
+            allow_any_program: false,
+            lifetime: std::time::Duration::from_secs(3600),
+            label: None,
+        };
+        crate::prepare_grant(&conn.0, ROOT_GRANT, 1, now, fg)
+    };
+    let (_one, two) = (
+        share(&["responses"]).await.unwrap(),
+        share(&["responses-2"]).await.unwrap(),
+    );
+    assert!(share(&["responses", "responses-2"]).await.is_err());
+    let caller = hellas_authority::test_support::session(&node, &fx.administrator).await;
+    let id = two.bundle.authorization;
+    let qg = InspectionQuery::Grant { id };
+    let InspectionRecords::Grants { records: r, .. } =
+        node.inspect(&caller, ROOT_GRANT, qg).await.unwrap().records
+    else {
+        panic!()
+    };
+    let rev = Revoke {
+        authorization: ROOT_GRANT,
+        id,
+        expected: r[0].revision(),
+    };
+    node.grant(&caller, rev).await.unwrap();
+    let res = allowance_resource(authority(), two.bundle.offers[0].offer().grant.id);
+    let spec = Rights::new(authority(), FRIEND)
+        .allow(WORK_EXECUTE, res)
+        .valid_from(now)
+        .valid_until(UnixMillis(now.0 + 3_600_000))
+        .build();
+    let cmd = Issue {
+        authorization: ROOT_GRANT,
+        id: GrantId([0xff; 16]),
+        spec,
+    };
+    node.grant(&caller, cmd).await.unwrap();
+    let e = share(&["responses-2"]).await.err().unwrap().to_string();
+    assert!(e.contains("permanently revoked") && e.contains("do not revoke"));
 }
 
 #[tokio::test]

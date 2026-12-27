@@ -511,9 +511,15 @@ terms with checked revisions, preserving usage and reservations. It resumes afte
 an interrupted creation. With the same validity duration, an unchanged live grant
 keeps its original expiry, so a second device's share does not invalidate the
 first. A changed duration or an expired grant starts a new validity period on the
-same grant. A revoked grant stays revoked. Concurrent edits fail their revision
-check; inspect and rerun. Each successful call issues a new credential for the
-contact's device, so use a new output path.
+same grant. A revoked grant stays revoked. A share is refused while a different
+grant in force already gives the recipient one of its allowances, such as an
+embedder sharing `A` and then `A` with `B`: the two would overwrite each other’s
+terms. Share the same resources to change a derived grant, or revoke it first.
+A legacy grant created with a custom grant ID cannot be updated in place even
+for the exact same resource selection: revoke it first, re-run the share to
+migrate to the derived grant ID, and replace the recipient's credential bundle.
+Concurrent edits fail their revision check; inspect and rerun. Each successful
+call issues a new credential for the contact's device, so use a new output path.
 
 ## Access files
 
@@ -661,6 +667,8 @@ Embedders use `hellas_share::SharedUpstream::configure` to attach an HTTP
 resource to a daemon document, then open `hellas_sdk::daemon::Core`.
 `hellas_share::prepare_grant` configures the recipient’s budgets and allowances
 and returns a device-bound bundle to store before issuing its credential.
+Prepare shares for one recipient one at a time: the check for overlapping grants
+is not atomic with issuing.
 `hellas admin work publish --resource NAME --terms terms.json --expected-revision N`
 approves a fixed-price job offer for that named resource. Every paid Fetch offer
 names a configured resource and carries exactly its invocation policy, operations

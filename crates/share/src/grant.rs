@@ -71,10 +71,9 @@ impl std::fmt::Display for QuotaError {
 }
 impl std::error::Error for QuotaError {}
 
+/// The recipient and the selected resources identify the share, so preparing
+/// the same selection again updates it in place.
 pub struct FriendGrant {
-    /// Use a caller-owned ID for an independently revocable share. When
-    /// omitted, the recipient and selected resources identify a reusable grant.
-    pub id: Option<GrantId>,
     pub contact: Contact,
     pub resources: Vec<ResourceGrant>,
     pub allow_any_program: bool,
@@ -109,10 +108,95 @@ fn share_id(
     id
 }
 
+fn permissions(authority: AuthorityId, allowances: &[GrantId]) -> Result<BTreeSet<Permission>> {
+    allowances
+        .iter()
+        .map(|allowance| {
+            Ok(Permission {
+                operation: OperationId::new(hellas_authority::grant_service::WORK_EXECUTE)?,
+                resource: hellas_authority::grant_service::allowance_resource(
+                    authority, *allowance,
+                ),
+            })
+        })
+        .collect()
+}
+
+/// Whether `grant` can still let `subject` use one of `permissions`. One that
+/// has not started yet counts: it would overlap once it does.
+fn overlaps(
+    grant: &Grant,
+    subject: PrincipalId,
+    permissions: &BTreeSet<Permission>,
+    now: UnixMillis,
+) -> bool {
+    let spec = grant.spec();
+    !grant.revoked()
+        && spec.expires > now
+        && spec.subject == subject
+        && !spec.permissions.is_disjoint(permissions)
+}
+
+fn is_derived_share_grant(
+    grant: &Grant,
+    authority: AuthorityId,
+    subject: PrincipalId,
+    catalogue: &[GrantPolicy],
+) -> Result<bool> {
+    let spec = grant.spec();
+    if spec.authority != authority
+        || spec.subject != subject
+        || spec.issuance.is_some()
+        || spec.delegation_depth != 0
+        || spec.permissions.is_empty()
+    {
+        return Ok(false);
+    }
+    let op = OperationId::new(hellas_authority::grant_service::WORK_EXECUTE)?;
+    let mut resources = Vec::new();
+    let mut matched = BTreeSet::new();
+    for policy in catalogue {
+        let allowance = GrantId(share_id(
+            "allowance",
+            authority,
+            subject,
+            &[policy.resource],
+        ));
+        let perm = Permission {
+            operation: op.clone(),
+            resource: hellas_authority::grant_service::allowance_resource(authority, allowance),
+        };
+        if spec.permissions.contains(&perm) {
+            resources.push(policy.resource);
+            matched.insert(perm);
+        }
+    }
+    if matched != spec.permissions {
+        return Ok(false);
+    }
+    resources.sort();
+    resources.dedup();
+    Ok(grant.id() == GrantId(share_id("grant", authority, subject, &resources)))
+}
+
+/// The share's own grant `id`, if it exists. Scans every page first so an
+/// overlapping grant never advises revoking a working legacy grant when the
+/// derived destination `id` is already permanently revoked. Distinguishes an
+/// exact or partial match against a legacy custom grant ID from a partial
+/// overlap with another derived-ID share.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "grant lookup checks authority, catalogue and overlap against the derived ID"
+)]
 async fn find_grant<T>(
     client: &HostControlClientImpl<T>,
     authorization: GrantId,
+    authority: AuthorityId,
     id: GrantId,
+    subject: PrincipalId,
+    permissions: &BTreeSet<Permission>,
+    catalogue: &[GrantPolicy],
+    now: UnixMillis,
     mut page: AuthorityInspection,
 ) -> Result<Option<Grant>>
 where
@@ -121,15 +205,29 @@ where
 {
     // Individual missing and hidden targets are both denied. A successful page
     // lets the normal Issue command enforce absence and the issuance ceiling.
+    let mut found = None;
+    let mut overlap: Option<Grant> = None;
     let mut after = None;
     loop {
         let InspectionRecords::Grants { records, next } = page.records else {
             anyhow::bail!("grant inspection required")
         };
-        if let Some(grant) = records.into_iter().find(|g| g.id() == id) {
-            return Ok(Some(grant));
+        for grant in records {
+            if grant.id() == id {
+                found = Some(grant);
+            } else if overlaps(&grant, subject, permissions, now) {
+                // Prefer reporting an exact-permission legacy match if one is
+                // present alongside other overlaps.
+                let replace = overlap.as_ref().is_none_or(|prev| {
+                    prev.spec().permissions != *permissions
+                        && grant.spec().permissions == *permissions
+                });
+                if replace {
+                    overlap = Some(grant);
+                }
+            }
         }
-        let Some(next) = next else { return Ok(None) };
+        let Some(next) = next else { break };
         ensure!(
             after.is_none_or(|old| next > old),
             "grant inspection did not advance"
@@ -137,6 +235,40 @@ where
         after = Some(next);
         page = inspect(client, authorization, InspectionQuery::Grants { after }).await?;
     }
+    if let Some(conflict) = overlap {
+        let cid = conflict.id();
+        let exact = conflict.spec().permissions == *permissions;
+        match (
+            found.as_ref().is_some_and(Grant::revoked),
+            exact,
+            !exact && is_derived_share_grant(&conflict, authority, subject, catalogue)?,
+        ) {
+            (true, true, _) => anyhow::bail!(
+                "grant {cid} already shares these exact resources with this recipient under a \
+                 legacy custom grant ID, and derived grant {id} is permanently revoked; do not \
+                 revoke grant {cid} to keep this selection active, or revoke it and share a different set"
+            ),
+            (true, false, _) => anyhow::bail!(
+                "grant {cid} already shares one of these resources with this recipient, and \
+                 derived grant {id} is permanently revoked even after revoking grant {cid}"
+            ),
+            (false, true, _) => anyhow::bail!(
+                "grant {cid} already shares these exact resources with this recipient under a \
+                 legacy custom grant ID; revoke grant {cid} first, re-run this share to migrate to \
+                 derived grant {id}, and replace the recipient's credential bundle"
+            ),
+            (false, false, true) => anyhow::bail!(
+                "grant {cid} already shares one of these resources with this recipient; \
+                 share exactly its resources to change it, or revoke it first"
+            ),
+            (false, false, false) => anyhow::bail!(
+                "grant {cid} already shares one of these resources with this recipient under a \
+                 legacy custom grant ID; revoke grant {cid} first, re-run this share, and replace \
+                 the recipient's credential bundle"
+            ),
+        }
+    }
+    Ok(found)
 }
 
 fn grant_spec(
@@ -152,17 +284,7 @@ fn grant_spec(
     let mut spec = GrantSpec {
         authority,
         subject,
-        permissions: allowances
-            .iter()
-            .map(|allowance| {
-                Ok(Permission {
-                    operation: OperationId::new(hellas_authority::grant_service::WORK_EXECUTE)?,
-                    resource: hellas_authority::grant_service::allowance_resource(
-                        authority, *allowance,
-                    ),
-                })
-            })
-            .collect::<Result<_>>()?,
+        permissions: permissions(authority, allowances)?,
         not_before: now,
         expires: UnixMillis(
             now.0
@@ -200,6 +322,12 @@ fn grant_spec(
 
 /// Reconcile the selected allowances and authorization. Caller storage determines
 /// when it is safe to issue the prepared credential.
+///
+/// Sharing the same resources again updates their limits and job duration in
+/// place. Sharing a different selection that overlaps a grant still in force is
+/// refused before anything changes. The check covers the grants `authorization`
+/// can inspect and is not atomic with issuing, so callers must not prepare
+/// overlapping selections for one recipient concurrently.
 pub async fn prepare_grant<T>(
     client: &HostControlClientImpl<T>,
     authorization: GrantId,
@@ -310,11 +438,20 @@ where
         .iter()
         .map(|(policy, ..)| policy.resource)
         .collect();
-    let grant_id = request
-        .id
-        .unwrap_or_else(|| GrantId(share_id("grant", authority, subject, &resources)));
-    let old_grant = find_grant(client, authorization, grant_id, grants).await?;
+    let grant_id = GrantId(share_id("grant", authority, subject, &resources));
     let allowances = selected.iter().map(|(_, _, _, id)| *id).collect::<Vec<_>>();
+    let old_grant = find_grant(
+        client,
+        authorization,
+        authority,
+        grant_id,
+        subject,
+        &permissions(authority, &allowances)?,
+        &catalogue,
+        now,
+        grants,
+    )
+    .await?;
     let spec = grant_spec(
         authority,
         subject,
