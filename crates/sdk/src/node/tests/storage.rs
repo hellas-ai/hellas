@@ -261,6 +261,21 @@ async fn only_empty_or_interrupted_databases_can_become_catalogs() -> sqlx::Resu
             .pragma("page_size", "4096")
             .pragma("user_version", "0");
         let mut db = SqliteConnection::connect_with(&options).await?;
+        // An empty file can still name the application that owns it.
+        #[expect(clippy::disallowed_methods, reason = "claim an empty database")]
+        let mut own = async |id| {
+            let claim = format!("PRAGMA application_id = {id}");
+            sqlx::raw_sql(sqlx::AssertSqlSafe(claim))
+                .execute(&mut db)
+                .await
+                .unwrap();
+        };
+        own(7).await;
+        assert!(matches!(
+            Catalog::grants([&client, &grants][i], true).await,
+            Err(PurchaseError::Incompatible(_))
+        ));
+        own(0).await;
         if i == 0 {
             db.ensure_migrations_table(&sqlx::migrate!().table_name)
                 .await?;

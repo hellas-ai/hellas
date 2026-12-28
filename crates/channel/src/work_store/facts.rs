@@ -85,6 +85,9 @@ pub async fn baseline(
     let schema = sqlx::query_file!("queries/schema.sql")
         .fetch_one(&mut *conn)
         .await?;
+    if schema.application != 0 {
+        return Ok(Baseline::Foreign);
+    }
     if schema.objects == 0 {
         return Ok(Baseline::Empty);
     }

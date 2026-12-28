@@ -363,6 +363,11 @@ async fn find_paid_reads_live_closed_and_crash_left_catalogs_without_writes() {
     let before = files();
     assert!(node.find_paid(&job).await.is_err());
     assert_eq!(files(), before);
+    // Only a catalog that never had a schema may have an unsized index.
+    fs::write(&wal, []).unwrap();
+    fs::write(&shm, [0; 3]).unwrap();
+    assert!(node.find_paid(&job).await.is_err());
+    fs::remove_file(&shm).unwrap();
     fs::write(&db, &live[0]).unwrap();
     fs::write(&wal, &live[1]).unwrap();
     check().await;
@@ -370,8 +375,10 @@ async fn find_paid_reads_live_closed_and_crash_left_catalogs_without_writes() {
     // to the previous valid commit must not silently select `id` either.
     assert!(live[1].starts_with(&first_log) && first_log.len() < live[1].len());
     for (log, index) in [
-        (live[1].as_slice(), &first_index),
+        (live[1].as_slice(), &live[2][..3]),
+        (&live[1], &first_index),
         (&first_log, &live[2]),
+        (&[], &live[2][..48]),
         (&[], &live[2]),
     ] {
         fs::write(&wal, log).unwrap();

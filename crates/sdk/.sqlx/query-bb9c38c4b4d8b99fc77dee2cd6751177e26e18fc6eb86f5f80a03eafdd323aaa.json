@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM reservation WHERE id = ? AND signed IS NULL;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "bb9c38c4b4d8b99fc77dee2cd6751177e26e18fc6eb86f5f80a03eafdd323aaa"
+}

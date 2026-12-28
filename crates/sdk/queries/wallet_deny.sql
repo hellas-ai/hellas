@@ -1,1 +1,1 @@
-DELETE FROM reservation WHERE id = ? AND approved IS NULL;
+DELETE FROM reservation WHERE id = ? AND signed IS NULL;

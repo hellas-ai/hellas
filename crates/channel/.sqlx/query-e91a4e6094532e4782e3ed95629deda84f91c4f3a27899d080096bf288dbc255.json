@@ -1,0 +1,35 @@
+{
+  "db_name": "SQLite",
+  "query": "-- Ignore only the implicit primary key index of SQLx's own table.\n-- No store here sets an application ID, so any other belongs to a stranger.\nSELECT\n    (\n        SELECT max(application_id) FROM pragma_application_id\n    ) AS \"application!: i64\",\n    count(*) AS \"objects!\",\n    count(\n        CASE WHEN type = 'table' AND name = '_sqlx_migrations' THEN 1 END\n    ) AS \"managed!\"\nFROM sqlite_schema\nWHERE NOT (type = 'index' AND tbl_name = '_sqlx_migrations' AND sql IS NULL);\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "application!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "objects!",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "managed!",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "e91a4e6094532e4782e3ed95629deda84f91c4f3a27899d080096bf288dbc255"
+}

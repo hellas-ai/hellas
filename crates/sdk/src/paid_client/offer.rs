@@ -656,6 +656,7 @@ pub(super) async fn quote(
         owner,
         signer.party_key(),
         args.provider.node,
+        height.map(hellas_kernel::BlockHeight::get),
     )
     .await?
     .unwrap_or(delegation);

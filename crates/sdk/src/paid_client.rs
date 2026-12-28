@@ -2219,6 +2219,8 @@ impl OpenIntent<'_> {
                     if let Some(observe) = &funding.on_quote {
                         observe(&quote.quote);
                     }
+                    let terms = &quote.quote.terms;
+                    let cutoff = crate::client_owner::funding_cutoff(terms.timing, terms.horizon);
                     let signed = Box::pin(offer::fund_offer(
                         args,
                         endpoint,
@@ -2227,6 +2229,8 @@ impl OpenIntent<'_> {
                         &remote,
                         quote,
                         crate::client_owner::FundingControls {
+                            context: args.context.clone(),
+                            cutoff,
                             approval: funding.approval.as_deref(),
                             committed: self.signing,
                             replay: self.funding.replay(),

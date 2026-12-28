@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id, delegation FROM reservation\nWHERE state = 'Pending' AND signed IS NULL;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "reservation",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "delegation",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "reservation",
+            "name": "delegation"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "eea16c2ea9ff63bec0f82824112d8eb84381ee71fd4cc9be84dcafc2377d7d32"
+}

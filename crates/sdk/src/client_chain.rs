@@ -250,6 +250,33 @@ where
     }
 }
 
+/// The applied certified height of a tip that is recent and at or above
+/// `floor`, waiting for the source to finalize one. Boxed, since funding
+/// futures are already large enough to exhaust a thread's stack.
+pub(crate) fn recent_height<'a>(
+    chain: &'a RemoteLightClient,
+    context: &'a commonware_runtime::tokio::Context,
+    floor: u64,
+) -> futures::future::BoxFuture<'a, Result<u64, QueryError>> {
+    let read = move || async move {
+        let tip = certified_stamp(chain, hellas_chain::FinalizedBlockQuery::Latest).await?;
+        Ok(tip
+            .filter(|&(height, stamp)| {
+                height >= floor && hellas_channel::work::certified_recent(stamp, context.current())
+            })
+            .map(|(height, _)| height))
+    };
+    Box::pin(async move {
+        match read().await {
+            Ok(Some(height)) => return Ok(height),
+            Err(error) if !waiting_for_state(&error) => return Err(error),
+            _ => {}
+        }
+        // Only a source that is behind needs one of the connection's subscriptions.
+        read_applied(&mut chain.finalized_blocks().await?, read).await
+    })
+}
+
 /// The latest applied certified tip, and the block interval below it when
 /// the tip itself is recent enough to judge offered terms by. The source can
 /// serve object proofs at this height.

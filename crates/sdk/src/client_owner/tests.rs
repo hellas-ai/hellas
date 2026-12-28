@@ -1,6 +1,6 @@
 use super::*;
 use hellas_chain::test_support::devnet::{Devnet, DevnetConfig, GenesisOwner, OwnerKind, run};
-use hellas_kernel::{NetworkId, Payout, Secp256k1Signer, SoftPasskey};
+use hellas_kernel::{BlockHeight, NetworkId, Payout, Secp256k1Signer, SoftPasskey};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -121,6 +121,8 @@ fn provider(n: u8) -> iroh::EndpointId {
 
 fn controls(gate: &dyn crate::paid_client::FundingApproval) -> FundingControls<'_, '_> {
     FundingControls {
+        context: Arc::new(hellas_channel::test_support::context()),
+        cutoff: u64::MAX,
         approval: Some(gate),
         committed: None,
         before_sign: None,
@@ -138,12 +140,23 @@ fn an_unsigned_delegation_must_also_fit_the_current_award_limit() {
                 max_award: award,
                 remainder: hellas_kernel::PayoutDestination::commitment(None),
                 max_job_price: 0,
-                expiry: hellas_kernel::BlockHeight::new(500),
+                expiry: BlockHeight::new(500),
             },
         )
     };
     assert!(check_delegation(scope(200), scope(101)).is_err());
     check_delegation(scope(101), scope(200)).unwrap();
+}
+
+fn scope(expiry: u64) -> CoinDelegation {
+    let scope = hellas_kernel::DepositScope {
+        max_deposit: 200,
+        max_award: 200,
+        remainder: hellas_kernel::PayoutDestination::commitment(None),
+        max_job_price: 0,
+        expiry: BlockHeight::new(expiry),
+    };
+    CoinDelegation::Scoped(delegate(), scope)
 }
 
 async fn pending(owner: &ClientOwner) -> Option<Row> {
@@ -626,6 +639,204 @@ async fn distinct_plans_cannot_reserve_the_same_input() {
 }
 
 #[tokio::test]
+async fn expiry_releases_every_unsigned_split_but_no_signed_one() {
+    let root = tempfile::tempdir().unwrap();
+    let owner = test_owner(root.path());
+    // An empty wallet has nothing to release.
+    owner.release_expired(u64::MAX).await.unwrap();
+    let mut db = owner.wallet().open(true).await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    let mut coins = Vec::new();
+    let mut ids = Vec::new();
+    for (n, delegation, signed) in [
+        (3, scope(500), false),
+        (4, scope(500), true),
+        (5, scope(501), false),
+        (6, CoinDelegation::Plain(delegate()), false),
+    ] {
+        let input = CoinId::from_bytes([n; 32]);
+        let plan = OwnerReshape::restore_split(
+            owner.chain().network(),
+            &[input],
+            Payout::with_delegation(owner.owner, delegation, 200),
+            None,
+            (1, [6; 32]),
+        )
+        .unwrap();
+        let mut row = Row::new(provider(n), Some([n; 16]), &plan).unwrap();
+        row.approved = Some(row.requested.clone());
+        coins.push([input, plan.output_ids().as_slice()[0]]);
+        if signed {
+            let auth = OWNER.authorize(plan.payload_hash());
+            let Tx::Owner(split) = plan.authorize(auth).unwrap() else {
+                unreachable!()
+            };
+            row.signed = Some(encode_kernel(&split));
+        }
+        ids.push(fixed(&row.id).unwrap());
+        row.insert(&mut tx).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    drop(db);
+
+    // Provider 3 expires first, then provider 5. The rest never do.
+    let quoted = |n, height| {
+        let owner = &owner;
+        async move {
+            pending_delegation(
+                owner.chain(),
+                owner.principal,
+                delegate(),
+                provider(n),
+                height,
+            )
+            .await
+            .unwrap()
+        }
+    };
+    for (height, held) in [
+        (499, vec![0, 1, 2, 3]),
+        (500, vec![1, 2, 3]),
+        (u64::MAX, vec![1, 3]),
+    ] {
+        // A passive quote ignores the expired scope before anything frees it.
+        for (at, n) in [3, 4, 5, 6].into_iter().enumerate() {
+            let quoted = quoted(n, Some(height)).await;
+            assert_eq!(quoted.is_some(), held.contains(&at));
+        }
+        owner.release_expired(height).await.unwrap();
+        let mut db = owner.wallet().read().await.unwrap().unwrap();
+        let expected = held.iter().flat_map(|at| coins[*at]).collect();
+        assert_eq!(store::claims(&mut db).await.unwrap(), expected);
+    }
+
+    // An operation bound to the released split cannot replay its replacement.
+    let plan = OwnerReshape::restore_split(
+        owner.chain().network(),
+        &[coins[0][0]],
+        Payout::with_delegation(owner.owner, scope(600), 200),
+        None,
+        (2, [6; 32]),
+    )
+    .unwrap();
+    let mut db = owner.wallet().open(false).await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    let replacement = Row::new(provider(3), Some([3; 16]), &plan).unwrap();
+    replacement.insert(&mut tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        owner.check_replay(provider(3), ids[0], None).await,
+        Err(ClientOwnerError::Record("funding reservation mismatch"))
+    ));
+}
+
+#[test]
+fn terms_that_lapse_during_approval_are_never_signed() {
+    run(|runtime| {
+        Box::pin(async move {
+            let root = tempfile::tempdir().unwrap();
+            let mut devnet = Devnet::start(
+                runtime,
+                DevnetConfig {
+                    name: "client_wallet_expiry",
+                    owners: vec![OWNER],
+                    full_nodes: 0,
+                },
+            )
+            .await;
+            let state = crate::test_support::chain_dir_with_genesis(root.path(), devnet.genesis());
+            devnet.seal().await;
+            let chain =
+                RemoteLightClient::connect(devnet.light_client_url(0), devnet.proof_verifier())
+                    .await
+                    .unwrap();
+            let approval = Arc::new(Approval::new());
+            let owner = ClientOwner::new(approval.clone(), delegate(), &state).unwrap();
+            // The owner's one coin covers a single split at a time.
+            let fund = |n, scope, cutoff, approval| {
+                let mut controls = controls(&Deny);
+                (controls.cutoff, controls.approval) = (cutoff, approval);
+                Box::pin(owner.fund_scoped(&chain, provider(n), 600, scope, scope, controls))
+            };
+            // The last height that can sign confirms in the last block whose job
+            // is still paid before the horizon.
+            let timing = hellas_channel::test_support::channel::TEST_TIMING;
+            let horizon = BlockHeight::new(devnet.height() + 193);
+            let cutoff = funding_cutoff(timing, horizon);
+            assert_eq!(cutoff, devnet.height() + 2);
+            let job = |confirmed| timing.deadlines(BlockHeight::new(confirmed), horizon);
+            assert!(job(cutoff).is_some() && job(cutoff + 1).is_none());
+            let expiry = cutoff + 2;
+            let (stale, fresh) = (scope(expiry), scope(expiry + 500));
+
+            // The owner answers only once the quote, and then the delegation, lapses.
+            // Sealing lets a wrongly signed split finish, not hang.
+            for (cutoff, lapsed) in [(cutoff, cutoff), (u64::MAX, expiry)] {
+                approval.pause.store(true, Ordering::SeqCst);
+                let mut funding = fund(3, stale, cutoff, None);
+                tokio::select! {
+                    result = &mut funding => panic!("approval was not held: {result:?}"),
+                    () = approval.entered.notified() => {}
+                }
+                devnet.seal_through(lapsed).await;
+                approval.release.add_permits(1);
+                assert!(matches!(
+                    sealing(&mut devnet, funding).await,
+                    Err(ClientOwnerError::TermsExpired)
+                ));
+                assert!(pending(&owner).await.unwrap().signed.is_none());
+                assert!(!devnet.has_pending_transactions().await);
+            }
+
+            // Another provider frees the coin but reserves nothing. A retry
+            // that still holds the old quote must not take it again.
+            approval.pause.store(false, Ordering::SeqCst);
+            assert!(matches!(
+                fund(4, fresh, u64::MAX, Some(&Deny)).await,
+                Err(ClientOwnerError::Record("application funding denied"))
+            ));
+            for (scope, cutoff) in [(stale, u64::MAX), (fresh, expiry)] {
+                assert!(matches!(
+                    sealing(&mut devnet, fund(3, scope, cutoff, None)).await,
+                    Err(ClientOwnerError::TermsExpired)
+                ));
+                assert!(pending(&owner).await.is_none());
+            }
+            assert_eq!(approval.count.load(Ordering::SeqCst), 2);
+
+            // A source stuck at the planning height cannot show the terms are
+            // live. The signature waits until it certifies a recent block.
+            let wait = |duration| async move {
+                commonware_runtime::Clock::sleep(
+                    &hellas_channel::test_support::context(),
+                    duration,
+                )
+                .await;
+            };
+            approval.pause.store(true, Ordering::SeqCst);
+            let mut funding = fund(3, fresh, u64::MAX, None);
+            tokio::select! {
+                result = &mut funding => panic!("approval was not held: {result:?}"),
+                () = approval.entered.notified() => {}
+            }
+            wait(hellas_channel::work::OBSERVATION_MAX_AGE).await;
+            approval.release.add_permits(1);
+            tokio::select! {
+                result = &mut funding => panic!("an old certificate was trusted: {result:?}"),
+                () = wait(Duration::from_secs(1)) => {}
+            }
+            assert!(pending(&owner).await.unwrap().signed.is_none());
+            assert!(!devnet.has_pending_transactions().await);
+            sealing(&mut devnet, funding).await.unwrap();
+            let split = pending(&owner).await.unwrap();
+            assert!(split.signed.is_some() && split.delegation().unwrap() == fresh);
+            assert_eq!(approval.count.load(Ordering::SeqCst), 3);
+            devnet.shutdown().await;
+        })
+    });
+}
+
+#[tokio::test]
 async fn expired_offers_transfer_one_signed_reservation_before_and_after_claim() {
     use hellas_chain::{LatestBlock, Verified, WorkChannelQuery, WorkChannelSnapshot};
     use hellas_channel::{
@@ -635,7 +846,7 @@ async fn expired_offers_transfer_one_signed_reservation_before_and_after_claim()
         },
         test_support::{channel as paid, software_enrollment},
     };
-    use hellas_kernel::{BlockHeight, Parties, PartyKeys, Side, SideTerms};
+    use hellas_kernel::{Parties, PartyKeys, Side, SideTerms};
 
     let root = tempfile::tempdir().unwrap();
     let owner = test_owner(root.path());

@@ -868,8 +868,24 @@ async fn snapshot(
                 .immutable(true);
             let mut connection = SqliteConnection::connect_with(&options).await?;
             let wal = before.1.map(|_| log.as_path());
-            let headers = before.2.as_ref().map(|h| h.as_slice());
+            let headers = before.2.as_deref();
             crate::wal::apply(&mut connection, wal, headers).await?;
+            // A crash before the first schema commit left no operations. Its
+            // next writer installs the schema.
+            match baseline(&mut connection, &sqlx::migrate!()).await? {
+                Baseline::Installed if crate::wal::unsized_index(headers) => {
+                    let damaged = "the log index is damaged";
+                    return Err(
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, damaged).into(),
+                    );
+                }
+                Baseline::Installed => {}
+                Baseline::Empty => {
+                    connection.close().await?;
+                    return Ok(Vec::new());
+                }
+                Baseline::Foreign => return Err(PurchaseError::Incompatible(path.to_owned())),
+            }
             let rows = match query {
                 Query::Job(network, job) => purchases(&mut connection, owner, network, job).await?,
                 Query::Id(id) => {

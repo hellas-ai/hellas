@@ -1,4 +1,5 @@
 //! Owner-approved channel funding, serialized across a requester's providers.
+use crate::client_chain::recent_height;
 use crate::coin_owner::{CoinOwnerError, OwnerReshape};
 use hellas_auth::{
     Digest,
@@ -49,6 +50,8 @@ pub enum ClientOwnerError {
     Locked(String),
     #[error("owner funding inputs changed; retry to approve a fresh exact split")]
     InputsSpent,
+    #[error("funding terms expired before they were signed; retry to approve fresh terms")]
+    TermsExpired,
 }
 
 /// The requester's passkey and funding metadata. It starts no authority or node.
@@ -83,6 +86,10 @@ pub(crate) type FundingBinding<'a> = Box<
 
 /// Funding waits for its transaction to finalize; its caller bounds it.
 pub(crate) struct FundingControls<'a, 'bind> {
+    /// The clock that says whether a certified height is recent.
+    pub context: Arc<commonware_runtime::tokio::Context>,
+    /// The [`funding_cutoff`] of the quoted terms. Nothing is signed from there on.
+    pub cutoff: u64,
     pub approval: Option<&'a dyn crate::paid_client::FundingApproval>,
     /// No fallback once approval, binding or signing can be in progress.
     pub committed: Option<&'a std::sync::atomic::AtomicBool>,
@@ -113,6 +120,35 @@ fn check_delegation(
         return Err(ClientOwnerError::Record(
             "pending delegation exceeds current funding authority",
         ));
+    }
+    Ok(())
+}
+
+/// Whether no deposit can open under `delegation` from `height` onwards.
+fn expired(delegation: CoinDelegation, height: u64) -> bool {
+    matches!(delegation, CoinDelegation::Scoped(_, scope) if scope.expiry.get() <= height)
+}
+
+/// The first height too late to sign a split for these terms. It confirms one
+/// block later at the earliest, and a job started then must be paid before
+/// the `horizon`.
+pub(crate) fn funding_cutoff(
+    timing: hellas_kernel::ChannelTiming,
+    horizon: hellas_kernel::BlockHeight,
+) -> u64 {
+    use hellas_kernel::BlockHeight;
+    timing
+        .deadlines(BlockHeight::new(1), BlockHeight::new(u64::MAX))
+        .map_or(0, |job| horizon.get().saturating_sub(job.payment.get()))
+}
+
+fn check_terms(
+    delegation: CoinDelegation,
+    cutoff: u64,
+    height: u64,
+) -> Result<(), ClientOwnerError> {
+    if height >= cutoff || expired(delegation, height) {
+        return Err(ClientOwnerError::TermsExpired);
     }
     Ok(())
 }
@@ -220,10 +256,51 @@ impl ClientOwner {
     ) -> Result<(), ClientOwnerError> {
         let wallet = self.wallet();
         let mut db = wallet.inspect().await?.ok_or(INVALID)?;
-        let row = Row::get(&mut db, &id).await?;
+        let row = match Row::get(&mut db, &id).await {
+            // Expiry released the split before it was signed.
+            Err(ClientOwnerError::Sqlx(sqlx::Error::RowNotFound)) => {
+                return Err(ClientOwnerError::Record("funding reservation mismatch"));
+            }
+            row => row?,
+        };
         let app = approval.map(|gate| gate.reservation(self.chain.network(), provider));
         row.check_pending(provider, app, Some(id))?;
         row.signed(row.plan(wallet)?)?;
+        Ok(())
+    }
+
+    /// Free the coins of every split, with any provider, whose delegation
+    /// expired by the certified `height` before the owner signed it. Nothing
+    /// was submitted, and the caller's prompt lock excludes an approval in
+    /// progress. A signed split may still finalize, so only [`Self::expire`]
+    /// ends its offer.
+    async fn release_expired(&self, height: u64) -> Result<(), ClientOwnerError> {
+        let wallet = self.wallet();
+        let Some(mut db) = wallet.read().await? else {
+            return Ok(());
+        };
+        let mut released = Vec::new();
+        for row in sqlx::query_file!("queries/wallet_unsigned.sql")
+            .fetch_all(&mut db)
+            .await?
+        {
+            let delegation = CoinDelegation::decode_exact(&row.delegation).map_err(|_| INVALID)?;
+            if expired(delegation, height) {
+                released.push(row.id);
+            }
+        }
+        drop(db);
+        if released.is_empty() {
+            return Ok(());
+        }
+        let mut db = wallet.open(false).await?;
+        let mut tx = db.begin().await?;
+        for id in released {
+            sqlx::query_file!("queries/wallet_deny.sql", id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -310,6 +387,8 @@ impl ClientOwner {
         let reshape = if let Some(retained) = retained {
             retained
         } else {
+            let delegation = row.delegation()?;
+            let (context, cutoff) = (controls.context, controls.cutoff);
             let assertion = self
                 .authenticator
                 .assert(Digest::from(*plan.payload_hash().as_bytes()))
@@ -317,6 +396,10 @@ impl ClientOwner {
             let Tx::Owner(reshape) = plan.authorize(kernel_auth(&self.public, &assertion)?)? else {
                 return Err(INVALID);
             };
+            // The prompt may outlast the terms. A signature then would pin the
+            // coins to a split no provider accepts.
+            let height = recent_height(chain, &context, floor.0).await?;
+            check_terms(delegation, cutoff, height)?;
             let mut db = wallet.open(false).await?;
             let mut tx = db.begin().await?;
             if sqlx::query_file!("queries/wallet_sign.sql", encode_kernel(&reshape), row.id)
@@ -355,6 +438,8 @@ impl ClientOwner {
             provider,
             need,
             FundingControls {
+                context: Arc::new(hellas_channel::test_support::context()),
+                cutoff: u64::MAX,
                 approval: None,
                 replay: None,
                 committed: None,
@@ -398,6 +483,20 @@ impl ClientOwner {
         let app = controls
             .approval
             .map(|gate| gate.reservation(network, provider));
+        // The quote's height may predate its observers and the wait for the
+        // lock. Only a first signature depends on it.
+        let signed = controls.replay.is_some()
+            || match wallet.read().await? {
+                Some(mut db) => Row::select(&mut db, Some(provider), app, None)
+                    .await?
+                    .is_some_and(|row| row.signed.is_some()),
+                None => false,
+            };
+        if !signed {
+            let height = recent_height(chain, &controls.context, 0).await?;
+            Box::pin(self.release_expired(height)).await?;
+            check_terms(delegation, controls.cutoff, height)?;
+        }
         let existing = if controls.replay.is_some() {
             wallet.inspect().await?
         } else {
@@ -449,6 +548,8 @@ impl ClientOwner {
                 }
             }
         };
+        // Planning may have waited for blocks. Reserve and prompt for nothing stale.
+        check_terms(delegation, controls.cutoff, plan.floor().ok_or(INVALID)?.0)?;
         let row = Row::new(provider, app, &plan)?;
         {
             let mut db = wallet.open(true).await?;

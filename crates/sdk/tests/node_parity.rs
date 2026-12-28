@@ -640,13 +640,17 @@ impl Granted {
         self.target_in(&self.home())
     }
 
+    fn journals(root: &Path) -> StoreLocation {
+        let principal = grant_fixture::principal(1).0;
+        StoreLocation::for_test(root)
+            .child(hellas_client::grant::data_root(root, &principal).unwrap())
+            .child("channels")
+    }
+
     /// The same access, with its channels kept under `root`.
     fn target_in(&self, root: &Path) -> Target {
-        let principal = grant_fixture::principal(1).0;
         let mut options = self.provider.options(vec![]);
-        options.journal_root = StoreLocation::for_test(root)
-            .child(hellas_client::grant::data_root(root, &principal).unwrap())
-            .child("channels");
+        options.journal_root = Self::journals(root);
         let service = GrantTransport::Local(self.provider.service.clone().into());
         Target::grant_from_parts(self.provider.grant.policies[0].clone(), options, service)
     }
@@ -920,6 +924,108 @@ async fn one_id_names_only_one_kind_of_operation() {
         ambiguous(purchase_error(owner.resume(id).await));
     }
     ambiguous(purchase_error(elsewhere.purge_result(id).await));
+}
+
+/// Fill `paths` with what a crash left of a catalog: an empty file, SQLite's
+/// first page, or SQLx's own table still in the log. SQLite sizes the log's
+/// `index` in steps, so a crash can also leave it that short.
+async fn interrupt_catalogs(paths: &[&Path], tables: Option<bool>, index: Option<usize>) {
+    use sqlx::{Connection as _, migrate::Migrate as _};
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("operations.sqlite");
+    std::fs::write(&source, []).unwrap();
+    let mut writer = None;
+    if let Some(tables) = tables {
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&source)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
+        let mut db = sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .unwrap();
+        if tables {
+            db.ensure_migrations_table("_sqlx_migrations")
+                .await
+                .unwrap();
+        }
+        writer = Some(db);
+    }
+    for path in paths {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for file in all_files(dir.path()) {
+            let name = file.file_name().unwrap();
+            std::fs::copy(&file, path.with_file_name(name)).unwrap();
+        }
+        if let Some(length) = index {
+            std::fs::write(path.with_extension("sqlite-shm"), vec![0; length]).unwrap();
+        }
+    }
+    drop(writer);
+}
+
+#[tokio::test]
+async fn submit_repairs_an_interrupted_catalog_beside_any_other() {
+    let another = named_profile("another-network");
+    for (tables, index) in [
+        (None, None),
+        (Some(false), None),
+        (Some(true), None),
+        (Some(false), Some(0)),
+        (Some(false), Some(3)),
+    ] {
+        for paid_first in [true, false] {
+            let granted = Granted::new().await;
+            let location = StoreLocation::for_test(&granted.home());
+            let chain = ChainDir::prepare(&location, &profile()).unwrap();
+            let sibling = ChainDir::prepare(&location, &another).unwrap();
+            let grants = Granted::journals(&granted.home());
+            let [own, sibling, grants] = [chain.client(), sibling.client(), grants]
+                .map(|root| root.join("operations.sqlite"));
+            interrupt_catalogs(&[&own, &sibling, &grants], tables, index).await;
+
+            // The first repairs its own catalog beside two interrupted ones,
+            // and the second repairs its own beside the first's valid one.
+            let node = &granted.node;
+            let paid = Target::Paid(paid_target(node, chain, live::address()).await);
+            let mut submissions = [
+                (paid.clone(), job("interrupted")),
+                (granted.target(), granted.job.clone()),
+            ];
+            if !paid_first {
+                submissions.reverse();
+            }
+            let mut ids = Vec::new();
+            for (target, job) in submissions {
+                let id = OperationId::generate().unwrap();
+                let mut held = node.submit(id, target, job).await.unwrap();
+                held.cancel().await.unwrap();
+                let _ = held.result().await;
+                ids.push(id);
+            }
+            for id in ids {
+                assert!(node.operation(id).await.unwrap().is_some());
+            }
+
+            // Any object of another schema is damage, even beside a valid catalog.
+            use sqlx::Connection as _;
+            let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&sibling);
+            let mut db = sqlx::SqliteConnection::connect_with(&options)
+                .await
+                .unwrap();
+            #[expect(clippy::disallowed_methods, reason = "a foreign schema object")]
+            sqlx::raw_sql("CREATE TABLE unrelated(value INTEGER)")
+                .execute(&mut db)
+                .await
+                .unwrap();
+            db.close().await.unwrap();
+            let refused = node
+                .submit(OperationId::generate().unwrap(), paid, job("damaged"))
+                .await;
+            assert!(matches!(
+                purchase_error(refused),
+                PurchaseError::Incompatible(path) if path == sibling
+            ));
+        }
+    }
 }
 
 #[tokio::test]

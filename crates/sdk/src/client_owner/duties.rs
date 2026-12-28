@@ -165,20 +165,26 @@ pub(crate) async fn duties(
     wallet.decode(rows)
 }
 
+/// The delegation a new quote must reuse. An unsigned one is dropped once it
+/// expires at the certified `height`. Without a height the caller permits no
+/// deposit, so no unsigned scope can be funded.
 pub(crate) async fn pending_delegation(
     chain: &ChainDir,
     principal: PrincipalId,
     delegate: Key,
     provider: iroh::EndpointId,
+    height: Option<u64>,
 ) -> Result<Option<CoinDelegation>> {
     let wallet = Wallet::new(chain, principal, delegate);
     let Some(mut db) = wallet.read().await? else {
         return Ok(None);
     };
-    Row::select(&mut db, Some(provider), None, None)
-        .await?
-        .map(|row| row.delegation())
-        .transpose()
+    let Some(row) = Row::select(&mut db, Some(provider), None, None).await? else {
+        return Ok(None);
+    };
+    let delegation = row.delegation()?;
+    let live = row.signed.is_some() || !expired(delegation, height.unwrap_or(u64::MAX));
+    Ok(live.then_some(delegation))
 }
 
 fn checked(

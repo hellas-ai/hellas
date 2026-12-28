@@ -35,7 +35,8 @@ impl Index {
 
     /// Mapped updates need not change mtime. Compare the two actual headers,
     /// leaving the volatile reader marks immediately following them alone.
-    pub(crate) fn headers(&self) -> io::Result<Option<[u8; 2 * INDEX_HEADER]>> {
+    /// A crash while SQLite first sizes the index leaves them short.
+    pub(crate) fn headers(&self) -> io::Result<Option<Vec<u8>>> {
         let mut indexes = INDEXES.lock().unwrap();
         let reader = if cfg!(unix) {
             &mut indexes.get_mut(&self.0).unwrap().file
@@ -65,8 +66,9 @@ impl Index {
             },
         };
         file.rewind()?;
-        let mut headers = [0; 2 * INDEX_HEADER];
-        file.read_exact(&mut headers)?;
+        let mut headers = Vec::with_capacity(2 * INDEX_HEADER);
+        file.take(2 * INDEX_HEADER as u64)
+            .read_to_end(&mut headers)?;
         Ok(Some(headers))
     }
 }
@@ -89,6 +91,13 @@ pub(crate) struct Wal<'a> {
     committed: Option<(usize, u32, (u32, u32))>,
 }
 
+/// The two sizes SQLite leaves before it first maps an index. The caller must
+/// prove that the database never held a schema. Any other short index may have
+/// recorded a commit.
+pub(crate) fn unsized_index(index: Option<&[u8]>) -> bool {
+    index.is_some_and(|index| matches!(index.len(), 0 | 3))
+}
+
 /// The last complete commit must be exactly the one SQLite published.
 pub(crate) fn checked<'a>(
     wal: &'a [u8],
@@ -98,6 +107,9 @@ pub(crate) fn checked<'a>(
     let Some(index) = index else {
         return Ok(log);
     };
+    if wal.is_empty() && unsized_index(Some(index)) {
+        return Ok(None);
+    }
     let native = |at: usize| u32::from_ne_bytes(index[at..at + 4].try_into().unwrap());
     if index.len() < 2 * INDEX_HEADER
         || index[..INDEX_HEADER] != index[INDEX_HEADER..2 * INDEX_HEADER]

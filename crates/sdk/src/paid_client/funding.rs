@@ -43,6 +43,8 @@ pub async fn recover_funding_intent(
                 args.provider.node,
                 reservation,
                 crate::client_owner::FundingControls {
+                    context: args.context.clone(),
+                    cutoff: u64::MAX,
                     approval,
                     replay: None,
                     committed: None,

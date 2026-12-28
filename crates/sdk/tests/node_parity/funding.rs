@@ -440,6 +440,59 @@ fn interrupted_funding_resumes_the_same_reservation_and_signed_reshape() {
 }
 
 #[test]
+fn a_cancelled_approval_frees_its_coins_once_the_delegation_expires() {
+    use std::sync::atomic::Ordering::SeqCst;
+    with_buyer(async |mut case| {
+        // The least scope that fits the seller's terms, with room for new blocks.
+        let limits = &mut case.options.acceptance;
+        (limits.max_horizon_blocks, limits.max_close_window) = (CHANNEL_LIFETIME + 20, 20);
+        let options = &case.options;
+        let reserved = async || {
+            #[expect(clippy::disallowed_methods, reason = "inspect the stored split")]
+            let row = sqlx::query("SELECT id, signed FROM reservation")
+                .fetch_one(&mut buyer_wallet(&options.config.chain).await)
+                .await
+                .unwrap();
+            let signed = row.get::<Option<Vec<u8>>, _>("signed").is_some();
+            (row.get::<Vec<u8>, _>("id"), signed)
+        };
+        let open = || {
+            PaidWorkSession::open(
+                options.clone(),
+                case.endpoint.clone(),
+                client_settlement(),
+                case.owner.clone(),
+                SessionOpenMode::Any,
+                Default::default(),
+            )
+        };
+        case.approvals.2.store(true, SeqCst);
+        assert!(matches!(
+            open().await,
+            Err(PaidClientError::Owner(ClientOwnerError::Approval(
+                AuthorityError::Denied
+            )))
+        ));
+        case.approvals.2.store(false, SeqCst);
+        let (abandoned, signed) = reserved().await;
+        assert!(!signed);
+
+        // The buyer's one coin backs that split, so no other can be funded.
+        let expiry = case.devnet.height() + CHANNEL_LIFETIME + 40;
+        case.devnet.seal_through(expiry).await;
+        release(include_submissions(&mut case.devnet, open()).await.unwrap()).await;
+        let (funded, signed) = reserved().await;
+        assert!(signed);
+        assert_ne!(funded, abandoned);
+        assert_eq!(client_reshapes(&case.devnet).await.len(), 1);
+        case.endpoint.close().await;
+        case.provider.shutdown().await?;
+        case.devnet.shutdown().await;
+        Ok(())
+    });
+}
+
+#[test]
 fn stale_closed_wallet_cannot_hide_a_later_live_channel() {
     with_buyer(async |mut case| {
         let options = &mut case.options;
