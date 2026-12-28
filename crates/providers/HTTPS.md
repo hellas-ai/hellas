@@ -207,7 +207,7 @@ Run the offline TLS demonstration from the Hellas checkout:
 nix develop --command cargo test -p hellas-providers provider_injects_secret -- --nocapture
 ```
 
-It runs the production HTTP provider and adaptor against a local TLS server,
+It runs the production HTTP transport and route against a local TLS server,
 checks that the server receives the key, verifies the signed input and output,
 and confirms neither transcript contains the key. It also checks that warmed
 connection pools cannot bypass trust-root or header-override checks. The

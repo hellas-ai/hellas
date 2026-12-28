@@ -3967,7 +3967,7 @@ dependencies = [
 name = "hellas-executor"
 version = "0.1.0"
 dependencies = [
- "async-trait",
+ "base64 0.23.1",
  "bincode",
  "catena-lang",
  "commonware-runtime",
@@ -3976,7 +3976,7 @@ dependencies = [
  "futures-util",
  "hellas-auth",
  "hellas-channel",
- "hellas-kernel",
+ "hellas-fetch",
  "hellas-private",
  "hellas-rpc",
  "hellas-store",
@@ -3987,9 +3987,6 @@ dependencies = [
  "metacat",
  "opentelemetry 0.33.1",
  "opentelemetry_sdk 0.33.1",
- "rand 0.10.5",
- "serde",
- "serde_ipld_dagcbor",
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
@@ -3999,7 +3996,6 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry 0.34.0",
  "tracing-subscriber",
- "zeroize",
 ]
 
 [[package]]

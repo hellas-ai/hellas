@@ -82,6 +82,17 @@ impl Admitted<PreparedInvocation> {
         let pure_setup_entries = policy
             .admitted_setup(input.manifest())
             .ok_or_else(|| BackendFault::caused_by(hellas_store::content::Error::Denied))?;
+        // Hosts may supply a previously selected admission, never wider limits.
+        if let Some(selection) = facts.fetch()
+            && policy
+                .accepted_fetch(&input, selection)
+                .map_err(BackendFault::caused_by)?
+                != facts
+        {
+            return Err(BackendFault::caused_by(
+                hellas_store::content::Error::Denied,
+            ));
+        }
         Ok(Self {
             input,
             pure_setup_entries,

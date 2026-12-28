@@ -1136,6 +1136,42 @@ pub fn fetch_bundle(nonce: u8) -> PreparedInvocation {
     )
     .unwrap()
 }
+/// Upload and countersign a Fetch job with the supplied delivery limits.
+pub async fn accept_fetch(
+    root: &std::path::Path,
+    policy: InvocationPolicy,
+) -> (WorkService, ReadyChannel, Digest) {
+    use crate::work::{ClientChannel as _, JobProposal};
+    let mut input = fetch_bundle(1);
+    input.application_policy = JsonBytes(policy.canonical_bytes().unwrap());
+    let ready = ready_of(&descriptor_with(policy), CURSOR);
+    let endpoint = async |side, signer, name: &str| {
+        let store = store_at(&root.join(name), &ready, side, CURSOR).await;
+        endpoint(ready.clone(), store, signer).unwrap()
+    };
+    let mut buyer = client_service(endpoint(Side::A, client(), "a").await, ready.clone()).await;
+    let service = WorkService::new(super::context(), endpoint(Side::B, provider(), "b").await);
+    let proposal = buyer
+        .propose(
+            &JobProposal {
+                prepared_input: input,
+            },
+            &program_content().await,
+            None,
+        )
+        .await
+        .unwrap();
+    let reply = accept_uploaded_client(&service, &buyer, &proposal).await;
+    let id = buyer
+        .client()
+        .await
+        .unwrap()
+        .accepted(&reply)
+        .await
+        .unwrap();
+    (service, ready, id)
+}
+
 pub fn fetch_transcript(input: &PreparedInvocation) -> Vec<OutputEventEnvelope> {
     use hellas_fetch::http::HttpResponseEvent;
     use hellas_rpc::output::{AdaptorEvent, OutputEvent};

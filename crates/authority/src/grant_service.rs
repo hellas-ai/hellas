@@ -72,7 +72,7 @@ const fn fetch_transient_ram(bytes: usize) -> usize {
 /// sixteen maximum-size Fetch jobs or more smaller ones.
 const MAX_RAM: usize = 16 * FETCH_JOB_RAM;
 fn event_ram(event: &OutputEventEnvelope) -> usize {
-    event.payload().len().saturating_mul(2).saturating_add(1024)
+    hellas_channel::work::grant_event_bytes(event.payload().len())
 }
 fn transcript_ram(events: &[OutputEventEnvelope]) -> usize {
     events.iter().fold(0usize, |bytes, event| {
@@ -539,6 +539,10 @@ impl GrantService {
                     &input,
                 )
                 .map_err(NodeStoreError::from)?;
+                if facts.fetch().is_some() {
+                    hellas_channel::work::grant_output_budget(facts)
+                        .map_err(|_| refused(GrantRefusalCode::ResponseCap))?;
+                }
                 let manifest = input.manifest();
                 let objects = hellas_channel::content::work_closure(
                     &local,

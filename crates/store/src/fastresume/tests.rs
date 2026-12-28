@@ -15,10 +15,7 @@ fn one_record(m: u8) -> Records {
         len: u + 5,
     };
     Records {
-        state: Mutex::new(State {
-            entries: HashMap::from([(id, val)]),
-            ..State::default()
-        }),
+        entries: Mutex::new(HashMap::from([(id, val)])),
     }
 }
 
@@ -199,7 +196,7 @@ fn concurrent_saves_publish_only_complete_parseable_indexes() {
     for thread in threads {
         assert_eq!(thread.join().expect("publisher thread").expect("save"), 1);
         let bytes = std::fs::read(&path).expect("read published index");
-        assert_eq!(parse(&bytes).unwrap().verified.len(), 1);
+        assert_eq!(parse(&bytes).unwrap().len(), 1);
     }
     assert_eq!(
         Records::default().load(&path),
@@ -308,30 +305,49 @@ fn explicit_lower_index_reuses_verified_identity_and_refuses_debris() {
 
 #[cfg(unix)]
 #[test]
-fn v2_checksum_and_v1_partial_migration() {
+fn checksummed_v2_reuses_only_verified_records() {
     use crate::content::{IndexMode::Require, Reservations};
     let dir = tempfile::tempdir().unwrap();
-    let (d, ram) = (dir.path(), Reservations::ram(crate::STREAM_BUFFER as u64));
-    let (fa, fb, fc, idx) = (d.join("a"), d.join("b"), d.join("c"), d.join("fr.bin"));
-    for (p, b) in [(&fa, b"A"), (&fb, b"B"), (&fc, b"C")] {
-        std::fs::write(p, b).unwrap();
+    let [a, b, index] = ["a", "b", "index"].map(|name| dir.path().join(name));
+    std::fs::write(&a, b"indexed").unwrap();
+    std::fs::write(&b, b"unverified").unwrap();
+    let ram = Reservations::ram(crate::STREAM_BUFFER as u64);
+    let records = Records::default();
+    let indexed = records.index_file(&a, &ram, false).unwrap();
+    let overhead = FASTRESUME_HEADER_BYTES + FASTRESUME_CHECKSUM_BYTES;
+    let cap = overhead + verified_record_bytes(&indexed).unwrap();
+    assert_eq!(records.save_with_limits(&index, 1, cap - 1).unwrap(), 0);
+    assert_eq!(records.save_with_limits(&index, 1, cap).unwrap(), 1);
+
+    let mut bytes = std::fs::read(&index).unwrap();
+    assert_eq!(bytes.len(), cap);
+    assert_eq!(bytes[8..12], 2_u32.to_le_bytes());
+
+    let mut v1 = bytes[..cap - FASTRESUME_CHECKSUM_BYTES].to_vec();
+    v1[8..12].copy_from_slice(&1_u32.to_le_bytes());
+    assert!(parse(&v1).is_none());
+    v1.extend_from_slice(&sha2::Sha256::digest(&v1));
+    std::fs::write(&index, v1).unwrap();
+    assert_eq!(Records::default().load(&index), 0);
+
+    // Older v2 writers included the optional list even when it was empty.
+    for count in [0_u64, 1] {
+        bytes.truncate(cap - FASTRESUME_CHECKSUM_BYTES);
+        bytes.extend_from_slice(&count.to_le_bytes());
+        if count == 1 {
+            let identity = FileIdentity::of(&std::fs::metadata(&b).unwrap());
+            write_identity(&mut bytes, identity);
+        }
+        bytes.extend_from_slice(&sha2::Sha256::digest(&bytes));
+        std::fs::write(&index, &bytes).unwrap();
+        let reopened = Records::default();
+        assert_eq!(reopened.load(&index), 1);
+        let (known, _) = reopened.index_entry(&a, Require, &ram, false).unwrap();
+        assert_eq!(known, indexed);
+        assert!(reopened.index_entry(&b, Require, &ram, false).is_err());
     }
-    let r = Records::default();
-    let ia = r.index_file(&fa, &ram, false).unwrap();
-    r.index_file(&fb, &ram, false).unwrap();
-    r.save(&idx).unwrap();
-    let mut v1 = std::fs::read(&idx).unwrap();
-    v1.truncate(v1.len() - 40);
-    (v1[8], v1[80]) = (1, v1[80] ^ 1);
-    hellas_private::write_atomically(&idx, ".fr.tmp", &v1).unwrap();
-    let ab = verified_record_bytes(&ia).unwrap() + tail_bytes(1).unwrap();
-    let cap = FASTRESUME_HEADER_BYTES + ab + 48;
-    let r = Records::default();
-    assert!(r.load(&idx) == 0 && r.save_with_limits(&idx, 1, cap).is_err());
-    r.index_file(&fa, &ram, false).unwrap();
-    r.index_file(&fc, &ram, false).unwrap();
-    assert_eq!(r.save_with_limits(&idx, 2, cap).unwrap(), 1);
-    let re = Records::default();
-    let ok = |p| re.index_entry(p, Require, &ram, false).is_ok();
-    assert!(re.load(&idx) == 1 && ok(&fa) && ok(&fb) && !ok(&fc));
+
+    bytes[FASTRESUME_HEADER_BYTES] ^= 1;
+    std::fs::write(&index, bytes).unwrap();
+    assert_eq!(Records::default().load(&index), 0);
 }

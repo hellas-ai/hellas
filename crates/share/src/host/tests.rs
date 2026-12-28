@@ -8,9 +8,7 @@ use hellas_private::StoreLocation;
 use hellas_rpc::Assurance;
 use hellas_sdk::daemon::{Core, testing::Daemon};
 use hellas_sdk::daemon_config::{BackendKind, Document, Listener};
-use hellas_sdk::{
-    FetchRoute, FetchRouteRegistry, NodeIdentity, RootProver, grant_client::UnpinnedOffer,
-};
+use hellas_sdk::{NodeIdentity, RootProver, grant_client::UnpinnedOffer};
 use std::{
     num::NonZeroU64,
     sync::{
@@ -185,25 +183,23 @@ impl ShareFixture {
         doc.budgets.push((second.account, unlimited()));
         doc.resources.push(second);
         let cfg = hellas_sdk::daemon::testing::configuration(&doc).await;
-        let mut routes = FetchRouteRegistry::new();
         let cred_cfg = hellas_providers::HttpCredentialConfig {
             origin: upstream.origin.clone(),
             trust_roots: Some(upstream.roots.clone()),
             header_name: "authorization".into(),
             source: hellas_providers::HttpSecretConfig::bearer("fixture-secret".into()),
         };
-        let entry = hellas_providers::HttpProviderConfig {
+        let transport = hellas_providers::HttpProviderConfig {
             allowed_hosts: vec!["localhost".into()],
             silence_timeout_seconds: None,
             plain_http_hosts: vec![],
             allow_private_addresses: true,
             credentials: vec![cred_cfg],
         }
-        .into_entry(context())
+        .into_transport(context())
         .unwrap();
-        routes
-            .register(FetchRoute::new("openai", "fetch"), entry)
-            .unwrap();
+        let route =
+            hellas_executor::BoundHttpRoute::new("openai", "fetch", Arc::new(transport)).unwrap();
         let mut allowance = Allowance::chat(ALLOWANCE, FRIEND);
         allowance.definition.policies = cfg.resources()[..1].to_vec();
         allowance.definition.max_job_millis = NonZeroU64::new(60_000).unwrap();
@@ -234,8 +230,10 @@ impl ShareFixture {
         });
         let node = NodeCoordinator::new(world.store, context());
         hellas_authority::test_support::common_node::apply_configuration(&node, &cfg).await;
-        let mut exec =
-            hellas_executor::ExecutorSpawnConfig::new(Arc::new(pid.node_key().clone()), routes);
+        let mut exec = hellas_executor::ExecutorSpawnConfig::new(
+            Arc::new(pid.node_key().clone()),
+            Some(route),
+        );
         (exec.fetch_max_in_flight, exec.fetch_queue_capacity) = (2, 0);
         let spawned = hellas_executor::Executor::spawn_configured(exec, context())
             .await

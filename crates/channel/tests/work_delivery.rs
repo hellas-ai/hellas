@@ -756,48 +756,18 @@ async fn a_provider_signs_no_result_the_frame_would_not_carry() {
     let Admission::Fetch { admission } = &mut policy.admissions[0] else {
         unreachable!()
     };
-    admission.limits.max_encoded_result_frame = 1;
-    let ready = ready_of(&descriptor_with(policy.clone()), CURSOR);
-    let cr = temp();
-    let service = WorkService::new(
-        context(),
-        fixture::endpoint(
-            ready.clone(),
-            store_at(root.path(), &ready, hellas_kernel::Side::B, CURSOR).await,
-            provider(),
-        )
-        .unwrap(),
-    );
-    let mut endpoint = fixture::client_service(
-        fixture::endpoint(
-            ready.clone(),
-            store_at(cr.path(), &ready, hellas_kernel::Side::A, CURSOR).await,
-            client(),
-        )
-        .unwrap(),
-        ready.clone(),
-    )
-    .await;
-    let mut input = fetch_bundle(1);
-    input.application_policy = hellas_rpc::JsonBytes(policy.canonical_bytes().unwrap());
-    let request = endpoint
-        .propose(
-            &hellas_channel::work::JobProposal {
-                prepared_input: input,
-            },
-            &program_content().await,
-            None,
-        )
-        .await
-        .unwrap();
-    let response = accept_uploaded_client(&service, &endpoint, &request).await;
-    let id = endpoint
-        .client()
-        .await
+    // A signed failure fits, but the backend ignores the limit on its success.
+    admission.limits.max_encoded_result_frame = fetch_transcript(&fetch_bundle(1))
+        .iter()
+        .map(|event| {
+            hellas_rpc::protocol::value::canonical_dag_cbor(event)
+                .unwrap()
+                .len() as u32
+        })
+        .max()
         .unwrap()
-        .accepted(&response)
-        .await
-        .unwrap();
+        - 1;
+    let (service, ready, id) = fixture::accept_fetch(root.path(), policy).await;
     let result = run_accepted_work(&service, &ready, &FetchBackend, id, None).await;
     // RPC's shared result check enforces the signed frame ceiling before a receipt is made.
     assert!(

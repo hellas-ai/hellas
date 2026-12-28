@@ -56,6 +56,38 @@ impl TranscriptSize {
     }
 }
 
+fn field_len(tag: u32, bytes: usize) -> usize {
+    prost::encoding::key_len(tag) + prost::encoding::encoded_len_varint(bytes as u64) + bytes
+}
+
+// Smallest WorkStreamEvent containing this envelope. A singleton transcript
+// has a one-byte CBOR array header. The terminal also carries two fixed fields.
+fn frame_len(envelope: usize, terminal: bool) -> usize {
+    let transcript = 1 + envelope;
+    if terminal {
+        let result = field_len(1, WorkResult::ENCODED_SIZE) + field_len(2, Sig::LENGTH);
+        field_len(4, result + field_len(3, transcript))
+    } else {
+        field_len(1, transcript)
+    }
+}
+
+pub(super) fn paid_output_budget(
+    facts: AdmissionFacts,
+) -> Result<output::OutputBudget, output::OutputError> {
+    output::OutputBudget::new(facts, frame_len, None)
+}
+
+pub fn grant_event_bytes(payload: usize) -> usize {
+    payload.saturating_mul(2).saturating_add(1024)
+}
+
+pub fn grant_output_budget(
+    facts: AdmissionFacts,
+) -> Result<output::OutputBudget, output::OutputError> {
+    output::OutputBudget::new(facts, frame_len, Some(grant_event_bytes))
+}
+
 // The terminal authenticates the complete stream without repeating it in one frame.
 pub(super) fn result_frames<'a>(
     delivered: &'a ResultTranscript,
@@ -101,9 +133,7 @@ fn prefix_batches(
                 break;
             };
             // WorkStreamEvent.prefix is length-delimited protobuf field 1.
-            let frame_bytes = prost::encoding::key_len(1)
-                + prost::encoding::encoded_len_varint(bytes as u64)
-                + bytes;
+            let frame_bytes = field_len(1, bytes);
             if frame_bytes > (frame_limit as usize).min(64 * 1024) {
                 break;
             }
