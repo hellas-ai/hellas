@@ -1,0 +1,62 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n    channel_id,\n    grant_id,\n    identity,\n    nonce\nFROM provider_channel;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "channel_id",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_channel",
+            "name": "channel_id"
+          }
+        }
+      },
+      {
+        "name": "grant_id",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_channel",
+            "name": "grant_id"
+          }
+        }
+      },
+      {
+        "name": "identity",
+        "ordinal": 2,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_channel",
+            "name": "identity"
+          }
+        }
+      },
+      {
+        "name": "nonce",
+        "ordinal": 3,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_channel",
+            "name": "nonce"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "9d68907361c97e11f0bf8d0cf337e0efa97ee196dfe8facbd66b5bf309bc44ac"
+}

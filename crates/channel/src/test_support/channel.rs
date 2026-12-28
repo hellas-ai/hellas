@@ -305,6 +305,44 @@ pub fn setup_revisions() -> [crate::model::bundle::ChannelSetup; 3] {
     [offer, a, b]
 }
 
+#[cfg(test)]
+pub(crate) fn provider_setup_records() -> [crate::work_store::SetupRecord; 3] {
+    use crate::work_store::SetupRecord;
+    let [offer, signed, executable] = setup_revisions();
+    let descriptor = provider_policy()
+        .admit(executable.edge(), *executable.terms())
+        .unwrap();
+    [
+        SetupRecord::Bundle {
+            bundle: offer.encode(),
+        },
+        SetupRecord::Bundle {
+            bundle: signed.encode(),
+        },
+        SetupRecord::ArmedBundle {
+            bundle: executable.encode(),
+            close_descriptor: Box::new(descriptor),
+        },
+    ]
+}
+
+#[cfg(test)]
+pub(crate) fn setup_read(
+    state: &crate::work_store::SetupState,
+    height: u64,
+    payment: Option<Edge>,
+) -> crate::work_open::FinalizedSetup {
+    crate::work_open::FinalizedSetup {
+        query: crate::work_open::setup_query(state).unwrap(),
+        height,
+        certified_at_ms: now_ms(),
+        payload: payload_at(height),
+        payment,
+        record: None,
+        live_funding: state.funding_coins(),
+    }
+}
+
 pub fn origin() -> SetupOrigin {
     SetupOrigin {
         edge: edge(),
@@ -679,7 +717,7 @@ pub async fn store_for_channel(
 ) -> ChannelStore {
     let content = content_store(root).await;
     let location = StoreLocation::for_test(root);
-    let mut store = match ChannelStore::open(
+    let mut store = match ChannelStore::open_fixture(
         &location,
         channel.clone(),
         side,
@@ -784,42 +822,70 @@ pub fn authorization() -> WorkAuthorization {
     }
 }
 
+/// Stage the exact input and record just the client's signed half.
+pub async fn commit_proposal(
+    store: &mut ChannelStore,
+    id: Digest,
+    authorization: WorkAuthorization,
+    prepared_input: bytes::Bytes,
+) {
+    commit(
+        store,
+        ChannelRecord::JobProposed {
+            selection: None,
+            authorization,
+            client_signature: client().sign(job_consent(id, Side::A)),
+            prepared_input,
+            retained_tree: None,
+        },
+    )
+    .await;
+}
+
+pub async fn commit_acceptance(store: &mut ChannelStore, work_id: Digest) {
+    commit(
+        store,
+        ChannelRecord::JobAccepted {
+            work_id,
+            provider_signature: provider().sign(job_consent(work_id, Side::B)),
+            retained_tree: None,
+        },
+    )
+    .await;
+}
+
 /// Puts one accepted job on both journals, and returns its `work_id`.
-///
-/// The acceptance exchange has its own file; these tests are about what
-/// happens after both signatures exist.
 pub async fn accept(stores: &mut [&mut ChannelStore]) -> Digest {
     let authorization = authorization();
-    let ready = ready();
-    let id = work_id(ready.channel(), &authorization);
-    let Ok(prepared_input) = bundle(NONCE).canonical_bytes() else {
-        panic!("the fixture bundle encodes");
-    };
+    let id = work_id(ready().channel(), &authorization);
+    let input = bytes::Bytes::from(bundle_bytes(NONCE));
     for store in stores {
-        commit(
-            store,
-            ChannelRecord::JobProposed {
-                selection: None,
-                authorization,
-                client_signature: client().sign(ready.channel().job_consent(id, Side::A)),
-                prepared_input: prepared_input.clone().into(),
-
-                retained_tree: None,
-            },
-        )
-        .await;
-        commit(
-            store,
-            ChannelRecord::JobAccepted {
-                work_id: id,
-                provider_signature: provider().sign(ready.channel().job_consent(id, Side::B)),
-
-                retained_tree: None,
-            },
-        )
-        .await;
+        commit_proposal(store, id, authorization, input.clone()).await;
+        commit_acceptance(store, id).await;
     }
     id
+}
+
+/// Signed execution failure for the supplied job, including its encoded transcript.
+pub fn failed_result(
+    channel: &crate::model::work::PaidChannel,
+    authorization: &WorkAuthorization,
+    policy: &InvocationPolicy,
+    input: &PreparedInvocation,
+) -> (crate::model::work::WorkResult, Vec<u8>) {
+    let events = output::InvocationOutput {
+        outcome: output::Outcome::Failed(output::FailureReason::Execution),
+        artifacts: vec![],
+        metadata: JsonBytes(vec![]),
+    }
+    .sign(&input.request, &provider_producer(), 1024)
+    .unwrap();
+    let result =
+        crate::job::paid_terminal_result(channel, authorization, policy, input, &events).unwrap();
+    (
+        result,
+        crate::model::work::encode_transcript(&events).unwrap(),
+    )
 }
 
 // ── Transcripts and the backend that produces them ────────────────────
@@ -851,14 +917,7 @@ impl AnsweringBackend {
 }
 
 impl WorkBackend for AnsweringBackend {
-    fn try_admit(
-        &self,
-        backend: &crate::work::admission::BackendKey,
-        _caller: hellas_auth::PublicKey,
-    ) -> Result<crate::work::admission::WorkPermit, BackendFault> {
-        let domain = backend.domain();
-        Err(crate::work::admission::AdmissionError::Unsupported(domain).into())
-    }
+    crate::refuse_work_admission!();
 
     async fn execute(
         &self,

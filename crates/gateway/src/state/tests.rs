@@ -83,30 +83,24 @@ async fn authenticated_prefixes_arrive_before_the_paid_terminal() {
 
             }.map(|event: Result<_, crate::WorkGatewayError>| event.map(crate::WorkEvent::Output))))
         }
-
-        fn drain(&self) -> futures::future::BoxFuture<'_, Result<(), crate::WorkShutdownError>> {
-            Box::pin(async { Ok(()) })
-        }
     }
 
     let calls = Arc::new(AtomicUsize::new(0));
     let payment_ack = Arc::new(tokio::sync::Notify::new());
-    let state = open(Arc::new(Paid {
+    let work: Arc<dyn crate::WorkExecutionBackend> = Arc::new(Paid {
         calls: calls.clone(),
         payment_ack: payment_ack.clone(),
-    }))
-    .await;
+    });
+    let state = open(work.clone()).await;
     let (_, mut live) = state
         .execution
-        .compute(
-            &mut crate::test_support::selection(state.execution.work.clone()),
-            true,
-            |_| ModelRequest::Text {
+        .compute(&mut crate::test_support::selection(work), true, |_| {
+            ModelRequest::Text {
                 prompt_ids: &[0],
                 max_new: 1,
                 stops: &[],
-            },
-        )
+            }
+        })
         .await
         .unwrap();
     let prefix = live.next().await.unwrap().unwrap();
@@ -152,22 +146,18 @@ async fn paid_capacity_is_a_retryable_error() {
         ) -> Result<crate::WorkOutputStream<crate::ComputeEvent>, crate::WorkGatewayError> {
             Err(crate::WorkGatewayBusy.into())
         }
-        fn drain(&self) -> futures::future::BoxFuture<'_, Result<(), crate::WorkShutdownError>> {
-            Box::pin(async { Ok(()) })
-        }
     }
-    let state = open(Arc::new(Busy)).await;
+    let work: Arc<dyn crate::WorkExecutionBackend> = Arc::new(Busy);
+    let state = open(work.clone()).await;
     let error = state
         .execution
-        .compute(
-            &mut crate::test_support::selection(state.execution.work.clone()),
-            true,
-            |_| ModelRequest::Text {
+        .compute(&mut crate::test_support::selection(work), true, |_| {
+            ModelRequest::Text {
                 prompt_ids: &[0],
                 max_new: 1,
                 stops: &[],
-            },
-        )
+            }
+        })
         .await
         .err()
         .expect("busy backend must reject admission")
@@ -232,10 +222,6 @@ impl WorkExecutionBackend for Accepting {
                 provider: self.provenance.provider,
             })),
         ])))
-    }
-
-    fn drain(&self) -> futures::future::BoxFuture<'_, Result<(), crate::WorkShutdownError>> {
-        Box::pin(async { Ok(()) })
     }
 }
 
@@ -397,10 +383,6 @@ impl WorkExecutionBackend for Capturing {
             }),
         )])))
     }
-
-    fn drain(&self) -> futures::future::BoxFuture<'_, Result<(), crate::WorkShutdownError>> {
-        Box::pin(async { Ok(()) })
-    }
 }
 
 #[tokio::test]
@@ -461,10 +443,7 @@ async fn responses_string_input_matches_a_user_message_array() {
             .unwrap();
         let request = adaptor.to_execution_request(&parsed).unwrap();
         state
-            .prepare_wire_execution(
-                &request,
-                &mut crate::test_support::selection(state.execution.work.clone()),
-            )
+            .prepare_wire_execution(&request, &mut crate::test_support::selection(work.clone()))
             .await
             .unwrap();
     };
@@ -507,10 +486,7 @@ async fn generation_controls_are_honoured_or_rejected() {
     };
     let prepare = async |request: &WireExecutionRequest| {
         state
-            .prepare_wire_execution(
-                request,
-                &mut crate::test_support::selection(state.execution.work.clone()),
-            )
+            .prepare_wire_execution(request, &mut crate::test_support::selection(work.clone()))
             .await
     };
 
@@ -657,7 +633,7 @@ async fn structured_output_is_rejected_before_native_execution() {
                     }
                 }
             })),
-            &mut crate::test_support::selection(state.execution.work.clone()),
+            &mut crate::test_support::selection(work.clone()),
         )
         .await
         .err()
@@ -672,7 +648,7 @@ async fn structured_output_is_rejected_before_native_execution() {
                 "messages": [{"role": "user", "content": "hello"}],
                 "max_tokens": 1
             })),
-            &mut crate::test_support::selection(state.execution.work.clone()),
+            &mut crate::test_support::selection(work.clone()),
         )
         .await
         .unwrap();
@@ -810,9 +786,6 @@ async fn output_budgets_are_cut_to_the_terms() {
             job: hellas_client::model::ComputeJob,
         ) -> Result<crate::WorkOutputStream<ComputeEvent>, crate::WorkGatewayError> {
             self.0.run(backend, request_job, job)
-        }
-        fn drain(&self) -> futures::future::BoxFuture<'_, Result<(), crate::WorkShutdownError>> {
-            self.0.drain()
         }
     }
 
@@ -1070,21 +1043,19 @@ async fn failover_renders_against_the_selected_backends_token_bound() {
                 Ok(stream)
             }
         }
-        fn drain(&self) -> futures::future::BoxFuture<'_, Result<(), crate::WorkShutdownError>> {
-            self.0.drain()
-        }
     }
     let work = Arc::new(Work(Capturing {
         jobs: Default::default(),
     }));
     let state = open(work.clone()).await;
+    let backends = work.backends();
     let routing = crate::routing::Routing::new(
         vec![crate::test_support::http_route(
             &["first", "second"],
             "/v1/test",
             None,
         )],
-        work.clone(),
+        &backends,
         Default::default(),
     )
     .unwrap();
@@ -1096,6 +1067,7 @@ async fn failover_renders_against_the_selected_backends_token_bound() {
             None,
             None,
             crate::test_support::job(),
+            work.clone(),
         )
         .unwrap();
     let adaptor = AnthropicMessagesAdaptor;

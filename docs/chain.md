@@ -50,18 +50,12 @@ in the refusal message, or resolve `<state-key>` with
 `hellas chain validator state-key` passing the service's `--chain-config` or
 `--chain` flag (without those flags it selects the compiled default chain).
 
-A legacy `.state-generation` file is migrated only when no other chain exists
-in the home and it matches the configured generation (or no validator state
-exists yet); a mismatched legacy marker never deletes retained state. If the
-marker is unreadable, malformed, ambiguous, mismatched against a legacy marker,
-or missing while the selected chain has state, the service refuses to start and
-deletes nothing. Write the configured `stateGeneration` to that chain's
-`.state-generation-<state-key>` to keep existing state, or `0` to reset it on
-the next start under a positive `stateGeneration`. Deploying with
-`stateGeneration = 0` first records `0` only when no positive legacy
-`.state-generation` marker is present (generation `0` leaves an existing
-positive legacy marker untouched, so write `0` to
-`.state-generation-<state-key>` directly to reset from one).
+With a positive generation, the service refuses to start if the marker is
+unreadable or malformed, or if validator state exists without its marker.
+It leaves the state intact. Write the configured `stateGeneration` to the
+selected chain's marker to keep the state, or write `0` to reset it on the
+next start with a positive generation. Starting with `stateGeneration = 0`
+records zero only when the marker is absent. It never resets state.
 
 `chain query --rpc URL` supports `latest-block`, `state-root`, `finalization`,
 `finalized-block`, `coin`, `edge`, `validators`, `coins-by-owner`, and

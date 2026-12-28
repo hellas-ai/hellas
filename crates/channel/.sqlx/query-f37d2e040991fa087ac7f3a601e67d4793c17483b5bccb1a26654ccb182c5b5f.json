@@ -1,0 +1,98 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n    payer,\n    nonce_floor,\n    signed_amount,\n    banked,\n    released,\n    pruned,\n    violation\nFROM paid_lane\nWHERE book = ?\nORDER BY payer;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "payer",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "paid_lane",
+            "name": "payer"
+          }
+        }
+      },
+      {
+        "name": "nonce_floor",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_lane",
+            "name": "nonce_floor"
+          }
+        }
+      },
+      {
+        "name": "signed_amount",
+        "ordinal": 2,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_lane",
+            "name": "signed_amount"
+          }
+        }
+      },
+      {
+        "name": "banked",
+        "ordinal": 3,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_lane",
+            "name": "banked"
+          }
+        }
+      },
+      {
+        "name": "released",
+        "ordinal": 4,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_lane",
+            "name": "released"
+          }
+        }
+      },
+      {
+        "name": "pruned",
+        "ordinal": 5,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_lane",
+            "name": "pruned"
+          }
+        }
+      },
+      {
+        "name": "violation",
+        "ordinal": 6,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_lane",
+            "name": "violation"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "f37d2e040991fa087ac7f3a601e67d4793c17483b5bccb1a26654ccb182c5b5f"
+}

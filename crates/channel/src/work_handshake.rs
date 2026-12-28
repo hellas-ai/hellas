@@ -40,7 +40,7 @@ use hellas_rpc::services::work_setup::{WorkSetupClientImpl, WorkSetupHandler};
 /// endpoint's own storage.
 fn refuse(error: &WorkStoreError) -> Refusal {
     let code = match error {
-        WorkStoreError::Journal(_) | WorkStoreError::Content(_) => WorkRefusal::Unavailable,
+        WorkStoreError::Storage(_) | WorkStoreError::Content(_) => WorkRefusal::Unavailable,
         WorkStoreError::Setup(SetupStateError::Ended(_)) => WorkRefusal::Declined,
         WorkStoreError::Setup(_) => WorkRefusal::Invalid,
         // A channel record cannot reach a setup journal: `SetupStore`
@@ -219,6 +219,9 @@ impl SetupEndpoint {
     /// endpoint's proposal. A replayed offer writes nothing and is
     /// answered with the same bytes.
     async fn advance(&mut self, offered: &[u8]) -> Result<Vec<u8>, Refusal> {
+        self.store
+            .check_authority()
+            .map_err(|error| refuse(&error))?;
         if self
             .state()
             .end()
@@ -420,7 +423,9 @@ impl SetupDriver<'_> {
 impl SetupService {
     /// Take the outgoing revision before waiting for the provider.
     pub async fn outgoing(&self) -> Result<ExchangeSetupRequest, SetupDriveError> {
-        Ok(prepare_setup_exchange(&self.store().await?.0))
+        let endpoint = self.store().await?;
+        endpoint.0.store.check_authority()?;
+        Ok(prepare_setup_exchange(&endpoint.0))
     }
 
     /// Import the peer's response through the same writer as chain observation.
@@ -429,7 +434,7 @@ impl SetupService {
         response: ExchangeSetupResponse,
     ) -> Result<(), SetupExchangeError> {
         let mut endpoint = self.endpoint.lock().await.map_err(|_| {
-            SetupExchangeError::Store(crate::work_store::journal::JournalError::Poisoned.into())
+            SetupExchangeError::Store(crate::work_store::StorageError::Poisoned.into())
         })?;
         apply_setup_exchange(&mut endpoint, response).await
     }

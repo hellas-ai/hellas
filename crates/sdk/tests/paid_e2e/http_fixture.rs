@@ -4,7 +4,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hellas_authority::{node::NodeCoordinator, work_store::grant::NodeStore};
 use hellas_fetch::resource::Operation;
 use hellas_fetch::{HttpTls, HttpTrustRoots};
-use hellas_sdk::daemon_config::{Backend, BackendKind, Credential, Upstream};
+use hellas_sdk::daemon_config::{Backend, BackendKind, Upstream};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 pub(super) const SECRET: &str = "local-mock-seller-secret";
 pub(super) struct Reply {
@@ -157,7 +157,7 @@ impl Mock {
                     plain_http_hosts: vec![],
                     allowed_hosts: vec!["localhost".into()],
                     allow_private_addresses: true,
-                    credentials: vec![Credential {
+                    credentials: vec![hellas_providers::HttpCredentialConfig {
                         trust_roots: self.tls.roots.clone(),
                         origin: self.origin.clone(),
                         header_name: "x-hosted-key".into(),

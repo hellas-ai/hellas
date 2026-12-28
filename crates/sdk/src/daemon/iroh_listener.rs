@@ -147,7 +147,7 @@ impl Bound {
     }
 
     pub async fn activate(&self, core: &Core) -> Result<()> {
-        self.chain.chain.persist()?;
+        core.runtime.publish_chain_profile(&self.chain.chain)?;
         let started = self.paid.watcher.lock().unwrap().is_some();
         let addresses = self
             .endpoint

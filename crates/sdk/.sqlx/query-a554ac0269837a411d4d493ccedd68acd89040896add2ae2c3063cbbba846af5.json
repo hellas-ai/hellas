@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM coin_claim WHERE reservation_id = ?;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "a554ac0269837a411d4d493ccedd68acd89040896add2ae2c3063cbbba846af5"
+}

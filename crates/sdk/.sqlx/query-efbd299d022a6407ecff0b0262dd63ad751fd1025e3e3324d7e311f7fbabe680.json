@@ -1,0 +1,35 @@
+{
+  "db_name": "SQLite",
+  "query": "PRAGMA wal_checkpoint (TRUNCATE);\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "busy",
+        "ordinal": 0,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "log",
+        "ordinal": 1,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "checkpointed",
+        "ordinal": 2,
+        "type_info": "Null",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "efbd299d022a6407ecff0b0262dd63ad751fd1025e3e3324d7e311f7fbabe680"
+}

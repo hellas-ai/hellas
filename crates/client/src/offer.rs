@@ -30,6 +30,14 @@ impl PinnedOffer {
     pub fn offer(&self) -> &Offer {
         self.signed.offer()
     }
+    /// The same offer, checked again under `trust`.
+    pub fn with_trust(&self, trust: ProviderTrustAnchor) -> ClientResult<Self> {
+        trust.verify_enrollment(&self.signed.offer().provider)?;
+        Ok(Self {
+            signed: self.signed.clone(),
+            trust,
+        })
+    }
     pub fn trust(&self) -> &ProviderTrustAnchor {
         &self.trust
     }

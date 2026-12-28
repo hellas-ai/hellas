@@ -4,7 +4,7 @@ use hellas_auth::authority::{ContactCard, PrincipalId};
 use hellas_authority::authenticator::Authenticator;
 use hellas_authority::model::grant::records::SignedOffer;
 #[cfg(test)]
-use hellas_sdk::home::data_root;
+use hellas_client::grant::data_root;
 use std::path::Path;
 
 /// The principal controlled by this authenticator.
@@ -40,10 +40,10 @@ pub async fn contact(
 
 /// The provider is a machine: show its enrollment, never a principal.
 pub(super) fn offer_fingerprints(offer: &SignedOffer) -> CliResult<()> {
-    eprintln!(
+    crate::stdio::note(format!(
         "Provider enrollment: {}",
         offer.offer().provider.content_id()
-    );
+    ));
     Ok(())
 }
 

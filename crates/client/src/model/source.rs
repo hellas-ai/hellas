@@ -27,6 +27,7 @@ impl GgufPath {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Gguf {
     pub path: Arc<GgufPath>,
     pub header: Arc<gguf::Header>,
@@ -127,6 +128,7 @@ impl File {
     }
 }
 
+#[derive(Clone)]
 pub(super) enum Resolved {
     Gguf(Gguf),
     Native(native::Kind, Arc<native::Native>),

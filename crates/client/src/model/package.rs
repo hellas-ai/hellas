@@ -26,6 +26,7 @@ enum Family {
 }
 
 pub struct ModelPackage {
+    source: source::Resolved,
     family: Family,
     evaluator: String,
 }
@@ -108,8 +109,9 @@ pub enum ModelResponse {
 
 impl ModelPackage {
     #[cfg(any(test, feature = "test-support"))]
-    pub(super) fn flux_fixture(model: Flux, evaluator: &str) -> Self {
+    pub(super) fn flux_fixture(source: Arc<native::Native>, model: Flux, evaluator: &str) -> Self {
         Self {
+            source: source::Resolved::Native(native::Kind::Flux, source),
             family: Family::Flux(Arc::new(model)),
             evaluator: evaluator.into(),
         }
@@ -188,6 +190,7 @@ impl ModelPackage {
         dialect: super::GpuDialect,
     ) -> Result<Self> {
         Ok(Self {
+            source: source.clone(),
             evaluator: evaluator.into(),
             family: match source {
                 source::Resolved::Native(
@@ -269,6 +272,20 @@ impl ModelPackage {
             Family::Whisper(model) => Some(model.transcription_capacity()),
             Family::Qwen3(_) | Family::Flux(_) | Family::Speech(_) => None,
         }
+    }
+    /// Render `request` for `evaluator`, whose dialect may need other programs
+    /// than this package's own.
+    pub async fn render_for(
+        &self,
+        evaluator: &str,
+        request: &ModelRequest<'_>,
+    ) -> Result<ComputeJob> {
+        if evaluator == self.evaluator {
+            return self.render_job(request).await;
+        }
+        let dialect = super::renderer(evaluator)?;
+        let package = Self::open_resolved(&self.source, evaluator, dialect).await?;
+        package.render_job(request).await
     }
     pub async fn render_job(&self, request: &ModelRequest<'_>) -> Result<ComputeJob> {
         match (&self.family, request) {

@@ -1,15 +1,15 @@
 mod expiry;
 
 use super::*;
-use crate::grant_client::{GrantSession, GrantTransport};
 use futures::StreamExt;
 use hellas_auth::{ProducerSigningKey, PublicKey};
 use hellas_authority::model::grant::admin::{WorkControlCommand, WorkControlReply};
 use hellas_authority::model::grant::budget::*;
+use hellas_client::grant::{GrantSession, GrantTransport};
 use hellas_fetch::HttpResource;
 use hellas_fetch::http::HttpResponseEvent;
 use hellas_fetch::resource::Operation;
-use hellas_gateway::{WorkEvent, WorkExecutionBackend, WorkFetchRequest};
+use hellas_gateway::{WorkEvent, WorkExecutionBackend, WorkFetchRequest, WorkFetchStream};
 use hellas_rpc::output::{AdaptorEvent, OutputEvent};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -164,12 +164,7 @@ impl FixtureBuilder {
         let remote = host.remote().await;
         let addresses = remote.addresses();
         let transport = GrantTransport::Remote(
-            iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-                .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
-                .unwrap()
-                .bind()
-                .await
-                .unwrap(),
+            crate::test_support::loopback(iroh::SecretKey::generate(), vec![]).await,
         );
         let options = host.options(addresses);
         let gateway = ExecutorGateway::new(
@@ -188,11 +183,11 @@ impl FixtureBuilder {
                             "second".into()
                         },
                         BackendEntry {
-                            backend: crate::Backend::grant(
+                            target: Ok(crate::node::Target::grant_from_parts(
                                 policy.clone(),
                                 options.clone(),
                                 transport.clone(),
-                            ),
+                            )),
                             evaluator: Some(hellas_channel::test_support::channel::evaluator()),
                             max_in_flight: std::num::NonZeroUsize::new(self.max_in_flight).unwrap(),
                         },
@@ -211,13 +206,20 @@ impl FixtureBuilder {
     }
 }
 impl Fixture {
-    fn backend(&self) -> &crate::GrantBackend {
-        let BackendState::Grant(backend) = &self.gateway.backends["test"].state else {
-            panic!("expected a grant fixture");
-        };
-        backend
+    fn backend(&self) -> &GrantTarget {
+        self.gateway.backends["test"].grant().unwrap()
     }
-    fn options(&self) -> &crate::grant_client::GrantSessionOptions {
+    fn transport(&self) -> GrantTransport {
+        self.backend().transport.clone().unwrap()
+    }
+    fn job(&self) -> Job {
+        let policy = &self.backend().policy.invocation_policy;
+        let input = WorkRequest::Fetch(self.request(None))
+            .admitted(policy, hellas_rpc::Assurance::ProducerSigned, false)
+            .unwrap();
+        Job::from_input(0, input).unwrap()
+    }
+    fn options(&self) -> &hellas_client::grant::GrantSessionOptions {
         &self.backend().options
     }
     /// Inspect the channel's one retained journal under its proposal mutex.
@@ -226,7 +228,7 @@ impl Fixture {
         let mut guard = backend.channel.session.lock().await;
         if guard.is_none() {
             *guard = Some(
-                GrantSession::open(backend.options.clone(), backend.transport.clone())
+                GrantSession::open((*backend.options).clone(), self.transport())
                     .await
                     .unwrap(),
             );
@@ -263,30 +265,79 @@ impl Fixture {
         .unwrap()
     }
     async fn http(&self) -> Http {
-        let access = self.host.gateway_access().await;
-        let bearer = access.bearer();
-        let server = crate::test_support::server::serve(
-            self.host.world.service.node(),
-            bearer.clone(),
-            hellas_gateway::ArchiveOptions {
-                directory: self.host.root.path().join("archive"),
-                zdr: true,
-            },
-            self.gateway.clone(),
-            self.gateway.jobs.clone(),
+        Http::serve(
+            &self.host,
+            &self.gateway,
             routes(&self.gateway.backends["test"], "test"),
         )
         .await
-        .unwrap();
-        Http {
-            server,
-            bearer,
-            client: reqwest::Client::new(),
-        }
+    }
+
+    fn calls(&self) -> usize {
+        self.host.backend.calls.load(Ordering::SeqCst)
+    }
+
+    async fn reset_grant(&self) {
+        self.command(WorkControlCommand::NewGeneration {
+            id: ids::ALLOWANCE,
+            expected_generation: 0,
+        })
+        .await;
+    }
+
+    async fn quarantined_revision(&self) -> u64 {
+        let WorkControlReply::Resource {
+            revision,
+            quarantined,
+        } = self
+            .command(WorkControlCommand::InspectResource {
+                policy: "chat".into(),
+            })
+            .await
+        else {
+            panic!("resource health")
+        };
+        assert!(quarantined);
+        revision
+    }
+
+    fn replace_target(
+        &self,
+        options: hellas_client::grant::GrantSessionOptions,
+        reuse: &[&str],
+    ) -> Arc<ExecutorGateway> {
+        let target = crate::node::Target::grant_from_parts(
+            (*self.backend().policy).clone(),
+            options,
+            self.transport(),
+        );
+        ExecutorGateway::prepare(
+            [(
+                "test".into(),
+                BackendEntry {
+                    target: Ok(target),
+                    evaluator: None,
+                    max_in_flight: std::num::NonZeroUsize::MIN,
+                },
+            )]
+            .into(),
+            self.gateway.signer.clone(),
+            self.gateway.jobs.clone(),
+            Some(&self.gateway),
+            &reuse.iter().map(|s| s.to_string()).collect(),
+            &[],
+            None,
+        )
+    }
+    async fn shutdown_http(self, http: Http) {
+        let listener = http.server.shutdown().await;
+        self.shutdown().await;
+        listener.unwrap();
     }
     async fn shutdown(self) {
-        self.gateway.drain().await.unwrap();
+        let drained = self.gateway.drain().await;
         self.remote.shutdown().await;
+        drained.unwrap();
     }
     fn request(&self, cap: Option<u64>) -> WorkFetchRequest {
         let mut body = serde_json::json!({"model":"fixture","messages":[],"stream":true});
@@ -303,19 +354,30 @@ impl Fixture {
             body: serde_json::to_vec(&http).unwrap(),
         }
     }
-    async fn result(&self, cap: Option<u64>) -> Result<(), WorkGatewayError> {
-        let mut stream = self.gateway.fetch(
-            "test",
-            crate::test_support::request_job(&self.gateway.jobs),
-            self.request(cap),
-        )?;
-        let mut terminal = false;
-        while let Some(event) = stream.next().await {
-            terminal |= matches!(event?, WorkEvent::Output(event) if event.terminal().is_some());
-        }
-        assert!(terminal);
-        Ok(())
+    fn stream(&self, backend: &str, cap: Option<u64>) -> WorkFetchStream {
+        let job = crate::test_support::request_job(&self.gateway.jobs);
+        self.gateway.fetch(backend, job, self.request(cap)).unwrap()
     }
+    async fn result(&self, cap: Option<u64>) -> Result<(), WorkGatewayError> {
+        let job = crate::test_support::request_job(&self.gateway.jobs);
+        finish(self.gateway.fetch("test", job, self.request(cap))?).await
+    }
+}
+async fn acceptance(stream: &mut WorkFetchStream) -> hellas_auth::Digest {
+    let WorkEvent::Accepted(accepted) = stream.next().await.unwrap().unwrap() else {
+        panic!("acceptance must precede output")
+    };
+    hellas_auth::Digest::from_bytes(accepted.commitment_id)
+}
+
+/// Read `stream` to its end, which must follow a terminal.
+async fn finish(mut stream: WorkFetchStream) -> Result<(), WorkGatewayError> {
+    let mut terminal = false;
+    while let Some(event) = stream.next().await {
+        terminal |= matches!(event?, WorkEvent::Output(event) if event.terminal().is_some());
+    }
+    assert!(terminal);
+    Ok(())
 }
 
 /// The gateway names the accepted work and its provider before any output,
@@ -325,14 +387,7 @@ impl Fixture {
 #[tokio::test]
 async fn delivered_transcripts_verify_against_the_accepting_provider() {
     let fixture = Fixture::builder().build().await;
-    let mut stream = fixture
-        .gateway
-        .fetch(
-            "test",
-            crate::test_support::request_job(&fixture.gateway.jobs),
-            fixture.request(None),
-        )
-        .unwrap();
+    let mut stream = fixture.stream("test", None);
     let mut events = Vec::new();
     while let Some(event) = stream.next().await {
         events.push(event.unwrap());
@@ -364,11 +419,7 @@ async fn delivered_transcripts_verify_against_the_accepting_provider() {
     );
     assert_eq!(accepted.provider, provider);
 
-    let envelopes = hellas_channel::model::work::decode_transcript(
-        transcript,
-        hellas_channel::work_store::journal::MAX_RECORD_BYTES,
-    )
-    .unwrap();
+    let envelopes = hellas_channel::model::work::decode_transcript(transcript, 4 << 20).unwrap();
     assert!(!envelopes.is_empty());
     for envelope in &envelopes {
         envelope.verify(&provider).unwrap();
@@ -395,38 +446,7 @@ async fn delivered_transcripts_verify_against_the_accepting_provider() {
 }
 
 #[test]
-fn local_fetch_prepares_the_default_cap_from_its_selected_operation() {
-    let policy = hellas_authority::test_support::policy();
-    let http = hellas_authority::test_support::http_body(
-        policy.http().unwrap(),
-        br#"{"model":"fixture"}"#,
-    );
-    let request = WorkRequest::Fetch(WorkFetchRequest {
-        service: "http".into(),
-        method: "fetch".into(),
-        body: serde_json::to_vec(&http).unwrap(),
-    });
-    let JobInput::Fetch { request: body, .. } = request
-        .admitted(
-            &policy.invocation_policy,
-            hellas_rpc::Assurance::ProducerSigned,
-            true,
-        )
-        .unwrap()
-    else {
-        unreachable!()
-    };
-    let signed = HttpFetchRequest::decode(&body).unwrap();
-    assert_eq!(
-        policy.http().unwrap().select(&signed).unwrap().output_cap,
-        8
-    );
-}
-
-/// An offer under another Fetch adaptor version classifies outcomes by
-/// other rules, so the buyer refuses it before preparing any work.
-#[test]
-fn an_offer_of_another_fetch_contract_is_refused_before_work() {
+fn local_fetch_uses_the_selected_cap_and_rejects_a_different_contract() {
     let mut policy = hellas_authority::test_support::policy();
     let http = hellas_authority::test_support::http_body(
         policy.http().unwrap(),
@@ -437,18 +457,31 @@ fn an_offer_of_another_fetch_contract_is_refused_before_work() {
         method: "fetch".into(),
         body: serde_json::to_vec(&http).unwrap(),
     });
+    let admit = |policy: &GrantPolicy| {
+        request.admitted(
+            &policy.invocation_policy,
+            hellas_rpc::Assurance::ProducerSigned,
+            true,
+        )
+    };
+    let JobInput::Fetch { request: body, .. } = admit(&policy).unwrap() else {
+        panic!("expected Fetch")
+    };
+    let signed = HttpFetchRequest::decode(&body).unwrap();
+    assert_eq!(
+        policy.http().unwrap().select(&signed).unwrap().output_cap,
+        8
+    );
+
+    // Keep the same request and driver but change the outcome contract.
     let local = hellas_rpc::FetchContract::http().unwrap();
     for entry in &mut policy.invocation_policy.admissions {
-        if let hellas_rpc::protocol::invocation::Admission::Fetch { admission } = entry {
+        if let Admission::Fetch { admission } = entry {
             admission.contract =
                 hellas_rpc::FetchContract::new("http-9.9.9", local.driver()).unwrap();
         }
     }
-    let Err(error) = request.admitted(
-        &policy.invocation_policy,
-        hellas_rpc::Assurance::ProducerSigned,
-        true,
-    ) else {
+    let Err(error) = admit(&policy) else {
         panic!("an offer of another Fetch contract was admitted");
     };
     assert!(error.to_string().contains("http-9.9.9"), "{error}");
@@ -468,7 +501,7 @@ async fn resource_repair_precedes_client_signing() {
     assert_eq!(route.max_response_bytes, 4096);
     assert_eq!(route.tls, fixture.template.tls.clone());
     fixture.result(None).await.unwrap();
-    assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.calls(), 1);
     fixture.shutdown().await;
 }
 
@@ -487,18 +520,8 @@ async fn a_disconnected_consumer_cancels_its_accepted_work() {
         .with_budget(100)
         .build()
         .await;
-    let mut stream = fixture
-        .gateway
-        .fetch(
-            "test",
-            crate::test_support::request_job(&fixture.gateway.jobs),
-            fixture.request(None),
-        )
-        .unwrap();
-    assert!(matches!(
-        stream.next().await.unwrap().unwrap(),
-        WorkEvent::Accepted(_)
-    ));
+    let mut stream = fixture.stream("test", None);
+    acceptance(&mut stream).await;
     let first = tokio::select! {
         event = stream.next() => event,
         _ = fixture.host.backend.started.notified() => {
@@ -555,7 +578,7 @@ async fn a_disconnected_consumer_cancels_its_accepted_work() {
     // The next request runs on the same backend and session.
     fixture.host.backend.finish.release();
     fixture.result(None).await.unwrap();
-    assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.calls(), 2);
     fixture.shutdown().await;
 }
 
@@ -563,12 +586,12 @@ async fn a_disconnected_consumer_cancels_its_accepted_work() {
 async fn requests_above_the_resource_cap_do_not_execute() {
     let fixture = Fixture::builder().build().await;
     assert_err!(fixture.result(Some(7)).await, WorkGatewayError::PreProposal(error) if matches!(*error, WorkGatewayError::Rejected(_)));
-    assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.calls(), 0);
     // The buyer refuses it before proposing: the backend stays up and the
     // next request runs on the same session.
     assert!(!fixture.gateway.backends()[0].down);
     fixture.result(None).await.unwrap();
-    assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.calls(), 1);
     fixture.shutdown().await;
 }
 
@@ -576,16 +599,11 @@ async fn requests_above_the_resource_cap_do_not_execute() {
 async fn a_reset_grant_reopens_on_the_next_request() {
     let fixture = Fixture::builder().with_budget(100).build().await;
     fixture.result(None).await.unwrap();
-    fixture
-        .command(WorkControlCommand::NewGeneration {
-            id: ids::ALLOWANCE,
-            expected_generation: 0,
-        })
-        .await;
+    fixture.reset_grant().await;
 
     assert_err!(fixture.result(None).await, WorkGatewayError::PreProposal(error) if matches!(*error, WorkGatewayError::Denied(_)));
     fixture.result(None).await.unwrap();
-    assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.calls(), 2);
     fixture.shutdown().await;
 }
 
@@ -614,7 +632,7 @@ async fn paused_terms_are_denied_at_the_gateway() {
         })
         .await;
     assert_err!(fixture.result(None).await, WorkGatewayError::PreProposal(error) if matches!(*error, WorkGatewayError::Denied(_)));
-    assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.calls(), 0);
     fixture.shutdown().await;
 }
 
@@ -622,26 +640,19 @@ async fn paused_terms_are_denied_at_the_gateway() {
 async fn grant_step_bound_tracks_the_provider_resource_revision() {
     let fixture = Fixture::builder().build().await;
     let mut policy = fixture.host.allowance.policies[0].clone();
-    let initial = policy.invocation_policy.limits.step_bound();
-    assert_eq!(
+    let bound = async || {
         fixture
             .gateway
             .max_steps("test", &crate::test_support::job())
             .await
-            .unwrap(),
-        Some(initial)
-    );
+            .unwrap()
+    };
+    let initial = policy.invocation_policy.limits.step_bound();
+    assert_eq!(bound().await, Some(initial));
     policy.revision.0 += 1;
     policy.invocation_policy.limits.max_steps = initial - 1;
     fixture.host.revise_policy(policy).await;
-    assert_eq!(
-        fixture
-            .gateway
-            .max_steps("test", &crate::test_support::job())
-            .await
-            .unwrap(),
-        Some(initial - 1)
-    );
+    assert_eq!(bound().await, Some(initial - 1));
     fixture.shutdown().await;
 }
 
@@ -665,18 +676,11 @@ async fn refreshed_https_bounds_are_checked_before_proposal() {
             _ => operation.max_response_bytes = 128,
         }
         let guard = fixture.backend().channel.session.lock().await;
-        let mut stream = fixture
-            .gateway
-            .fetch(
-                "test",
-                crate::test_support::request_job(&fixture.gateway.jobs),
-                fixture.request(Some(6)),
-            )
-            .unwrap();
+        let mut stream = fixture.stream("test", Some(6));
         fixture.host.revise_policy(policy).await;
         drop(guard);
         assert!(stream.next().await.unwrap().is_err());
-        assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.calls(), 0);
         assert_eq!(fixture.session().await.store().next_nonce().unwrap(), 1);
         fixture.shutdown().await;
     }
@@ -799,14 +803,7 @@ async fn reused_policy_name_cannot_retarget_an_in_flight_request() {
     let terms = replacement.http().unwrap().clone();
     use_http(&mut replacement, terms);
     let guard = fixture.backend().channel.session.lock().await;
-    let mut stream = fixture
-        .gateway
-        .fetch(
-            "test",
-            crate::test_support::request_job(&fixture.gateway.jobs),
-            fixture.request(None),
-        )
-        .unwrap();
+    let mut stream = fixture.stream("test", None);
     let admin = hellas_authority::test_support::common_node::WorkAdmin::new(
         fixture.host.world.service.clone(),
         fixture.host.world.secret(ROOT),
@@ -830,7 +827,7 @@ async fn reused_policy_name_cannot_retarget_an_in_flight_request() {
         .unwrap();
     drop(guard);
     assert!(stream.next().await.unwrap().is_err());
-    assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.calls(), 0);
     assert_eq!(fixture.session().await.store().next_nonce().unwrap(), 1);
     fixture.shutdown().await;
 }
@@ -841,18 +838,45 @@ struct Http {
     client: reqwest::Client,
 }
 impl Http {
-    async fn send(&self) -> reqwest::Response {
+    async fn serve(
+        host: &crate::test_support::Host,
+        gateway: &Arc<ExecutorGateway>,
+        routes: Vec<hellas_gateway::Route>,
+    ) -> Self {
+        let access = host.gateway_access().await;
+        let bearer = access.bearer();
+        let server = crate::test_support::server::serve(
+            host.world.service.node(),
+            bearer.clone(),
+            hellas_gateway::ArchiveOptions {
+                directory: host.root.path().join("archive"),
+                zdr: true,
+            },
+            gateway.clone(),
+            gateway.jobs.clone(),
+            routes,
+        )
+        .await
+        .unwrap();
+        Http {
+            server,
+            bearer,
+            client: reqwest::Client::new(),
+        }
+    }
+
+    fn post(&self, path: &str) -> reqwest::RequestBuilder {
         self.client
-            .post(format!(
-                "http://{}/v1/chat/completions",
-                self.server.address()
-            ))
+            .post(format!("http://{}{path}", self.server.address()))
             .bearer_auth(&self.bearer)
+    }
+    fn chat(&self, path: &str) -> reqwest::RequestBuilder {
+        self.post(path)
             .json(&serde_json::json!({"model": "fixture", "stream": true,
-                "messages": [{"role": "user", "content": "hi"}]}))
-            .send()
-            .await
-            .unwrap()
+            "messages": [{"role": "user", "content": "hi"}]}))
+    }
+    async fn send(&self) -> reqwest::Response {
+        self.chat("/v1/chat/completions").send().await.unwrap()
     }
     async fn status(&self) -> reqwest::StatusCode {
         let response = self.send().await;
@@ -867,9 +891,8 @@ async fn budget_refusals_map_to_http_too_many_requests() {
     let fixture = Fixture::builder().with_budget(0).build().await;
     let http = fixture.http().await;
     assert_eq!(http.status().await, reqwest::StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 0);
-    http.server.shutdown().await.unwrap();
-    fixture.shutdown().await;
+    assert_eq!(fixture.calls(), 0);
+    fixture.shutdown_http(http).await;
 }
 
 #[tokio::test]
@@ -885,25 +908,13 @@ async fn repaired_resources_are_usable_through_the_gateway() {
     fixture.host.backend.finish.release();
     assert!(fixture.result(None).await.is_err());
     assert_err!(fixture.result(None).await, WorkGatewayError::Denied(error)
-        if matches!(error.downcast_ref::<crate::grant_client::GrantClientError>(),
-            Some(crate::grant_client::GrantClientError::Refused { code: hellas_rpc::pb::work::GrantRefusalCode::Quarantined, .. })));
+        if matches!(error.downcast_ref::<hellas_client::grant::GrantClientError>(),
+            Some(hellas_client::grant::GrantClientError::Refused { code: hellas_rpc::pb::work::GrantRefusalCode::Quarantined, .. })));
     assert!(!fixture.gateway.backends()[0].down);
     let http = fixture.http().await;
     assert_eq!(http.status().await, reqwest::StatusCode::FORBIDDEN);
-    let WorkControlReply::Resource {
-        revision,
-        quarantined,
-        ..
-    } = fixture
-        .command(WorkControlCommand::InspectResource {
-            policy: "chat".into(),
-        })
-        .await
-    else {
-        panic!("resource health")
-    };
-    assert!(quarantined);
-    let calls = fixture.host.backend.calls.load(Ordering::SeqCst);
+    let revision = fixture.quarantined_revision().await;
+    let calls = fixture.calls();
     assert_eq!(calls, 1);
     fixture
         .command(WorkControlCommand::RepairResource {
@@ -920,18 +931,9 @@ async fn repaired_resources_are_usable_through_the_gateway() {
     fixture.host.backend.finish.release();
     let body = response.bytes().await.unwrap();
     assert!(String::from_utf8_lossy(&body).contains("\"error\""));
-    assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst) - calls, 1);
-    let WorkControlReply::Resource { quarantined, .. } = fixture
-        .command(WorkControlCommand::InspectResource {
-            policy: "chat".into(),
-        })
-        .await
-    else {
-        panic!("resource health")
-    };
-    assert!(quarantined);
-    http.server.shutdown().await.unwrap();
-    fixture.shutdown().await;
+    assert_eq!(fixture.calls() - calls, 1);
+    fixture.quarantined_revision().await;
+    fixture.shutdown_http(http).await;
 }
 
 /// No control timeout bounds a result stream: delivery waits only for its
@@ -944,31 +946,43 @@ async fn a_silent_result_outlasts_the_control_timeout() {
         .build()
         .await;
     let control_timeout = fixture.options().control_timeout;
-    let mut stream = fixture
-        .gateway
-        .fetch(
-            "test",
-            crate::test_support::request_job(&fixture.gateway.jobs),
-            fixture.request(None),
-        )
-        .unwrap();
-    assert!(matches!(
-        stream.next().await.unwrap().unwrap(),
-        WorkEvent::Accepted(_)
-    ));
+    let mut stream = fixture.stream("test", None);
+    acceptance(&mut stream).await;
     commonware_runtime::Clock::sleep(
         &hellas_channel::test_support::context(),
         control_timeout + Duration::from_secs(1),
     )
     .await;
     fixture.host.backend.first.as_ref().unwrap().release();
-    let mut terminal = false;
-    while let Some(event) = stream.next().await {
-        terminal |=
-            matches!(event.unwrap(), WorkEvent::Output(event) if event.terminal().is_some());
-    }
-    assert!(terminal);
+    finish(stream).await.unwrap();
     fixture.shutdown().await;
+}
+
+async fn invoke_gateway_job(
+    f: &Fixture,
+    job: &Job,
+    req: Requester<OutputEvent, WorkGatewayError>,
+) -> std::result::Result<crate::execution::Completed, crate::execution::AttemptError> {
+    let target = f.gateway.target("test").unwrap();
+    let work = WorkRequest::Job(job.input().clone(), job.source_hints().clone());
+    target
+        .invoke(crate::node::invoke::Run {
+            context: f.gateway.jobs.context(),
+            request: &work,
+            saved_job: None,
+            price: None,
+            quote: None,
+            signer: &f.gateway.signer,
+            deadline: None,
+            stop: req.stop(),
+            proposed: req.job.proposal(),
+            observers: req.observers(),
+            deliver: Some(req.delivery()),
+            attempt: None,
+            on_healthy: None,
+            generation: None,
+        })
+        .await
 }
 
 #[tokio::test]
@@ -976,29 +990,27 @@ async fn queued_requests_wait_without_a_deadline_and_cancel_on_disconnect() {
     let fixture = Fixture::builder().build().await;
     for disconnect in [false, true] {
         let held = fixture.backend().channel.session.lock().await;
-        let job = fixture.gateway.backends["test"]
-            .job(&WorkRequest::Fetch(fixture.request(None)))
-            .unwrap();
+        let job = fixture.job();
         let (requester, stream) =
             Requester::<OutputEvent, WorkGatewayError>::new(crate::test_support::job());
-        let run = fixture.gateway.backends["test"].run(
-            WorkRequest::Job(job.input().clone(), job.source_hints().clone()),
-            requester,
-            &fixture.gateway.signer,
-            fixture.gateway.backends["test"].use_session(),
-            fixture.gateway.jobs.context(),
-        );
+        let run = invoke_gateway_job(&fixture, &job, requester.clone());
         tokio::pin!(run);
         assert!(futures::poll!(run.as_mut()).is_pending());
         if disconnect {
             drop(stream);
             // Finish while the other request still owns the mutex.
-            run.await.unwrap();
+            assert!(matches!(
+                run.await,
+                Err(crate::execution::AttemptError::Stopped(
+                    crate::execution::RequestStopped::Disconnected
+                ))
+            ));
             assert_eq!(held.as_ref().unwrap().store().next_nonce().unwrap(), 2);
             drop(held);
         } else {
             drop(held);
             run.await.unwrap();
+            drop(requester);
             let events: Vec<_> = futures::StreamExt::collect(stream).await;
             assert!(
                 events
@@ -1007,7 +1019,7 @@ async fn queued_requests_wait_without_a_deadline_and_cancel_on_disconnect() {
             );
         }
     }
-    assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.calls(), 1);
     fixture.shutdown().await;
 }
 
@@ -1051,27 +1063,24 @@ async fn disconnect_during_control_does_not_propose() {
     let fixture = Fixture::builder().build().await;
     let node = fixture.host.world.service.node();
     let held = hellas_authority::test_support::hold_writer(&node).await;
-    let job = fixture.gateway.backends["test"]
-        .job(&WorkRequest::Fetch(fixture.request(None)))
-        .unwrap();
+    let job = fixture.job();
     let (requester, stream) =
         Requester::<OutputEvent, WorkGatewayError>::new(crate::test_support::job());
     {
-        let run = fixture.gateway.backends["test"].run(
-            WorkRequest::Job(job.input().clone(), job.source_hints().clone()),
-            requester,
-            &fixture.gateway.signer,
-            fixture.gateway.backends["test"].use_session(),
-            fixture.gateway.jobs.context(),
-        );
+        let run = invoke_gateway_job(&fixture, &job, requester.clone());
         tokio::pin!(run);
         assert!(futures::poll!(run.as_mut()).is_pending());
         drop(stream);
-        run.await.unwrap();
+        assert!(matches!(
+            run.await,
+            Err(crate::execution::AttemptError::Stopped(
+                crate::execution::RequestStopped::Disconnected
+            ))
+        ));
     }
     drop(held);
     assert_eq!(fixture.session().await.store().next_nonce().unwrap(), 1);
-    assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.calls(), 0);
     fixture.shutdown().await;
 }
 
@@ -1106,14 +1115,9 @@ async fn single_signed_model_responses_route_refuses_stored_continuation() {
         .await;
     let remote = host.remote().await;
     let options = host.options(remote.addresses());
-    let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-        .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
-        .unwrap()
-        .bind()
-        .await
-        .unwrap();
+    let endpoint = crate::test_support::loopback(iroh::SecretKey::generate(), vec![]).await;
     let gateway = crate::test_support::gateway(
-        crate::Backend::grant(
+        crate::node::Target::grant_from_parts(
             options.target.offer().grant.policies[0].clone(),
             options,
             GrantTransport::Remote(endpoint),
@@ -1121,22 +1125,7 @@ async fn single_signed_model_responses_route_refuses_stored_continuation() {
         Some(hellas_channel::test_support::channel::evaluator()),
         Arc::new(ProducerSigningKey::from_secret_bytes([8; 32]).unwrap()),
     );
-    let access = host.gateway_access().await;
-    let bearer = access.bearer();
-    let server = crate::test_support::server::serve(
-        host.world.service.node(),
-        bearer.clone(),
-        hellas_gateway::ArchiveOptions {
-            directory: host.root.path().join("archive"),
-            zdr: true,
-        },
-        gateway.clone(),
-        gateway.jobs.clone(),
-        routes(&gateway.backends["test"], "test"),
-    )
-    .await
-    .unwrap();
-    let client = reqwest::Client::new();
+    let http = Http::serve(&host, &gateway, routes(&gateway.backends["test"], "test")).await;
     // A continuation reads a response stored in the owner's account.
     for (body, status) in [
         (
@@ -1148,27 +1137,33 @@ async fn single_signed_model_responses_route_refuses_stored_continuation() {
             reqwest::StatusCode::CONFLICT,
         ),
     ] {
-        let response = client
-            .post(format!("http://{}/v1/responses", server.address()))
-            .bearer_auth(&bearer)
-            .json(&body)
-            .send()
-            .await
-            .unwrap();
+        let response = http.post("/v1/responses").json(&body).send().await.unwrap();
         assert_eq!(response.status(), status);
         response.bytes().await.unwrap();
     }
     assert_eq!(host.backend.calls.load(Ordering::SeqCst), 1);
-    server.shutdown().await.unwrap();
-    gateway.drain().await.unwrap();
+    let listener = http.server.shutdown().await;
+    let drained = gateway.drain().await;
     remote.shutdown().await;
+    drained.unwrap();
+    listener.unwrap();
 }
 
 /// A command's grant target runs a job once through the same lifecycle, and
 /// a rerun of its attempt delivers the retained result without executing.
 #[tokio::test]
 async fn the_command_executor_runs_a_grant_once_and_replays_it() {
-    use crate::execution::{ExecutionAttempt, ExecutionTerms, Executor, stop_on};
+    grant_handoff(false).await;
+}
+
+#[tokio::test]
+async fn failed_grant_handoff_can_replay_without_executing_or_reporting_early() {
+    grant_handoff(true).await;
+}
+
+async fn grant_handoff(fail_first: bool) {
+    use crate::engine::Stored;
+    use crate::execution::{ExecutionAttempt, RequestStopped, stop_on};
     let template = chat_resource("https://private.fixture", 6);
     let mut allowance = Allowance::chat(ids::ALLOWANCE, FRIEND);
     use_http(&mut allowance.definition.policies[0], template.clone());
@@ -1204,72 +1199,87 @@ async fn the_command_executor_runs_a_grant_once_and_replays_it() {
     .unwrap();
     let job = crate::job::Job::from_input(0, input).unwrap();
     let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("attempt.json");
-    let terms = ExecutionTerms::Grant {
-        resource: policy.resource,
-    };
+    let file = root.path().join("attempt");
+    let stored = Stored::selected(&options, policy.resource, &job, &file);
+    let stored = stored.await.unwrap();
     let delivered = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let signer = ProducerSigningKey::generate();
     let context = hellas_channel::test_support::context();
-    let run = |attempt| {
+    let request = WorkRequest::Job(job.input().clone(), Default::default());
+    let run = async |mut attempt: ExecutionAttempt, deadline, fail| {
         let delivered = delivered.clone();
-        Executor {
-            backend: crate::Backend::grant(
-                policy.clone(),
-                options.clone(),
-                GrantTransport::Local(host.world.service.clone().into()),
-            ),
-            funding: Default::default(),
-            attempt: Some(attempt),
-            settle: false,
-        }
-        .run(
-            &context,
-            &job,
-            &signer,
-            None,
-            stop_on(std::future::pending()),
-            Default::default(),
-            Box::new(move |_| {
-                delivered.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            }),
+        let completed = crate::node::Target::grant_from_parts(
+            policy.clone(),
+            options.clone(),
+            GrantTransport::Local(host.world.service.clone().into()),
         )
+        .invoke(crate::node::invoke::Run {
+            context: &context,
+            request: &request,
+            saved_job: Some(&job),
+            price: None,
+            quote: None,
+            signer: &signer,
+            deadline,
+            stop: stop_on(std::future::pending()),
+            proposed: Default::default(),
+            observers: Default::default(),
+            deliver: Some(Box::new(move |_| {
+                delivered.fetch_add(1, Ordering::SeqCst);
+                if fail {
+                    return Err(std::io::Error::other("injected handoff failure").into());
+                }
+                Ok(())
+            })),
+            attempt: Some(tokio::sync::Mutex::new(&mut attempt)),
+            on_healthy: None,
+            generation: None,
+        })
+        .await
+        .map_err(ExecutionError::from)?;
+        // Only the consumer knows that it kept the result.
+        assert!(completed.live.is_none() || !attempt.inspect().await?.reported);
+        attempt.reported().await?;
+        Ok(completed)
     };
-    let first = run(ExecutionAttempt::open(&path, job.input(), terms).unwrap())
-        .await
-        .unwrap();
-    assert!(first.live.is_some());
-    let replay = run(ExecutionAttempt::open_existing(&path, job.input(), terms).unwrap())
-        .await
-        .unwrap();
+    let open = async || stored.reopen().await.unwrap();
+    let first = run(open().await, None, fail_first).await;
+    let (work_id, transcript) = if fail_first {
+        assert!(matches!(first, Err(ExecutionError::Delivery(_))));
+        let attempt = open().await;
+        assert!(!attempt.inspect().await.unwrap().reported);
+        let (retained, _) = attempt.replay(None).await.unwrap().unwrap();
+        (retained.work_id, retained.transcript)
+    } else {
+        let first = first.unwrap();
+        assert!(first.live.is_some());
+        (first.work_id, first.transcript)
+    };
+    // C8: expired replay does not deliver or mark reported.
+    assert!(matches!(
+        run(open().await, Some(std::time::UNIX_EPOCH), false).await,
+        Err(ExecutionError::Stopped(RequestStopped::Deadline))
+    ));
+    assert_eq!(delivered.load(Ordering::SeqCst), 1);
+    let replay = run(open().await, None, false).await.unwrap();
     assert!(replay.live.is_none());
-    assert_eq!(replay.work_id, first.work_id);
-    assert_eq!(replay.transcript, first.transcript);
+    assert_eq!((replay.work_id, replay.transcript), (work_id, transcript));
     assert_eq!(host.backend.calls.load(Ordering::SeqCst), 1);
     assert_eq!(delivered.load(Ordering::SeqCst), 2);
-    assert!(
-        ExecutionAttempt::open_existing(&path, job.input(), terms)
-            .unwrap()
-            .inspect()
-            .unwrap()
-            .reported
-    );
+    assert!(open().await.inspect().await.unwrap().reported);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn two_grant_nodes_fail_over_before_proposal_and_rejoin_on_demand() {
-    let first = Fixture::builder()
-        .with_budget(40)
-        .hold_completion()
-        .build()
-        .await;
-    let second = Fixture::builder()
-        .transport_key(6)
-        .with_budget(40)
-        .hold_completion()
-        .build()
-        .await;
+    let provider = |key| {
+        Fixture::builder()
+            .transport_key(key)
+            .with_budget(40)
+            .hold_completion()
+            .build()
+    };
+    let first = provider(5).await;
+    let second = provider(6).await;
     // The providers need real QUIC timers while the gateway uses a manual clock.
     let network = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
@@ -1281,6 +1291,73 @@ async fn two_grant_nodes_fail_over_before_proposal_and_rejoin_on_demand() {
     })
     .await
     .unwrap();
+}
+
+async fn failover_gateway(first: &Fixture, second: &Fixture) -> (Arc<ExecutorGateway>, Http) {
+    let entry = |fixture: &Fixture| crate::BackendEntry {
+        target: fixture.gateway.backends["test"].target.clone(),
+        evaluator: None,
+        max_in_flight: std::num::NonZeroUsize::new(1).unwrap(),
+    };
+    let work = ExecutorGateway::new(
+        [
+            ("first".into(), entry(first)),
+            ("second".into(), entry(second)),
+        ]
+        .into(),
+        first.options().signer.clone(),
+        hellas_channel::test_support::context(),
+    );
+    let mut routes = routes(&first.gateway.backends["test"], "first");
+    for route in &mut routes {
+        route.backends.push("second".into());
+        if let hellas_gateway::Presentation::Http { targets } = &mut route.presentation {
+            targets.insert("second".into(), targets.values().next().unwrap().clone());
+        }
+    }
+    let http = Http::serve(&first.host, &work, routes).await;
+    (work, http)
+}
+
+async fn shutdown_failover(
+    first: Fixture,
+    second: Fixture,
+    work: Arc<ExecutorGateway>,
+    http: Http,
+) {
+    let listener = http.server.shutdown().await;
+    let drained = work.drain().await;
+    first.shutdown().await;
+    second.shutdown().await;
+    drained.unwrap();
+    listener.unwrap();
+}
+
+#[tokio::test]
+async fn uncertain_grant_write_without_pending_proposal_never_calls_another_provider() {
+    let first = Fixture::builder().build().await;
+    let second = Fixture::builder().transport_key(6).build().await;
+    let (work, http) = failover_gateway(&first, &second).await;
+    {
+        let mut session = first.session().await;
+        assert!(session.store().book().pending_proposal().is_none());
+        // The next standing refresh checks the writer before any proposal
+        // can set the request's marker.
+        session.store_mut().close().await;
+    }
+    assert_eq!(http.status().await, reqwest::StatusCode::BAD_GATEWAY);
+    let backends = work.backends();
+    let failed = backends
+        .iter()
+        .find(|backend| backend.id == "first")
+        .unwrap();
+    assert!(failed.down, "{backends:?}");
+    assert_eq!(
+        failed.error,
+        Some(hellas_channel::work_store::StorageError::Poisoned.to_string())
+    );
+    assert_eq!([first.calls(), second.calls()], [0, 0]);
+    shutdown_failover(first, second, work, http).await;
 }
 
 async fn check_grant_failover(first: Fixture, second: Fixture, network: tokio::runtime::Handle) {
@@ -1298,100 +1375,41 @@ async fn check_grant_failover(first: Fixture, second: Fixture, network: tokio::r
             .unwrap()
     }
 
-    let entry = |fixture: &Fixture| crate::BackendEntry {
-        backend: fixture.gateway.backends["test"].as_ref().clone(),
-        evaluator: None,
-        max_in_flight: std::num::NonZeroUsize::new(1).unwrap(),
-    };
-    let work = ExecutorGateway::new(
-        [
-            ("first".into(), entry(&first)),
-            ("second".into(), entry(&second)),
-        ]
-        .into(),
-        first.options().signer.clone(),
-        hellas_channel::test_support::context(),
-    );
-    let mut routes = routes(&first.gateway.backends["test"], "first");
-    for route in &mut routes {
-        route.backends.push("second".into());
-        if let hellas_gateway::Presentation::Http { targets } = &mut route.presentation {
-            targets.insert("second".into(), targets.values().next().unwrap().clone());
-        }
+    let (work, client) = failover_gateway(&first, &second).await;
+    let mut held = Vec::new();
+    // Keep the first response open. With the second backend full, the next
+    // request must try the previously unavailable first backend on demand.
+    for (alpns, calls, down) in [
+        (vec![], [0, 1], true),
+        (
+            vec![hellas_rpc::services::work::Work::ALPN.as_bytes().to_vec()],
+            [1, 1],
+            false,
+        ),
+    ] {
+        first.remote.endpoint.set_alpns(alpns);
+        let request = client.chat(&first.template.operations[0].path);
+        let response = http(&network, request.send()).await.unwrap();
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::OK,
+            "{:?}",
+            work.backends()
+        );
+        assert_eq!([first.calls(), second.calls()], calls);
+        let backends = work.backends();
+        assert_eq!(
+            backends.iter().find(|b| b.id == "first").unwrap().down,
+            down
+        );
+        held.push(response);
     }
-    let access = first.host.gateway_access().await;
-    let bearer = access.bearer();
-    let server = crate::test_support::server::serve(
-        first.host.world.service.node(),
-        bearer.clone(),
-        hellas_gateway::ArchiveOptions {
-            directory: first.host.root.path().join("archive"),
-            zdr: true,
-        },
-        work.clone(),
-        work.jobs.clone(),
-        routes,
-    )
-    .await
-    .unwrap();
-    first.remote.endpoint.set_alpns(Vec::new());
-    let client = reqwest::Client::new();
-    let send = || {
-        let request = client
-            .post(format!(
-                "http://{}{}",
-                server.address(),
-                first.template.operations[0].path
-            ))
-            .bearer_auth(&bearer)
-            .json(&serde_json::json!({"model": "fixture", "stream": true,
-                "messages": [{"role": "user", "content": "hi"}]}));
-        http(&network, request.send())
-    };
-    let response = send().await.unwrap();
-    assert_eq!(
-        response.status(),
-        reqwest::StatusCode::OK,
-        "backend health {:?}",
-        work.backends()
-    );
-    assert_eq!(first.host.backend.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(second.host.backend.calls.load(Ordering::SeqCst), 1);
-    assert!(
-        work.backends()
-            .iter()
-            .find(|backend| backend.id == "first")
-            .unwrap()
-            .down
-    );
-    // No probe or delay recovers a Down backend: with the live backend full,
-    // the next request tries it once and its successful open marks it Up.
-    first.remote.endpoint.set_alpns(vec![
-        hellas_rpc::services::work::Work::ALPN.as_bytes().to_vec(),
-    ]);
-    let returned = send().await.unwrap();
-    assert_eq!(
-        returned.status(),
-        reqwest::StatusCode::OK,
-        "rejoin backend health {:?}",
-        work.backends()
-    );
-    assert_eq!(first.host.backend.calls.load(Ordering::SeqCst), 1);
-    assert!(
-        !work
-            .backends()
-            .iter()
-            .find(|backend| backend.id == "first")
-            .unwrap()
-            .down
-    );
     first.host.backend.finish.release();
     second.host.backend.finish.release();
-    http(&network, response.bytes()).await.unwrap();
-    http(&network, returned.bytes()).await.unwrap();
-    server.shutdown().await.unwrap();
-    first.shutdown().await;
-    second.shutdown().await;
+    for response in held {
+        http(&network, response.bytes()).await.unwrap();
+    }
+    shutdown_failover(first, second, work, client).await;
 }
 
 #[tokio::test]
@@ -1416,7 +1434,7 @@ async fn a_full_grant_shares_one_connection_and_leaves_control_capacity() {
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         held.push(response);
     }
-    assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 24);
+    assert_eq!(fixture.calls(), 24);
     assert_eq!(
         http.status().await,
         reqwest::StatusCode::SERVICE_UNAVAILABLE
@@ -1434,8 +1452,7 @@ async fn a_full_grant_shares_one_connection_and_leaves_control_capacity() {
     for response in held {
         assert!(response.text().await.unwrap().contains("[DONE]"));
     }
-    http.server.shutdown().await.unwrap();
-    fixture.shutdown().await;
+    fixture.shutdown_http(http).await;
 }
 
 #[tokio::test]
@@ -1452,8 +1469,7 @@ async fn losing_the_grant_connection_cancels_accepted_execution() {
     }
     drop(response);
     fixture.host.backend.finish.release();
-    http.server.shutdown().await.unwrap();
-    fixture.shutdown().await;
+    fixture.shutdown_http(http).await;
 }
 
 #[tokio::test]
@@ -1478,22 +1494,9 @@ async fn grant_concurrency(cancel: bool) {
         .gateway
         .fetch("test", first_job.clone(), fixture.request(None))
         .unwrap();
-    let mut second = fixture
-        .gateway
-        .fetch(
-            "test",
-            crate::test_support::request_job(&fixture.gateway.jobs),
-            fixture.request(None),
-        )
-        .unwrap();
-    let accepted = |event| match event {
-        WorkEvent::Accepted(provenance) => {
-            hellas_auth::Digest::from_bytes(provenance.commitment_id)
-        }
-        _ => panic!("acceptance must be first"),
-    };
-    let first_id = accepted(first.next().await.unwrap().unwrap());
-    let second_id = accepted(second.next().await.unwrap().unwrap());
+    let mut second = fixture.stream("test", None);
+    let first_id = acceptance(&mut first).await;
+    let second_id = acceptance(&mut second).await;
     assert_ne!(first_id, second_id);
     for stream in [&mut first, &mut second] {
         assert!(matches!(
@@ -1501,7 +1504,7 @@ async fn grant_concurrency(cancel: bool) {
             WorkEvent::Output(_)
         ));
     }
-    assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.calls(), 2);
     assert_eq!(fixture.gateway.backends()[0].in_flight, 2);
     assert!(matches!(
         fixture.gateway.fetch(
@@ -1513,21 +1516,17 @@ async fn grant_concurrency(cancel: bool) {
     ));
     {
         let session = fixture.session().await;
-        let first = session
-            .store()
-            .book()
-            .job_by_id(first_id)
-            .unwrap()
-            .authorization()
-            .proposal_nonce;
-        let second = session
-            .store()
-            .book()
-            .job_by_id(second_id)
-            .unwrap()
-            .authorization()
-            .proposal_nonce;
-        assert_eq!([first.min(second), first.max(second)], [1, 2]);
+        let mut nonces = [first_id, second_id].map(|id| {
+            session
+                .store()
+                .book()
+                .job_by_id(id)
+                .unwrap()
+                .authorization()
+                .proposal_nonce
+        });
+        nonces.sort_unstable();
+        assert_eq!(nonces, [1, 2]);
         assert_eq!(session.store().next_nonce().unwrap(), 3);
     }
     if cancel {
@@ -1537,12 +1536,7 @@ async fn grant_concurrency(cancel: bool) {
     drop(first);
     fixture.host.backend.finish.release();
     fixture.host.backend.finish.release();
-    let mut terminal = false;
-    while let Some(event) = second.next().await {
-        terminal |=
-            matches!(event.unwrap(), WorkEvent::Output(event) if event.terminal().is_some());
-    }
-    assert!(terminal);
+    finish(second).await.unwrap();
     fixture.gateway.drain().await.unwrap();
     assert_eq!(fixture.host.backend.slots.available_permits(), 2);
     fixture.remote.shutdown().await;
@@ -1568,52 +1562,31 @@ async fn resources_from_one_grant(concurrent: bool) {
     }
     .build()
     .await;
-    let send = |id| {
-        fixture
-            .gateway
-            .fetch(
-                id,
-                crate::test_support::request_job(&fixture.gateway.jobs),
-                fixture.request(None),
-            )
-            .unwrap()
-    };
-    let finish = |mut stream: hellas_gateway::WorkFetchStream| async move {
-        let mut terminal = false;
-        while let Some(event) = stream.next().await {
-            terminal |=
-                matches!(event.unwrap(), WorkEvent::Output(event) if event.terminal().is_some());
-        }
-        assert!(terminal);
-    };
+    let send = |id| fixture.stream(id, None);
     if concurrent {
         let mut first = send("test");
         let mut second = send("second");
-        assert!(matches!(
-            first.next().await.unwrap().unwrap(),
-            WorkEvent::Accepted(_)
-        ));
-        assert!(matches!(
-            second.next().await.unwrap().unwrap(),
-            WorkEvent::Accepted(_)
-        ));
+        acceptance(&mut first).await;
+        acceptance(&mut second).await;
         let next = ExecutorGateway::prepare(
             Default::default(),
             fixture.gateway.signer.clone(),
             fixture.gateway.jobs.clone(),
             Some(&fixture.gateway),
             &["second".into()].into(),
+            &[],
+            None,
         );
         fixture.gateway.retire(&next).await.unwrap();
         fixture.host.backend.finish.release();
         fixture.host.backend.finish.release();
-        futures::join!(finish(first), finish(second));
+        futures::try_join!(finish(first), finish(second)).unwrap();
     } else {
-        finish(send("test")).await;
-        finish(send("second")).await;
+        finish(send("test")).await.unwrap();
+        finish(send("second")).await.unwrap();
     }
     assert_eq!(fixture.session().await.store().next_nonce().unwrap(), 3);
-    assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.calls(), 2);
     fixture.shutdown().await;
 }
 
@@ -1625,36 +1598,13 @@ async fn resources_with_different_offer_generations_share_the_current_journal() 
     }
     .build()
     .await;
-    fixture
-        .command(WorkControlCommand::NewGeneration {
-            id: ids::ALLOWANCE,
-            expected_generation: 0,
-        })
-        .await;
+    fixture.reset_grant().await;
     fixture.result(None).await.unwrap();
 
-    let backend = crate::Backend::grant(
-        fixture.backend().policy.clone(),
-        fixture
-            .host
-            .options_for_generation(fixture.remote.addresses(), 1),
-        fixture.backend().transport.clone(),
-    );
-    let next = ExecutorGateway::prepare(
-        [(
-            "test".into(),
-            BackendEntry {
-                backend,
-                evaluator: None,
-                max_in_flight: std::num::NonZeroUsize::MIN,
-            },
-        )]
-        .into(),
-        fixture.gateway.signer.clone(),
-        fixture.gateway.jobs.clone(),
-        Some(&fixture.gateway),
-        &["second".into()].into(),
-    );
+    let options = fixture
+        .host
+        .options_for_generation(fixture.remote.addresses(), 1);
+    let next = fixture.replace_target(options, &["second"]);
     fixture.gateway.retire(&next).await.unwrap();
     fixture.gateway = next;
     fixture.result(None).await.unwrap();
@@ -1668,7 +1618,7 @@ async fn sharing_a_channel_does_not_reuse_replaced_credentials() {
     fixture.result(None).await.unwrap();
     let old = fixture.options();
     let mut options = old.clone();
-    options.application = Arc::new(crate::node_control::profile::ClientProfile {
+    options.application = Arc::new(hellas_client::grant::profile::ClientProfile {
         authority: old.application.authority,
         authorization: old.application.authorization,
         credential: hellas_auth::authority::CredentialSecret::from_parts(
@@ -1677,25 +1627,7 @@ async fn sharing_a_channel_does_not_reuse_replaced_credentials() {
         ),
         local: None,
     });
-    let next = ExecutorGateway::prepare(
-        [(
-            "test".into(),
-            BackendEntry {
-                backend: crate::Backend::grant(
-                    fixture.backend().policy.clone(),
-                    options,
-                    fixture.backend().transport.clone(),
-                ),
-                evaluator: None,
-                max_in_flight: std::num::NonZeroUsize::new(1).unwrap(),
-            },
-        )]
-        .into(),
-        fixture.gateway.signer.clone(),
-        fixture.gateway.jobs.clone(),
-        Some(&fixture.gateway),
-        &Default::default(),
-    );
+    let next = fixture.replace_target(options, &[]);
     let events = next
         .fetch(
             "test",
@@ -1709,16 +1641,13 @@ async fn sharing_a_channel_does_not_reuse_replaced_credentials() {
         events.iter().any(Result::is_err),
         "replacement must authenticate its own credential"
     );
-    assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.calls(), 1);
     next.drain().await.unwrap();
     fixture.shutdown().await;
 }
 
-fn routes(backend: &super::Backend, id: &str) -> Vec<hellas_gateway::Route> {
-    let BackendState::Grant(grant) = &backend.state else {
-        panic!("expected grant backend")
-    };
-    grant_routes(&grant.policy, id, None).unwrap()
+fn routes(backend: &super::BackendRoute, id: &str) -> Vec<hellas_gateway::Route> {
+    grant_routes(&backend.grant().unwrap().policy, id, None).unwrap()
 }
 
 #[tokio::test]
@@ -1774,30 +1703,34 @@ async fn completed_grants_do_not_fill_the_live_job_table() {
 
 #[tokio::test]
 async fn direct_grant_stop_cancels_accepted_work() {
-    use crate::execution::{
-        AttemptError, Controls, ExecutionSession, ExecutionTerms, RequestStopped, stop_on,
-    };
+    use crate::execution::{AttemptError, RequestStopped, stop_on};
     let fixture = Fixture::builder().stopping_on_cancel().build().await;
-    let mut session = fixture.session().await;
-    let resource = session.offer().offer().grant.policies[0].resource;
     let started = fixture.host.backend.started.clone();
-    let controls = Controls {
-        stop: Some(stop_on(async move { started.notified().await })),
-        ..Default::default()
-    };
-    let result = ExecutionSession::Grant(&mut session)
-        .run(
-            &WorkRequest::Fetch(fixture.request(None)),
-            ExecutionTerms::Grant { resource },
-            &fixture.gateway.signer,
-            controls,
-            None,
-        )
+    let context = hellas_channel::test_support::context();
+    let result = fixture
+        .backend()
+        .invoke(crate::node::invoke::Run {
+            context: &context,
+            request: &WorkRequest::Fetch(fixture.request(None)),
+            saved_job: None,
+            price: None,
+            quote: None,
+            signer: &fixture.gateway.signer,
+            deadline: None,
+            stop: stop_on(async move { started.notified().await }),
+            proposed: Default::default(),
+            observers: Default::default(),
+            deliver: None,
+            attempt: None,
+            on_healthy: None,
+            generation: None,
+        })
         .await;
     assert!(matches!(
         result,
         Err(AttemptError::Stopped(RequestStopped::Disconnected))
     ));
+    let session = fixture.session().await;
     assert_eq!(session.store().book().jobs().len(), 0);
     assert_eq!(session.store().next_nonce().unwrap(), 2);
     drop(session);

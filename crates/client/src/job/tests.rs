@@ -50,6 +50,7 @@ async fn folder_round_trip_preserves_semantics_and_exact_signed_input() {
     job.save(&default_folder).await.unwrap();
     job.require_apple_app_id = Some(vec!["TEAM123456.app".parse().unwrap()]);
     job.require_apple_cdhash = Some(vec![[0xab; 32].into()]);
+    assert!(job.save(&default_folder).await.is_err());
     let folder = directory.path().join(job.folder_digest().to_string());
     job.save(&folder).await.unwrap();
     let loaded = Job::load(&folder).await.unwrap();
@@ -221,6 +222,79 @@ async fn compute_folder_round_trip_binds_environment_plan_and_price() {
         .unwrap()
         .digest()
     );
+}
+
+#[tokio::test]
+async fn compute_folder_round_trip_preserves_assurance_and_apple_requirements() {
+    use hellas_channel::test_support::channel::{
+        environment, evaluator, plan, program_content, work_policy,
+    };
+
+    let basic = Job::compute(
+        20,
+        evaluator(),
+        environment(),
+        plan(),
+        vec![],
+        program_content().await,
+    )
+    .await
+    .unwrap();
+    let apps = Some(vec!["TEAM123456.app".parse().unwrap()]);
+    let hashes = Some(vec![[0xab; 32].into()]);
+    let attested = Assurance::AppleAppAttest;
+    let with = |assurance, apps, hashes| {
+        basic
+            .clone()
+            .with_requirements(assurance, apps, hashes)
+            .unwrap()
+    };
+    let job = with(attested, apps.clone(), hashes.clone());
+    assert_eq!(basic.folder_digest(), basic.digest());
+    assert_ne!(
+        basic.folder_digest(),
+        with(attested, None, None).folder_digest()
+    );
+
+    let directory = tempfile::tempdir().unwrap();
+    let folder = directory.path().join(job.folder_digest().to_string());
+    job.save(&folder).await.unwrap();
+    let loaded = Job::load(&folder).await.unwrap();
+    assert_eq!(loaded.assurance(), attested);
+    assert_eq!(loaded.require_apple_app_id, apps);
+    assert_eq!(loaded.require_apple_cdhash, hashes);
+    assert_eq!(loaded.folder_digest(), job.folder_digest());
+    assert_eq!(loaded.digest(), basic.digest());
+    assert_eq!(
+        loaded.input().tracking_digest(),
+        basic.input().tracking_digest()
+    );
+    let key = ProducerSigningKey::generate();
+    let prepared = loaded
+        .prepare(&key, [7; 32], runner(), &work_policy())
+        .unwrap();
+    assert_eq!(prepared.request.assurance, attested);
+    loaded.save(&folder).await.unwrap();
+    for other in [
+        with(Assurance::ProducerSigned, apps.clone(), hashes.clone()),
+        with(attested, None, hashes),
+        with(attested, apps, None),
+    ] {
+        assert_eq!(other.canonical_bytes(), loaded.canonical_bytes());
+        assert_ne!(other.folder_digest(), loaded.folder_digest());
+        assert!(other.save(&folder).await.is_err());
+    }
+
+    // Dropping assurance must never downgrade the saved requirements.
+    let path = folder.join("job.toml");
+    let mut doc: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    doc["compute"]
+        .as_table_mut()
+        .unwrap()
+        .remove("assurance")
+        .unwrap();
+    std::fs::write(path, toml::to_string(&doc).unwrap()).unwrap();
+    assert!(Job::load(&folder).await.is_err());
 }
 
 #[tokio::test]

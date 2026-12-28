@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE provider_meta\nSET\n    revision = ?,\n    clock = ?,\n    budgets = ?,\n    resources = ?,\n    allowances = ?,\n    histories = ?,\n    channels = ?,\n    works = ?,\n    holds = ?\nWHERE revision = ? AND clock <= ?;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 11
+    },
+    "nullable": []
+  },
+  "hash": "3d8564f5a53955d232dcc65dfe4b21b6464044ccf92a6db0d77b0e9fb3782769"
+}

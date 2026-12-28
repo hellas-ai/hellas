@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "CREATE TABLE occupied AS SELECT zeroblob(?) AS data;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "698d1cad9c3e99a53ac7542fa496cc0e98fb5b3050576c8a319e81fe3918f348"
+}

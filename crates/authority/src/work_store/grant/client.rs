@@ -1,7 +1,9 @@
-//! One proposal writer per grant channel. Bodies are never journaled; an
+//! One proposal writer per grant channel. Bodies are never persisted; an
 //! uncertain acceptance survives restart and cannot be replaced by a new nonce.
-use super::checkpoint::CheckpointBound;
-use super::{Deserialize, GrantChannelState, NodeStoreError, Serialize, Signature, SignedResult};
+mod rows;
+
+use super::db::{Database, Owner, uint};
+use super::{GrantChannelState, NodeStoreError, Serialize, Signature, SignedResult};
 use crate::model::grant::records::{check_grant_provider, grant_producer};
 use crate::model::grant::{
     GrantJobAuthorizationV1, grant_channel_id, grant_work_id,
@@ -10,12 +12,9 @@ use crate::model::grant::{
 use hellas_auth::authority::UnixMillis;
 use hellas_auth::{Digest, ProducerSigningKey, PublicKey};
 use hellas_channel::job::WorkContext;
-
+use hellas_channel::model::work::PrivateRecord;
 use hellas_channel::work_store::channel::funding::GrantFunding;
-use hellas_channel::work_store::journal::{
-    Journal, JournalId, JournalKind, MAX_CHECKPOINT_BYTES, Replay,
-};
-use hellas_channel::work_store::{Applied, JobBook, JobPhase, JobState, Role};
+use hellas_channel::work_store::{Applied, JobBook, JobPhase, JobState, Role, StorageError};
 use hellas_kernel::NetworkId;
 use hellas_private::StoreLocation;
 use hellas_rpc::OutputEventEnvelope;
@@ -23,23 +22,17 @@ use hellas_rpc::ProviderEnrollmentBundle;
 use hellas_rpc::protocol::invocation::{InvocationPolicy, PreparedInvocation};
 use hellas_rpc::protocol::value::{decode_canonical_bounded, encode_bounded};
 
-const NAMESPACE: &str = "hellas.work.grant-client.v3";
 const MAX_JOBS: usize = 256;
-/// Each job's reserve for a provider signature and result. Also covers what a
-/// frame adds to the snapshot beyond its own bytes: a new job's field names,
-/// the pending work id, and widened clock and nonce integers.
-const JOB_HEADROOM: usize = 512;
-const JOURNAL_STEM: &str = "grant-client";
+const MAX_FIELD_BYTES: usize = 4 << 20;
 
 pub struct GrantClientStore {
-    journal: Journal,
+    db: Database,
+    revision: u64,
     directory: StoreLocation,
     context: WorkContext,
     channel: GrantChannelState,
     provider: ProviderEnrollmentBundle,
     state: ClientState,
-    /// Covers the encoded snapshot of `state`.
-    checkpoint_bound: CheckpointBound,
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 struct ClientState {
@@ -54,17 +47,9 @@ pub struct GrantWorkInspection {
     pub result: Option<SignedResult>,
     pub pending: bool,
 }
-#[derive(Serialize, Deserialize)]
-struct Frame {
-    namespace: String,
-    now: UnixMillis,
-    change: Change,
-}
-#[derive(Serialize, Deserialize)]
 enum Change {
     Proposed {
         selection: Option<hellas_rpc::protocol::invocation::fetch::FetchSelection>,
-        #[serde(with = "super::codec::record")]
         authorization: GrantJobAuthorizationV1,
         signature: Signature,
     },
@@ -87,18 +72,8 @@ enum Change {
         high_water: u64,
     },
 }
-#[derive(Serialize, Deserialize)]
-struct Snapshot {
-    namespace: String,
-    now: UnixMillis,
-    nonce: u64,
-    pending: Option<Digest>,
-    jobs: Vec<StoredJob>,
-}
-#[derive(Serialize, Deserialize)]
 struct StoredJob {
     selection: Option<hellas_rpc::protocol::invocation::fetch::FetchSelection>,
-    #[serde(with = "super::codec::record")]
     authorization: GrantJobAuthorizationV1,
     client_signature: Signature,
     provider_signature: Option<Signature>,
@@ -107,18 +82,17 @@ struct StoredJob {
 impl GrantClientStore {
     /// Release the client writer before this channel is reopened.
     pub async fn close(&mut self) {
-        self.journal.close().await;
+        self.db.close().await;
     }
 
-    fn replayer(&self) -> GrantReplayer {
-        GrantReplayer {
+    fn binding(&self) -> Binding {
+        Binding {
             context: self.context,
             channel: self.channel.clone(),
         }
     }
 
-    /// Replay a grant journal read-only with its expected identities. This
-    /// does not tick its clock or create a journal.
+    /// Verify a job using a consistent read without ticking the clock.
     pub async fn inspect_work(
         directory: &StoreLocation,
         network: NetworkId,
@@ -126,29 +100,12 @@ impl GrantClientStore {
         channel: GrantChannelState,
         work: Digest,
     ) -> Result<Option<GrantWorkInspection>, NodeStoreError> {
-        check_grant_provider(&provider)?;
-        if channel.id
-            != grant_channel_id(
-                network,
-                provider.content_id(),
-                channel.grant,
-                channel.client,
-                channel.generation,
-            )
-        {
-            return Err(GrantError::Generation.into());
-        }
-        let context = WorkContext {
-            network,
-            channel: channel.id.0,
-            client: channel.client.signer(),
-            provider: grant_producer(&provider)?,
-        };
-        let (id, replay) = Journal::inspect(directory, JOURNAL_STEM).await?;
-        if id != journal_id(&channel) {
-            return Err(GrantError::Audience.into());
-        }
-        let state = GrantReplayer { context, channel }.replay(replay)?;
+        let context = bind(network, &provider, &channel)?;
+        let mut db = Database::inspect(directory, Owner::Client).await?;
+        let (state, _) = Binding { context, channel }
+            .read(&mut db)
+            .await?
+            .ok_or(NodeStoreError::Malformed)?;
         Ok(state.book.job_by_id(work).map(|job| GrantWorkInspection {
             authorization: *job.authorization(),
             selection: job.selection,
@@ -169,52 +126,44 @@ impl GrantClientStore {
         channel: GrantChannelState,
         now: UnixMillis,
     ) -> Result<Self, NodeStoreError> {
-        check_grant_provider(&provider)?;
-        if channel.id
-            != grant_channel_id(
-                network,
-                provider.content_id(),
-                channel.grant,
-                channel.client,
-                channel.generation,
-            )
-        {
-            return Err(GrantError::Generation.into());
-        }
-        let context = WorkContext {
-            network,
-            channel: channel.id.0,
-            client: channel.client.signer(),
-            provider: grant_producer(&provider)?,
+        let context = bind(network, &provider, &channel)?;
+        let mut db = Database::open(directory, Owner::Client, true).await?;
+        let binding = Binding { context, channel };
+        let (state, revision) = match binding.read(db.connection()?).await? {
+            Some(saved) => saved,
+            None => {
+                let state = ClientState::default();
+                let revision = binding.save(&mut db, None, &state).await?;
+                (state, revision)
+            }
         };
-        let (journal, replay) =
-            Journal::open_latest(directory, JOURNAL_STEM, journal_id(&channel)).await?;
         let mut store = Self {
-            journal,
+            db,
+            revision,
             directory: directory.clone(),
             context,
-            channel,
+            channel: binding.channel,
             provider,
-            state: ClientState::default(),
-            checkpoint_bound: CheckpointBound::UNMEASURED,
+            state,
         };
-        store.state = store.replayer().replay(replay)?;
         store.tick(now).await?;
         Ok(store)
     }
 
-    /// A failed or cancelled append leaves its outcome unknown. Replay what
-    /// committed instead of refusing every later transition until restart.
+    /// Reconcile the same channel before processing a retry. Never replace a
+    /// missing database or resume an explicitly closed writer.
     async fn reopen_if_poisoned(&mut self) -> Result<(), NodeStoreError> {
-        if self.journal.check_authority().is_ok() {
-            return Ok(());
+        self.db.connection()?;
+        if self.db.check_authority().is_err() {
+            self.db.close().await;
+            let mut db = Database::open(&self.directory, Owner::Client, false).await?;
+            (self.state, self.revision) = self
+                .binding()
+                .read(db.connection()?)
+                .await?
+                .ok_or(NodeStoreError::Malformed)?;
+            self.db = db;
         }
-        self.journal.close().await;
-        let (journal, replay) =
-            Journal::open_latest(&self.directory, JOURNAL_STEM, journal_id(&self.channel)).await?;
-        self.state = self.replayer().replay(replay)?;
-        self.checkpoint_bound = CheckpointBound::UNMEASURED;
-        self.journal = journal;
         Ok(())
     }
     pub fn context(&self) -> WorkContext {
@@ -230,6 +179,7 @@ impl GrantClientStore {
         self.state.now
     }
     pub fn next_nonce(&self) -> Result<u64, NodeStoreError> {
+        self.db.check_authority()?;
         if self.book().pending_proposal().is_some() {
             return Err(hellas_channel::work_store::ChannelStateError::Conflict {
                 what: "unanswered proposal",
@@ -243,7 +193,7 @@ impl GrantClientStore {
     }
     /// Durably move the proposal nonce up to a provider's high-water mark,
     /// read from its authenticated stale-nonce refusal, so the next proposal
-    /// is `high_water + 1`. The nonces skipped were never this journal's
+    /// is `high_water + 1`. The nonces skipped were never this channel's
     /// jobs. Refused while a proposal is unanswered, below the current mark,
     /// and at a mark that leaves no next nonce.
     pub async fn advance_nonce(
@@ -251,11 +201,11 @@ impl GrantClientStore {
         high_water: u64,
         now: UnixMillis,
     ) -> Result<(), NodeStoreError> {
+        self.reopen_if_poisoned().await?;
         if high_water == self.book().proposal_nonce_high_water(()) {
             return Ok(());
         }
-        self.commit(now, Change::NonceAdvanced { high_water }, false)
-            .await
+        self.commit(now, Change::NonceAdvanced { high_water }).await
     }
     /// Validates the current private Offer and the exact input before the
     /// signature becomes durable. Retrying uses `resume`, never this method.
@@ -268,6 +218,7 @@ impl GrantClientStore {
         now: UnixMillis,
         proposed: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Signature, NodeStoreError> {
+        self.reopen_if_poisoned().await?;
         let now = now.max(self.now());
         let verified = SignedOffer::decode(&offer.encode()?, now)?;
         let offer = verified.offer();
@@ -329,7 +280,6 @@ impl GrantClientStore {
                 authorization,
                 signature,
             },
-            true,
         )
         .await?;
         Ok(signature)
@@ -344,7 +294,6 @@ impl GrantClientStore {
                 work,
                 pending: true,
             },
-            true,
         )
         .await
     }
@@ -357,7 +306,6 @@ impl GrantClientStore {
                 work,
                 pending: false,
             },
-            false,
         )
         .await
     }
@@ -367,8 +315,7 @@ impl GrantClientStore {
         signature: Signature,
         now: UnixMillis,
     ) -> Result<(), NodeStoreError> {
-        self.commit(now, Change::Accepted { work, signature }, false)
-            .await
+        self.commit(now, Change::Accepted { work, signature }).await
     }
     /// Recover the admitted product from the buyer's co-signed proposal.
     pub fn accepted_facts(
@@ -428,135 +375,78 @@ impl GrantClientStore {
         {
             return Err(GrantError::OutOfScope.into());
         }
-        self.commit(now, Change::Result { work, signed }, false)
-            .await
+        self.commit(now, Change::Result { work, signed }).await
     }
     pub async fn tick(&mut self, now: UnixMillis) -> Result<(), NodeStoreError> {
+        self.reopen_if_poisoned().await?;
         if now > self.now() {
-            self.commit(now, Change::Clock, false).await?;
+            self.commit(now, Change::Clock).await?;
         }
         Ok(())
     }
-    pub async fn rotate(&mut self) -> Result<(), NodeStoreError> {
-        self.checkpoint(self.snapshot(&self.state)).await
-    }
-
-    async fn checkpoint(&mut self, snapshot: Snapshot) -> Result<(), NodeStoreError> {
-        let checkpoint = encode(&snapshot)?;
-        self.journal.rotate(&checkpoint).await?;
-        self.checkpoint_bound.measured(checkpoint.len());
-        Ok(())
-    }
-
-    /// Only after the provider confirms cancellation. Preserve the nonce and
-    /// the checkpoint format so an older client can still open the journal.
+    /// Retire only after the provider confirms cancellation. The nonce stays spent.
     pub async fn cancelled(&mut self, work: Digest) -> Result<(), NodeStoreError> {
         self.reopen_if_poisoned().await?;
-        self.retire(|job| job.work_id == work && job.phase() == JobPhase::Accepted)
-            .await
-    }
-
-    async fn retire(
-        &mut self,
-        resolved: impl Fn(&JobState<GrantFunding>) -> bool,
-    ) -> Result<(), NodeStoreError> {
-        let mut state = self.state.clone();
-        let pending = state.book.pending_proposal();
-        state
-            .book
-            .jobs
-            .retain(|id, job| Some(*id) == pending || !resolved(job));
-        if state.book.jobs.len() != self.state.book.jobs.len() {
-            self.checkpoint(self.snapshot(&state)).await?;
-            self.state = state;
+        if self
+            .book()
+            .job_by_id(work)
+            .is_some_and(|job| job.phase() == JobPhase::Accepted)
+        {
+            let mut state = self.state.clone();
+            state.book.jobs.remove(&work);
+            self.publish(state).await?;
         }
         Ok(())
     }
 
-    async fn commit(
-        &mut self,
-        now: UnixMillis,
-        change: Change,
-        new: bool,
-    ) -> Result<(), NodeStoreError> {
+    async fn publish(&mut self, state: ClientState) -> Result<(), NodeStoreError> {
+        self.revision = self
+            .binding()
+            .save(&mut self.db, Some((&self.state, self.revision)), &state)
+            .await?;
+        self.state = state;
+        Ok(())
+    }
+
+    async fn commit(&mut self, now: UnixMillis, change: Change) -> Result<(), NodeStoreError> {
         self.reopen_if_poisoned().await?;
-        if matches!(change, Change::Proposed { .. }) && self.state.book.jobs.len() >= MAX_JOBS {
-            self.retire(|job| matches!(job.phase(), JobPhase::HalfSigned | JobPhase::Ready))
-                .await?;
-        }
-        let frame = Frame {
-            namespace: NAMESPACE.into(),
-            now: now.max(self.now()),
-            change,
-        };
         let mut candidate = self.state.clone();
-        self.replayer().apply(&mut candidate, &frame)?;
-        let record = encode(&frame);
-        let jobs = candidate.book.jobs().len();
-        if jobs > MAX_JOBS {
+        if matches!(change, Change::Proposed { .. }) && candidate.book.jobs.len() >= MAX_JOBS {
+            let pending = candidate.book.pending_proposal();
+            candidate.book.jobs.retain(|id, job| {
+                Some(*id) == pending
+                    || !matches!(job.phase(), JobPhase::HalfSigned | JobPhase::Ready)
+            });
+        }
+        self.binding()
+            .apply(&mut candidate, now.max(self.now()), &change)?;
+        if candidate.book.jobs.len() > MAX_JOBS {
             return Err(GrantError::StateCapacity.into());
         }
-        // Reserve enough space for a provider signature and result for each
-        // exported proposal before admitting it, including unanswered ones.
-        // A frame's values reach the snapshot at most once.
-        let len = record.as_ref().map_or(usize::MAX, Vec::len);
-        let bound = self.checkpoint_bound.admit(
-            len.saturating_add(JOB_HEADROOM),
-            jobs * JOB_HEADROOM,
-            || Ok(encode(&self.snapshot(&candidate))?.len()),
-        )?;
-        if self.journal.at_soft_limit() {
-            let rotated = self.rotate().await;
-            if new {
-                rotated?;
-            }
+        if candidate != self.state {
+            self.publish(candidate).await?;
+            #[cfg(feature = "test-support")]
+            super::db::after_commit(
+                self.db.path_ref(),
+                match change {
+                    Change::Proposed { .. } => "Proposed",
+                    Change::NonceAdvanced { .. } => "NonceAdvanced",
+                    Change::Clock => "Clock",
+                    Change::Exchange { .. } => "Exchange",
+                    Change::Accepted { .. } => "Accepted",
+                    Change::Result { .. } => "Result",
+                },
+            )
+            .await;
         }
-        self.journal.append(&record?).await?;
-        self.state = candidate;
-        self.checkpoint_bound.commit(bound);
         Ok(())
     }
-    fn snapshot(&self, state: &ClientState) -> Snapshot {
-        Snapshot {
-            namespace: NAMESPACE.into(),
-            now: state.now,
-            nonce: state.book.proposal_nonce_high_water(()),
-            pending: state.book.pending_proposal(),
-            jobs: state
-                .book
-                .jobs()
-                .map(|j| StoredJob {
-                    selection: j.selection,
-                    authorization: *j.authorization(),
-                    client_signature: j.client_signature(),
-                    provider_signature: j.provider_signature(),
-                    result: j.result().map(|(result, signature)| SignedResult {
-                        result: *result,
-                        signature: *signature,
-                    }),
-                })
-                .collect(),
-        }
-    }
 }
-struct GrantReplayer {
+struct Binding {
     context: WorkContext,
     channel: GrantChannelState,
 }
-impl GrantReplayer {
-    fn replay(&self, replay: Replay) -> Result<ClientState, NodeStoreError> {
-        let mut state = match replay.checkpoint {
-            Some(bytes) => self.restore(decode(&bytes)?)?,
-            None => ClientState::default(),
-        };
-        for bytes in replay.records {
-            let frame: Frame = decode(&bytes)?;
-            let mut candidate = state.clone();
-            self.apply(&mut candidate, &frame)?;
-            state = candidate;
-        }
-        Ok(state)
-    }
+impl Binding {
     fn check_selection(
         selection: Option<hellas_rpc::protocol::invocation::fetch::FetchSelection>,
         result: &SignedResult,
@@ -594,19 +484,24 @@ impl GrantReplayer {
         verify(self.context.client, signature, id)?;
         Ok(id)
     }
-    fn apply(&self, state: &mut ClientState, frame: &Frame) -> Result<Applied, NodeStoreError> {
-        if frame.namespace != NAMESPACE || frame.now < state.now {
+    fn apply(
+        &self,
+        state: &mut ClientState,
+        now: UnixMillis,
+        change: &Change,
+    ) -> Result<Applied, NodeStoreError> {
+        if now < state.now {
             return Err(NodeStoreError::Malformed);
         }
-        state.now = frame.now;
-        let changed = match &frame.change {
+        state.now = now;
+        let changed = match change {
             Change::Proposed {
                 selection,
                 authorization: a,
                 signature,
             } => {
                 let id = self.check_job(a, signature)?;
-                if frame.now > a.acceptance_deadline_ms {
+                if now > a.acceptance_deadline_ms {
                     return Err(GrantError::Expired.into());
                 }
                 state.book.propose(
@@ -683,74 +578,80 @@ impl GrantReplayer {
         });
         Ok(changed)
     }
-    fn restore(&self, snapshot: Snapshot) -> Result<ClientState, NodeStoreError> {
-        if snapshot.namespace != NAMESPACE || snapshot.jobs.len() > MAX_JOBS {
+    fn restore_job(
+        &self,
+        state: &mut ClientState,
+        j: StoredJob,
+        nonce: u64,
+    ) -> Result<Digest, NodeStoreError> {
+        let id = self.check_job(&j.authorization, &j.client_signature)?;
+        if j.authorization.proposal_nonce > nonce || state.book.jobs.contains_key(&id) {
             return Err(NodeStoreError::Malformed);
         }
-        let mut state = ClientState {
-            now: snapshot.now,
-            ..Default::default()
-        };
-        let mut nonces = std::collections::BTreeSet::new();
-        for j in snapshot.jobs {
-            let id = self.check_job(&j.authorization, &j.client_signature)?;
-            if j.authorization.proposal_nonce > snapshot.nonce
-                || !nonces.insert(j.authorization.proposal_nonce)
-                || state.book.jobs.contains_key(&id)
-            {
+        if let Some(signature) = j.provider_signature {
+            verify(self.context.provider, &signature, id)?;
+        }
+        if let Some(signed) = &j.result {
+            Self::check_selection(j.selection, signed)?;
+            if j.provider_signature.is_none() || signed.result.work_id != id {
                 return Err(NodeStoreError::Malformed);
             }
-            if let Some(signature) = j.provider_signature {
-                verify(self.context.provider, &signature, id)?;
-            }
-            if let Some(signed) = &j.result {
-                Self::check_selection(j.selection, signed)?;
-                if j.provider_signature.is_none() || signed.result.work_id != id {
-                    return Err(NodeStoreError::Malformed);
-                }
-                verify(
-                    self.context.provider,
-                    &signed.signature,
-                    signed
-                        .result
-                        .digest(self.context.network, self.context.channel),
-                )?;
-            }
-            let phase = if j.result.is_some() {
-                JobPhase::Ready
-            } else if j.provider_signature.is_some() {
-                JobPhase::Accepted
-            } else {
-                JobPhase::HalfSigned
-            };
-            state.book.jobs.insert(
-                id,
-                JobState {
-                    selection: j.selection,
-                    authorization: j.authorization,
-                    work_id: id,
-                    prepared_input: bytes::Bytes::new(),
-                    client_signature: j.client_signature,
-                    provider_signature: j.provider_signature,
-                    phase,
-                    result: j.result.map(|s| (s.result, s.signature)),
-                    transcript: bytes::Bytes::new(),
-                },
-            );
+            verify(
+                self.context.provider,
+                &signed.signature,
+                signed
+                    .result
+                    .digest(self.context.network, self.context.channel),
+            )?;
         }
-        state.book.proposal_nonces.insert((), snapshot.nonce);
-        state.book.pending_proposal = snapshot.pending;
-        state.book.revalidate_exchange(Role::Client)?;
-        Ok(state)
+        let phase = if j.result.is_some() {
+            JobPhase::Ready
+        } else if j.provider_signature.is_some() {
+            JobPhase::Accepted
+        } else {
+            JobPhase::HalfSigned
+        };
+        state.book.jobs.insert(
+            id,
+            JobState {
+                selection: j.selection,
+                authorization: j.authorization,
+                work_id: id,
+                prepared_input: bytes::Bytes::new(),
+                client_signature: j.client_signature,
+                provider_signature: j.provider_signature,
+                phase,
+                result: j.result.map(|s| (s.result, s.signature)),
+                transcript: bytes::Bytes::new(),
+            },
+        );
+        Ok(id)
     }
 }
 
-fn journal_id(channel: &GrantChannelState) -> JournalId {
-    JournalId {
-        kind: JournalKind::Grant,
-        side: hellas_kernel::Side::A,
-        key: *channel.id.0.as_bytes(),
+fn bind(
+    network: NetworkId,
+    provider: &ProviderEnrollmentBundle,
+    channel: &GrantChannelState,
+) -> Result<WorkContext, NodeStoreError> {
+    check_grant_provider(provider)?;
+    if channel.id
+        != grant_channel_id(
+            network,
+            provider.content_id(),
+            channel.grant,
+            channel.client,
+            channel.generation,
+        )
+    {
+        return Err(GrantError::Generation.into());
     }
+    Ok(WorkContext {
+        network,
+        channel: channel.id.0,
+        client: channel.client.signer(),
+        provider: grant_producer(provider)?,
+    })
 }
 fn verify(
     key: hellas_kernel::Key,
@@ -765,10 +666,10 @@ fn verify(
     .map_err(|_| GrantError::Signature.into())
 }
 fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, NodeStoreError> {
-    encode_bounded(value, MAX_CHECKPOINT_BYTES).map_err(Into::into)
+    encode_bounded(value, MAX_FIELD_BYTES).map_err(Into::into)
 }
 fn decode<T: serde::de::DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T, NodeStoreError> {
-    decode_canonical_bounded(bytes, MAX_CHECKPOINT_BYTES).map_err(Into::into)
+    decode_canonical_bounded(bytes, MAX_FIELD_BYTES).map_err(Into::into)
 }
 
 #[cfg(test)]
@@ -780,17 +681,21 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     impl GrantClientStore {
+        pub(crate) fn commit_count(&self) -> u64 {
+            self.revision
+        }
+
         pub(crate) async fn pause_next_statement(
             &mut self,
         ) -> (
             tokio::sync::oneshot::Receiver<()>,
             std::sync::mpsc::Sender<()>,
         ) {
-            self.journal.pause_next_statement().await
+            self.db.pause_next_statement().await
         }
 
         pub(crate) async fn resume_statements(&mut self, release: std::sync::mpsc::Sender<()>) {
-            self.journal.resume_statements(release).await;
+            self.db.resume_statements(release).await;
         }
     }
 
@@ -806,50 +711,133 @@ mod tests {
 
     #[test]
     fn oversized_client_records_are_refused_before_deserialization() {
-        for (length, called) in [
-            (MAX_CHECKPOINT_BYTES + 1, false),
-            (MAX_CHECKPOINT_BYTES, true),
-        ] {
+        for (length, called) in [(MAX_FIELD_BYTES + 1, false), (MAX_FIELD_BYTES, true)] {
             DECODED.store(false, Ordering::SeqCst);
             assert!(decode::<Probe>(&vec![0; length]).is_err());
             assert_eq!(DECODED.load(Ordering::SeqCst), called, "{length}");
         }
     }
 
-    async fn open(
-        location: &StoreLocation,
-        channel: &GrantChannelState,
-        now: u64,
-    ) -> GrantClientStore {
-        let provider = software_enrollment(2, [2; 32]);
-        GrantClientStore::open(
-            location,
-            network(),
-            provider,
-            channel.clone(),
-            UnixMillis(now),
-        )
-        .await
-        .unwrap()
+    struct ClientFixture {
+        location: StoreLocation,
+        template: GrantJobAuthorizationV1,
+        _provider: crate::work_store::grant::NodeStore,
+        _directory: tempfile::TempDir,
     }
 
-    /// Commits no longer encode the snapshot. The running bound must never
-    /// under-count, and replay from any point between appends or around a
-    /// rotation must reach exactly the live state.
-    #[tokio::test]
-    async fn checkpoint_bound_covers_every_client_commit_and_replay_matches_live_state() {
-        use hellas_channel::model::work::WorkResult;
-        use hellas_channel::model::work::WorkResultOutcome;
-        let directory = tempfile::tempdir().unwrap();
-        let (provider, _) = setup(&directory.path().join("provider")).await;
-        let (template, _, _) = proposal(&provider, 1);
-        let channel = GrantChannelState {
-            id: template.channel_id,
-            grant: template.grant_id,
-            generation: 0,
-            client: channel_client(principal(1).0),
+    impl ClientFixture {
+        async fn new() -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let (provider, _) = setup(&directory.path().join("provider")).await;
+            let (template, _, _) = proposal(&provider, 1);
+            Self {
+                location: StoreLocation::for_test(&directory.path().join("client")),
+                template,
+                _provider: provider,
+                _directory: directory,
+            }
+        }
+
+        async fn open(&self, now: u64) -> Result<GrantClientStore, NodeStoreError> {
+            let channel = GrantChannelState {
+                id: self.template.channel_id,
+                grant: self.template.grant_id,
+                generation: 0,
+                client: channel_client(principal(1).0),
+            };
+            GrantClientStore::open(
+                &self.location,
+                network(),
+                software_enrollment(2, [2; 32]),
+                channel,
+                UnixMillis(now),
+            )
+            .await
+        }
+    }
+
+    async fn finish(store: &mut GrantClientStore, work: Digest) {
+        use hellas_channel::model::work::{WorkResult, WorkResultOutcome};
+        let result = WorkResult {
+            work_id: work,
+            terminal_transcript_commitment: Digest::hash(b"terminal"),
+            canonical_output_digest: Digest::hash(b"output"),
+            outcome: WorkResultOutcome::Finished,
+            transcript_content: hellas_channel::model::work::work_content(
+                hellas_rpc::ContentRef::for_bytes(b"transcript"),
+            ),
+            request_commitment: Digest::hash(b"request"),
+            environment_commitment: Digest::hash(b"environment"),
+            route_commitment: Digest::hash(b"route"),
+            contract_commitment: Digest::hash(b"contract"),
         };
-        let location = StoreLocation::for_test(&directory.path().join("client"));
+        let digest = result.digest(network(), store.context.channel);
+        let signed = SignedResult {
+            result,
+            signature: principal(2).1.sign_digest(digest).unwrap(),
+        };
+        let change = Change::Result { work, signed };
+        store.commit(store.now(), change).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn client_discharge_fits_after_all_256_reservations() {
+        let fixture = ClientFixture::new().await;
+        let mut store = fixture.open(1000).await.unwrap();
+        let now = store.now();
+        store.advance_nonce(i64::MAX as u64, now).await.unwrap();
+        for _ in 0..=MAX_JOBS {
+            let mut authorization = fixture.template;
+            authorization.proposal_nonce = store.next_nonce().unwrap();
+            let work = grant_work_id(network(), &authorization);
+            let change = Change::Proposed {
+                authorization,
+                signature: principal(1).1.sign_digest(work).unwrap(),
+                selection: None,
+            };
+            let count = store.book().jobs().len();
+            let result = store.commit(now, change).await;
+            if count == MAX_JOBS {
+                assert!(matches!(
+                    result,
+                    Err(NodeStoreError::Grant(GrantError::StateCapacity))
+                ));
+                assert_eq!(store.next_nonce().unwrap(), authorization.proposal_nonce);
+                break;
+            }
+            result.unwrap();
+            store
+                .accepted(work, principal(2).1.sign_digest(work).unwrap(), now)
+                .await
+                .unwrap();
+        }
+        let initial = store.db.bytes().unwrap();
+        let mut peak = initial;
+        let works = store.book().jobs().map(|j| j.work_id).collect::<Vec<_>>();
+        assert_eq!(works.len(), MAX_JOBS);
+        for work in works {
+            finish(&mut store, work).await;
+            peak = peak.max(store.db.bytes().unwrap());
+        }
+        eprintln!(
+            "256 grant client jobs: DB + WAL {initial} bytes before discharge, peak {peak} bytes"
+        );
+        assert!(peak < 16 << 20);
+        store.close().await;
+        let restored = fixture.open(now.0).await.unwrap();
+        assert_eq!(restored.state, store.state);
+        assert!(
+            restored
+                .book()
+                .jobs()
+                .all(|job| job.phase() == JobPhase::Ready)
+        );
+    }
+
+    /// Fill the book and compare every sampled cold read with the live facts.
+    #[tokio::test]
+    async fn saturated_client_book_reopens_with_exact_signed_evidence() {
+        let fixture = ClientFixture::new().await;
         let (mut seed, mut now, mut full) = (0x9e37_79b9_7f4a_7c15_u64, 1_000, 0);
         let mut next = |n: u64| {
             seed ^= seed << 13;
@@ -857,7 +845,7 @@ mod tests {
             seed ^= seed << 17;
             seed % n
         };
-        let mut store = open(&location, &channel, now).await;
+        let mut store = fixture.open(now).await.unwrap();
         for _ in 0..1500 {
             let step = next(10);
             let pending = store.book().pending_proposal();
@@ -865,7 +853,7 @@ mod tests {
             match (step, pending) {
                 (0..=3, None) => {
                     // Deadlines follow the clock so jobs both accumulate and expire.
-                    let mut a = template;
+                    let mut a = fixture.template;
                     a.proposal_nonce = store.next_nonce().unwrap();
                     a.acceptance_deadline_ms = UnixMillis(now + 1_000);
                     a.terminal_deadline_ms = UnixMillis(now + 2_000);
@@ -878,7 +866,7 @@ mod tests {
                         signature,
                     };
                     let at_capacity = store.book().jobs().len() == MAX_JOBS;
-                    store.commit(UnixMillis(now), change, true).await.unwrap();
+                    store.commit(UnixMillis(now), change).await.unwrap();
                     if at_capacity {
                         assert!(store.book().job_by_id(work).is_some());
                         assert!(store.book().jobs().len() <= MAX_JOBS);
@@ -904,77 +892,41 @@ mod tests {
                         .map(|j| j.work_id)
                         .collect::<Vec<_>>();
                     let work = accepted[next(accepted.len() as u64) as usize];
-                    let result = WorkResult {
-                        work_id: work,
-                        terminal_transcript_commitment: Digest::hash(b"terminal"),
-                        canonical_output_digest: Digest::hash(b"output"),
-                        outcome: WorkResultOutcome::Finished,
-                        transcript_content: hellas_channel::model::work::work_content(
-                            hellas_rpc::ContentRef::for_bytes(b"transcript"),
-                        ),
-                        request_commitment: Digest::hash(b"request"),
-                        environment_commitment: Digest::hash(b"environment"),
-                        route_commitment: Digest::hash(b"route"),
-                        contract_commitment: Digest::hash(b"contract"),
-                    };
-                    let digest = result.digest(network(), store.context.channel);
-                    let signed = SignedResult {
-                        result,
-                        signature: provider_sign(digest),
-                    };
-                    let change = Change::Result { work, signed };
-                    store.commit(UnixMillis(now), change, false).await.unwrap();
+                    finish(&mut store, work).await;
                 }
                 (7, _) => {
                     now += next(1_000);
                     store.tick(UnixMillis(now)).await.unwrap();
                 }
-                (8, _) => store.rotate().await.unwrap(),
                 _ => {}
             }
-            let cost = encode(&store.snapshot(&store.state)).unwrap().len();
-            let bound = store.checkpoint_bound.get();
-            assert!(cost <= bound, "{cost} > {bound}");
             if step == 8 || next(16) == 0 {
                 let live = store.state.clone();
                 store.close().await;
                 drop(store);
-                store = open(&location, &channel, now).await;
+                store = fixture.open(now).await.unwrap();
                 assert_eq!(store.state, live);
             }
         }
         assert!(full > 0, "never reached MAX_JOBS");
     }
 
-    /// A provider's high-water mark is journaled: it survives replay and a
-    /// checkpoint, never moves backwards, never leaves no next nonce, and
+    /// A provider's high-water mark survives two cold opens, never moves backwards, never leaves no next nonce, and
     /// never replaces an unanswered proposal.
     #[tokio::test]
     async fn an_advanced_nonce_is_durable_and_only_moves_forward() {
-        let directory = tempfile::tempdir().unwrap();
-        let (provider, _) = setup(&directory.path().join("provider")).await;
-        let (template, _, _) = proposal(&provider, 1);
-        let channel = GrantChannelState {
-            id: template.channel_id,
-            grant: template.grant_id,
-            generation: 0,
-            client: channel_client(principal(1).0),
-        };
-        let location = StoreLocation::for_test(&directory.path().join("client"));
-        let mut store = open(&location, &channel, 1_000).await;
+        let fixture = ClientFixture::new().await;
+        let mut store = fixture.open(1_000).await.unwrap();
         assert_eq!(store.next_nonce().unwrap(), 1);
         store.advance_nonce(7, UnixMillis(1_000)).await.unwrap();
         assert_eq!(store.next_nonce().unwrap(), 8);
-        // Nonces 1..=7 were never this journal's jobs.
+        // Nonces 1..=7 were never this channel's jobs.
         assert_eq!(store.book().jobs().len(), 0);
-        for rotate in [false, true] {
-            if rotate {
-                store.rotate().await.unwrap();
-            }
+        for _ in 0..2 {
             store.close().await;
             drop(store);
-            store = open(&location, &channel, 1_000).await;
-            assert_eq!(store.next_nonce().unwrap(), 8, "rotated: {rotate}");
+            store = fixture.open(1_000).await.unwrap();
+            assert_eq!(store.next_nonce().unwrap(), 8);
         }
         // Repeating the mark changes nothing; a lower one is refused.
         store.advance_nonce(7, UnixMillis(1_000)).await.unwrap();
@@ -988,7 +940,7 @@ mod tests {
         ));
         assert_eq!(store.next_nonce().unwrap(), 8);
 
-        let mut a = template;
+        let mut a = fixture.template;
         a.proposal_nonce = 8;
         a.acceptance_deadline_ms = UnixMillis(2_000);
         a.terminal_deadline_ms = UnixMillis(3_000);
@@ -1005,7 +957,6 @@ mod tests {
                     authorization: a,
                     signature,
                 },
-                true,
             )
             .await
             .unwrap();
@@ -1016,56 +967,45 @@ mod tests {
             ))
         ));
         assert_eq!(store.book().proposal_nonce_high_water(()), 8);
-    }
 
-    /// A buyer's grant channel written by the previous release names the
-    /// store to remove instead of failing to decode its checkpoint.
-    #[tokio::test]
-    async fn a_previous_format_grant_channel_names_the_store_to_reset() {
-        use hellas_channel::work_store::journal::{Journal, JournalError, JournalKind};
-        let directory = tempfile::tempdir().unwrap();
-        let (provider, _) = setup(&directory.path().join("provider")).await;
-        let (template, _, _) = proposal(&provider, 1);
-        let channel = GrantChannelState {
-            id: template.channel_id,
-            grant: template.grant_id,
-            generation: 0,
-            client: channel_client(principal(1).0),
+        let authorization = a.encode();
+        let retained = || {
+            hellas_channel::test_support::all_files(&fixture.location)
+                .into_iter()
+                .any(|file| {
+                    std::fs::read(file)
+                        .unwrap()
+                        .windows(authorization.len())
+                        .any(|w| w == authorization)
+                })
         };
-        let client = directory.path().join("client");
-        let location = StoreLocation::for_test(&client);
-        let mut store = open(&location, &channel, 1_000).await;
-        store.rotate().await.unwrap();
-        drop(store);
-        let [stem] = &Journal::stems(&location).unwrap()[..] else {
-            panic!("one grant channel journal");
-        };
-        let path = Journal::path(&location, stem);
-        hellas_channel::work_store::journal::test_support::set_kind(&path, 4).await;
-        let error = GrantClientStore::open(
-            &location,
-            network(),
-            software_enrollment(2, [2; 32]),
-            channel,
-            UnixMillis(1_000),
-        )
-        .await
-        .err()
-        .unwrap();
-        let NodeStoreError::Journal(
-            error @ JournalError::Retired {
-                kind: JournalKind::Grant,
-                found: 4,
-                expected: 8,
-                ..
-            },
-        ) = error
-        else {
-            panic!("a previous-format grant channel was not refused by format: {error:?}");
-        };
-        let message = error.to_string();
-        assert!(message.contains(&path.display().to_string()), "{message}");
-        let remove = format!("remove the store directory {}", client.display());
-        assert!(message.contains(&remove), "{message}");
+        store.close().await;
+        assert!(retained());
+        store = fixture.open(1_000).await.unwrap();
+        store
+            .refused(grant_work_id(network(), &a), UnixMillis(1_000))
+            .await
+            .unwrap();
+        store.tick(UnixMillis(4_001)).await.unwrap();
+        store.close().await;
+        // No pruned bytes in the database or WAL. The nonce survives independently.
+        assert!(!retained());
+        store = fixture.open(4_001).await.unwrap();
+        assert_eq!(store.book().jobs().len(), 0);
+        assert_eq!(store.next_nonce().unwrap(), 9);
+        sqlx::query_file!("queries/client_test_drop_book.sql")
+            .execute(store.db.connection().unwrap())
+            .await
+            .unwrap();
+        store.close().await;
+        let reopen = || fixture.open(4_001);
+        assert!(matches!(reopen().await, Err(NodeStoreError::Malformed)));
+        let path = Database::path(&fixture.location, Owner::Client);
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            reopen().await,
+            Err(NodeStoreError::Storage(StorageError::Missing { .. }))
+        ));
+        assert!(!path.exists());
     }
 }

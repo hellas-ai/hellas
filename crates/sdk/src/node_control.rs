@@ -35,7 +35,6 @@ pub mod bootstrap;
 mod content;
 mod daemon;
 pub use admission::RemoteControlAdmission;
-pub use hellas_client::grant::profile;
 const MAX_CONNECTIONS: usize = 16;
 const MAX_COMMAND_BYTES: usize = 64 * 1024;
 const HANDSHAKE_EXPIRED: &str = "The node control handshake timed out.";
@@ -158,11 +157,12 @@ impl NodeControl {
                     peers.insert(connection.remote_id(), Arc::downgrade(&slots));
                     slots
                 });
-            slots.try_acquire_owned().map_err(|_| {
-                tracing::warn!("remote control per-peer authentication capacity refused");
-                WireStatus::new(WireCode::ResourceExhausted, "node control is at capacity")
-            })?
-        };
+            slots.try_acquire_owned()
+        }
+        .map_err(|_| {
+            tracing::warn!("remote control per-peer authentication capacity refused");
+            WireStatus::new(WireCode::ResourceExhausted, "node control is at capacity")
+        })?;
         let transport = checked_transport(connection)?;
         let binding = binding(&transport)?;
         // The transport deadline bounds the exchange up to the challenge. The

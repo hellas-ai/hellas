@@ -93,6 +93,24 @@ impl Durability {
     }
 }
 
+/// A held advisory lock on an open file.
+#[must_use]
+pub struct FileLock(File);
+
+impl FileLock {
+    pub fn try_exclusive(file: File) -> Result<Self, std::fs::TryLockError> {
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // A forked child can retain the open file description after close.
+        let _ = self.0.unlock();
+    }
+}
+
 /// A resolved store path with its node's storage policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoreLocation {
@@ -303,6 +321,38 @@ pub fn write_secret_file(path: &Path, suffix: &str, bytes: &[u8]) -> io::Result<
 impl Durability {
     pub fn write_atomically(self, path: &Path, suffix: &str, bytes: &[u8]) -> io::Result<()> {
         self.replace(path, suffix, bytes, false)
+    }
+
+    /// Atomically publishes `bytes` to `path` only when `path` does not yet exist,
+    /// without overwriting a concurrent writer. Returns `true` if this call created `path`.
+    pub fn write_if_absent(self, path: &Path, suffix: &str, bytes: &[u8]) -> io::Result<bool> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let name = path.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} has no file name", path.display()),
+            )
+        })?;
+        let mut temporary =
+            private_tempfile(parent, &format!(".{}.", name.to_string_lossy()), suffix)?;
+        temporary.write_all(bytes)?;
+        self.sync_file(temporary.as_file())?;
+        let temporary = temporary.into_temp_path();
+        match std::fs::hard_link(&temporary, path) {
+            Ok(()) => {
+                let _ = temporary.close();
+                self.sync_directory(parent)?;
+                Ok(true)
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let _ = temporary.close();
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn replace(self, path: &Path, suffix: &str, bytes: &[u8], secret: bool) -> io::Result<()> {

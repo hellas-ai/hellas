@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO paid_lane (\n    book,\n    payer,\n    nonce_floor,\n    signed_amount,\n    banked,\n    released,\n    pruned,\n    violation\n) VALUES (\n    ?, ?, ?, ?, ?, ?, ?, ?\n)\nON CONFLICT (book, payer) DO UPDATE SET\n    nonce_floor = excluded.nonce_floor,\n    signed_amount = excluded.signed_amount,\n    banked = excluded.banked,\n    released = excluded.released,\n    pruned = excluded.pruned,\n    violation = excluded.violation\nWHERE nonce_floor <= excluded.nonce_floor\nAND signed_amount <= excluded.signed_amount;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 8
+    },
+    "nullable": []
+  },
+  "hash": "e7dace16f6d8f61c03a60e0e8c98831110bdc71dfff37ed7cb1819bcb304d058"
+}

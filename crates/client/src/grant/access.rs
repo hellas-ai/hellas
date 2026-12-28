@@ -63,6 +63,126 @@ impl GrantFetch {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum GrantPrepareError {
+    #[error(transparent)]
+    Job(#[from] crate::job::JobError),
+    #[error(transparent)]
+    Grant(#[from] GrantClientError),
+}
+
+/// Prepare an admitted grant input using the current signed provider policy.
+/// Shared by `AccessClient::fetch` and native grant execution in `hellas-sdk`.
+pub fn prepare_grant_input(
+    input: &crate::job::JobInput,
+    policy: &GrantPolicy,
+    offer: &hellas_authority::model::grant::records::SignedOffer,
+    signer: &hellas_auth::ProducerSigningKey,
+    assurance: Assurance,
+) -> std::result::Result<hellas_rpc::protocol::invocation::PreparedInvocation, GrantPrepareError> {
+    input.admits(&policy.invocation_policy, false)?;
+    let runner = hellas_auth::PublicKey::Secp256k1(
+        grant_producer(&offer.offer().provider)
+            .map_err(GrantClientError::from)?
+            .to_bytes(),
+    );
+    Ok(input.prepare_for(
+        &input.manifest()?,
+        signer,
+        rand::random(),
+        runner,
+        &policy.invocation_policy,
+        false,
+        assurance,
+    )?)
+}
+
+/// Validated grant offer, policy and session options selected from an access bundle.
+pub struct SelectedAccess {
+    pub policy: GrantPolicy,
+    pub provider: crate::ProviderAddress,
+    pub options: GrantSessionOptions,
+}
+
+/// Load a single-offer access file for `principal` and `signer`, then select and pin its grant.
+pub fn select_access_file(
+    file: &Path,
+    principal: PrincipalId,
+    signer: Arc<hellas_auth::ProducerSigningKey>,
+    home: &StoreLocation,
+    options: AccessOptions,
+    context: commonware_runtime::tokio::Context,
+) -> anyhow::Result<SelectedAccess> {
+    let holder = NodeKey::from_public_key(signer.public_key())?;
+    let bundle = AccessBundle::load(file, &principal, &holder)
+        .with_context(|| format!("access file {}", file.display()))?;
+    ensure!(
+        bundle.offers.len() == 1,
+        "a job uses an access file with one offer"
+    );
+    select_access_bundle(bundle, signer, home, options, context)
+}
+
+/// Select one policy and pin its offer from a validated access bundle.
+/// Shared by `AccessClient::open`, embedded commands and the daemon host.
+pub fn select_access_bundle(
+    bundle: AccessBundle,
+    signer: Arc<hellas_auth::ProducerSigningKey>,
+    home: &StoreLocation,
+    options: AccessOptions,
+    context: commonware_runtime::tokio::Context,
+) -> anyhow::Result<SelectedAccess> {
+    let holder = NodeKey::from_public_key(signer.public_key())?;
+    ensure!(
+        bundle.holder == holder,
+        "access bundle is addressed to another node key"
+    );
+    let principal = bundle.subject;
+    let (offers, application) = bundle.into_parts();
+    let policy = select_policy(
+        offers
+            .iter()
+            .flat_map(|offer| &offer.offer().grant.policies),
+        options.resource,
+    )?
+    .clone();
+    let offer = offers
+        .iter()
+        .find(|offer| {
+            offer
+                .offer()
+                .grant
+                .policies
+                .iter()
+                .any(|p| p.resource == policy.resource)
+        })
+        .context("selected grant offer is missing")?;
+    let provider = crate::ProviderAddress::of(&offer.offer().provider)?;
+    ensure!(
+        options.provider.is_none_or(|expected| provider == expected),
+        "the access file names another provider"
+    );
+    let trust = provider.trust(
+        options.assurance,
+        options.apple_policy,
+        crate::identity::assertion_counters(home),
+    );
+    let target = UnpinnedOffer::decode(&offer.encode()?, UnixMillis(0))?.pin(&trust)?;
+    Ok(SelectedAccess {
+        policy,
+        provider,
+        options: GrantSessionOptions {
+            target,
+            principal,
+            signer,
+            application: Arc::new(application),
+            journal_root: home.child(data_root(home, &principal)?).child("channels"),
+            control_timeout: options.control_timeout,
+            context: Arc::new(context),
+        },
+    })
+}
+
 pub struct AccessClient {
     session: GrantSession,
     resource: ResourceId,
@@ -83,41 +203,18 @@ impl AccessClient {
         let principal = PrincipalId::from_public_key(hellas_auth::PublicKey::P256(
             principal.party_key().to_bytes(),
         ))?;
-        let holder = NodeKey::from_public_key(identity.node_key.public_key())?;
-        let bundle = AccessBundle::load(file, &principal, &holder)
-            .with_context(|| format!("access file {}", file.display()))?;
-        ensure!(
-            bundle.offers.len() == 1,
-            "a job uses an access file with one offer"
-        );
-        let (offers, application) = bundle.into_parts();
-        let offer = &offers[0];
-        let resource = select_policy(&offer.offer().grant.policies, options.resource)?.resource;
-        let provider = crate::ProviderAddress::of(&offer.offer().provider)?;
-        ensure!(
-            options.provider.is_none_or(|expected| provider == expected),
-            "the access file names another provider"
-        );
-        let trust = provider.trust(
-            options.assurance,
-            options.apple_policy,
-            crate::identity::assertion_counters(home),
-        );
-        let target = UnpinnedOffer::decode(&offer.encode()?, UnixMillis(0))?.pin(&trust)?;
+        let selected = select_access_file(
+            file,
+            principal,
+            Arc::new(identity.node_key.clone()),
+            home,
+            options,
+            context,
+        )?;
+        let resource = selected.policy.resource;
         let endpoint = bind_endpoint(identity.transport_key.clone()).await?;
-        let session = GrantSession::open(
-            GrantSessionOptions {
-                target,
-                principal,
-                signer: Arc::new(identity.node_key.clone()),
-                application: Arc::new(application),
-                journal_root: home.child(data_root(home, &principal)?).child("channels"),
-                control_timeout: options.control_timeout,
-                context: Arc::new(context),
-            },
-            GrantTransport::Remote(endpoint.clone()),
-        )
-        .await;
+        let session =
+            GrantSession::open(selected.options, GrantTransport::Remote(endpoint.clone())).await;
         match session {
             Ok(session) => Ok(Self {
                 session,
@@ -172,19 +269,11 @@ impl AccessClient {
             assurance,
         )?;
         let input = job.input();
-        input.admits(&policy.invocation_policy, false)?;
-        let runner = hellas_auth::PublicKey::Secp256k1(
-            grant_producer(&self.session.offer().offer().provider)
-                .map_err(GrantClientError::from)?
-                .to_bytes(),
-        );
-        let prepared = input.prepare_for(
-            &input.manifest()?,
+        let prepared = prepare_grant_input(
+            input,
+            &policy,
+            self.session.offer(),
             self.session.execution_signer(),
-            rand::random(),
-            runner,
-            &policy.invocation_policy,
-            false,
             assurance,
         )?;
         let crate::job::JobInput::Fetch { request, .. } = input else {

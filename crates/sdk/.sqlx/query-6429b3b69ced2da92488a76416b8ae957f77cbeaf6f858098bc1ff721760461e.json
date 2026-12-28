@@ -1,0 +1,314 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT * FROM operation\nWHERE\n    ?2 IS NOT NULL AND ?3 IS NOT NULL\n    AND owner = ?1 AND network = ?2 AND id = ?3\nUNION ALL\n-- The owner/network/id primary key tests id before fetching the row.\nSELECT * FROM operation INDEXED BY sqlite_autoindex_operation_1\nWHERE ?2 IS NULL AND owner = ?1 AND id = ?3\nUNION ALL\nSELECT * FROM operation INDEXED BY operation_job\nWHERE ?3 IS NULL AND owner = ?1 AND network = ?2 AND job = ?4;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "operation",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "revision",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "operation",
+            "name": "revision"
+          }
+        }
+      },
+      {
+        "name": "owner",
+        "ordinal": 2,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "operation",
+            "name": "owner"
+          }
+        }
+      },
+      {
+        "name": "network",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "operation",
+            "name": "network"
+          }
+        }
+      },
+      {
+        "name": "provider",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "operation",
+            "name": "provider"
+          }
+        }
+      },
+      {
+        "name": "selector",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "operation",
+            "name": "selector"
+          }
+        }
+      },
+      {
+        "name": "input",
+        "ordinal": 6,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "operation",
+            "name": "input"
+          }
+        }
+      },
+      {
+        "name": "retain",
+        "ordinal": 7,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "operation",
+            "name": "retain"
+          }
+        }
+      },
+      {
+        "name": "job",
+        "ordinal": 8,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "operation",
+            "name": "job"
+          }
+        }
+      },
+      {
+        "name": "price",
+        "ordinal": 9,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "operation",
+            "name": "price"
+          }
+        }
+      },
+      {
+        "name": "seed",
+        "ordinal": 10,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "operation",
+            "name": "seed"
+          }
+        }
+      },
+      {
+        "name": "resource",
+        "ordinal": 11,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "operation",
+            "name": "resource"
+          }
+        }
+      },
+      {
+        "name": "grant_id",
+        "ordinal": 12,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "operation",
+            "name": "grant_id"
+          }
+        }
+      },
+      {
+        "name": "holder",
+        "ordinal": 13,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "operation",
+            "name": "holder"
+          }
+        }
+      },
+      {
+        "name": "generation",
+        "ordinal": 14,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "operation",
+            "name": "generation"
+          }
+        }
+      },
+      {
+        "name": "bound",
+        "ordinal": 15,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "operation",
+            "name": "bound"
+          }
+        }
+      },
+      {
+        "name": "funding",
+        "ordinal": 16,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "operation",
+            "name": "funding"
+          }
+        }
+      },
+      {
+        "name": "channel",
+        "ordinal": 17,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "operation",
+            "name": "channel"
+          }
+        }
+      },
+      {
+        "name": "setup",
+        "ordinal": 18,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "operation",
+            "name": "setup"
+          }
+        }
+      },
+      {
+        "name": "nonce",
+        "ordinal": 19,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "operation",
+            "name": "nonce"
+          }
+        }
+      },
+      {
+        "name": "request",
+        "ordinal": 20,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "operation",
+            "name": "request"
+          }
+        }
+      },
+      {
+        "name": "authorization",
+        "ordinal": 21,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "operation",
+            "name": "authorization"
+          }
+        }
+      },
+      {
+        "name": "work",
+        "ordinal": 22,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "operation",
+            "name": "work"
+          }
+        }
+      },
+      {
+        "name": "disposition",
+        "ordinal": 23,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "operation",
+            "name": "disposition"
+          }
+        }
+      },
+      {
+        "name": "payment_pending",
+        "ordinal": 24,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "operation",
+            "name": "payment_pending"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "6429b3b69ced2da92488a76416b8ae957f77cbeaf6f858098bc1ff721760461e"
+}

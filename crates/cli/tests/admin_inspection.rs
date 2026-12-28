@@ -29,7 +29,7 @@ async fn offline_inspection_needs_no_identity_and_refuses_a_running_writer() {
     let locked = invoke();
     assert!(!locked.status.success());
     assert!(
-        String::from_utf8_lossy(&locked.stderr).contains("another process holds the journal"),
+        String::from_utf8_lossy(&locked.stderr).contains("another writer owns"),
         "{}",
         String::from_utf8_lossy(&locked.stderr)
     );
@@ -38,7 +38,7 @@ async fn offline_inspection_needs_no_identity_and_refuses_a_running_writer() {
     world.content.close().await;
     drop(world);
     let location = StoreLocation::for_test(&root);
-    let journal = hellas_channel::work_store::journal::Journal::path(&location, "grants");
+    let journal = location.join("authority.sqlite");
     let sidecars_before = hellas_channel::test_support::all_files(&root);
     let before = std::fs::read(&journal).unwrap();
     let output = invoke();

@@ -344,7 +344,6 @@ async fn late_certificates_pay_the_worker_only_when_the_contest_covers_them() {
         {
             let mut driver = job.service.drive().unwrap();
             let mut journal = driver.store().await.unwrap();
-            journal.rotate().await.unwrap();
             let content = journal.content_store();
             journal.close().await.unwrap();
             content.close().await;

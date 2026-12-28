@@ -6,6 +6,7 @@ mod daemon;
 mod local;
 mod remote;
 mod sessions;
+use crate::test_support::{bound_addr, loopback};
 use hellas_authority::{
     node::{HOST_STATUS, host_resource},
     work_store::grant::NodeStore,
@@ -14,7 +15,7 @@ use hellas_channel::test_support::context;
 use hellas_rpc::authentication::{decode_challenge, encode_response};
 use hellas_rpc::protocol::value::decode_dag_cbor;
 use iroh::{
-    Endpoint, EndpointAddr, SecretKey, TransportAddr,
+    Endpoint, SecretKey,
     endpoint::{RecvStream, SendStream, presets},
 };
 use std::sync::atomic::Ordering;
@@ -83,44 +84,19 @@ async fn fixture() -> Fixture {
     }
 }
 async fn pair() -> (Endpoint, Endpoint, Connection, Connection) {
-    let server = Endpoint::builder(presets::Minimal)
-        .secret_key(SecretKey::from_bytes(&[61; 32]))
-        .alpns(vec![HostControl::ALPN.as_bytes().to_vec()])
-        .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
-        .unwrap()
-        .bind()
-        .await
-        .unwrap();
-    let target = EndpointAddr::from_parts(
-        server.id(),
-        server.bound_sockets().into_iter().map(TransportAddr::Ip),
+    let alpns = vec![HostControl::ALPN.as_bytes().to_vec()];
+    let server = loopback(SecretKey::from_bytes(&[61; 32]), alpns).await;
+    let client = loopback(SecretKey::from_bytes(&[62; 32]), vec![]).await;
+    let (outgoing, incoming) = dial(&client, &server).await;
+    (client, server, outgoing, incoming)
+}
+/// Both ends of one new control connection.
+async fn dial(client: &Endpoint, server: &Endpoint) -> (Connection, Connection) {
+    let (outgoing, incoming) = tokio::join!(
+        client.connect(bound_addr(server), HostControl::ALPN.as_bytes()),
+        async { server.accept().await.unwrap().accept().unwrap().await }
     );
-    let client = Endpoint::builder(presets::Minimal)
-        .secret_key(SecretKey::from_bytes(&[62; 32]))
-        .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
-        .unwrap()
-        .bind()
-        .await
-        .unwrap();
-    let (client_connection, server_connection) = tokio::join!(
-        client.connect(target, HostControl::ALPN.as_bytes()),
-        async {
-            server
-                .accept()
-                .await
-                .unwrap()
-                .accept()
-                .unwrap()
-                .await
-                .unwrap()
-        }
-    );
-    (
-        client,
-        server,
-        client_connection.unwrap(),
-        server_connection,
-    )
+    (outgoing.unwrap(), incoming.unwrap())
 }
 fn serve(
     service: &NodeControl,
@@ -142,13 +118,14 @@ async fn rejected(task: tokio::task::JoinHandle<Result<(), WireStatus>>) {
 
 fn tls_configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let server = super::profile::server_tls(
+    let server = hellas_client::grant::profile::server_tls(
         cert.cert.der().clone(),
         rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()),
     )
     .unwrap();
     let (client, name) =
-        super::profile::local_trust(cert.cert.der().clone(), "localhost".into()).unwrap();
+        hellas_client::grant::profile::local_trust(cert.cert.der().clone(), "localhost".into())
+            .unwrap();
     assert_eq!(
         name,
         rustls::pki_types::ServerName::try_from("localhost").unwrap()

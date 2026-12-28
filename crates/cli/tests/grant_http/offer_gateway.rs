@@ -2,12 +2,13 @@ use super::*;
 use hellas_authority::model::grant::records::decode_enrollment;
 use hellas_channel::test_support::actors::{FRIEND, ROOT};
 use hellas_private::StoreLocation;
+use hellas_sdk::node::{Node, NodeConfig, Target, TargetSpec};
 
-struct OfferHost {
+pub(super) struct OfferHost {
     directory: tempfile::TempDir,
     https: Https,
     provider: Cli,
-    client: Cli,
+    pub(super) client: Cli,
     node: Process,
     #[cfg(feature = "otel")]
     metrics: String,
@@ -30,12 +31,18 @@ impl OfferHost {
         metrics_endpoint: Option<String>,
         metrics_address: Option<String>,
     ) -> Self {
-        Self::start_with_identity(metrics_endpoint, metrics_address, None).await
+        Self::start_with_identity(metrics_endpoint, metrics_address, None, None).await
+    }
+    /// Sell this machine's Compute for `evaluator` instead of the HTTP API.
+    #[cfg(feature = "compute")]
+    pub(super) async fn start_compute(evaluator: &str) -> Self {
+        Self::start_with_identity(None, None, None, Some(evaluator)).await
     }
     async fn start_with_identity(
         metrics_endpoint: Option<String>,
         metrics_address: Option<String>,
         client_identity: Option<&Path>,
+        compute: Option<&str>,
     ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
@@ -115,9 +122,7 @@ impl OfferHost {
         let socket = control.join("control.sock");
         control_tls(&control);
         use hellas_authority::model::grant::configuration::{ConfiguredBudget, NodeConfiguration};
-        use hellas_sdk::daemon_config::{
-            Backend, BackendKind, Credential, Document, Listener, Upstream,
-        };
+        use hellas_sdk::daemon_config::{Backend, BackendKind, Document, Listener, Upstream};
         let roots = hellas_fetch::HttpTrustRoots::Certificates {
             der_base64: vec![https.root_der.clone()],
         };
@@ -141,7 +146,7 @@ impl OfferHost {
         };
         let account =
             hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"test account"));
-        let document = Document {
+        let mut document = Document {
             listeners: [
                 (
                     "work".into(),
@@ -173,7 +178,7 @@ impl OfferHost {
                             plain_http_hosts: vec![],
                             allowed_hosts: vec!["localhost".into()],
                             allow_private_addresses: true,
-                            credentials: vec![Credential {
+                            credentials: vec![hellas_providers::HttpCredentialConfig {
                                 trust_roots: roots,
                                 origin: https.origin.clone(),
                                 header_name: "authorization".into(),
@@ -212,9 +217,28 @@ impl OfferHost {
             )],
             ..Default::default()
         };
-        let resource = document.resources[0]
+        let mut resource = document.resources[0]
             .fetch_policy(&document.backends["http"])
             .unwrap();
+        if let Some(evaluator) = compute {
+            use hellas_rpc::protocol::invocation::{Admission, policy::Match};
+            let rule = Match {
+                evaluator: Some(evaluator.into()),
+                ..Default::default()
+            };
+            resource.invocation_policy.admissions = vec![Admission::Compute(rule.clone())];
+            resource.backend_evaluator = Some(evaluator.into());
+            document.backends.get_mut("http").unwrap().kind = BackendKind::Local {
+                evaluator: Some(evaluator.into()),
+                content: vec![],
+            };
+            let model = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let model = model.join("../client/src/model/package/mini-qwen3.gguf");
+            document.resources[0].kind = hellas_sdk::daemon_config::ResourceKind::Model {
+                package: model.canonicalize().unwrap().into(),
+                rules: Some(vec![rule]),
+            };
+        }
         let (echo, secrets) = document.redacted();
         coordinator
             .configure(
@@ -254,7 +278,11 @@ impl OfferHost {
         for definition in common_node::budgets(
             common_node::POOL,
             grantee,
-            vec![Limit::new(Meter::OutputTokens, Window::Total, 20)],
+            match compute {
+                None => vec![Limit::new(Meter::OutputTokens, Window::Total, 20)],
+                // A program's tokens are unknown before it runs.
+                Some(_) => vec![],
+            },
             1,
         )
         .into_iter()
@@ -332,7 +360,28 @@ impl OfferHost {
     fn root(&self) -> &Path {
         self.directory.path()
     }
-    async fn access(&self) -> PathBuf {
+    /// A native node at `home` for the principal and device of `client`.
+    pub(super) async fn native(&self, home: &Path) -> Node {
+        let config = NodeConfig::from_identity(
+            &hellas_sdk::identity::load_existing(&self.client.identity).unwrap(),
+            Some(&hellas_kernel::SoftPasskey::from_secret_scalar(FRIEND_PASSKEY).unwrap()),
+            &StoreLocation::for_test(home),
+            &hellas_chain::genesis::ChainProfile::known(hellas_chain::genesis::Chain::Devnet),
+            hellas_channel::test_support::context(),
+        );
+        Node::open(config.unwrap()).await.unwrap()
+    }
+    pub(super) async fn target(&self, node: &Node, access: &Path) -> Target {
+        let spec = TargetSpec::Access {
+            file: access.to_owned(),
+            provider: None,
+            assurance: Default::default(),
+            apple_policy: Default::default(),
+            resource: None,
+        };
+        node.resolve(spec).await.unwrap()
+    }
+    pub(super) async fn access(&self) -> PathBuf {
         access_file(
             &self.client,
             &self.signed_offer,
@@ -364,7 +413,7 @@ impl OfferHost {
             http: gateway_client(&token),
         }
     }
-    async fn stop(mut self) {
+    pub(super) async fn stop(mut self) {
         self.node.stop().await;
     }
 }
@@ -619,7 +668,7 @@ async fn a_disconnected_client_cancels_the_sellers_upstream_request() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn generic_fetch_through_a_grant_uses_the_provider_sealed_credential_without_client_input() {
-    let host = OfferHost::start().await;
+    let mut host = OfferHost::start().await;
     let access = host.access().await;
     let bundle = std::fs::read(&access).unwrap();
     assert!(
@@ -680,9 +729,225 @@ async fn generic_fetch_through_a_grant_uses_the_provider_sealed_credential_witho
         "{stderr}"
     );
     assert_eq!(host.https.calls.load(Ordering::SeqCst), 0);
+    // A helper that cannot say what it will run stops before running it: first
+    // when it saves the job, then when it finds the job saved.
+    let saved = || {
+        let chains = std::fs::read_dir(host.client.home.join("chains"));
+        let mut requests = chains.into_iter().flatten().flat_map(|chain| {
+            std::fs::read_dir(chain.unwrap().path().join("client/jobs/requests"))
+                .into_iter()
+                .flatten()
+        });
+        requests.any(|file| file.unwrap().path().extension().is_none())
+    };
+    let context = hellas_channel::test_support::context();
+    let (_reader, mut fresh) = host.client.stuck(&arguments);
+    while !saved() {
+        assert!(fresh.try_wait().unwrap().is_none());
+        context.sleep(Duration::from_millis(20)).await;
+    }
+    unsafe {
+        libc::kill(fresh.id().unwrap() as i32, libc::SIGINT);
+    }
+    assert_eq!(fresh.wait().await.unwrap().code(), Some(1));
+    let mut limited = arguments.clone();
+    limited.extend(["--timeout", "3s"]);
+    let (_reader, mut retried) = host.client.stuck(&limited);
+    assert_eq!(retried.wait().await.unwrap().code(), Some(1));
+    assert_eq!(host.https.calls.load(Ordering::SeqCst), 0);
+    // A result its reader could not keep is handed over again by the same
+    // command, without the provider.
+    let missing = host.root().join("missing/reply.json");
+    let mut unsaved = arguments.clone();
+    unsaved.extend(["--output", string(&missing)]);
+    assert!(!host.client.output(&unsaved).await.status.success());
+    assert_eq!(host.https.calls.load(Ordering::SeqCst), 1);
+    host.node.stop().await;
     let result: Value = serde_json::from_str(&host.client.run(&arguments).await).unwrap();
     assert_eq!(result["choices"][0]["message"]["content"], "hello");
     assert_eq!(host.https.calls.load(Ordering::SeqCst), 1);
+}
+
+/// The CLI, the gateway daemon and a native node each run one priced job under
+/// one grant: the answer is the same and nobody pays. Native recovery then
+/// finishes what a killed CLI left, and Ctrl-C stops what is still running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cli_daemon_and_native_calls_agree_under_one_grant() {
+    use hellas_client::fetch::{FetchProduct, ResponseCap, fetch_job};
+    use hellas_sdk::node::{Payment, Terminal};
+
+    let host = OfferHost::start().await;
+    // The gateway's own copy of the access file it paired.
+    let access = host.root().join("friend.access");
+    let calls = || host.https.calls.load(Ordering::SeqCst);
+    let context = hellas_channel::test_support::context();
+    let body = |stream| json!({"model":"m","messages":[],"max_tokens":8,"stream":stream});
+    let job = |body: Value| {
+        let request = hellas_fetch::http::HttpFetchRequest {
+            url: format!("{}/v1/chat/completions", host.https.origin),
+            method: "POST".into(),
+            headers: [("content-type".into(), "application/json".into())].into(),
+            body_base64: STANDARD.encode(body.to_string()),
+            tls: Some(hellas_fetch::HttpTls {
+                roots: hellas_fetch::HttpTrustRoots::Certificates {
+                    der_base64: vec![host.https.root_der.clone()],
+                },
+                spki_sha256: vec![],
+            }),
+            max_response_bytes: 65536,
+        };
+        fetch_job(
+            &host.signed_offer.offer().grant.policies[0].invocation_policy,
+            &hellas_rpc::FetchContract::http().unwrap(),
+            request,
+            FetchProduct::Any,
+            ResponseCap::Given,
+            20,
+            Default::default(),
+        )
+        .unwrap()
+    };
+    let native = async |home: &Path| {
+        let node = host.native(home).await;
+        let target = host.target(&node, &access).await;
+        (node, target)
+    };
+    let select = async |node: &Node, target: &Target, job: &hellas_sdk::job::Job| {
+        let Target::Grant(grant) = target else {
+            unreachable!()
+        };
+        node.select_grant(grant, job, None).await.unwrap()
+    };
+
+    let mut gateway = host.gateway().await;
+    let response = post(&gateway.http, &gateway.url, body(false)).await;
+    let log = gateway.process.log.clone();
+    let response =
+        assert_http_response(response, reqwest::StatusCode::OK, &[&log], &host.https).await;
+    let answer: Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(answer["choices"][0]["message"]["content"], "hello");
+    assert_eq!(calls(), 1);
+    gateway.process.stop().await;
+
+    let priced = job(body(false));
+    let folder = host.root().join("priced");
+    priced.save(&folder).await.unwrap();
+    let saved = host.root().join("result");
+    let transact = ["transact", "--access", string(&access), "--job"];
+    let mut args = transact.to_vec();
+    args.extend([string(&folder), "--output", string(&saved)]);
+    let shown = host.client.run(&args).await;
+    assert!(
+        shown.contains("granted") && !shown.contains("paid"),
+        "{shown}"
+    );
+    let receipt = std::fs::read(saved.join("result.json")).unwrap();
+    let receipt: Value = serde_json::from_slice(&receipt).unwrap();
+    assert_eq!((receipt.get("paid"), receipt.get("channel")), (None, None));
+    let output = std::fs::read(saved.join("output-0000")).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&output).unwrap(), answer);
+    assert_eq!(calls(), 2);
+
+    let reply = |completed: &hellas_sdk::node::Completed| {
+        let events = hellas_rpc::protocol::invocation::fetch::http_events(&completed.output);
+        let mut body = Vec::new();
+        for event in events.unwrap() {
+            if let hellas_fetch::http::HttpResponseEvent::Body { base64 } = event.unwrap() {
+                body.extend(hellas_fetch::http::decode_base64(&base64).unwrap());
+            }
+        }
+        body
+    };
+    let (node, target) = native(&host.root().join("native")).await;
+    let id = select(&node, &target, &priced).await;
+    let mut operation = node.submit(id, target, priced).await.unwrap();
+    let done = operation.result().await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&reply(&done)).unwrap(),
+        answer
+    );
+    assert!(done.paid.is_none());
+    let facts = node.operation(id).await.unwrap().unwrap();
+    assert_eq!(facts.payment, Payment::NotApplicable);
+    assert!(node.retained_channels(None).await.unwrap().is_empty());
+    assert_eq!(calls(), 3);
+    node.shutdown().await.unwrap();
+
+    // Work whose CLI could not keep the answer is recovered by its ID.
+    let unkept = job(json!({"model":"m","messages":[1],"max_tokens":8,"stream":false}));
+    let folder = host.root().join("unkept");
+    unkept.save(&folder).await.unwrap();
+    let mut args = transact.to_vec();
+    args.extend([string(&folder), "--output", string(&access)]);
+    assert!(!host.client.output(&args).await.status.success());
+    // A reader that stops draining holds the command past neither its deadline
+    // nor Ctrl-C, even when it reads the errors too.
+    for timeout in [true, false] {
+        let evidence = host.root().join(format!("stuck-{timeout}"));
+        let mut args = transact.to_vec();
+        args.extend([string(&folder), "--output", string(&evidence)]);
+        if timeout {
+            args.extend(["--timeout", "3s"]);
+        }
+        let (_reader, mut cli) = host.client.stuck(&args);
+        while !timeout && !evidence.join("result.json").exists() {
+            assert!(cli.try_wait().unwrap().is_none());
+            context.sleep(Duration::from_millis(20)).await;
+        }
+        if !timeout {
+            unsafe {
+                libc::kill(cli.id().unwrap() as i32, libc::SIGINT);
+            }
+        }
+        assert_eq!(cli.wait().await.unwrap().code(), Some(1));
+        assert!(evidence.join("result.json").exists());
+    }
+    let (node, target) = native(&host.client.home).await;
+    let id = select(&node, &target, &unkept).await;
+    let facts = node.recover(id).await.unwrap();
+    assert_eq!(
+        (facts.terminal, facts.reported),
+        (Terminal::Verified, false)
+    );
+    let mut resumed = node.resume_with(id, unkept).await.unwrap();
+    let kept = reply(&resumed.result().await.unwrap());
+    assert_eq!(serde_json::from_slice::<Value>(&kept).unwrap(), answer);
+    resumed.report_delivered().await.unwrap();
+    assert!(node.operation(id).await.unwrap().unwrap().reported);
+    drop(resumed);
+    node.shutdown().await.unwrap();
+    assert_eq!(calls(), 4);
+
+    // The upstream holds a streamed reply until Ctrl-C reaches it.
+    let held = job(json!({
+        "model":"m","messages":[],"max_tokens":8,"stream":true,
+        "stream_options":{"include_usage":true},
+    }));
+    let folder = host.root().join("held");
+    held.save(&folder).await.unwrap();
+    let mut args = transact.to_vec();
+    args.push(string(&folder));
+    let mut cli = host.client.spawn(&args, "held.log");
+    while calls() == 4 {
+        let exited = cli.child.try_wait().unwrap();
+        assert!(
+            exited.is_none(),
+            "{}",
+            std::fs::read_to_string(&cli.log).unwrap()
+        );
+        context.sleep(Duration::from_millis(20)).await;
+    }
+    unsafe {
+        libc::kill(cli.child.id().unwrap() as i32, libc::SIGINT);
+    }
+    host.https.aborted.notified().await;
+    assert_eq!(cli.child.wait().await.unwrap().code(), Some(1));
+    let (node, target) = native(&host.client.home).await;
+    let id = select(&node, &target, &held).await;
+    let facts = node.recover(id).await.unwrap();
+    assert!(!facts.result_available && !facts.reported);
+    node.shutdown().await.unwrap();
+    assert_eq!(calls(), 5);
     host.stop().await;
 }
 
@@ -814,7 +1079,7 @@ async fn a_restricted_administrator_can_share_and_renew() {
     use hellas_auth::authority as auth;
     let host = OfferHost::start().await;
     let root = host.root();
-    let authority = hellas_sdk::node_control::profile::ClientProfile::load(&host.provider_profile)
+    let authority = hellas_client::grant::profile::ClientProfile::load(&host.provider_profile)
         .unwrap()
         .authority;
     let administrator = Cli::new(root, "sharing-admin", AGENT_PASSKEY);
@@ -903,7 +1168,7 @@ async fn a_restricted_administrator_can_share_and_renew() {
             string(&credential_file),
         ])
         .await;
-    let secret = hellas_sdk::node_control::profile::read_credential(&credential_file).unwrap();
+    let secret = hellas_client::grant::profile::read_credential(&credential_file).unwrap();
     let location = StoreLocation::for_test(&host.provider.home);
     let administrator_profile = profile(
         &location.child("provider"),
@@ -991,8 +1256,12 @@ async fn a_restricted_administrator_can_share_and_renew() {
         panic!()
     };
     let load = |file: &Path| {
-        hellas_sdk::access_bundle::AccessBundle::load(file, &host.client.principal(), &holder)
-            .unwrap()
+        hellas_client::grant::access_bundle::AccessBundle::load(
+            file,
+            &host.client.principal(),
+            &holder,
+        )
+        .unwrap()
     };
     let first_file = root.join("restricted.access");
     let first = share(&first_file, "5m").await;
@@ -1022,7 +1291,7 @@ async fn an_access_bundle_shares_allowances_with_one_contact_device() {
     let host = OfferHost::start().await;
     let root_path = host.root().to_path_buf();
     let root = root_path.as_path();
-    let authority = hellas_sdk::node_control::profile::ClientProfile::load(&host.provider_profile)
+    let authority = hellas_client::grant::profile::ClientProfile::load(&host.provider_profile)
         .unwrap()
         .authority;
     let bundle = root.join("client.access");
@@ -1268,9 +1537,12 @@ async fn an_access_bundle_shares_allowances_with_one_contact_device() {
     let auth::CredentialHolder::Node(holder) = host.client.holder().await else {
         panic!()
     };
-    let access =
-        hellas_sdk::access_bundle::AccessBundle::load(&bundle, &host.client.principal(), &holder)
-            .unwrap();
+    let access = hellas_client::grant::access_bundle::AccessBundle::load(
+        &bundle,
+        &host.client.principal(),
+        &holder,
+    )
+    .unwrap();
     assert_eq!(access.offers[0].offer().grant.policies[0].name, "glm");
     assert_eq!(access.offers[0].offer().grant.id, allowance);
     // The access file works directly through the CLI, without an HTTP

@@ -545,14 +545,50 @@ pub async fn finish(
         .await
 }
 pub fn used(store: &NodeStore, node: BudgetNode, meter: Meter) -> u64 {
-    store
-        .state()
-        .ledger()
-        .node(node.key())
-        .unwrap()
-        .counter(meter, Window::Total)
-        .used
+    store.state().used(node, meter)
 }
+
+impl crate::work_store::grant::State {
+    pub(crate) fn used(&self, node: BudgetNode, meter: Meter) -> u64 {
+        self.ledger()
+            .node(node.key())
+            .unwrap()
+            .counter(meter, Window::Total)
+            .used
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserved(&self, node: BudgetNode, meter: Meter) -> u64 {
+        self.ledger().reserved(node.key(), meter)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terminal(
+        &self,
+        channel: ChannelId,
+        work: Digest,
+    ) -> &crate::work_store::grant::GrantTerminal {
+        &self
+            .channel(channel)
+            .unwrap()
+            .job_book()
+            .terminal_by_id(work)
+            .unwrap()
+            .outcome
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn friend_execution() -> hellas_auth::authority::GrantSpec {
+    Rights::new(authority(), actors::FRIEND)
+        .allow(
+            crate::grant_service::WORK_EXECUTE,
+            crate::grant_service::allowance_resource(authority(), ids::ALLOWANCE),
+        )
+        .valid_until(UnixMillis(u64::MAX))
+        .build()
+}
+
 pub async fn reopen(
     path: &std::path::Path,
     now: u64,

@@ -45,6 +45,16 @@ impl ProviderTrustAnchor {
         }
     }
 
+    /// This provider trust under a policy at least as strict.
+    pub fn narrowed(&self, required_assurance: Assurance, policy: ApplePolicy) -> Self {
+        Self::new(
+            self.expected_genesis,
+            required_assurance,
+            policy,
+            self.counter_store.clone(),
+        )
+    }
+
     pub fn policy(&self) -> &ApplePolicy {
         &self.policy
     }

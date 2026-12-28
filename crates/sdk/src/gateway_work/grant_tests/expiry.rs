@@ -1,6 +1,6 @@
 //! Delay real journal commits before acknowledgement, on every host platform.
 use super::*;
-use hellas_channel::work_store::journal::test_support::AppendHook;
+use hellas_authority::work_store::grant::CommitHook;
 use std::sync::atomic::AtomicUsize;
 
 #[tokio::test]
@@ -76,7 +76,7 @@ async fn ambiguous_acceptance_recovers_original_work_without_replacement() {
 
 #[tokio::test]
 async fn journal_open_time_counts_from_standing_response_arrival() {
-    crate::grant_client::tests::delayed_open_keeps_response_arrival_clock(|path| {
+    crate::grant_tests::delayed_open_keeps_response_arrival_clock(|path| {
         delay_transition(path, "Clock", 1, Duration::from_millis(600)).0
     })
     .await;
@@ -87,11 +87,11 @@ fn delay_transition(
     kind: &'static str,
     limit: usize,
     delay: Duration,
-) -> (AppendHook, Arc<AtomicUsize>) {
+) -> (CommitHook, Arc<AtomicUsize>) {
     let delayed = Arc::new(AtomicUsize::new(0));
     let count = delayed.clone();
-    let hook = AppendHook::new(directory, move |payload| {
-        let selected = has_change(payload, kind)
+    let hook = CommitHook::new(directory, move |payload| {
+        let selected = payload == kind
             && count
                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                     (n < limit).then_some(n + 1)
@@ -107,39 +107,9 @@ fn delay_transition(
     (hook, delayed)
 }
 
-// Read only the transition tags, ignoring signatures and record bodies.
-fn has_change(payload: &[u8], kind: &str) -> bool {
-    #[derive(serde::Deserialize)]
-    #[serde(untagged)]
-    enum Change {
-        Unit(String),
-        Record(std::collections::BTreeMap<String, serde::de::IgnoredAny>),
-    }
-    impl Change {
-        fn is(&self, kind: &str) -> bool {
-            match self {
-                Self::Unit(name) => name == kind,
-                Self::Record(fields) => fields.contains_key(kind),
-            }
-        }
-    }
-    #[derive(serde::Deserialize)]
-    struct Frame {
-        change: Option<Change>,
-        #[serde(default)]
-        changes: Vec<Change>,
-    }
-    let frame: Frame = hellas_rpc::protocol::value::decode_dag_cbor(payload).unwrap();
-    frame
-        .change
-        .iter()
-        .chain(&frame.changes)
-        .any(|change| change.is(kind))
-}
-
 #[tokio::test]
 async fn expiry_during_nonce_advance_leaves_the_next_nonce_unused() {
-    crate::grant_client::tests::expired_resend(|path| {
+    crate::grant_tests::expired_resend(|path| {
         delay_transition(path, "NonceAdvanced", 1, Duration::from_secs(6)).0
     })
     .await;
@@ -189,6 +159,5 @@ async fn lost_acceptance_cancels_only_its_job_on_a_shared_connection() {
         assert!(response.text().await.unwrap().contains("[DONE]"));
     }
     assert_eq!(fixture.session().await.store().next_nonce().unwrap(), 4);
-    http.server.shutdown().await.unwrap();
-    fixture.shutdown().await;
+    fixture.shutdown_http(http).await;
 }

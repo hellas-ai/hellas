@@ -1,52 +1,36 @@
 use super::*;
+use crate::model::work::PaidChannel;
+use crate::work_store::decision;
+use crate::work_store::facts::{DATABASE, Facts, uint};
 use hellas_private::StoreLocation;
+use sqlx::{Connection, SqliteConnection, query_file};
 
-/// The durable setup journal: the state above, plus the file it is
-/// replayed from.
+/// Exclusive owner of one setup. Each signature becomes visible only after the
+/// revision, any armed descriptor and the new facts have committed together.
 #[derive(Debug)]
 pub struct SetupStore {
     root: StoreLocation,
-    journal: Journal,
-    state: SetupState,
+    facts: Facts,
+    generation: u64,
+    state: Box<SetupState>,
     content: Option<hellas_store::content::DiskStore>,
 }
 
 impl SetupStore {
-    /// Release the journal before another owner opens it.
     pub async fn close(&mut self) {
-        self.journal.close().await;
+        self.facts.close().await;
     }
 
-    /// Return replayed metadata after releasing the writer.
+    pub(crate) fn check_authority(&self) -> Result<(), WorkStoreError> {
+        Ok(self.facts.check_authority()?)
+    }
+
     pub async fn into_state(mut self) -> SetupState {
         self.close().await;
-        self.state
+        *self.state
     }
 
-    /// Opens the setup journal for one channel, replaying and re-checking
-    /// every record it holds.
-    ///
-    /// Replay runs the same transition rules as [`Self::commit`], with
-    /// the same signature verification, so a journal that would not be
-    /// accepted a record at a time is not accepted whole.
-    ///
-    /// # Errors
-    ///
-    /// [`WorkStoreError::Journal`] when the file is held, corrupt, or
-    /// some other journal, and [`WorkStoreError::Setup`] when a
-    /// replayed record does not obey the transition rules.
     pub async fn open<V: SigVerifier>(
-        root: &StoreLocation,
-        network: NetworkId,
-        setup_id: impl Into<SetupId>,
-        side: Side,
-        verifier: &V,
-    ) -> Result<Self, WorkStoreError> {
-        Self::open_inner(root, network, setup_id.into(), side, verifier, false).await
-    }
-
-    /// Reopen an existing setup without creating a replacement journal.
-    pub async fn open_existing<V: SigVerifier>(
         root: &StoreLocation,
         network: NetworkId,
         setup_id: impl Into<SetupId>,
@@ -56,42 +40,60 @@ impl SetupStore {
         Self::open_inner(root, network, setup_id.into(), side, verifier, true).await
     }
 
-    async fn open_inner<V: SigVerifier>(
+    /// Refuse missing state without initializing a replacement setup.
+    pub async fn open_existing<V: SigVerifier>(
         root: &StoreLocation,
+        network: NetworkId,
+        setup_id: impl Into<SetupId>,
+        side: Side,
+        verifier: &V,
+    ) -> Result<Self, WorkStoreError> {
+        Self::open_inner(root, network, setup_id.into(), side, verifier, false).await
+    }
+
+    // Keep SQL projections out of the futures held by funding and observation loops.
+    fn open_inner<'a, V: SigVerifier>(
+        root: &'a StoreLocation,
         network: NetworkId,
         setup_id: SetupId,
         side: Side,
-        verifier: &V,
-        existing: bool,
-    ) -> Result<Self, WorkStoreError> {
-        let key = setup_key(network, setup_id);
-        let id = JournalId {
-            kind: JournalKind::Setup,
-            side,
-            key: key.into_bytes(),
-        };
-        let replayed = hellas_rpc::observe::Timing::start();
-        let (journal, replay) = if existing {
-            Journal::open_existing(root, &setup_stem(key), id).await?
-        } else {
-            Journal::open_latest(root, &setup_stem(key), id).await?
-        };
-        let mut state = match &replay.checkpoint {
-            Some(bytes) => SetupState::from_checkpoint(bytes, network, setup_id, side, verifier)?,
-            None => SetupState::new(network, setup_id, side),
-        };
-        for bytes in &replay.records {
-            let record = SetupRecord::decode(bytes)?;
-            check_signatures(&record, verifier)?;
-            state.apply(&record)?;
-        }
-        journal.observe_replay(replayed, replay.records.len());
-        Ok(Self {
-            root: root.clone(),
-            journal,
-            state,
-            content: None,
+        verifier: &'a V,
+        create: bool,
+    ) -> impl std::future::Future<Output = Result<Self, WorkStoreError>> + 'a {
+        Box::pin(async move {
+            let stem = format!("setup-{}", hex(setup_key(network, setup_id).as_bytes()));
+            let mut facts = Facts::open(root, &stem, create).await?;
+            let (state, generation) =
+                match read(facts.connection()?, network, setup_id, side, verifier).await? {
+                    Some(held) => held,
+                    None if create => {
+                        let mut tx = facts.begin().await?;
+                        initialize(&mut tx, network, setup_id, side, None).await?;
+                        tx.commit().await?;
+                        (SetupState::new(network, setup_id, side), 0)
+                    }
+                    None => {
+                        return Err(StorageError::Missing {
+                            directory: root.to_path_buf(),
+                        }
+                        .into());
+                    }
+                };
+            #[cfg(test)]
+            crate::work_store::crash::pause("cold-open");
+            Ok(Self {
+                root: root.clone(),
+                facts,
+                generation,
+                state: Box::new(state),
+                content: None,
+            })
         })
+    }
+
+    /// Conditional write counter, independent of the signed setup revision.
+    pub const fn revision(&self) -> u64 {
+        self.generation
     }
 
     pub fn set_content_store(&mut self, content: hellas_store::content::DiskStore) {
@@ -110,176 +112,310 @@ impl SetupStore {
         &self.state
     }
 
-    /// Returns the root under which recovered channel journals are mounted.
+    /// Root of the local setup and paid books.
     #[must_use]
     pub fn root(&self) -> &StoreLocation {
         &self.root
     }
 
-    /// Returns which endpoint owns this setup journal.
+    /// Which endpoint owns this setup.
     #[must_use]
     pub const fn side(&self) -> Side {
         self.state.side
     }
 
-    /// Journals one committed step under the configured durability policy.
-    ///
-    /// The rule this exists to enforce: call it *before* exporting the
-    /// revision's signature, and before broadcasting a transaction. A
-    /// record the state already holds is not written twice, so a retry
-    /// after a crash between the write and the release is free.
-    ///
-    /// # Errors
-    ///
-    /// [`WorkStoreError::Setup`] when the step is not one this state
-    /// may take — which is checked before anything is written — and
-    /// [`WorkStoreError::Journal`] when the append or its sync fails.
+    /// Validate against the held facts, commit, and only then publish.
     pub fn commit<'a, V: SigVerifier>(
         &'a mut self,
         record: SetupRecord,
         verifier: &V,
     ) -> impl std::future::Future<Output = Result<&'a SetupState, WorkStoreError>> {
-        // Keep the retained setup copy and journal-write future off callers'
-        // poll stacks; witnesses are bounded inline in the no-alloc kernel.
         Box::pin(async move {
-            check_signatures(&record, verifier)?;
-            // Applied to a copy first: a record that the rules refuse must
-            // leave neither the file nor the state touched.
-            let mut next = self.state.clone();
-            if next.apply(&record)? == Applied::Changed {
-                // A revision is exported after this returns, so the state
-                // that authorises it has to be one a rotation can still
-                // carry. Refused here, before the append and before the
-                // signature leaves, rather than at the rotation that finds
-                // out too late.
-                if record.exports_signature() {
-                    let len = next.checkpoint()?.len();
-                    if len > MAX_CHECKPOINT_BYTES {
-                        return Err(JournalError::CheckpointTooLarge { len }.into());
-                    }
-                }
-                self.rotate_if_full(record.is_new_work()).await?;
-                self.journal.append(&record.encode()?).await?;
+            self.check_authority()?;
+            if let Some(next) = decision::apply_setup(&self.state, &record, verifier)? {
+                self.save(&next).await?;
                 self.state = next;
             }
-            Ok(&self.state)
+            Ok(self.state())
         })
     }
 
-    /// Moves the journal on to its next generation, carrying this state
-    /// as its first frame.
-    ///
-    /// What [`Self::commit`] does for itself at the soft limit, and what
-    /// an operator may ask for at any time. The state is unchanged
-    /// either way: a rotation moves bytes, never facts.
-    ///
-    /// # Errors
-    ///
-    /// [`WorkStoreError::Journal`] when the checkpoint does not fit one
-    /// frame or an install step fails.
-    pub async fn rotate(&mut self) -> Result<(), WorkStoreError> {
-        self.journal.rotate(&self.state.checkpoint()?).await?;
+    async fn save(&mut self, state: &SetupState) -> Result<(), WorkStoreError> {
+        let network = state.network.as_str();
+        let id = state.setup_id.as_bytes().as_slice();
+        let side = state.side as i64;
+        let previous = self.generation.to_be_bytes();
+        let generation = self
+            .generation
+            .checked_add(1)
+            .ok_or(StorageError::GenerationExhausted)?;
+        let version = generation.to_be_bytes();
+        let revision = state.revision().map(i64::from);
+        let predecessor = self.state.revision().map(i64::from);
+        let peer = state.offer().map(|(key, _)| key.as_slice());
+        let offer = state
+            .offer()
+            .map(|(_, offer)| offer.encode())
+            .transpose()
+            .map_err(|_| SetupStateError::Malformed)?;
+        let channel = state
+            .close_descriptor()
+            .map(|d| d.channel().id().into_bytes());
+        let descriptor = state
+            .close_descriptor()
+            .map(WorkChannelDescriptor::encode)
+            .transpose()
+            .map_err(SetupStateError::from)?;
+        let pending = i64::from(state.open_submission_pending);
+        let observed = state.observed_height.map(u64::to_be_bytes);
+        let finalized = i64::from(state.open_finalized);
+        let height = state.origin.map(|o| o.height.to_be_bytes());
+        let payload = state.origin.map(|o| o.payload);
+        let end = state.end.map(|e| i64::from(end_to_code(e)));
+        let mut tx = self.facts.begin().await?;
+        if revision != predecessor {
+            query_file!(
+                "queries/setup_extend.sql",
+                network,
+                id,
+                revision,
+                predecessor,
+                state.bundle_bytes
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        let saved = query_file!(
+            "queries/setup_save.sql",
+            version.as_slice(),
+            revision,
+            peer,
+            offer,
+            channel.as_ref().map(|x| x.as_slice()),
+            descriptor,
+            pending,
+            observed.as_ref().map(|x| x.as_slice()),
+            finalized,
+            height.as_ref().map(|x| x.as_slice()),
+            payload.as_ref().map(|x| x.as_slice()),
+            end,
+            network,
+            id,
+            side,
+            previous.as_slice()
+        )
+        .execute(&mut *tx)
+        .await?;
+        if saved.rows_affected() != 1 {
+            return Err(StorageError::Poisoned.into());
+        }
+        tx.commit().await?;
+        self.generation = generation;
         Ok(())
     }
-
-    /// Rotates at the soft limit, and decides who may go on without it.
-    ///
-    /// New work stops when a rotation cannot complete, because admitting
-    /// it would be promising a duty this journal has no room to finish.
-    /// A duty already exported can use the reserve after a rotation refused
-    /// before writing. [`Journal::append`] still refuses after a failed write,
-    /// until replay, or once the generation's reserve is exhausted.
-    async fn rotate_if_full(&mut self, new_work: bool) -> Result<(), WorkStoreError> {
-        if !self.journal.at_soft_limit() {
-            return Ok(());
-        }
-        match self.journal.rotate(&self.state.checkpoint()?).await {
-            Ok(()) => Ok(()),
-            Err(error) if new_work => Err(error.into()),
-            Err(_) => Ok(()),
-        }
-    }
-
-    /// Returns how many records the journal holds.
-    #[must_use]
-    pub const fn len(&self) -> u64 {
-        self.journal.len()
-    }
-
-    /// Returns whether the journal holds no records.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.journal.is_empty()
-    }
 }
 
-/// Verifies every signature a bundle record carries.
-///
-/// Run on commit and on replay, so the journal cannot hold a revision
-/// whose signatures were never checked — including the one a recovered
-/// endpoint is about to re-export.
-fn check_signatures<V: SigVerifier>(
-    record: &SetupRecord,
-    verifier: &V,
-) -> Result<(), SetupStateError> {
-    let bundle = match record {
-        SetupRecord::Offer { offer, .. } => {
-            offer.check().map_err(|_| SetupStateError::Malformed)?;
-            return check_bundle_signatures(Some(&offer.offer().proposal.encode()), verifier);
-        }
-        SetupRecord::Bundle { bundle } | SetupRecord::ArmedBundle { bundle, .. } => bundle,
-        _ => return Ok(()),
-    };
-    check_bundle_signatures(Some(bundle), verifier)
-}
-
-/// Verifies every signature one retained revision carries.
-///
-/// The one spelling of it, so a revision that arrived as a record, a
-/// revision replayed from a frame, and a revision recovered from a
-/// checkpoint are all checked by the same code against the same keys.
-pub(super) fn check_bundle_signatures<V: SigVerifier>(
-    bundle: Option<&[u8]>,
-    verifier: &V,
-) -> Result<(), SetupStateError> {
-    let Some(bundle) = bundle else {
-        return Ok(());
-    };
-    let decoded = ChannelSetup::decode(bundle)?;
-    decoded.check(verifier)?;
+async fn initialize(
+    db: &mut SqliteConnection,
+    network: NetworkId,
+    setup: SetupId,
+    side: Side,
+    channel: Option<&[u8]>,
+) -> Result<(), WorkStoreError> {
+    let network = network.as_str();
+    let id = setup.as_bytes().as_slice();
+    let side = side as i64;
+    let generation = 0_u64.to_be_bytes();
+    query_file!(
+        "queries/setup_create.sql",
+        network,
+        id,
+        side,
+        generation.as_slice(),
+        channel
+    )
+    .execute(db)
+    .await?;
     Ok(())
 }
 
-/// Returns the name every generation of one setup journal shares.
-fn setup_stem(key: Digest) -> String {
-    format!("setup-{}", hex(key.into_bytes()))
+/// Read the current header and its signed evidence in one snapshot. A revision
+/// extends every earlier signature, so checking the tip authenticates the chain.
+async fn read<V: SigVerifier>(
+    db: &mut SqliteConnection,
+    network: NetworkId,
+    setup_id: SetupId,
+    side: Side,
+    verifier: &V,
+) -> Result<Option<(SetupState, u64)>, WorkStoreError> {
+    use SetupStateError::Malformed;
+    let name = network.as_str();
+    let id = setup_id.as_bytes().as_slice();
+    let mut tx = db.begin().await?;
+    let Some(row) = query_file!("queries/setup_read.sql", name, id)
+        .fetch_optional(&mut *tx)
+        .await?
+    else {
+        if query_file!("queries/setup_orphans.sql", name, id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some()
+        {
+            return Err(StorageError::Invalid.into());
+        }
+        return Ok(None);
+    };
+    if row.side != side as i64 {
+        return Err(SetupStateError::WrongRole {
+            step: "loading setup",
+        }
+        .into());
+    }
+    let revisions = query_file!("queries/setup_revisions.sql", name, id)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let generation = uint(&row.generation)?;
+    let mut state = SetupState::new(network, setup_id, side);
+    for signed in revisions {
+        let bundle = ChannelSetup::decode(&signed.bundle).map_err(SetupStateError::from)?;
+        if i64::from(bundle.revision()) != signed.revision
+            || state.revision().map(i64::from) != signed.predecessor
+        {
+            return Err(Malformed.into());
+        }
+        if let Some(previous) = state.bundle() {
+            bundle
+                .check_extends(previous)
+                .map_err(SetupStateError::from)?;
+        }
+        state.bundle = Some(bundle);
+        state.bundle_bytes = signed.bundle;
+    }
+    if state.revision().map(i64::from) != row.revision {
+        return Err(Malformed.into());
+    }
+    state.offer = match (row.peer, row.offer) {
+        (None, None) => None,
+        (Some(peer), Some(offer)) => Some((
+            peer.try_into().map_err(|_| Malformed)?,
+            crate::model::offer::SignedPaidOffer::decode(&offer).map_err(|_| Malformed)?,
+        )),
+        _ => return Err(Malformed.into()),
+    };
+    state.close_descriptor = row
+        .descriptor
+        .as_deref()
+        .map(WorkChannelDescriptor::decode)
+        .transpose()
+        .map_err(SetupStateError::from)?;
+    if state
+        .close_descriptor()
+        .map(|d| d.channel().id().into_bytes().to_vec())
+        != row.channel_id
+    {
+        return Err(SetupStateError::DescriptorMismatch.into());
+    }
+    state.open_submission_pending = row.open_pending != 0;
+    state.observed_height = row.observed_height.as_deref().map(uint).transpose()?;
+    state.open_finalized = row.finalized != 0;
+    state.origin = match (row.origin_height, row.origin_payload) {
+        (None, None) => None,
+        (Some(height), Some(payload)) => Some(SetupOrigin {
+            edge: state.edge().ok_or(Malformed)?,
+            height: uint(&height)?,
+            payload: payload.try_into().map_err(|_| Malformed)?,
+        }),
+        _ => return Err(Malformed.into()),
+    };
+    state.end = row
+        .end_code
+        .map(|code| {
+            u8::try_from(code)
+                .ok()
+                .and_then(end_from_code)
+                .ok_or(Malformed)
+        })
+        .transpose()?;
+    if generation == 0 && state != SetupState::new(network, setup_id, side) {
+        return Err(Malformed.into());
+    }
+    state.verify(verifier)?;
+    Ok(Some((state, generation)))
 }
 
-/// Returns the key a setup journal is named and bound by.
-#[must_use]
-pub fn setup_key(network: NetworkId, setup_id: impl Into<SetupId>) -> Digest {
+/// Match the immutable channel and side with the setup that armed them.
+pub(in crate::work_store) async fn read_binding<V: SigVerifier>(
+    db: &mut SqliteConnection,
+    channel: &PaidChannel,
+    side: Side,
+    verifier: &V,
+) -> Result<Option<SetupState>, WorkStoreError> {
+    let Some((state, _)) =
+        read(db, channel.network(), channel.edge().into(), side, verifier).await?
+    else {
+        return Ok(None);
+    };
+    if state.close_descriptor().map(WorkChannelDescriptor::channel) != Some(channel) {
+        return Err(SetupStateError::DescriptorMismatch.into());
+    }
+    Ok(Some(state))
+}
+
+/// Isolated book fixtures have no handshake. The zero-generation identity is
+/// deliberately unarmed and can never pass production discovery.
+#[cfg(any(test, feature = "test-support"))]
+pub(in crate::work_store) async fn seed_binding(
+    db: &mut SqliteConnection,
+    channel: &PaidChannel,
+    side: Side,
+) -> Result<(), WorkStoreError> {
+    initialize(
+        db,
+        channel.network(),
+        channel.edge().into(),
+        side,
+        Some(channel.id().as_bytes()),
+    )
+    .await
+}
+
+/// Verify the incoming signed bytes before applying the setup decision.
+pub(in crate::work_store) fn check_signatures<V: SigVerifier>(
+    record: &SetupRecord,
+    verifier: &V,
+) -> Result<(), SetupStateError> {
+    match record {
+        SetupRecord::Offer { offer, .. } => {
+            offer.check().map_err(|_| SetupStateError::Malformed)?;
+            offer.offer().proposal.check(verifier)?;
+        }
+        SetupRecord::Bundle { bundle } | SetupRecord::ArmedBundle { bundle, .. } => {
+            ChannelSetup::decode(bundle)?.check(verifier)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn setup_key(network: NetworkId, setup_id: SetupId) -> Digest {
     let mut hasher = XetFileHasher::new();
     hasher.update(SETUP_KEY);
     hasher.update(network.as_str().as_bytes());
-    hasher.update(setup_id.into().as_bytes());
+    hasher.update(setup_id.as_bytes());
     hasher.finalize()
 }
 
-/// One setup journal found under a root, named by what is inside it.
-///
-/// The two values [`SetupStore::open`] is keyed by, and nothing else: a
-/// path is not carried, because the store derives its own from the key
-/// and a second copy could only ever disagree with it.
+/// The stable identity for reopening a setup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiscoveredSetup {
-    /// The journal's setup identity.
+    /// Stable across every revision.
     pub setup_id: SetupId,
     /// Which endpoint wrote it.
     pub side: Side,
 }
 
-/// A setup journal under the root that names no setup this node can
-/// open.
+/// A setup under this root that could not be identified.
 #[derive(Debug)]
 pub struct UnidentifiedSetup {
     /// The file, so an operator is told which one to go and look at.
@@ -288,143 +424,171 @@ pub struct UnidentifiedSetup {
     pub reason: SetupDiscoveryError,
 }
 
-/// Why one setup journal could not be named from what is in it.
+/// Reason for refusing part of an inventory.
 #[derive(Debug, thiserror::Error)]
 pub enum SetupDiscoveryError {
-    /// The file is not a journal this binary can read.
-    #[error(transparent)]
-    Journal(#[from] JournalError),
-    /// A record in it is not a setup record.
-    #[error(transparent)]
-    Record(#[from] SetupStateError),
-    /// It is a journal of another kind, or under another key than its
-    /// name carries.
-    #[error("the file is not the setup journal its own name makes it")]
-    NotThisSetup,
-    /// It holds no revision, so the channel is not in it to recover. A
-    /// handshake that armed its history floor and crashed before its
-    /// first revision leaves exactly this.
-    #[error("the journal holds no setup revision, so the channel it is keyed to is not in it")]
+    #[error("nonempty setup has no revision")]
     NoRevision,
-    /// Its revision names a channel, and this file is not the journal that
-    /// channel and this network key to.
-    #[error(
-        "the journal is not keyed to the configured network and the channel its revision names"
-    )]
+    #[error("setup belongs to another network or key")]
     WrongKey,
 }
 
-/// What the setup journals under one root are about.
 #[derive(Debug, Default)]
 pub struct SetupDiscovery {
-    /// Every journal whose channel and side were recovered from it, in the
-    /// order its file name sorts.
     pub setups: Vec<DiscoveredSetup>,
-    /// Every setup journal that could not be named, and why. Named
-    /// rather than dropped: a file this node cannot open is a channel it
-    /// may still owe a close, and a discovery that silently skipped it
-    /// would be a node that quietly stopped answering.
+    /// Recovery cannot finish while an unidentified setup may require close.
     pub unidentified: Vec<UnidentifiedSetup>,
 }
 
-/// Enumerates the setup journals under `root`, recovering what each one
-/// is about from the file itself.
-///
-/// [`SetupStore::open`] is keyed by a channel edge and a side, and a
-/// restarting node is told neither: its configuration carries this root
-/// and no more. Both are on the disk. The side is in the journal's own
-/// header, and the channel edge is in the first revision it retained —
-/// every later revision fixes the channel leg, so the first one is the
-/// whole answer. What ties them to *this* file is the key: a journal is
-/// named and bound by `setup_key(network, setup_id)`, so a revision
-/// whose channel does not reproduce the name is a revision that does not
-/// belong to it, and is refused rather than believed.
-///
-/// Only `setup-<key>` journals are considered. A channel journal
-/// beside them is another store's, and a file that is not either is not
-/// this module's business.
-///
-/// # Errors
-///
-/// [`WorkStoreError::Journal`] when the root itself cannot be
-/// enumerated. A root that does not exist yet is not one of those: a
-/// node that has never opened a journal owns none, which is an answer.
-/// Nor is one unreadable journal — that is reported by name in
-/// [`SetupDiscovery::unidentified`], because the journals beside it are
-/// still this node's to open.
+/// Enumerate all setup identities, independently of channel initialization.
+/// An empty header has not exported a signature. A nonempty setup must be
+/// recoverable on this network or be reported explicitly.
 pub async fn discover_setups(
     root: &StoreLocation,
     network: NetworkId,
 ) -> Result<SetupDiscovery, WorkStoreError> {
     let mut discovery = SetupDiscovery::default();
-    for stem in Journal::stems(root)? {
-        let Some(named) = setup_stem_key(&stem) else {
+    let Some(mut db) = Facts::inspect(root).await? else {
+        return Ok(discovery);
+    };
+    for row in query_file!("queries/setup_discover.sql")
+        .fetch_all(&mut db)
+        .await?
+    {
+        let reason = if row.network != network.as_str() {
+            SetupDiscoveryError::WrongKey
+        } else if row.revision.is_none() {
+            if uint(&row.generation)? == 0 {
+                continue;
+            }
+            SetupDiscoveryError::NoRevision
+        } else {
+            let setup_id = SetupId::from_bytes(
+                row.setup_id
+                    .try_into()
+                    .map_err(|_| SetupStateError::Malformed)?,
+            );
+            let side = Side::ALL
+                .into_iter()
+                .find(|s| *s as i64 == row.side)
+                .ok_or(SetupStateError::Malformed)?;
+            discovery.setups.push(DiscoveredSetup { setup_id, side });
             continue;
         };
-        match identify_setup(root, &stem, named, network).await {
-            Ok(Some(setup)) => discovery.setups.push(setup),
-            Ok(None) => {}
-            Err(reason) => discovery.unidentified.push(UnidentifiedSetup {
-                path: Journal::path(root, &stem),
-                reason,
-            }),
-        }
+        discovery.unidentified.push(UnidentifiedSetup {
+            path: root.join(DATABASE),
+            reason,
+        });
     }
     Ok(discovery)
 }
 
-/// Returns the key a setup journal's stem carries, if it is one.
-fn setup_stem_key(stem: &str) -> Option<[u8; 32]> {
-    hellas_auth::hex::parse_lower(stem.strip_prefix("setup-")?).ok()
-}
+#[cfg(test)]
+#[tokio::test]
+async fn cached_setup_retries_require_a_live_writer() {
+    use crate::test_support::{channel as fx, current};
+    use crate::work_close::{BlockSourceError, TxSink};
+    use crate::work_open::{SetupDriveError, advance_setup};
+    use crate::work_store::ChannelStore;
+    use hellas_kernel::Secp256k1Verifier;
 
-/// Recovers what one setup journal is about, or says why it cannot.
-async fn identify_setup(
-    root: &StoreLocation,
-    stem: &str,
-    named: [u8; 32],
-    network: NetworkId,
-) -> Result<Option<DiscoveredSetup>, SetupDiscoveryError> {
-    let (id, replay) = Journal::inspect(root, stem).await?;
-    if id.kind != JournalKind::Setup || id.key != named {
-        return Err(SetupDiscoveryError::NotThisSetup);
+    struct NoSubmit;
+    impl TxSink for NoSubmit {
+        async fn submit(&self, _: Tx) -> Result<hellas_rpc::SubmitTxOutcome, BlockSourceError> {
+            panic!("lost writer submitted an Open")
+        }
     }
-    // An empty initialized journal has exported no signature. A process can
-    // stop between creating its header and atomically committing its offer.
-    if replay.checkpoint.is_none() && replay.records.is_empty() {
-        return Ok(None);
-    }
-    // A rotated journal keeps its revision in the checkpoint rather than
-    // in a frame, so a discovery that read only the frames would report
-    // every long-lived setup as holding no revision — and a setup it
-    // cannot name is a close it stops answering.
-    let mut retained = Vec::new();
-    if let Some(bytes) = &replay.checkpoint {
-        retained.extend(
-            SetupState::decode_checkpoint(bytes)?
-                .bundle_bytes()
-                .map(<[u8]>::to_vec),
+
+    let verifier = Secp256k1Verifier::new();
+    for (complete, cancel) in [(false, false), (false, true), (true, false), (true, true)] {
+        let root = tempfile::tempdir().unwrap();
+        let edge = fx::setup_offer().edge();
+        let mut store = fx::open_setup_store(root.path(), fx::network(), edge, Side::B).await;
+        let content = fx::content_store(root.path()).await;
+        store.set_content_store(content.clone());
+        for record in fx::provider_setup_records() {
+            store.commit(record, &verifier).await.unwrap();
+        }
+        let read = fx::setup_read(store.state(), 1, complete.then(fx::payment_object));
+        let record = if complete {
+            SetupRecord::Complete {
+                edge,
+                origin_height: read.height,
+                origin_payload: read.payload,
+            }
+        } else {
+            SetupRecord::OpenSubmissionStarted
+        };
+        store.commit(record.clone(), &verifier).await.unwrap();
+        let revision = store.revision();
+        store.commit(record.clone(), &verifier).await.unwrap();
+        assert_eq!(store.revision(), revision);
+        if cancel {
+            store.facts.cancel_write().await;
+        } else {
+            store.close().await;
+        }
+        assert!(matches!(
+            advance_setup(&read, &NoSubmit, &mut store, &verifier, current()).await,
+            Err(SetupDriveError::Store(WorkStoreError::Storage(
+                StorageError::Poisoned
+            )))
+        ));
+        assert!(matches!(
+            store.commit(record, &verifier).await,
+            Err(WorkStoreError::Storage(StorageError::Poisoned))
+        ));
+        let channel = store.state().close_descriptor().unwrap().channel().clone();
+        assert!(
+            ChannelStore::recover(store.root(), channel, Side::B, content, &verifier)
+                .await
+                .unwrap()
+                .is_none(),
+            "lost writer mounted a channel"
         );
     }
-    for bytes in &replay.records {
-        match SetupRecord::decode(bytes)? {
-            SetupRecord::Bundle { bundle } | SetupRecord::ArmedBundle { bundle, .. } => {
-                retained.push(bundle)
-            }
-            SetupRecord::Offer { offer, .. } => retained.push(offer.offer().proposal.encode()),
-            _ => {}
-        }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn setup_facts_keep_unsigned_heights_and_reject_changed_revisions() {
+    use crate::test_support::channel as fx;
+    use hellas_kernel::Secp256k1Verifier;
+    let verifier = Secp256k1Verifier::new();
+    let root = tempfile::tempdir().unwrap();
+    let edge = fx::setup_offer().edge();
+    let mut store = fx::open_setup_store(root.path(), fx::network(), edge, Side::B).await;
+    for record in fx::provider_setup_records() {
+        store.commit(record, &verifier).await.unwrap();
     }
-    if let Some(bundle) = retained.first() {
-        let decoded = ChannelSetup::decode(bundle).map_err(SetupStateError::from)?;
-        let setup_id = decoded.setup_id();
-        if setup_key(network, setup_id).into_bytes() != id.key {
-            return Err(SetupDiscoveryError::WrongKey);
-        }
-        return Ok(Some(DiscoveredSetup {
-            setup_id,
-            side: id.side,
-        }));
-    }
-    Err(SetupDiscoveryError::NoRevision)
+    store
+        .commit(
+            SetupRecord::Complete {
+                edge,
+                origin_height: u64::MAX,
+                origin_payload: [0x55; 32],
+            },
+            &verifier,
+        )
+        .await
+        .unwrap();
+    let held = store.state().clone();
+    store.close().await;
+    let mut store = fx::open_setup_store(root.path(), fx::network(), edge, Side::B).await;
+    assert_eq!(&held, store.state());
+    assert_eq!(store.state().origin().unwrap().height, u64::MAX);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "simulate damaged persisted evidence"
+    )]
+    sqlx::query("UPDATE setup_revision SET bundle = x'00' WHERE revision = 1")
+        .execute(store.facts.connection().unwrap())
+        .await
+        .unwrap();
+    store.close().await;
+    assert!(
+        SetupStore::open_existing(store.root(), fx::network(), edge, Side::B, &verifier)
+            .await
+            .is_err()
+    );
 }

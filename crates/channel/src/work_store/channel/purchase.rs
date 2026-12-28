@@ -11,7 +11,7 @@ pub enum PurchaseDisposition {
     Paid,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PurchaseTerminal {
     pub channel: [u8; 32],
@@ -65,21 +65,41 @@ impl PurchaseTracking {
         self.durability.create_dir_all(&self.directory)
     }
 
+    pub fn registered(&self) -> io::Result<bool> {
+        self.directory.try_exists()
+    }
+
     pub fn read(&self) -> io::Result<Option<PurchaseTerminal>> {
+        self.read_at("terminal")
+    }
+
+    /// A verified provider reply, independent of local certification and pruning.
+    pub fn acknowledged(&self) -> io::Result<Option<PurchaseTerminal>> {
+        self.read_at("acknowledged")
+    }
+
+    fn read_at(&self, name: &str) -> io::Result<Option<PurchaseTerminal>> {
         let bytes =
-            match hellas_private::read_bounded_regular_file(&self.directory.join("terminal"), 1024)
-            {
+            match hellas_private::read_bounded_regular_file(&self.directory.join(name), 1024) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
                 result => result?,
             };
         Ok(Some(serde_json::from_slice(&bytes)?))
     }
 
-    // Called only for a terminal that is already in the durable channel journal.
-    pub(super) fn publish(&self, terminal: PurchaseTerminal) -> io::Result<()> {
+    /// Hand over a terminal that is already in the durable channel journal.
+    pub fn publish(&self, terminal: PurchaseTerminal) -> io::Result<()> {
+        self.publish_at("terminal", terminal)
+    }
+
+    pub(super) fn acknowledge(&self, terminal: PurchaseTerminal) -> io::Result<()> {
+        self.publish_at("acknowledged", terminal)
+    }
+
+    fn publish_at(&self, name: &str, terminal: PurchaseTerminal) -> io::Result<()> {
         if self.directory.try_exists()? {
             match self.durability.write_atomically(
-                &self.directory.join("terminal"),
+                &self.directory.join(name),
                 ".writing",
                 &serde_json::to_vec(&terminal)?,
             ) {
@@ -92,7 +112,7 @@ impl PurchaseTracking {
         Ok(())
     }
 
-    /// The caller's own purchase marker has durably recorded its outcome.
+    /// The caller's own catalog has durably recorded its outcome.
     pub fn finish(&self) -> io::Result<()> {
         match std::fs::remove_dir_all(&self.directory) {
             Ok(()) => {

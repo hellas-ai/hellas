@@ -686,6 +686,9 @@ async fn an_unmanaged_content_database_is_refused_without_baselining() {
     store.close().await;
     let location = StoreLocation::for_test(root.path());
     for _ in 0..2 {
-        assert!(matches!(sqlite::open(&location).await, Err(Error::Legacy)));
+        assert!(matches!(
+            sqlite::open(&location).await,
+            Err(Error::Incompatible)
+        ));
     }
 }

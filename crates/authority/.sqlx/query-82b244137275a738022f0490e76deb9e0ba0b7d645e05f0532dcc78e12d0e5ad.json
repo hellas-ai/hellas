@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO provider_budget (\n    node,\n    spec,\n    usage\n) VALUES (\n    ?, ?, ?\n)\nON CONFLICT (node) DO UPDATE SET\n    spec = excluded.spec,\n    usage = excluded.usage;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "82b244137275a738022f0490e76deb9e0ba0b7d645e05f0532dcc78e12d0e5ad"
+}

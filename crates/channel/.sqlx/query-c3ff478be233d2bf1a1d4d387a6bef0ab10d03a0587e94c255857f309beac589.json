@@ -1,0 +1,290 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n    b.network,\n    b.setup_id,\n    b.side,\n    b.generation,\n    b.origin_height,\n    b.height,\n    b.payload,\n    b.contest,\n    b.unpaid_through,\n    b.close_intent,\n    b.agreed_consent,\n    b.close_prepared,\n    b.close_responded,\n    b.consumed_height,\n    b.consumed_payload,\n    b.live_height,\n    b.live_a,\n    b.live_b,\n    b.settlement,\n    b.works,\n    b.roots,\n    b.witnesses,\n    s.generation AS \"setup_generation?\"\nFROM paid_book AS b\nLEFT JOIN setup AS s\n    ON\n        b.network = s.network\n        AND b.setup_id = s.setup_id\n        AND b.side = s.side\n        AND b.book = s.channel_id\nWHERE b.book = ?;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "network",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "paid_book",
+            "name": "network"
+          }
+        }
+      },
+      {
+        "name": "setup_id",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_book",
+            "name": "setup_id"
+          }
+        }
+      },
+      {
+        "name": "side",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "paid_book",
+            "name": "side"
+          }
+        }
+      },
+      {
+        "name": "generation",
+        "ordinal": 3,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_book",
+            "name": "generation"
+          }
+        }
+      },
+      {
+        "name": "origin_height",
+        "ordinal": 4,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_book",
+            "name": "origin_height"
+          }
+        }
+      },
+      {
+        "name": "height",
+        "ordinal": 5,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_book",
+            "name": "height"
+          }
+        }
+      },
+      {
+        "name": "payload",
+        "ordinal": 6,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_book",
+            "name": "payload"
+          }
+        }
+      },
+      {
+        "name": "contest",
+        "ordinal": 7,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_book",
+            "name": "contest"
+          }
+        }
+      },
+      {
+        "name": "unpaid_through",
+        "ordinal": 8,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_book",
+            "name": "unpaid_through"
+          }
+        }
+      },
+      {
+        "name": "close_intent",
+        "ordinal": 9,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_book",
+            "name": "close_intent"
+          }
+        }
+      },
+      {
+        "name": "agreed_consent",
+        "ordinal": 10,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_book",
+            "name": "agreed_consent"
+          }
+        }
+      },
+      {
+        "name": "close_prepared",
+        "ordinal": 11,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_book",
+            "name": "close_prepared"
+          }
+        }
+      },
+      {
+        "name": "close_responded",
+        "ordinal": 12,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_book",
+            "name": "close_responded"
+          }
+        }
+      },
+      {
+        "name": "consumed_height",
+        "ordinal": 13,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_book",
+            "name": "consumed_height"
+          }
+        }
+      },
+      {
+        "name": "consumed_payload",
+        "ordinal": 14,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_book",
+            "name": "consumed_payload"
+          }
+        }
+      },
+      {
+        "name": "live_height",
+        "ordinal": 15,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_book",
+            "name": "live_height"
+          }
+        }
+      },
+      {
+        "name": "live_a",
+        "ordinal": 16,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_book",
+            "name": "live_a"
+          }
+        }
+      },
+      {
+        "name": "live_b",
+        "ordinal": 17,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_book",
+            "name": "live_b"
+          }
+        }
+      },
+      {
+        "name": "settlement",
+        "ordinal": 18,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_book",
+            "name": "settlement"
+          }
+        }
+      },
+      {
+        "name": "works",
+        "ordinal": 19,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "paid_book",
+            "name": "works"
+          }
+        }
+      },
+      {
+        "name": "roots",
+        "ordinal": 20,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "paid_book",
+            "name": "roots"
+          }
+        }
+      },
+      {
+        "name": "witnesses",
+        "ordinal": 21,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "paid_book",
+            "name": "witnesses"
+          }
+        }
+      },
+      {
+        "name": "setup_generation?",
+        "ordinal": 22,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "setup",
+            "name": "generation"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "c3ff478be233d2bf1a1d4d387a6bef0ab10d03a0587e94c255857f309beac589"
+}

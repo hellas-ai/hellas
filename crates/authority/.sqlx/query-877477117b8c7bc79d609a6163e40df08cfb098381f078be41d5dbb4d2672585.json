@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO provider_resource (\n    resource,\n    policy,\n    health\n) VALUES (\n    ?, ?, ?\n)\nON CONFLICT (resource) DO UPDATE SET\n    policy = excluded.policy,\n    health = excluded.health;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "877477117b8c7bc79d609a6163e40df08cfb098381f078be41d5dbb4d2672585"
+}

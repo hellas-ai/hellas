@@ -112,7 +112,7 @@ async fn paid_image_burst_is_verified_and_delivered() {
     use hellas_channel::test_support::channel as fixture;
     use hellas_gateway::{ComputeEvent, WorkEvent, WorkGatewayError};
     use hellas_rpc::protocol::invocation::{
-        Artifact,
+        Artifact, InvocationInput,
         compute::{OutputKind, RunMetadata},
         output::{self, InvocationOutput, Outcome},
     };
@@ -120,10 +120,19 @@ async fn paid_image_burst_is_verified_and_delivered() {
     policy.limits.max_output_bytes = 4 << 20;
     let mut plan = fixture::plan();
     plan.outputs[0].kind = OutputKind::Buffer { max_bytes: 3 << 20 };
-    let mut prepared = fixture::bundle(1);
-    prepared.input.parameters = hellas_rpc::JsonBytes(plan.canonical_bytes().unwrap());
-    prepared.request.input = prepared.input.content_id().unwrap();
-    prepared.application_policy = hellas_rpc::JsonBytes(policy.canonical_bytes().unwrap());
+    let input = InvocationInput {
+        artifacts: vec![],
+        parameters: hellas_rpc::JsonBytes(plan.canonical_bytes().unwrap()),
+    };
+    let mut request = fixture::invocation_request(1);
+    request.input = input.content_id().unwrap();
+    let prepared = PreparedInvocation::new(
+        request,
+        &fixture::manifest(),
+        input,
+        policy.canonical_bytes().unwrap(),
+    )
+    .unwrap();
     let key = fixture::provider_producer();
     let caller = PublicKey::Secp256k1(fixture::client().party_key().to_bytes());
     // A 512x512 RGB F32 image; 255 maximizes CBOR integer-array expansion.
@@ -146,7 +155,7 @@ async fn paid_image_burst_is_verified_and_delivered() {
         .sign(&prepared.request, &key, output::MAX_CHUNK_BYTES)
         .unwrap();
     let transcript = hellas_channel::model::work::encode_transcript(&events).unwrap();
-    assert!(transcript.len() > hellas_channel::work_store::journal::MAX_RECORD_BYTES);
+    assert!(transcript.len() > 4 << 20);
     let verified = verify_transcript(
         &prepared,
         &policy,
@@ -221,91 +230,6 @@ async fn paid_image_burst_is_verified_and_delivered() {
         matches!(response.next().await.unwrap().unwrap(), WorkEvent::Output(ComputeEvent::Done { output: actual, provider }) if actual == expected && provider == key.public_key())
     );
     assert!(response.next().await.is_none());
-}
-
-#[test]
-fn paid_image_transcript_uses_the_admitted_spool_bound() {
-    use hellas_channel::test_support::channel as fixture;
-    use hellas_rpc::protocol::invocation::{
-        Artifact, InvocationInput,
-        compute::{OutputKind, RunMetadata},
-        output::{self, InvocationOutput, Outcome},
-    };
-    let mut policy = fixture::work_policy();
-    policy.limits.max_output_bytes = 4 << 20;
-    let mut plan = fixture::plan();
-    plan.outputs[0].kind = OutputKind::Buffer { max_bytes: 3 << 20 };
-    let input = InvocationInput {
-        artifacts: vec![],
-        parameters: hellas_rpc::JsonBytes(plan.canonical_bytes().unwrap()),
-    };
-    let mut request = fixture::invocation_request(1);
-    request.input = input.content_id().unwrap();
-    let prepared = PreparedInvocation::new(
-        request,
-        &fixture::manifest(),
-        input,
-        policy.canonical_bytes().unwrap(),
-    )
-    .unwrap();
-    let key = fixture::provider_producer();
-    let caller = PublicKey::Secp256k1(fixture::client().party_key().to_bytes());
-    let expected = InvocationOutput {
-        outcome: Outcome::Succeeded,
-        artifacts: vec![Artifact::new(
-            "answer",
-            "catena.bytes.v1",
-            vec![255; 512 * 512 * 3 * 4],
-        )],
-        metadata: hellas_rpc::JsonBytes(
-            hellas_rpc::canonical_dag_cbor(&RunMetadata {
-                steps: 0,
-                stop: None,
-            })
-            .unwrap(),
-        ),
-    };
-    let events = expected
-        .sign(&prepared.request, &key, output::MAX_CHUNK_BYTES)
-        .unwrap();
-    let transcript = hellas_channel::model::work::encode_transcript(&events).unwrap();
-    assert!(transcript.len() > hellas_channel::work_store::journal::MAX_RECORD_BYTES);
-    assert_eq!(
-        verify_transcript(
-            &prepared,
-            &policy,
-            policy.admit(&prepared, &caller).unwrap(),
-            &key.public_key(),
-            &transcript
-        )
-        .unwrap()
-        .output,
-        expected,
-    );
-
-    let limit = policy.admit(&prepared, &caller).unwrap().max_spool_bytes as usize;
-    let oversized = vec![0; limit + 1];
-    let error = verify_transcript(
-        &prepared,
-        &policy,
-        policy.admit(&prepared, &caller).unwrap(),
-        &key.public_key(),
-        &oversized,
-    )
-    .unwrap_err();
-    assert!(error.to_string().contains("over the authorized limit"));
-    assert!(
-        verify_transcript(
-            &prepared,
-            &policy,
-            policy.admit(&prepared, &caller).unwrap(),
-            &ProducerSigningKey::from_secret_bytes([3; 32])
-                .unwrap()
-                .public_key(),
-            &transcript,
-        )
-        .is_err()
-    );
 }
 
 #[tokio::test]
@@ -822,7 +746,13 @@ async fn gateway_keeps_each_requests_quote_until_session_open() {
         [(
             "paid".into(),
             crate::BackendEntry {
-                backend: crate::Backend::paid(None, options, endpoint.clone(), settlement, owner),
+                target: Ok(crate::node::Target::resident_from_parts(
+                    None,
+                    options,
+                    endpoint.clone(),
+                    settlement,
+                    owner,
+                )),
                 evaluator: None,
                 max_in_flight: std::num::NonZeroUsize::MIN,
             },
@@ -862,4 +792,89 @@ async fn gateway_keeps_each_requests_quote_until_session_open() {
     serving.await.unwrap();
     endpoint.close().await;
     content.close().await;
+}
+
+#[tokio::test]
+async fn paid_open_deadline_during_commit_stops_provider_failover() {
+    use hellas_channel::work_store::ChannelRecord;
+
+    for interruption in CommitInterruption::ALL {
+        let fixture = crate::test_support::PaidFixture::new();
+        let mut book = fixture.store(Role::Client).await;
+        let hook = book.pause_next_statement_for_test().await;
+        interruption
+            .check(hook, async {
+                book.commit(
+                    ChannelRecord::Anchored {
+                        height: 2,
+                        payload: hellas_channel::test_support::channel::payload_at(2),
+                        recent: true,
+                        pending: None,
+                    },
+                    &Secp256k1Verifier::new(),
+                )
+                .await?;
+                Ok(())
+            })
+            .await;
+    }
+}
+
+pub(crate) enum CommitInterruption {
+    InnerDeadline,
+    OuterDeadline,
+    Stop,
+}
+
+impl CommitInterruption {
+    pub(crate) const ALL: [Self; 3] = [Self::InnerDeadline, Self::OuterDeadline, Self::Stop];
+
+    /// Keep the writer outside the cancelled future so the test can release its
+    /// SQLite commit hook before the writer drains the worker on close.
+    pub(crate) async fn check(
+        self,
+        (entered, release): (
+            tokio::sync::oneshot::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
+        ),
+        commit: impl Future<Output = Result<()>>,
+    ) {
+        use crate::execution::{AttemptError, before_proposal, pre, stop_on};
+
+        let context = hellas_channel::test_support::context();
+        let first = context.current() + Duration::from_secs(60);
+        let later = first + Duration::from_secs(60);
+        let (outer, inner) = match self {
+            Self::OuterDeadline => (first, later),
+            Self::InnerDeadline | Self::Stop => (later, first),
+        };
+        let mut open = Deadline::new(inner);
+        open.waiting = Some(PaidClientError::FundingTimeout { required: 1 });
+        let cancel = Arc::new(tokio::sync::Notify::new());
+        let stop = stop_on(cancel.clone().notified_owned());
+        let write = within(&context, Some(inner), "paid open", commit);
+        let write = before_proposal(&context, Some(outer), &stop, None, write);
+        tokio::pin!(write);
+        tokio::select! {
+            started = entered => started.unwrap(),
+            result = &mut write => panic!("write finished before commit hook: {result:?}"),
+        }
+        tokio::time::pause();
+        if matches!(self, Self::Stop) {
+            cancel.notify_one();
+        } else {
+            tokio::time::advance(Duration::from_secs(61)).await;
+        }
+        let result = write.await;
+        drop(release);
+        tokio::time::resume();
+        let failure = match self {
+            Self::InnerDeadline => pre(open.finish(result.unwrap()).unwrap_err()),
+            Self::OuterDeadline | Self::Stop => AttemptError::from(result.unwrap_err()),
+        };
+        let AttemptError::Committed(error) = failure else {
+            panic!("interrupted commit misclassified: {failure:?}");
+        };
+        assert_eq!(error.storage_outcome(), Some(StorageOutcome::Uncertain));
+    }
 }

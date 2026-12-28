@@ -1,15 +1,18 @@
-//! Durable, append-only endpoint state for setup and paid channels.
+//! Transactional endpoint state for setup and paid channels.
 //!
 //! Each transition is committed before its signature or result is released.
 //! Crash durability survives process crashes; OS crashes or power loss may roll
 //! back recent commits with no time bound. Power durability also flushes each commit.
-//! Replay validates transition order; journal ownership is exclusive.
+//! Cold open rechecks retained evidence. Each book has one writer.
 //! The store does not prevent a caller from sending before committing, nor
 //! protect against rollback of its backing storage.
 
 pub mod channel;
+#[cfg(test)]
+mod crash;
+pub(crate) mod decision;
+pub mod facts;
 pub mod grant;
-pub mod journal;
 pub mod setup;
 
 use hellas_kernel::Cursor;
@@ -17,9 +20,16 @@ use hellas_kernel::Cursor;
 pub use channel::{
     Channel, ChannelRecord, ChannelStateError, ChannelStore, EdgeConsumed, FinalizedHeight,
     Funding, JobBook, JobPhase, JobState, JobTerminal, PaidCertificate, PaymentFunding,
-    ReceiptSettlement, TerminalOutcome,
+    ReceiptSettlement, TerminalOutcome, scan_initialized_channels,
 };
-pub use journal::{JournalError, Role};
+pub use facts::{StorageError, StorageOutcome};
+
+/// Local role in one work exchange, independent of which endpoint opened it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Client = 1,
+    Provider = 2,
+}
 pub use setup::{
     DiscoveredSetup, ObservedSetup, SetupAbort, SetupDecision, SetupDiscovery, SetupDiscoveryError,
     SetupEnd, SetupFault, SetupObservation, SetupOrigin, SetupRecord, SetupState, SetupStateError,
@@ -31,9 +41,9 @@ pub use setup::{
 pub enum WorkStoreError {
     #[error(transparent)]
     Content(#[from] hellas_store::content::Error),
-    /// The file could not be opened, replayed, or appended to.
+    /// The database could not be accessed or its writer was lost.
     #[error(transparent)]
-    Journal(#[from] JournalError),
+    Storage(#[from] StorageError),
     /// The setup step is not one this handshake may take.
     #[error(transparent)]
     Setup(#[from] SetupStateError),
@@ -42,10 +52,16 @@ pub enum WorkStoreError {
     Channel(#[from] ChannelStateError),
 }
 
+impl From<sqlx::Error> for WorkStoreError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Storage(error.into())
+    }
+}
+
 /// Whether applying a record changed anything.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Applied {
-    /// The state moved, so the record must be journaled.
+    /// The state moved, so the candidate must be committed.
     Changed,
     /// The state already held exactly this. Nothing is written, and the
     /// retry returns what the first call did.
@@ -80,29 +96,6 @@ pub(crate) fn take_option<T, E>(
     match cursor.byte() {
         Some(0) => Ok(None),
         Some(1) => body(cursor).map(Some),
-        _ => Err(malformed),
-    }
-}
-
-/// Writes a variable-width body behind its own length.
-pub(crate) fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
-    put_u64(out, bytes.len() as u64);
-    out.extend_from_slice(bytes);
-}
-
-/// Reads back exactly what [`put_bytes`] wrote.
-pub(crate) fn take_bytes<'a, E>(cursor: &mut Cursor<'a>, malformed: E) -> Result<&'a [u8], E> {
-    let Some(len) = cursor.u64().and_then(|len| usize::try_from(len).ok()) else {
-        return Err(malformed);
-    };
-    cursor.take(len).ok_or(malformed)
-}
-
-/// Reads one byte that may only be a boolean.
-pub(crate) fn take_bool<E>(cursor: &mut Cursor<'_>, malformed: E) -> Result<bool, E> {
-    match cursor.byte() {
-        Some(0) => Ok(false),
-        Some(1) => Ok(true),
         _ => Err(malformed),
     }
 }

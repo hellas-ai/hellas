@@ -63,16 +63,7 @@ async fn revoke_discards_active_and_completed_bodies_without_delivery_polling() 
             let backend = Backend::default();
             let (service, work, credential) =
                 service(dir.path(), store, backend.clone(), &secret).await;
-            let (request, a) = request(&service, 1).await;
-            let id = accepted_id(
-                crate::test_support::accept_grant(
-                    &work,
-                    &request,
-                    &hellas_channel::test_support::principal(1).1,
-                )
-                .await,
-            );
-            backend.started.notified().await;
+            let (a, id) = start_job(&service, &work, &backend).await;
             if completed {
                 backend.finish.release();
                 service.drain().await.unwrap();
@@ -122,30 +113,12 @@ async fn revoke_discards_active_and_completed_bodies_without_delivery_polling() 
                 assert!(!detail.terminal.unwrap().provider_signature.is_empty());
             }
             let state = snapshot(&service).await;
-            assert_eq!(
-                state
-                    .ledger()
-                    .reserved(BudgetNode::Machine.key(), Meter::Requests),
-                0
-            );
-            assert_eq!(
-                state
-                    .ledger()
-                    .node(budget().key())
-                    .unwrap()
-                    .counter(Meter::Requests, Window::Total)
-                    .used,
-                1
-            );
-            let terminal = state
-                .channel(a.channel_id)
-                .unwrap()
-                .job_book()
-                .terminal_by_id(id)
-                .unwrap();
-            assert_eq!(terminal.outcome.outcome, GrantOutcome::Finished);
+            assert_eq!(state.reserved(BudgetNode::Machine, Meter::Requests), 0);
+            assert_eq!(state.used(budget(), Meter::Requests), 1);
+            let terminal = state.terminal(a.channel_id, id);
+            assert_eq!(terminal.outcome, GrantOutcome::Finished);
             assert!(
-                terminal.outcome.result.is_some(),
+                terminal.result.is_some(),
                 "settlement metadata survives discarded delivery bodies"
             );
             assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
@@ -194,16 +167,7 @@ async fn discarded_prefix_still_verifies_usage_and_rejects_a_different_signed_co
         };
         let (service, work, credential) =
             service(dir.path(), store, backend.clone(), &secret).await;
-        let (request, a) = request(&service, 1).await;
-        let id = accepted_id(
-            crate::test_support::accept_grant(
-                &work,
-                &request,
-                &hellas_channel::test_support::principal(1).1,
-            )
-            .await,
-        );
-        backend.started.notified().await;
+        let (a, id) = start_job(&service, &work, &backend).await;
         let cache = cached(&service, id);
         assert!(cache.bytes() > 0);
         revoke_access(&service, &secret, &credential, AccessTarget::Credential).await;
@@ -214,28 +178,18 @@ async fn discarded_prefix_still_verifies_usage_and_rejects_a_different_signed_co
         service.drain().await.unwrap();
         discarded(&cache);
         let state = snapshot(&service).await;
-        let used = state
-            .ledger()
-            .node(BudgetNode::Machine.key())
-            .unwrap()
-            .counter(Meter::OutputTokens, Window::Total)
-            .used;
+        let used = state.used(BudgetNode::Machine, Meter::OutputTokens);
         assert_eq!(used, if rewrite_prefix { 8 } else { 2 });
-        let terminal = state
-            .channel(a.channel_id)
-            .unwrap()
-            .job_book()
-            .terminal_by_id(id)
-            .unwrap();
+        let terminal = state.terminal(a.channel_id, id);
         assert_eq!(
-            terminal.outcome.outcome,
+            terminal.outcome,
             if rewrite_prefix {
                 GrantOutcome::Failed
             } else {
                 GrantOutcome::Finished
             }
         );
-        assert_eq!(terminal.outcome.result.is_some(), !rewrite_prefix);
+        assert_eq!(terminal.result.is_some(), !rewrite_prefix);
     }
 }
 
@@ -249,16 +203,7 @@ async fn catalogue_change_discards_bodies_and_cancels_bound_responses_before_lat
         let (store, secret) = setup_with_credential(directory.path()).await;
         let backend = Backend::default();
         let (service, work, _) = service(directory.path(), store, backend.clone(), &secret).await;
-        let (request, a) = request(&service, 1).await;
-        let id = accepted_id(
-            crate::test_support::accept_grant(
-                &work,
-                &request,
-                &hellas_channel::test_support::principal(1).1,
-            )
-            .await,
-        );
-        backend.started.notified().await;
+        let (a, id) = start_job(&service, &work, &backend).await;
         if completed {
             backend.finish.release();
             service.drain().await.unwrap();
@@ -323,22 +268,9 @@ async fn catalogue_change_discards_bodies_and_cancels_bound_responses_before_lat
         }
         discarded(&cache);
         let state = snapshot(&service).await;
-        let terminal = state
-            .channel(a.channel_id)
-            .unwrap()
-            .job_book()
-            .terminal_by_id(id)
-            .unwrap();
-        assert_eq!(terminal.outcome.outcome, GrantOutcome::Finished);
-        assert!(terminal.outcome.result.is_some());
-        assert_eq!(
-            state
-                .ledger()
-                .node(budget().key())
-                .unwrap()
-                .counter(Meter::Requests, Window::Total)
-                .used,
-            1
-        );
+        let terminal = state.terminal(a.channel_id, id);
+        assert_eq!(terminal.outcome, GrantOutcome::Finished);
+        assert!(terminal.result.is_some());
+        assert_eq!(state.used(budget(), Meter::Requests), 1);
     }
 }

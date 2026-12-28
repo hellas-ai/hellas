@@ -11,12 +11,17 @@ static REDACT_PANICS: AtomicBool = AtomicBool::new(false);
 /// running. A CLI process cannot safely continue after losing an owned task.
 pub(crate) fn install_fatal_panic_hook() {
     INSTALL_PANIC_HOOK.call_once(|| {
-        let previous = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
+        std::panic::set_hook(Box::new(|info| {
             if REDACT_PANICS.load(Ordering::Relaxed) {
-                eprintln!("provider process panicked; sensitive details suppressed");
+                crate::stdio::fatal(
+                    "provider process panicked; sensitive details suppressed".into(),
+                    None,
+                );
             } else {
-                previous(info);
+                let trace = std::env::var_os("RUST_BACKTRACE")
+                    .is_some_and(|v| v != "0")
+                    .then(std::backtrace::Backtrace::force_capture);
+                crate::stdio::fatal(info.to_string(), trace);
             }
             std::process::exit(1);
         }));
@@ -91,6 +96,82 @@ mod tests {
                 assert!(stderr.contains("task failure fixture"));
             }
         }
+    }
+
+    async fn with_full_stderr(
+        test: &str,
+        key: &str,
+        value: impl AsRef<std::ffi::OsStr>,
+    ) -> std::process::Output {
+        use commonware_runtime::Clock as _;
+        // Fill before spawning, then give the child a normal blocking descriptor.
+        let (writer, _reader) = tokio::net::unix::pipe::pipe().unwrap();
+        writer.writable().await.unwrap();
+        while writer.try_write(&[0; 4096]).is_ok() {}
+        let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--nocapture",
+                &format!("platform_hardening::tests::{test}"),
+            ])
+            .env(key, value)
+            .env("RUST_LOG", "warn")
+            .env("OTEL_SDK_DISABLED", "true")
+            .stdout(std::process::Stdio::piped())
+            .stderr(writer.into_blocking_fd().unwrap())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let clock = hellas_channel::test_support::context();
+        tokio::select! {
+            output = child.wait_with_output() => output.unwrap(),
+            () = clock.sleep(std::time::Duration::from_secs(10)) => panic!("{test} blocked on stderr"),
+        }
+    }
+
+    #[tokio::test]
+    async fn full_stderr_cannot_stall_tracing_or_stdout() {
+        const LOG: &str = "HELLAS_BLOCKED_STDERR_TEST_LOG";
+        if let Some(path) = std::env::var_os(LOG) {
+            let guard = crate::tracing_config::init_tracing(
+                Some(std::path::Path::new(&path)),
+                #[cfg(feature = "otel")]
+                None,
+            );
+            tracing::warn!("upstream failed");
+            for _ in 0..1024 {
+                tracing::info!(target: "hellas_request", status = 403, "gateway refused request");
+            }
+            crate::stdio::note("diagnostic".into());
+            crate::stdio::show(crate::stdio::line("result delivered".into()))
+                .await
+                .unwrap();
+            crate::drain(&hellas_channel::test_support::context(), Some(guard), None).await;
+            return;
+        }
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let child = with_full_stderr(
+            "full_stderr_cannot_stall_tracing_or_stdout",
+            LOG,
+            log.path(),
+        )
+        .await;
+        assert!(child.status.success());
+        assert!(String::from_utf8_lossy(&child.stdout).contains("result delivered"));
+        let events = std::fs::read_to_string(log.path()).unwrap();
+        assert!(events.contains("upstream failed"));
+        assert!(events.contains("gateway refused request"));
+    }
+
+    #[tokio::test]
+    async fn full_stderr_cannot_stall_a_fatal_provider_panic() {
+        let child = with_full_stderr(
+            "task_panics_exit_the_process",
+            "HELLAS_FATAL_PANIC_TEST",
+            "provider",
+        )
+        .await;
+        assert_eq!(child.status.code(), Some(1));
     }
 
     #[test]

@@ -112,6 +112,7 @@ struct Runtime {
     contents: BTreeMap<Digest, (hellas_store::content::JobContent, [u8; 32], bool)>,
     live: BTreeMap<Digest, Live>,
     status: ServiceStatus,
+    administration_failure: Arc<std::sync::OnceLock<Arc<NodeStoreError>>>,
     tasks: BTreeMap<Digest, tokio::task::JoinHandle<()>>,
 }
 struct Live {
@@ -148,17 +149,22 @@ impl ServiceStatus {
     }
 }
 impl Runtime {
-    fn discard(&mut self) {
+    fn fail(&mut self, error: NodeStoreError) -> NodeStoreError {
+        if let ServiceStatus::Failed(source) = &self.status {
+            return NodeStoreError::Completion(source.clone());
+        }
+        // A failed commit can leave acceptance unknown. Keep its staged
+        // content until drain, but stop live output immediately.
         for live in self.live.values() {
             live.cache.cancel();
         }
-        self.contents.clear();
-    }
-    fn fail(&mut self, error: NodeStoreError) {
-        self.discard();
-        if !matches!(self.status, ServiceStatus::Failed(_)) {
-            self.status = ServiceStatus::Failed(Arc::new(error));
-        }
+        let source = self
+            .administration_failure
+            .get()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(error));
+        self.status = ServiceStatus::Failed(source.clone());
+        NodeStoreError::Completion(source)
     }
     fn reap(&mut self) {
         let mut failure = None;
@@ -329,13 +335,14 @@ impl GrantService {
         );
         Self {
             owns_node: false,
-            node,
             inner: Arc::new(Mutex::new(Runtime {
+                administration_failure: node.administration_failure.clone(),
                 contents: BTreeMap::new(),
                 live: BTreeMap::new(),
                 status: ServiceStatus::Serving,
                 tasks: BTreeMap::new(),
             })),
+            node,
             signer,
             admit: Arc::new(move |backend, caller| capacity.try_admit(backend, caller)),
             run,
@@ -351,38 +358,32 @@ impl GrantService {
         op: impl AsyncFnOnce(&mut NodeStore, UnixMillis) -> Result<T, NodeStoreError>,
     ) -> Result<T, NodeStoreError> {
         let _changed = self.node.store.announce();
-        let (mut store, now) = self.node.lock().await?;
+        let (mut store, now) = self.node.lock().await.map_err(|error| match error {
+            NodeStoreError::Storage(_) => self.write_error(error),
+            _ => error,
+        })?;
         self.inner
             .lock()
             .map_err(|_| NodeStoreError::WriterPoisoned)?
             .status
             .check()?;
-        let result = op(&mut store, now).await.map_err(|error| {
-            // Preserve the first durable failure until replay.
-            if matches!(
-                &error,
-                NodeStoreError::Journal(
-                    hellas_channel::work_store::journal::JournalError::Io(_)
-                        | hellas_channel::work_store::journal::JournalError::Sqlx(_)
-                        | hellas_channel::work_store::journal::JournalError::Poisoned
-                )
-            ) {
-                let source = Arc::new(error);
-                // A poisoned runtime still has to stop admitting on the failed store.
-                let mut held = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-                if !matches!(held.status, ServiceStatus::Failed(_)) {
-                    held.discard();
-                    held.status = ServiceStatus::Failed(source.clone());
-                }
-                drop(held);
-                NodeStoreError::Completion(source)
-            } else {
-                error
-            }
-        });
-        drop(store);
-        result
+        op(&mut store, now)
+            .await
+            .map_err(|error| self.write_error(error))
     }
+
+    fn write_error(&self, error: NodeStoreError) -> NodeStoreError {
+        // A lost commit must stop every admission until the writer is reopened.
+        if error.storage_outcome() == Some(hellas_channel::work_store::StorageOutcome::Uncertain) {
+            self.inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .fail(error)
+        } else {
+            error
+        }
+    }
+
     async fn standing(&self, access: &Access, request: &GetStandingRequest) -> GetStandingResponse {
         let mut decision = access.decision("work.standing");
         let result: Result<Vec<u8>, WorkRefused> = async {
@@ -482,16 +483,20 @@ impl GrantService {
             let result = async {
                 access.authorize(&store, a.grant_id, self.node.observed_time(&store))?;
                 authorize_route(a.channel_id, request.route.as_ref())?;
-                self.inner
-                    .lock()
-                    .map_err(|_| refused(GrantRefusalCode::StorageUnavailable))?
-                    .reap();
+                {
+                    let mut held = self.inner
+                        .lock()
+                        .map_err(|_| refused(GrantRefusalCode::StorageUnavailable))?;
+                    held.reap();
+                    held.status.check()?;
+                }
                 let now = self.node.observed_time(&store);
                 let caller = access.caller(&store, now)?;
                 let client = ChannelClient::of(caller).map_err(NodeStoreError::from)?;
                 if let Some(signature) = store
                     .precheck_acceptance(&a, client, &client_signature, now)
-                    .await?
+                    .await
+                    .map_err(|error| self.write_error(error))?
                 {
                     access.authorize(&store, a.grant_id, self.node.observed_time(&store))?;
                     return Ok(accepted(id, signature));
@@ -636,7 +641,8 @@ impl GrantService {
                 )?;
                 let signature = store
                     .accept_checked(a, client_signature, facts, execution, &self.signer, now)
-                    .await?;
+                    .await
+                    .map_err(|error| self.write_error(error))?;
                 #[cfg(any(test, feature = "test-support"))]
                 crate::test_support::pause_grant_content_transfer().await;
                 self.inner
@@ -699,10 +705,9 @@ impl GrantService {
                             .check()
                             .map_err(BackendFault::caused_by)?;
                         execution_access
-                            .authorize(&store, a.grant_id, service.node.observed_time(&store))
+                            .authorize_channel(&store, a.channel_id, service.node.observed_time(&store))
                             .map_err(BackendFault::caused_by)?;
-                        // Unlike idempotent journal replay, an invocation must consume the
-                        // Accepted phase exactly once before any backend preparation.
+                        // Consume Accepted exactly once before any backend preparation.
                         let job = store
                             .state()
                             .channel(a.channel_id)
@@ -717,7 +722,7 @@ impl GrantService {
                         store
                             .dispatch(application, a.channel_id, id, now)
                             .await
-                            .map_err(BackendFault::caused_by)?;
+                            .map_err(|error| BackendFault::caused_by(service.write_error(error)))?;
                         service
                             .inner
                             .lock()
@@ -856,7 +861,7 @@ impl GrantService {
     ) -> Result<(), NodeStoreError> {
         let mut store = self.node.writer().await?;
         let now = self.node.observed_time(&store);
-        let (a, phase, observation, completion) = {
+        let (a, observation, verified) = {
             let mut held = self
                 .inner
                 .lock()
@@ -894,56 +899,42 @@ impl GrantService {
             };
             // Seal progress before persistence, without holding the RAM lock over I/O.
             live.phase = LivePhase::Completing;
-            (
-                a,
-                phase,
-                observation,
-                verified.filter(|_| now <= a.terminal_deadline_ms),
-            )
+            (a, observation, verified)
         };
-        if phase == Some(JobPhase::Accepted) {
-            store.release(a.channel_id, id, now).await?;
-        } else if phase.is_some_and(|p| matches!(p, JobPhase::Running | JobPhase::Streaming)) {
-            // Late output cannot satisfy the deadline, but its verified usage
-            // still settles at the observed value without faulting a healthy route.
-            store
-                .finish(
-                    a.channel_id,
-                    id,
-                    if completion.as_ref().is_some_and(|(_, signed, _)| {
-                        signed.result.outcome
-                            == hellas_channel::model::work::WorkResultOutcome::Finished
-                    }) {
-                        GrantOutcome::Finished
-                    } else {
-                        GrantOutcome::Failed
-                    },
-                    completion.as_ref().map(|(_, signed, _)| signed.clone()),
-                    observation,
-                    now,
-                )
-                .await?;
-        }
+        let outcome = store
+            .complete_work(
+                a.channel_id,
+                id,
+                verified.as_ref().map(|(_, signed, _)| signed.clone()),
+                observation,
+                now,
+            )
+            .await?;
         let mut held = self
             .inner
             .lock()
             .map_err(|_| NodeStoreError::WriterPoisoned)?;
         let live = held.live.get_mut(&id).ok_or(GrantError::Unauthorized)?;
-        if let Some((events, signed, _)) = completion {
-            let mut body = live.cache.lock()?;
-            if body.retained {
-                body.bytes = transcript_ram(&events);
-                body.events = events;
+        match (outcome, verified) {
+            (
+                crate::work_store::grant::CompleteOutcome::RecordedResult,
+                Some((events, signed, _)),
+            ) => {
+                let mut body = live.cache.lock()?;
+                if body.retained {
+                    body.bytes = transcript_ram(&events);
+                    body.events = events;
+                }
+                live.phase = LivePhase::Finished(Box::new(signed));
             }
-            live.phase = LivePhase::Finished(Box::new(signed));
-        } else {
-            live.cache.cancel();
-            live.phase =
-                LivePhase::Refused(if phase == Some(JobPhase::Accepted) || phase.is_none() {
-                    GrantRefusalCode::Released
-                } else {
-                    GrantRefusalCode::Indeterminate
-                });
+            (crate::work_store::grant::CompleteOutcome::Released, _) => {
+                live.cache.cancel();
+                live.phase = LivePhase::Refused(GrantRefusalCode::Released);
+            }
+            _ => {
+                live.cache.cancel();
+                live.phase = LivePhase::Refused(GrantRefusalCode::Indeterminate);
+            }
         }
         Ok(())
     }
@@ -1134,7 +1125,7 @@ impl GrantService {
             }
         }
     }
-    /// Stop admission and finish accepted work before releasing its journal.
+    /// Stop admission and finish accepted work before releasing its writer.
     pub async fn drain(&self) -> Result<(), NodeStoreError> {
         let _draining = self.draining.lock().await;
         {
@@ -1143,12 +1134,12 @@ impl GrantService {
             let store = self.node.store.lock().await;
             let mut held = self.lock_for_shutdown();
             held.reap();
-            if store.is_err() {
+            if store.is_err() || held.administration_failure.get().is_some() {
                 held.fail(NodeStoreError::WriterPoisoned);
             } else if matches!(held.status, ServiceStatus::Serving) {
                 held.status = ServiceStatus::Draining;
-                held.contents.clear();
             }
+            held.contents.clear();
         }
         // Keep handles in the service while joining so cancelling drain never
         // detaches an execution from a later shutdown attempt.
@@ -1178,7 +1169,7 @@ impl GrantService {
         .await
     }
 
-    /// Drain physical work, then release a standalone service's journal owner.
+    /// Drain physical work, then release a standalone service's writer.
     /// A host-attached service leaves its writer with the host.
     pub async fn shutdown(&self) -> Result<(), NodeStoreError> {
         let result = self.drain().await;
@@ -1340,3 +1331,51 @@ impl hellas_rpc::services::work::WorkHandler for GrantWork {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[tokio::test]
+async fn rejected_writes_keep_grant_service_usable_and_uncertainty_preserves_first_failure() {
+    use crate::test_support as common;
+    use hellas_channel::work_store::StorageError;
+
+    let root = tempfile::tempdir().unwrap();
+    let (store, _) = common::setup_with_credential(root.path()).await;
+    let service = GrantService::new(
+        store,
+        Arc::new(common::principal(2).1),
+        common::common_node::NoBackend,
+        vec![],
+        hellas_channel::test_support::context(),
+        common::content_store(root.path()).await,
+    )
+    .unwrap();
+    let rejected = service
+        .administer::<()>(async |_, _| Err(StorageError::Capacity.into()))
+        .await;
+    assert!(matches!(
+        rejected,
+        Err(NodeStoreError::Storage(StorageError::Capacity))
+    ));
+    service.administer(async |_, _| Ok(())).await.unwrap();
+    let first = service
+        .administer::<()>(async |_, _| {
+            Err(StorageError::Io(std::io::Error::other("lost acknowledgement")).into())
+        })
+        .await
+        .unwrap_err();
+    let NodeStoreError::Completion(first) = first else {
+        panic!("lost initial write failure");
+    };
+    assert!(matches!(
+        *first,
+        NodeStoreError::Storage(StorageError::Io(_))
+    ));
+    for result in [
+        service.administer(async |_, _| Ok(())).await,
+        service.drain().await,
+    ] {
+        assert!(
+            matches!(result, Err(NodeStoreError::Completion(error)) if Arc::ptr_eq(&first, &error))
+        );
+    }
+}

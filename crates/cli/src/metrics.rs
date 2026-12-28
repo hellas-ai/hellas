@@ -28,7 +28,7 @@ pub async fn spawn_metrics_server(
     tracing::info!("prometheus metrics server listening on http://{addr}/metrics");
     tokio::spawn(async move {
         if let Err(err) = axum::serve(listener, app).await {
-            eprintln!("warning: metrics server failed: {err}");
+            tracing::warn!(%err, "metrics server failed");
         }
     });
     Ok(())

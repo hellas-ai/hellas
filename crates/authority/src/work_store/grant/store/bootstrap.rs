@@ -1,10 +1,15 @@
-//! Native initialization marker and exclusive ownership across journal rotation.
-use super::super::state::JOURNAL_NAMESPACE;
+//! Native initialization marker and exclusive ownership of the authority.
+
 use super::*;
+use crate::work_store::grant::{
+    clock::ClockBound,
+    db::{Database, Owner},
+};
 use hellas_auth::authority::{
     AuthorityId, AuthorityState, Credential, CredentialHolder, CredentialSecret, GrantId,
     GrantSpec, NodeKey, PasskeyAssertion, RecoveryCommand, RecoveryRecord,
 };
+use hellas_channel::work_store::StorageError;
 use hellas_private::StoreLocation;
 use serde::Deserialize;
 use std::fs::{File, TryLockError};
@@ -66,6 +71,16 @@ struct Marker {
     #[serde(with = "crate::model::grant::records::network")]
     network: NetworkId,
     authority: AuthorityId,
+}
+
+impl From<&State> for Marker {
+    fn from(state: &State) -> Self {
+        Self {
+            namespace: IDENTITY_NAMESPACE.into(),
+            network: state.network(),
+            authority: state.authority.authority(),
+        }
+    }
 }
 
 /// The administration an offline bootstrap or recovery installs, approved by
@@ -179,7 +194,7 @@ impl NodeStore {
     /// Explicit offline creation only. No listener may serve this node until
     /// this returns; an interrupted initialization never becomes an empty store.
     /// The requested credential scope must fit the administrator's grant. Only
-    /// its verifier is journaled; ordinary open can never reproduce the secret.
+    /// its verifier is stored; ordinary open can never reproduce the secret.
     pub async fn bootstrap(
         directory: &StoreLocation,
         network: NetworkId,
@@ -195,7 +210,7 @@ impl NodeStore {
         Ok((store, secret))
     }
 
-    /// Publish the marker and initial journal together. Until the directory
+    /// Publish the marker and initial facts together. Until the directory
     /// rename commits, opening the destination cannot observe partial authority.
     pub async fn bootstrap_prepared(
         directory: &StoreLocation,
@@ -205,7 +220,7 @@ impl NodeStore {
         provider: Option<ProviderEnrollmentBundle>,
         now: UnixMillis,
     ) -> Result<Self, NodeStoreError> {
-        let clock = super::super::clock::ClockBound::new()?;
+        let clock = ClockBound::new()?;
         clock.check(now)?;
         let authority = AuthorityState::bootstrap(
             root_grant,
@@ -215,21 +230,16 @@ impl NodeStore {
             &approval.assertion,
             now,
         )?;
-        let state = State::initialized(network, authority, provider.clone())?;
-        let marker = Marker {
-            namespace: IDENTITY_NAMESPACE.into(),
-            network,
-            authority: state.authority.authority(),
-        };
-        let frame = Frame {
-            namespace: JOURNAL_NAMESPACE.into(),
-            now,
-            changes: vec![Change::Initialize {
-                authority: state.authority.snapshot(),
-                provider,
-            }],
-        };
-        let bytes = encode(&frame)?;
+        let state = State::initialized(network, authority, provider)?;
+        let ownership = Self::publish(directory, &state).await?;
+        Self::open_locked(directory, clock, ownership).await
+    }
+
+    async fn publish(
+        directory: &StoreLocation,
+        state: &State,
+    ) -> Result<(IdentityLock, Marker), NodeStoreError> {
+        let marker = Marker::from(state);
         match std::fs::symlink_metadata(directory) {
             Ok(metadata) => {
                 if !metadata.is_dir() || std::fs::read_dir(directory)?.next().is_some() {
@@ -258,18 +268,13 @@ impl NodeStore {
             .map_err(|error| NodeStoreError::Io(error.error))?;
         identity_lock.0.write_all(&encode(&marker)?)?;
         identity_lock.0.sync_all()?;
-        let (mut journal, _) = Journal::open_latest(
-            &directory.child(staging.path()),
-            "grants",
-            marker.journal_id(),
+        // Close SQLite before moving its directory. Subsequent connections and
+        // WAL recovery must use the published path.
+        ProviderDb::initialize(
+            &StoreLocation::from_home(staging.path(), directory.durability()),
+            state,
         )
         .await?;
-        let appended = journal.append(&bytes).await;
-        // Close SQLite before moving its directory: subsequent connections and
-        // WAL recovery must use the published path, never the temporary name.
-        journal.close().await;
-        appended?;
-        drop(journal);
         hellas_private::sync_directory(staging.path())?;
         #[cfg(any(test, feature = "test-support"))]
         crate::test_support::bootstrap_crash_point("staged");
@@ -292,56 +297,54 @@ impl NodeStore {
         hellas_private::sync_directory(parent)?;
         #[cfg(any(test, feature = "test-support"))]
         crate::test_support::bootstrap_crash_point("published");
-        let (journal, _) = Journal::open_existing(directory, "grants", marker.journal_id()).await?;
-        Ok(Self {
-            clock,
-            _identity_lock: Some(identity_lock),
-            journal,
-            state,
-            checkpoint_bound: CheckpointBound::UNMEASURED,
-            executions: Default::default(),
-            deliveries: Default::default(),
-        })
+        Ok((identity_lock, marker))
     }
 
-    /// Read metadata with the daemon stopped, without recovery, clock ticks,
-    /// schema migration or journal writes. Uses the same identity lock as writers.
+    /// Read metadata with the daemon stopped, without settling work, advancing
+    /// the clock or writing to the source database.
     pub async fn inspect_offline(
         directory: &StoreLocation,
         network: NetworkId,
         query: &hellas_auth::authority::InspectionQuery,
     ) -> Result<hellas_auth::authority::AuthorityInspection, NodeStoreError> {
-        let (_identity_lock, marker) = read_marker(directory, network)?;
-        let snapshot = inspection_snapshot(directory)?;
-        let (id, replay) = Journal::inspect(&directory.child(snapshot.path()), "grants").await?;
-        if id != marker.journal_id() {
-            return Err(NodeStoreError::Malformed);
-        }
-        let state = restore_replay(replay, network, marker.authority)?;
+        let state = Self::inspect_facts(directory, network).await?;
         Ok(state.authority.inspect_offline(query)?)
     }
 
-    pub(super) async fn open_initialized(
+    /// Inspect current facts without discharging any outstanding work.
+    pub async fn inspect_facts(
+        directory: &StoreLocation,
+        network: NetworkId,
+    ) -> Result<State, NodeStoreError> {
+        let (_identity_lock, marker) = read_marker(directory, network)?;
+        let snapshot = inspection_snapshot(directory)?;
+        ProviderDb::inspect(
+            &StoreLocation::from_home(snapshot.path(), directory.durability()),
+            network,
+            marker.authority,
+        )
+        .await
+    }
+
+    pub(in crate::work_store::grant) async fn open_initialized(
         directory: &StoreLocation,
         network: NetworkId,
     ) -> Result<Self, NodeStoreError> {
-        let clock = super::super::clock::ClockBound::new()?;
-        let (identity_lock, marker) = read_marker(directory, network)?;
-        let (mut journal, replay) =
-            Journal::open_existing(directory, "grants", marker.journal_id()).await?;
-        let state = match restore_replay(replay, network, marker.authority) {
-            Ok(state) => state,
-            Err(error) => {
-                journal.close().await;
-                return Err(error);
-            }
-        };
+        let clock = ClockBound::new()?;
+        Self::open_locked(directory, clock, read_marker(directory, network)?).await
+    }
+
+    async fn open_locked(
+        directory: &StoreLocation,
+        clock: ClockBound,
+        (identity_lock, marker): (IdentityLock, Marker),
+    ) -> Result<Self, NodeStoreError> {
+        let (db, state) = ProviderDb::open(directory, marker.network, marker.authority).await?;
         Ok(Self {
             clock,
             _identity_lock: Some(identity_lock),
-            journal,
+            db,
             state,
-            checkpoint_bound: CheckpointBound::UNMEASURED,
             executions: Default::default(),
             deliveries: Default::default(),
         })
@@ -350,7 +353,7 @@ impl NodeStore {
 
 /// Only a stage with an existing, exclusively lockable marker is abandoned.
 /// Missing-marker debris is inert and left alone: it could be a live creator
-/// between mkdir and marker publication, and contains no authority journal.
+/// between mkdir and marker publication, and contains no authority data.
 fn remove_abandoned_bootstrap_stages(parent: &Path) -> Result<(), NodeStoreError> {
     for entry in std::fs::read_dir(parent)? {
         let entry = entry?;
@@ -404,33 +407,35 @@ fn inspection_snapshot(directory: &StoreLocation) -> Result<tempfile::TempDir, N
         }
     }
     // A read-only SQLite connection may create shared-memory sidecars for a
-    // crash-left WAL. Replay a private copy under the identity lock so even
+    // crash-left WAL. Read a private copy under the identity lock so even
     // that recovery leaves every source file unchanged.
     let snapshot = tempfile::Builder::new()
         .prefix(".inspection-")
         .tempdir_in(directory)?;
     hellas_private::restrict_directory(snapshot.path())?;
-    let source = Journal::path(directory, "grants");
-    let target = Journal::path(&directory.child(snapshot.path()), "grants");
-    let parent = target.parent().ok_or(NodeStoreError::Malformed)?;
-    hellas_private::create_dir_all_durable(parent)?;
-    hellas_private::restrict_directory(parent)?;
-    for (source, target) in [
-        (source.clone(), target.clone()),
+    let database = Database::path(directory, Owner::Provider);
+    let target = snapshot
+        .path()
+        .join(database.file_name().ok_or(NodeStoreError::Malformed)?);
+    for (source, target, optional) in [
+        (database.clone(), target.clone(), false),
         (
-            source.with_extension("sqlite-wal"),
+            database.with_extension("sqlite-wal"),
             target.with_extension("sqlite-wal"),
+            true,
         ),
     ] {
-        if source
-            .extension()
-            .is_some_and(|extension| extension == "sqlite-wal")
-            && !source.try_exists()?
-        {
-            continue;
-        }
-        let mut input = hellas_private::open_regular_file_nofollow(&source)?;
-        let mut output = hellas_private::private_tempfile(parent, ".copy-", ".sqlite")?;
+        let mut input = match hellas_private::open_regular_file_nofollow(&source) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && optional => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(StorageError::Missing {
+                    directory: directory.to_path_buf(),
+                }
+                .into());
+            }
+            other => other?,
+        };
+        let mut output = hellas_private::private_tempfile(snapshot.path(), ".copy-", ".sqlite")?;
         std::io::copy(&mut input, &mut output)?;
         output
             .persist_noclobber(target)
@@ -468,88 +473,16 @@ fn read_marker(
         },
     )?;
     let marker: Marker = decode(&bytes)?;
-    if marker.namespace != IDENTITY_NAMESPACE {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "incompatible node home format at {}: found {}, this version reads \
-                 {IDENTITY_NAMESPACE}. Settle or close its paid channels and grants with \
-                 the earlier release, then remove the store directory {} and start again",
-                path.display(),
-                marker.namespace,
-                directory.display(),
-            ),
-        )
-        .into());
-    }
-    if marker.network != network {
+    if marker.namespace != IDENTITY_NAMESPACE || marker.network != network {
         return Err(NodeStoreError::Malformed);
     }
     Ok((identity_lock, marker))
 }
 
-fn restore_replay(
-    replay: hellas_channel::work_store::journal::Replay,
-    network: NetworkId,
-    authority_id: AuthorityId,
-) -> Result<State, NodeStoreError> {
-    let mut records = replay.records.into_iter();
-    let mut state = match replay.checkpoint {
-        Some(bytes) => State::restore(decode::<Snapshot>(&bytes)?)?,
-        None => {
-            let bytes = records.next().ok_or(NodeStoreError::Uninitialized)?;
-            let mut frame: Frame = decode(&bytes)?;
-            if frame.namespace != JOURNAL_NAMESPACE || frame.changes.len() != 1 {
-                return Err(NodeStoreError::Malformed);
-            }
-            let Some(Change::Initialize {
-                authority,
-                provider,
-            }) = frame.changes.pop()
-            else {
-                return Err(NodeStoreError::Malformed);
-            };
-            let authority = AuthorityState::restore(authority)?;
-            if authority.now() != frame.now
-                || authority.revision() != Revision(1)
-                || authority.generation() != 1
-                || authority.grants().count() != 1
-                || authority.credentials().count() != 1
-            {
-                return Err(NodeStoreError::Malformed);
-            }
-            State::initialized(network, authority, provider)?
-        }
-    };
-    if state.network() != network || state.authority.authority() != authority_id {
-        return Err(NodeStoreError::Malformed);
-    }
-    for bytes in records {
-        state.apply(&decode::<Frame>(&bytes)?, true)?;
-    }
-    Ok(state)
-}
-
-impl Marker {
-    fn journal_id(&self) -> JournalId {
-        let key = hellas_auth::hash_tuple(
-            "hellas.node.journal-key.v1",
-            &[self.network.as_bytes(), self.authority.0.as_bytes()],
-        );
-        JournalId {
-            kind: JournalKind::Grant,
-            side: hellas_kernel::Side::B,
-            key: *key.as_bytes(),
-        }
-    }
-}
-
 fn lock(file: File, path: &Path) -> Result<IdentityLock, NodeStoreError> {
     match file.try_lock() {
         Ok(()) => Ok(IdentityLock(file)),
-        Err(TryLockError::WouldBlock) => Err(
-            hellas_channel::work_store::journal::JournalError::Locked { path: path.into() }.into(),
-        ),
+        Err(TryLockError::WouldBlock) => Err(StorageError::Locked { path: path.into() }.into()),
         Err(TryLockError::Error(error)) => Err(error.into()),
     }
 }

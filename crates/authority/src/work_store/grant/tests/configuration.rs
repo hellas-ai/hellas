@@ -111,7 +111,7 @@ async fn the_configuration_builds_the_tree_once_and_replays() {
         state.machine_capacity().unwrap().unwrap().revision
     );
 
-    // Configuration changes are ordinary journal frames: reopening replays them.
+    // Reopening restores the entire configuration.
     let owned = |state: &super::super::state::State| {
         (
             state.machine_capacity().unwrap(),
@@ -174,7 +174,7 @@ async fn rejected_configuration_changes_nothing_in_memory_or_on_reopen() {
         .await
         .unwrap();
     let before = store.state().clone();
-    let frames = store.journal_len();
+    let commits = store.commit_count();
     let mut invalid_resource = policy();
     invalid_resource.account = ResourceId(hellas_auth::Digest::hash(b"another account"));
     let candidate = NodeConfiguration::new(
@@ -196,7 +196,7 @@ async fn rejected_configuration_changes_nothing_in_memory_or_on_reopen() {
             .is_err()
     );
     assert_eq!(store.state(), &before);
-    assert_eq!(store.journal_len(), frames);
+    assert_eq!(store.commit_count(), commits);
     drop(store);
     let location = StoreLocation::for_test(directory.path());
     let reopened = NodeStore::open(&location, network(), None, before.now())
@@ -206,7 +206,7 @@ async fn rejected_configuration_changes_nothing_in_memory_or_on_reopen() {
 }
 
 #[tokio::test]
-async fn document_and_authority_share_one_commit_and_checkpoint() {
+async fn document_and_authority_share_one_commit_and_reopen_together() {
     let directory = tempfile::tempdir().unwrap();
     let mut store = store(directory.path()).await;
     let secrets = crate::model::grant::configuration::ConfigurationSecrets(
@@ -249,7 +249,7 @@ async fn document_and_authority_share_one_commit_and_checkpoint() {
             .is_err()
     );
     assert_eq!(store.state(), &before);
-    let frames = store.journal_len();
+    let commits = store.commit_count();
     store
         .configure(
             Revision(1),
@@ -260,7 +260,7 @@ async fn document_and_authority_share_one_commit_and_checkpoint() {
         )
         .await
         .unwrap();
-    assert_eq!(store.journal_len(), frames + 1);
+    assert_eq!(store.commit_count(), commits + 1);
     let committed = store.state().clone();
     assert_eq!(committed.configuration().unwrap().document, "second");
     assert_eq!(committed.configuration().unwrap().secrets, secrets);
@@ -280,7 +280,7 @@ async fn document_and_authority_share_one_commit_and_checkpoint() {
         .await
         .unwrap();
     assert_eq!(reopened.state(), &committed);
-    reopened.rotate().await.unwrap();
+    reopened.assert_persisted().await.unwrap();
     drop(reopened);
     let reopened = NodeStore::open(&location, network(), None, committed.now())
         .await

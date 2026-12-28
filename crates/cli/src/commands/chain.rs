@@ -591,7 +591,9 @@ async fn run_query(
         query,
         QueryCommand::Validators | QueryCommand::Finalization { .. }
     ) {
-        eprintln!("this RPC record is unverified; use finalized block evidence for authentication");
+        crate::stdio::note(
+            "this RPC record is unverified; use finalized block evidence for authentication".into(),
+        );
     }
     match query {
         QueryCommand::LatestBlock => match client.get_latest_block().await? {

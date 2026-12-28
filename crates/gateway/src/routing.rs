@@ -95,7 +95,6 @@ impl Default for RoutingState {
 pub(crate) struct Routing {
     pub routes: Vec<Route>,
     keys: BTreeMap<(String, String, Option<String>), usize>,
-    work: Arc<dyn WorkExecutionBackend>,
     memory: Arc<RoutingState>,
     instances: BTreeMap<String, u64>,
 }
@@ -103,6 +102,7 @@ pub(crate) struct Routing {
 #[derive(Clone)]
 pub(crate) struct Selection {
     pub job: Arc<crate::jobs::Job>,
+    pub(crate) work: Arc<dyn WorkExecutionBackend>,
     routing: Arc<Routing>,
     candidates: Vec<String>,
     cursor: usize,
@@ -297,10 +297,9 @@ impl Unavailable {
 impl Routing {
     pub fn new(
         routes: Vec<Route>,
-        work: Arc<dyn WorkExecutionBackend>,
+        backends: &[BackendInfo],
         memory: Arc<RoutingState>,
     ) -> Result<Arc<Self>, RoutingError> {
-        let backends = work.backends();
         let mut keys = BTreeMap::new();
         for (row, route) in routes.iter().enumerate() {
             if matches!(
@@ -353,10 +352,12 @@ impl Routing {
             }
         }
         Ok(Arc::new(Self {
-            instances: backends.into_iter().map(|b| (b.id, b.instance)).collect(),
+            instances: backends
+                .iter()
+                .map(|b| (b.id.clone(), b.instance))
+                .collect(),
             routes,
             keys,
-            work,
             memory,
         }))
     }
@@ -371,6 +372,10 @@ impl Routing {
             .any(|(p, m, model)| p == path && m == method && model.is_some())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "route selection binds the request's hints, caller, connection, job and live snapshot backend"
+    )]
     pub fn select(
         self: &Arc<Self>,
         path: &str,
@@ -379,6 +384,7 @@ impl Routing {
         caller: Option<PrincipalId>,
         connection: Option<&crate::ConnectionId>,
         job: Arc<crate::jobs::Job>,
+        work: Arc<dyn WorkExecutionBackend>,
     ) -> Result<(usize, Selection), Unavailable> {
         let named = self.has_named_route(path, method);
         if named && hints.model.is_none() {
@@ -476,7 +482,7 @@ impl Routing {
             binding.touched = now;
             pinned = Some(backend);
         }
-        let backends = self.work.backends();
+        let backends = work.backends();
         let count = route.backends.len();
         let mut candidates: Vec<_> = route
             .backends
@@ -484,7 +490,10 @@ impl Routing {
             .enumerate()
             .filter(|(_, id)| pinned.as_ref().is_none_or(|p| p.0 == **id))
             .filter_map(|(position, id)| {
-                backends.iter().find(|b| b.id == *id).map(|b| (position, b))
+                backends
+                    .iter()
+                    .find(|b| b.id == *id && self.instances.get(id) == Some(&b.instance))
+                    .map(|b| (position, b))
             })
             .collect();
         candidates.sort_by_cached_key(|(position, b)| order(b, *position, count, state.next));
@@ -537,6 +546,7 @@ impl Routing {
             row,
             Selection {
                 job,
+                work,
                 caller,
                 routing: self.clone(),
                 candidates: candidates.into_iter().map(|(_, b)| b.id.clone()).collect(),

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM client_book WHERE id = 1;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "9f06b88a013ceb59ba2ff2df6d2f90356187f97057f6d78d7de8ada7d1dac76b"
+}

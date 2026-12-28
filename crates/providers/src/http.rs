@@ -2,18 +2,14 @@
 //! provider credentials are origin-bound, held in memory, and sent only in
 //! the headers admission authorised for the request.
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use commonware_runtime::Clock as _;
 use futures::StreamExt as _;
 use hellas_executor::{
-    FetchAdaptorError, FetchAdaptorFactory, FetchAdaptorSession, FetchCall, FetchProjector,
-    FetchProvider, FetchProviderError, FetchProviderFuture, FetchProviderResponse,
-    FetchProviderResponseHead, HttpResponseHead, PreparedFetchRequest, ProjectedFetch,
+    CheckedHttpRequest, FetchProviderError, FetchProviderFuture, FetchProviderResponse,
+    HttpResponseHead, HttpTransport,
 };
-use hellas_fetch::http::{HttpFetchRequest, HttpFraming, HttpResponseEvent, check_headers, wire};
-use hellas_rpc::output::{AdaptorEvent, OutputEvent};
-use hellas_rpc::{ContentId, FetchContract};
+use hellas_fetch::http::{HttpFetchRequest, HttpFraming, check_headers, wire};
 use http_body_util::{BodyExt, Full};
 use hyper::{
     Request,
@@ -82,7 +78,6 @@ impl std::fmt::Debug for HttpCredential {
 
 #[derive(Clone)]
 pub struct HttpFetchProvider {
-    environment: ContentId,
     policy: HttpEgressPolicy,
     credentials: Arc<Vec<HttpCredential>>,
     clients: Arc<clients::Clients>,
@@ -182,32 +177,11 @@ impl HttpFetchProvider {
             }
         }
         Ok(Self {
-            environment: FetchContract::http()
-                .map_err(|_| fault("invalid HTTP execution contract"))?
-                .manifest_id(),
             policy,
             credentials: Arc::new(credentials),
             clients: Arc::new(clients::Clients::default()),
             silence_timeout: DEFAULT_SILENCE,
             context: Arc::new(context),
-        })
-    }
-
-    /// Share this provider's connection pool, credentials and egress policy
-    /// under another supported HTTP adaptor version.
-    pub fn with_adaptor_version(
-        &self,
-        version: hellas_fetch::HttpAdaptorVersion,
-    ) -> Result<Self, FetchProviderError> {
-        Ok(Self {
-            environment: FetchContract::http_for(version)
-                .map_err(|_| fault("invalid HTTP execution contract"))?
-                .manifest_id(),
-            policy: self.policy.clone(),
-            credentials: Arc::clone(&self.credentials),
-            clients: Arc::clone(&self.clients),
-            silence_timeout: self.silence_timeout,
-            context: Arc::clone(&self.context),
         })
     }
 
@@ -256,10 +230,9 @@ impl HttpFetchProvider {
 
     async fn execute(
         &self,
-        prepared: PreparedFetchRequest,
+        checked: CheckedHttpRequest,
     ) -> Result<FetchProviderResponse, FetchProviderError> {
-        let request =
-            HttpFetchRequest::decode(prepared.body.as_bytes()).map_err(|error| fault(error.0))?;
+        let (request, authority) = (checked.http(), checked.credentials());
         let url = request
             .parsed_url()
             .map_err(|_| fault("invalid HTTPS URL"))?;
@@ -289,10 +262,10 @@ impl HttpFetchProvider {
             .filter(|c| c.origin == origin)
             .map(|c| c.header_name.clone())
             .collect();
-        if let Some(authority) = &prepared.credentials {
+        if let Some(authority) = authority {
             private.extend(authority.private.iter().cloned());
         }
-        if prepared.credentials.is_some()
+        if authority.is_some()
             && request
                 .headers
                 .iter()
@@ -300,8 +273,8 @@ impl HttpFetchProvider {
         {
             return Err(fault("request overrides a provider credential header"));
         }
-        let credentials = match &prepared.credentials {
-            Some(authority) => self.credentials(&authority.replace, &request, &url)?,
+        let credentials = match authority {
+            Some(authority) => self.credentials(&authority.replace, request, &url)?,
             None => Vec::new(),
         };
         let port = url
@@ -334,7 +307,7 @@ impl HttpFetchProvider {
         {
             return Err(fault("HTTPS DNS addresses are outside the egress policy"));
         }
-        let client = self.clients.get(&request, &url, addresses)?;
+        let client = self.clients.get(request, &url, addresses)?;
         let mut outbound = Request::builder()
             .method(request.method.as_str())
             .uri(url.as_str());
@@ -442,10 +415,7 @@ impl HttpFetchProvider {
                 &request.method,
                 status,
                 name,
-                prepared
-                    .credentials
-                    .as_ref()
-                    .map(|c| c.response_headers.as_slice()),
+                authority.map(|c| c.response_headers.as_slice()),
                 &private,
                 &options,
             ) {
@@ -507,17 +477,14 @@ impl HttpFetchProvider {
             }
         };
         Ok(FetchProviderResponse {
-            head: FetchProviderResponseHead { http: Some(head) },
+            head,
             stream: Box::pin(trace.stream(stream)),
         })
     }
 }
 
-impl FetchProvider for HttpFetchProvider {
-    fn execution_environment(&self) -> ContentId {
-        self.environment
-    }
-    fn run(&self, request: PreparedFetchRequest) -> FetchProviderFuture<'_> {
+impl HttpTransport for HttpFetchProvider {
+    fn run(&self, request: CheckedHttpRequest) -> FetchProviderFuture<'_> {
         Box::pin(self.execute(request))
     }
 }
@@ -548,111 +515,6 @@ fn public_address(ip: IpAddr) -> bool {
                 && !(s[0] == 0x2001 && (s[1] < 0x0200 || s[1] == 0x0db8))
                 && !(s[0] == 0x3fff && s[1] < 0x1000)
         }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct HttpFetchAdaptorFactory(ContentId);
-impl HttpFetchAdaptorFactory {
-    pub fn new() -> Result<Self, FetchAdaptorError> {
-        Self::new_for(hellas_fetch::HttpAdaptorVersion::CURRENT)
-    }
-
-    pub fn new_for(version: hellas_fetch::HttpAdaptorVersion) -> Result<Self, FetchAdaptorError> {
-        Ok(Self(
-            FetchContract::http_for(version)
-                .map_err(|_| FetchAdaptorError::failed("invalid HTTP execution contract"))?
-                .manifest_id(),
-        ))
-    }
-}
-impl FetchAdaptorFactory for HttpFetchAdaptorFactory {
-    fn execution_environment(&self) -> ContentId {
-        self.0
-    }
-    fn create(&self, call: &FetchCall) -> Result<FetchAdaptorSession, FetchAdaptorError> {
-        let request = HttpFetchRequest::decode(call.body.as_bytes())
-            .map_err(|_| FetchAdaptorError::failed("invalid HTTPS request"))?;
-        Ok(FetchAdaptorSession {
-            provider_request: PreparedFetchRequest::new(call, call.body.clone()),
-            projector: Box::new(HttpProjector {
-                method: request.method,
-                response: None,
-                response_headers: call
-                    .credentials
-                    .as_ref()
-                    .map(|c| c.response_headers.clone()),
-                private: call
-                    .credentials
-                    .as_ref()
-                    .map(|c| c.private.clone())
-                    .unwrap_or_default(),
-            }),
-        })
-    }
-}
-struct HttpProjector {
-    response_headers: Option<Vec<String>>,
-    private: Vec<String>,
-    method: String,
-    response: Option<(u16, HttpFraming)>,
-}
-fn event(event: HttpResponseEvent) -> Result<ProjectedFetch, FetchAdaptorError> {
-    hellas_rpc::fetch::encode_fetch_event_payload(&OutputEvent::Adaptor(AdaptorEvent::Http(event)))
-        .map(ProjectedFetch::Event)
-        .map_err(|_| FetchAdaptorError::failed("HTTP event encoding failed"))
-}
-impl FetchProjector for HttpProjector {
-    fn begin(
-        &mut self,
-        head: FetchProviderResponseHead,
-    ) -> Result<Vec<ProjectedFetch>, FetchAdaptorError> {
-        if self.response.is_some() {
-            return Err(FetchAdaptorError::failed("invalid HTTP response head"));
-        }
-        let head = head
-            .http
-            .ok_or_else(|| FetchAdaptorError::failed("missing HTTP response head"))?;
-        if !(200..=599).contains(&head.status) {
-            return Err(FetchAdaptorError::failed("invalid HTTP status"));
-        }
-        hellas_fetch::http::check_attested_headers(
-            &self.method,
-            head.status,
-            &head.headers,
-            self.response_headers.as_deref(),
-            &self.private,
-        )
-        .map_err(|_| FetchAdaptorError::failed("invalid HTTP response headers"))?;
-        self.response = Some((head.status, head.framing));
-        Ok(vec![event(HttpResponseEvent::Head {
-            dropped_non_ascii: head.dropped_non_ascii,
-            status: head.status,
-            headers: head.headers,
-        })?])
-    }
-    fn project(&mut self, bytes: &[u8]) -> Result<Vec<ProjectedFetch>, FetchAdaptorError> {
-        let (status, _) = self
-            .response
-            .ok_or_else(|| FetchAdaptorError::failed("HTTP body before headers"))?;
-        if bytes.is_empty() || wire::null_body(&self.method, status) {
-            return Err(FetchAdaptorError::failed("unexpected HTTP body"));
-        }
-        Ok(vec![event(HttpResponseEvent::Body {
-            base64: STANDARD.encode(bytes),
-        })?])
-    }
-    fn finish(&mut self) -> Result<Vec<ProjectedFetch>, FetchAdaptorError> {
-        let (status, framing) = self
-            .response
-            .take()
-            .ok_or_else(|| FetchAdaptorError::failed("HTTP response missing"))?;
-        if !framing.can_complete(&self.method, status) {
-            return Err(FetchAdaptorError::failed("invalid HTTP body end mode"));
-        }
-        hellas_rpc::fetch::encode_http_terminal(framing)
-            .map(|payload| vec![ProjectedFetch::Terminal(payload)])
-            .map_err(|_| FetchAdaptorError::failed("HTTP terminal encoding failed"))
     }
 }
 

@@ -20,19 +20,18 @@ pub struct TextArgs {
 
 pub async fn text(mut args: TextArgs, context: &Context) -> super::super::CliResult<()> {
     let package = args.placement.open(context, None).await?;
-    let (presentation, rendered) = prepare(&args, &package).await?;
+    let (presentation, prompt) = prepare(&args, &package).await?;
     args.placement
         .run(
             context,
             &package,
-            rendered,
+            request(&prompt, args.max_tokens),
             |_| args.output.clone(),
             |response| {
                 let ModelResponse::Tokens(tokens) = response else {
                     bail!("expected generated tokens");
                 };
-                println!("{}", presentation.decode(&tokens)?);
-                Ok(())
+                Ok(line(presentation.decode(&tokens)?))
             },
         )
         .await
@@ -41,7 +40,7 @@ pub async fn text(mut args: TextArgs, context: &Context) -> super::super::CliRes
 async fn prepare(
     args: &TextArgs,
     package: &Arc<ModelPackage>,
-) -> anyhow::Result<(TextPresentation, hellas_client::model::ComputeJob)> {
+) -> anyhow::Result<(TextPresentation, Vec<u64>)> {
     let metadata = package.clone();
     let presentation =
         tokio::task::spawn_blocking(move || TextPresentation::from_gguf(metadata.gguf_path()?))
@@ -57,19 +56,16 @@ async fn prepare(
             ..Default::default()
         })
         .collect();
-    let prompt: Vec<u64> = presentation
-        .encode_chat(&messages, &[])?
-        .into_iter()
-        .map(u64::from)
-        .collect();
-    let rendered = package
-        .render_job(&ModelRequest::Text {
-            prompt_ids: &prompt,
-            max_new: args.max_tokens,
-            stops: &[],
-        })
-        .await?;
-    Ok((presentation, rendered))
+    let prompt = presentation.encode_chat(&messages, &[])?;
+    Ok((presentation, prompt.into_iter().map(u64::from).collect()))
+}
+
+fn request(prompt_ids: &[u64], max_new: u64) -> ModelRequest<'_> {
+    ModelRequest::Text {
+        prompt_ids,
+        max_new,
+        stops: &[],
+    }
 }
 
 #[cfg(test)]
@@ -112,7 +108,9 @@ mod tests {
                 ModelPackage::open(&args.placement.model, &args.placement.target.renderer()?)
                     .await?,
             );
-            prepare(&args, &package).await
+            let (presentation, prompt) = prepare(&args, &package).await?;
+            let request = request(&prompt, args.max_tokens);
+            anyhow::Ok((presentation, package.render_job(&request).await?))
         };
         let (presentation, job) = render(parse(&[])).await.unwrap();
         let (_, with_system) = render(parse(&["--system", "be brief"])).await.unwrap();

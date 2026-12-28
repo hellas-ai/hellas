@@ -514,6 +514,35 @@ impl Book {
             .filter(|h| h.path.contains(&key))
             .fold(0, |n, h| n.saturating_add(h.debit(key).reserved.get(meter)))
     }
+    /// Restore one persistent calendar scope, parent first. The clock fixes
+    /// every window id before any live reservations are attached. A caller
+    /// cannot overwrite existing usage or invent a token bucket balance.
+    pub fn restore_calendar_node(
+        &mut self,
+        key: Key,
+        spec: Spec,
+        usage: [[u64; Window::CALENDAR.len()]; Meter::ALL.len()],
+    ) -> Result<(), ConfigError> {
+        if self.nodes.contains_key(&key) {
+            return Err(ConfigError::InUse);
+        }
+        if spec
+            .limits
+            .iter()
+            .any(|l| matches!(l.window, Window::Bucket { .. }))
+        {
+            return Err(ConfigError::Limits);
+        }
+        self.configure(key, Some(spec))?;
+        let node = self.nodes.get_mut(&key).ok_or(ConfigError::Parent)?;
+        for (counters, values) in node.counters.iter_mut().zip(usage) {
+            for (counter, used) in counters.iter_mut().zip(values) {
+                counter.used = used;
+            }
+        }
+        Ok(())
+    }
+
     /// Changes limits only. Counters and holds are untouched, so a
     /// lowered limit still counts work already admitted. A hold does not record
     /// how its bucket debit was made, so changing a bucket's basis while a hold

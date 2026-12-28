@@ -1,9 +1,12 @@
 //! One bearer and one speech endpoint across local and remote execution.
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use hellas_gateway::{Presentation, Route, WorkExecutionBackend as _};
+use hellas_gateway::{Presentation, Route};
 
-use super::http_fixture::{Mock, Reply, SECRET, access};
+use super::{
+    http_bounds::one_permit,
+    http_fixture::{Mock, Reply, SECRET},
+};
 const PATH: &str = "/v1/audio/speech";
 const UPSTREAM: &str = "/v1/text-to-speech/{segment}";
 /// A response cap the shared resource's paid terms can deliver.
@@ -155,11 +158,6 @@ impl hellas_gateway::WorkExecutionBackend for SpeechBackend {
             }));
         }))
     }
-    fn drain(
-        &self,
-    ) -> futures::future::BoxFuture<'_, Result<(), hellas_gateway::WorkShutdownError>> {
-        self.fetch.drain()
-    }
 }
 
 fn native_route(root: &std::path::Path) -> Route {
@@ -198,35 +196,23 @@ fn one_speech_gateway_selects_paid_hosted_or_native_by_model() {
                 SPEECH_RESPONSE_BYTES,
             )]);
             let mut case = paid_fixture_for(runtime, Some(upstream.clone())).await;
-            let signer = Arc::new(ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap());
+            let signer = Arc::new(client_producer());
             let local_provider = hellas_rpc::provenance::encode_public_key(&signer.public_key());
+            let remote = hellas_sdk::node::Target::resident_from_parts(
+                Some(case.quote.policy.invocation_policy.clone()),
+                case.options.clone(),
+                case.endpoint.clone(),
+                client_settlement(),
+                case.owner.clone(),
+            );
+            let local = upstream
+                .open_fetch(signer.clone(), hellas_channel::test_support::context())
+                .await
+                .unwrap();
             let fetch = hellas_sdk::ExecutorGateway::new(
                 [
-                    (
-                        "remote".into(),
-                        hellas_sdk::BackendEntry {
-                            backend: hellas_sdk::Backend::paid(
-                                Some(case.quote.policy.invocation_policy.clone()),
-                                case.options.clone(),
-                                case.endpoint.clone(),
-                                client_settlement(),
-                                case.owner.clone(),
-                            ),
-                            evaluator: None,
-                            max_in_flight: std::num::NonZeroUsize::MIN,
-                        },
-                    ),
-                    (
-                        "local".into(),
-                        hellas_sdk::BackendEntry {
-                            backend: upstream
-                                .open_fetch(signer.clone(), hellas_channel::test_support::context())
-                                .await
-                                .unwrap(),
-                            evaluator: None,
-                            max_in_flight: std::num::NonZeroUsize::MIN,
-                        },
-                    ),
+                    ("remote".into(), one_permit(remote)),
+                    ("local".into(), one_permit(local)),
                 ]
                 .into(),
                 signer,
@@ -237,21 +223,10 @@ fn one_speech_gateway_selects_paid_hosted_or_native_by_model() {
                 fetch: fetch.clone(),
                 native_calls: native_calls.clone(),
             });
-            let (node, access) = access(&case.root.path().join("speech-authority")).await;
             let routes = vec![route(&mock), native_route(case.root.path())];
-            let server = hellas_gateway::test_server::serve(
-                node,
-                access.bearer(),
-                hellas_gateway::ArchiveOptions {
-                    directory: case.root.path().join("archive"),
-                    zdr: true,
-                },
-                gateway.clone(),
-                fetch.jobs.clone(),
-                routes,
-            )
-            .await
-            .unwrap();
+            let server = case
+                .serve("speech-authority", gateway, fetch.jobs.clone(), routes)
+                .await;
             let client = reqwest::Client::builder().no_proxy().build().unwrap();
             let request = || {
                 client
@@ -263,35 +238,29 @@ fn one_speech_gateway_selects_paid_hosted_or_native_by_model() {
                 |body: &serde_json::Value| request().header(session_header, "primary").json(body);
             let work = async {
                 let mut body = serde_json::json!({"model":"hosted","input":"hello","voice":"default","response_format":"wav"});
-                for model in ["hosted", "mms"] {
+                // The fresh second session rotates to the local hosted backend.
+                for (model, session, local) in [
+                    ("hosted", "primary", false),
+                    ("hosted", "second", true),
+                    ("mms", "primary", false),
+                ] {
                     body["model"] = model.into();
-                    let response = send(&body).send().await.unwrap();
+                    let response = request()
+                        .header(session_header, session)
+                        .json(&body)
+                        .send()
+                        .await
+                        .unwrap();
                     assert_eq!(response.status(), 200);
                     assert_eq!(response.headers()["content-type"], "audio/wav");
                     evidence(&response);
-                    assert_ne!(
-                        response.headers()[hellas_rpc::provenance::PROVIDER_KEY],
-                        local_provider.as_str()
+                    assert_eq!(
+                        response.headers()[hellas_rpc::provenance::PROVIDER_KEY]
+                            == local_provider.as_str(),
+                        local,
+                        "{model}/{session}"
                     );
                     assert_eq!(response.bytes().await.unwrap().as_ref(), wav());
-                    if model == "hosted" {
-                        // The first session selects the first backend. A fresh session
-                        // selects the next backend through the ordinary route scheduler.
-                        let response = request()
-                            .header(session_header, "second")
-                            .json(&body)
-                            .send()
-                            .await
-                            .unwrap();
-                        assert_eq!(response.status(), 200);
-                        assert_eq!(response.headers()["content-type"], "audio/wav");
-                        evidence(&response);
-                        assert_eq!(
-                            response.headers()[hellas_rpc::provenance::PROVIDER_KEY],
-                            local_provider.as_str()
-                        );
-                        assert_eq!(response.bytes().await.unwrap().as_ref(), wav());
-                    }
                 }
                 body["model"] = "hosted".into();
                 body["voice"] = "voice two".into();
@@ -373,7 +342,7 @@ fn one_speech_gateway_selects_paid_hosted_or_native_by_model() {
                 }
             };
             sealing_while(&mut case.devnet, Duration::from_secs(1), work).await;
-            gateway.drain().await.unwrap();
+            fetch.drain().await.unwrap();
             assert_eq!(native_calls.load(std::sync::atomic::Ordering::SeqCst), 3);
             let seen = mock.seen.lock().unwrap().clone();
             assert_eq!(seen.len(), 5);
@@ -396,37 +365,15 @@ fn one_speech_gateway_selects_paid_hosted_or_native_by_model() {
                     serde_json::json!({"text":"hello","model_id":"hosted-test"})
                 );
             }
-            let endpoint = bind_paid_endpoint(case.client_transport.clone())
-                .await
-                .unwrap();
-            let mut session = PaidWorkSession::open(
-                case.options.clone(),
-                endpoint.clone(),
-                client_settlement(),
-                case.owner.clone(),
-                SessionOpenMode::Retained,
-                SessionFundingOptions::default(),
-            )
-            .await
-            .unwrap();
-            session
-                .with_state(|state| {
-                    assert_eq!(state.jobs().count(), 0);
-                    assert_eq!(state.terminals().count(), 4);
-                    assert_eq!(
-                        state.ledger(hellas_kernel::Side::A).credited_cumulative(),
-                        4 * PRICE
-                    );
-                })
-                .await
-                .unwrap();
-            session.shutdown().await;
-            drop(session);
-            endpoint.close().await;
-            server.shutdown().await.unwrap();
-            case.provider.shutdown().await.unwrap();
-            case.relays.shutdown().await;
-            case.devnet.shutdown().await;
+            case.check_ledger_and_stop(server, |state| {
+                assert_eq!(state.jobs().count(), 0);
+                assert_eq!(state.terminals().count(), 4);
+                assert_eq!(
+                    state.ledger(hellas_kernel::Side::A).credited_cumulative(),
+                    4 * PRICE
+                );
+            })
+            .await;
         })
     });
 }

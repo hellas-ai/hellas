@@ -9,16 +9,7 @@ async fn authority_expiry_wakes_delivery_and_rejects_buffered_output() {
     let (store, secret) = setup_with_credential(dir.path()).await;
     let backend = Backend::default();
     let (service, work, _) = service(dir.path(), store, backend.clone(), &secret).await;
-    let (request, auth) = request(&service, 1).await;
-    let id = accepted_id(
-        crate::test_support::accept_grant(
-            &work,
-            &request,
-            &hellas_channel::test_support::principal(1).1,
-        )
-        .await,
-    );
-    backend.started.notified().await;
+    let (auth, id) = start_job(&service, &work, &backend).await;
     let mut stream = work.stream(delivery::delivery_request(&auth, id));
     assert!(matches!(
         stream.next().await.unwrap().unwrap().outcome,

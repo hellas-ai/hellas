@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n    grant_id,\n    revision,\n    definition\nFROM provider_history;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "grant_id",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_history",
+            "name": "grant_id"
+          }
+        }
+      },
+      {
+        "name": "revision",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_history",
+            "name": "revision"
+          }
+        }
+      },
+      {
+        "name": "definition",
+        "ordinal": 2,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_history",
+            "name": "definition"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "c37ecf89ac4b04d5942f00b2f4a9791d01e7691f93729423cafc904efd276bea"
+}

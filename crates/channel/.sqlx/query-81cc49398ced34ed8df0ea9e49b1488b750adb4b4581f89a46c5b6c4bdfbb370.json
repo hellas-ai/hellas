@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "-- A missing header must not turn an existing obligation into a fresh setup.\nSELECT 1 AS \"orphan!\" FROM setup_revision WHERE network = ?1 AND setup_id = ?2\nUNION ALL\nSELECT 1 FROM paid_book WHERE network = ?1 AND setup_id = ?2\nLIMIT 1;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "orphan!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "81cc49398ced34ed8df0ea9e49b1488b750adb4b4581f89a46c5b6c4bdfbb370"
+}

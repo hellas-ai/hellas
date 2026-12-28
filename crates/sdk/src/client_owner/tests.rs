@@ -1,6 +1,6 @@
 use super::*;
 use hellas_chain::test_support::devnet::{Devnet, DevnetConfig, GenesisOwner, OwnerKind, run};
-use hellas_kernel::{Payout, Secp256k1Signer, SoftPasskey};
+use hellas_kernel::{NetworkId, Payout, Secp256k1Signer, SoftPasskey};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -119,6 +119,40 @@ fn provider(n: u8) -> iroh::EndpointId {
     iroh::SecretKey::from_bytes(&[n; 32]).public()
 }
 
+fn controls(gate: &dyn crate::paid_client::FundingApproval) -> FundingControls<'_, '_> {
+    FundingControls {
+        approval: Some(gate),
+        committed: None,
+        before_sign: None,
+        replay: None,
+    }
+}
+
+#[test]
+fn an_unsigned_delegation_must_also_fit_the_current_award_limit() {
+    let scope = |award| {
+        CoinDelegation::Scoped(
+            delegate(),
+            hellas_kernel::DepositScope {
+                max_deposit: 200,
+                max_award: award,
+                remainder: hellas_kernel::PayoutDestination::commitment(None),
+                max_job_price: 0,
+                expiry: hellas_kernel::BlockHeight::new(500),
+            },
+        )
+    };
+    assert!(check_delegation(scope(200), scope(101)).is_err());
+    check_delegation(scope(101), scope(200)).unwrap();
+}
+
+async fn pending(owner: &ClientOwner) -> Option<Row> {
+    let mut db = owner.wallet().read().await.unwrap()?;
+    Row::select(&mut db, Some(provider(3)), None, None)
+        .await
+        .unwrap()
+}
+
 #[test]
 fn owner_state_uses_the_consensus_digest() {
     let home = tempfile::tempdir().unwrap();
@@ -129,7 +163,7 @@ fn owner_state_uses_the_consensus_digest() {
     let approval = Arc::new(Approval::new());
     let a = ClientOwner::new(approval.clone(), delegate(), &first).unwrap();
     let b = ClientOwner::new(approval, delegate(), &second).unwrap();
-    assert_ne!(a.root, b.root);
+    assert_ne!(a.wallet().root(), b.wallet().root());
     assert_eq!(a.chain().as_path(), first.as_path());
     assert_eq!(b.chain().as_path(), second.as_path());
 }
@@ -172,55 +206,43 @@ fn durable_funding_retries_one_signature_and_reserves_other_providers() {
             ));
             assert!(
                 owner
-                    .fund_with_approval(
-                        &chain,
-                        provider(3),
-                        200,
-                        FundingControls {
-                            approval: Some(&Deny),
-                            before_sign: None,
-                        },
-                    )
+                    .fund_with_approval(&chain, provider(3), 200, controls(&Deny),)
                     .await
                     .is_err()
             );
             assert_eq!(approval.count.load(Ordering::SeqCst), 0);
-            assert!(owner.records().unwrap().is_empty());
+            assert!(pending(&owner).await.is_none());
             approval.pause.store(true, Ordering::SeqCst);
             {
-                let funding = owner.fund_with_approval(
-                    &chain,
-                    provider(3),
-                    200,
-                    FundingControls {
-                        approval: Some(&gate),
-                        before_sign: None,
-                    },
-                );
+                let funding = owner.fund_with_approval(&chain, provider(3), 200, controls(&gate));
                 tokio::pin!(funding);
                 tokio::select! {
                     result = &mut funding => panic!("funding completed before owner approval: {result:?}"),
                     () = approval.entered.notified() => {},
                 }
             }
-            assert!(owner.records().unwrap().is_empty());
+            let approved = pending(&owner).await.unwrap();
+            assert!(approved.signed.is_none());
+            assert_eq!(approved.approved, Some(200u64.to_be_bytes().to_vec()));
             assert_eq!(gate.approved.load(Ordering::SeqCst), 1);
             approval.pause.store(false, Ordering::SeqCst);
+            // A saved purchase may replay an exact signed reservation only.
+            let mut replay = controls(&gate);
+            replay.replay = Some(fixed(&approved.id).unwrap());
+            assert!(
+                owner
+                    .fund_with_approval(&chain, provider(3), 200, replay)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(approval.count.load(Ordering::SeqCst), 1);
             {
-                let funding = owner.fund_with_approval(
-                    &chain,
-                    provider(3),
-                    200,
-                    FundingControls {
-                        approval: Some(&gate),
-                        before_sign: None,
-                    },
-                );
+                let funding = owner.fund_with_approval(&chain, provider(3), 200, controls(&gate));
                 tokio::pin!(funding);
                 // The signed approval reaches durable storage before cancellation.
                 tokio::select! {
                     result = &mut funding => panic!("funding completed before a block was sealed: {result:?}"),
-                    () = async { while owner.records().unwrap().is_empty() { tokio::task::yield_now().await; } } => {},
+                    () = async { while pending(&owner).await.unwrap().signed.is_none() { tokio::task::yield_now().await; } } => {},
                 }
                 // Let the original signed intent reach the validator, then
                 // finalize it without polling the caller's response.
@@ -228,7 +250,9 @@ fn durable_funding_retries_one_signature_and_reserves_other_providers() {
                     result = &mut funding => panic!("funding completed without finality: {result:?}"),
                     () = async { while !devnet.has_pending_transactions().await { tokio::task::yield_now().await; } } => {},
                 }
-                let (_, _, reshape) = owner.records().unwrap().remove(0);
+                let signed = pending(&owner).await.unwrap();
+                assert_eq!(approved.id, signed.id);
+                let reshape = signed.signed(signed.plan(owner.wallet()).unwrap()).unwrap();
                 let output =
                     Reshape::output_ids(devnet.network(), reshape.inputs(), reshape.outputs())
                         .as_slice()[0];
@@ -245,84 +269,64 @@ fn durable_funding_retries_one_signature_and_reserves_other_providers() {
                 );
             }
             assert_eq!(approval.count.load(Ordering::SeqCst), 2);
-            let approved = owner.records().unwrap().remove(0).1.reshape;
+            let approved = pending(&owner).await.unwrap().signed.unwrap();
             assert_eq!(gate.approved.load(Ordering::SeqCst), 1);
-            assert_eq!(gate.requests.load(Ordering::SeqCst), 2);
-            // Simulate interruption after the signed archive but before
-            // publishing the active record.
-            std::fs::remove_file(owner.path(provider(3))).unwrap();
+            assert_eq!(gate.requests.load(Ordering::SeqCst), 1);
+            // Intent and signature now belong to the same reservation.
             drop(owner);
             let owner = ClientOwner::new(approval.clone(), delegate(), &state).unwrap();
             let network = devnet.network();
             let first = sealing(
                 &mut devnet,
-                owner.fund_with_approval(
-                    &chain,
-                    provider(3),
-                    200,
-                    FundingControls {
-                        approval: Some(&gate),
-                        before_sign: None,
-                    },
-                ),
+                owner.fund_with_approval(&chain, provider(3), 200, controls(&gate)),
             )
             .await
             .unwrap();
             assert_eq!(
-                owner.records().unwrap().remove(0).1.reshape,
+                pending(&owner).await.unwrap().signed.unwrap(),
                 approved,
                 "retry submits the identical durable approval"
             );
             assert_eq!(approval.count.load(Ordering::SeqCst), 2);
             assert_eq!(gate.approved.load(Ordering::SeqCst), 1);
-            assert_eq!(gate.recovered.load(Ordering::SeqCst), 1);
-            let intents = owner.funding_intents().await.unwrap();
-            assert_eq!(intents.len(), 1);
-            assert_eq!(intents[0].reservation, [7; 16]);
-            assert_eq!(intents[0].network, network);
-            assert_eq!(intents[0].provider, provider(3));
-            assert_eq!(intents[0].amount, 200);
-            assert_eq!(intents[0].funding, first);
+            assert_eq!(gate.recovered.load(Ordering::SeqCst), 2);
+            let split = pending(&owner).await.unwrap();
+            let mut other = fixed::<16>(&split.id).unwrap();
+            other[0] ^= 1;
+            let mut replay = controls(&gate);
+            replay.replay = Some(other);
+            assert!(
+                owner
+                    .fund_with_approval(&chain, provider(3), 200, replay)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(split.app.unwrap(), [7; 16]);
+            assert_eq!(owner.chain().network(), network);
+            assert_eq!(split.provider, provider(3).as_bytes());
+            assert_eq!(split.approved.unwrap(), 200u64.to_be_bytes());
+            assert_eq!(
+                split.coin,
+                first.get(hellas_kernel::Side::A).as_slice()[0].to_bytes()
+            );
+            // One real, signed reservation plus 4,095 other approvals.
+            fill_tagged_capacity(&owner).await;
             let recovered = owner
-                .recover_funding_intent(
-                    &chain,
-                    provider(3),
-                    [7; 16],
-                    FundingControls {
-                        approval: Some(&gate),
-                        before_sign: None,
-                    },
-                )
+                .recover_funding_intent(&chain, provider(3), [7; 16], controls(&gate))
                 .await
                 .unwrap();
             assert_eq!(recovered, first);
             assert_eq!(gate.approved.load(Ordering::SeqCst), 1);
-            assert_eq!(gate.recovered.load(Ordering::SeqCst), 2);
+            assert_eq!(gate.recovered.load(Ordering::SeqCst), 3);
             assert_eq!(approval.count.load(Ordering::SeqCst), 2);
             let (parallel_a, parallel_b) = tokio::join!(
-                owner.fund_with_approval(
-                    &chain,
-                    provider(3),
-                    200,
-                    FundingControls {
-                        approval: Some(&gate),
-                        before_sign: None,
-                    }
-                ),
-                owner.fund_with_approval(
-                    &chain,
-                    provider(3),
-                    200,
-                    FundingControls {
-                        approval: Some(&gate),
-                        before_sign: None,
-                    }
-                ),
+                owner.fund_with_approval(&chain, provider(3), 200, controls(&gate)),
+                owner.fund_with_approval(&chain, provider(3), 200, controls(&gate)),
             );
             assert_eq!(parallel_a.unwrap(), first);
             assert_eq!(parallel_b.unwrap(), first);
             assert_eq!(gate.approved.load(Ordering::SeqCst), 1);
-            assert_eq!(gate.requests.load(Ordering::SeqCst), 2);
+            assert_eq!(gate.requests.load(Ordering::SeqCst), 1);
             assert_eq!(approval.count.load(Ordering::SeqCst), 2);
             let (second, third) = sealing(&mut devnet, async {
                 tokio::join!(
@@ -401,6 +405,7 @@ fn competing_owner_spend_releases_conflicted_inputs_for_another_provider() {
             let funding = owner.fund(&chain, provider(3), 300);
             tokio::pin!(funding);
             tokio::select! { result = &mut funding => panic!("approval was not held: {result:?}"), () = approval.entered.notified() => {} }
+            let pending_id = pending(&owner).await.unwrap().id;
             let competing = OwnerReshape::prepare(
                 &chain,
                 devnet.network(),
@@ -432,13 +437,12 @@ fn competing_owner_spend_releases_conflicted_inputs_for_another_provider() {
                 matches!(funded, Err(ClientOwnerError::InputsSpent)),
                 "missing inputs cannot imply successful funding: {funded:?}"
             );
-            assert!(
-                owner
-                    .records()
-                    .unwrap()
-                    .iter()
-                    .any(|(_, record, _)| record.state == FundingState::Conflicted)
+            let mut db = owner.wallet().read().await.unwrap().unwrap();
+            assert_eq!(
+                Row::get(&mut db, &pending_id).await.unwrap().state,
+                "Conflicted"
             );
+            assert!(store::claims(&mut db).await.unwrap().is_empty());
             let other = sealing(&mut devnet, owner.fund(&chain, provider(4), 100))
                 .await
                 .unwrap();
@@ -474,4 +478,319 @@ fn competing_owner_spend_releases_conflicted_inputs_for_another_provider() {
             devnet.shutdown().await;
         })
     });
+}
+
+async fn fill_tagged_capacity(owner: &ClientOwner) {
+    let network = owner.chain().network();
+    let wallet = owner.wallet();
+    let mut db = wallet.open(true).await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    let plan = |n: u128| {
+        let mut key = [0; 32];
+        key[..16].copy_from_slice(&n.to_be_bytes());
+        let node = iroh::SecretKey::from_bytes(&key).public();
+        let plan = OwnerReshape::restore_split(
+            network,
+            &[CoinId::from_bytes(key)],
+            Payout::delegated(owner.owner, Some(delegate()), u64::MAX),
+            None,
+            (u64::MAX, [6; 32]),
+        )
+        .unwrap();
+        Row::new(node, Some(n.to_be_bytes()), &plan).unwrap()
+    };
+    for n in 1..4096 {
+        plan(n).insert(&mut tx).await.unwrap();
+    }
+    let mut next = plan(4096);
+    assert!(matches!(
+        next.insert(&mut tx).await,
+        Err(ClientOwnerError::Record("too many live funding intents"))
+    ));
+    next.app = None;
+    next.insert(&mut tx).await.unwrap();
+    tx.commit().await.unwrap();
+    drop(db);
+    let mut db = wallet.read().await.unwrap().unwrap();
+    let held = Row::select(&mut db, None, Some(4095u128.to_be_bytes()), None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.amount().unwrap(), u64::MAX);
+    assert_eq!(
+        held.plan(wallet).unwrap().floor(),
+        Some((u64::MAX, [6; 32]))
+    );
+    assert_eq!(store::claims(&mut db).await.unwrap().len(), 8194);
+}
+
+fn test_owner(root: &std::path::Path) -> ClientOwner {
+    let network = NetworkId::new("wallet-recovery").unwrap();
+    let chain = crate::test_support::chain_dir_with_variant(root, network, 1);
+    ClientOwner::new(Arc::new(Approval::new()), delegate(), &chain).unwrap()
+}
+
+#[tokio::test]
+async fn wallet_recovers_a_crash_before_the_first_schema_transaction() {
+    use sqlx::{Connection as _, SqliteConnection, sqlite::SqliteConnectOptions};
+
+    let root = tempfile::tempdir().unwrap();
+    let owner = test_owner(root.path());
+    let wallet = owner.wallet();
+    let options = SqliteConnectOptions::new()
+        .filename(wallet.root().join("wallet.sqlite"))
+        .create_if_missing(true);
+    SqliteConnection::connect_with(&options)
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+    let mut db = wallet.read().await.unwrap().unwrap();
+    assert!(store::claims(&mut db).await.unwrap().is_empty());
+    drop(db);
+    drop(owner);
+    // The recovered wallet is durably bound and needs no second repair.
+    let reopened = test_owner(root.path());
+    reopened.wallet().open(false).await.unwrap();
+
+    // A non-wallet schema is never eligible for the interrupted-open repair.
+    let other = test_owner(&root.path().join("populated"));
+    let options = options.filename(other.wallet().root().join("wallet.sqlite"));
+    let mut db = SqliteConnection::connect_with(&options).await.unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unrelated database for the negative recovery case"
+    )]
+    sqlx::raw_sql("CREATE TABLE foreign_data(value INTEGER)")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+    assert!(matches!(
+        other.wallet().read().await,
+        Err(ClientOwnerError::Storage(
+            hellas_channel::work_store::StorageError::Incompatible { .. }
+        ))
+    ));
+}
+
+#[tokio::test]
+async fn distinct_plans_cannot_reserve_the_same_input() {
+    let root = tempfile::tempdir().unwrap();
+    let owner = test_owner(root.path());
+    let input = CoinId::from_bytes([1; 32]);
+    // A reshape's output ID commits to the inputs and owner. Give each
+    // plan its own first input so only its second coin conflicts.
+    let unique = |n| CoinId::from_bytes([n; 32]);
+    let plan = |n: u8| {
+        let amount = u64::from(n);
+        let split = OwnerReshape::restore_split(
+            owner.chain().network(),
+            &[unique(n), input],
+            Payout::delegated(owner.owner, Some(delegate()), amount),
+            Some(100 - amount),
+            (1, [6; 32]),
+        )
+        .unwrap();
+        Row::new(provider(n), Some([n; 16]), &split).unwrap()
+    };
+    let first = plan(3);
+    let other = plan(4);
+    assert_ne!(first.coin, other.coin);
+    let mut db = owner.wallet().open(true).await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    first.insert(&mut tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    assert!(matches!(
+        other.insert(&mut tx).await,
+        Err(ClientOwnerError::Sqlx(sqlx::Error::Database(error))) if error.is_unique_violation()
+    ));
+    tx.rollback().await.unwrap();
+    let connection = db.connection().unwrap();
+    assert!(
+        Row::select(connection, Some(provider(4)), None, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store::claims(connection).await.unwrap(),
+        BTreeSet::from([
+            unique(3),
+            input,
+            CoinId::from_bytes(fixed(&first.coin).unwrap())
+        ])
+    );
+}
+
+#[tokio::test]
+async fn expired_offers_transfer_one_signed_reservation_before_and_after_claim() {
+    use hellas_chain::{LatestBlock, Verified, WorkChannelQuery, WorkChannelSnapshot};
+    use hellas_channel::{
+        model::{
+            bundle::ChannelSetup,
+            offer::{PaidOffer, SignedPaidOffer},
+        },
+        test_support::{channel as paid, software_enrollment},
+    };
+    use hellas_kernel::{BlockHeight, Parties, PartyKeys, Side, SideTerms};
+
+    let root = tempfile::tempdir().unwrap();
+    let owner = test_owner(root.path());
+    let network = owner.chain().network();
+    let input = CoinId::from_bytes([1; 32]);
+    let plan = OwnerReshape::restore_split(
+        network,
+        &[input],
+        Payout::delegated(owner.owner, Some(delegate()), 200),
+        None,
+        (1, [6; 32]),
+    )
+    .unwrap();
+    let coin = plan.output_ids().as_slice()[0];
+    let mut reservation = Row::new(provider(3), Some([7; 16]), &plan).unwrap();
+    let signature = OWNER.authorize(plan.payload_hash());
+    let Tx::Owner(split) = plan.authorize(signature).unwrap() else {
+        unreachable!()
+    };
+    reservation.approved = Some(reservation.requested.clone());
+    reservation.signed = Some(encode_kernel(&split));
+    let mut db = owner.wallet().open(true).await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    reservation.insert(&mut tx).await.unwrap();
+    tx.commit().await.unwrap();
+    drop(db);
+
+    let enrollment = software_enrollment(0x22, *provider(3).as_bytes());
+    let address = hellas_client::ProviderAddress::of(&enrollment).unwrap();
+    let funding = Funding::new(
+        List::take([coin; hellas_kernel::MAX_PARTY_INPUTS], 1),
+        List::empty(coin),
+    );
+    let offer = |height| {
+        let mut policy = paid::provider_policy();
+        policy.network = network;
+        let terms = policy.payment_terms(
+            Parties::new(
+                PartyKeys::new(owner.owner, delegate(), CoinDelegation::Plain(delegate())),
+                PartyKeys::sole(paid::provider().party_key()),
+            ),
+            BlockHeight::new(height),
+            [
+                SideTerms {
+                    cap: 200,
+                    ..Default::default()
+                },
+                SideTerms {
+                    job_price_max: paid::PRICE,
+                    ..Default::default()
+                },
+            ],
+            Side::A,
+        );
+        SignedPaidOffer::sign(
+            PaidOffer {
+                provider: enrollment.clone(),
+                proposal: ChannelSetup::offer(network, funding.clone(), terms).unwrap(),
+                policy,
+                addresses: vec![],
+            },
+            &paid::provider(),
+        )
+        .unwrap()
+    };
+    let mut staged = offer(100);
+    owner.stage(address, &staged).await.unwrap();
+    for (height, claimed) in [(100, false), (200, true)] {
+        let proposal = &staged.offer().proposal;
+        if claimed {
+            owner
+                .claim(address, proposal.setup_id(), &funding)
+                .await
+                .unwrap();
+        }
+        let replacement = offer(height + 100);
+        let snapshot = |at, edge, live| {
+            Verified::assume_for_tests(
+                WorkChannelSnapshot::new(
+                    WorkChannelQuery {
+                        edge: proposal.edge(),
+                        funding: BTreeSet::from([coin]),
+                    },
+                    LatestBlock {
+                        height: at,
+                        payload: [0; 32].into(),
+                        state_root: [0; 32].into(),
+                        finalization: vec![],
+                    },
+                    paid::now_ms(),
+                    edge,
+                    None,
+                    live,
+                )
+                .unwrap(),
+            )
+        };
+        let live = BTreeSet::from([coin]);
+        for invalid in [
+            snapshot(height - 1, None, live.clone()),
+            snapshot(height, Some(paid::payment_object()), live.clone()),
+            snapshot(height, None, BTreeSet::new()),
+        ] {
+            assert!(owner.expire(address, &staged, &invalid).await.is_err());
+            assert!(owner.stage(address, &replacement).await.is_err());
+        }
+        owner
+            .expire(address, &staged, &snapshot(height, None, live))
+            .await
+            .unwrap();
+        assert!(pending(&owner).await.unwrap() == reservation);
+        owner.stage(address, &replacement).await.unwrap();
+        let (active, floor) = active_duties(owner.chain(), owner.principal(), delegate(), address)
+            .await
+            .unwrap();
+        assert_eq!(floor, Some(height));
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].setup, replacement.offer().proposal.setup_id());
+        assert_eq!(active[0].reservation.as_ref(), Some(&reservation.id));
+        staged = replacement;
+    }
+    let mut db = owner.wallet().read().await.unwrap().unwrap();
+    assert_eq!(
+        store::claims(&mut db).await.unwrap(),
+        BTreeSet::from([input, coin])
+    );
+    drop(db);
+
+    // Closed and expired heights share the same unsigned reconnect floor.
+    let setup = staged.offer().proposal.setup_id();
+    owner.claim(address, setup, &funding).await.unwrap();
+    mark_funded(
+        owner.chain(),
+        owner.principal(),
+        delegate(),
+        address,
+        setup,
+        Digest::from_bytes([3; 32]),
+        200,
+    )
+    .await
+    .unwrap();
+    close_duty(
+        owner.chain(),
+        owner.principal(),
+        delegate(),
+        address,
+        setup,
+        u64::MAX,
+    )
+    .await
+    .unwrap();
+    let (active, floor) = active_duties(owner.chain(), owner.principal(), delegate(), address)
+        .await
+        .unwrap();
+    assert!(active.is_empty());
+    assert_eq!(floor, Some(u64::MAX));
 }

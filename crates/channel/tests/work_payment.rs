@@ -234,12 +234,11 @@ async fn one_certificate_pays_for_one_job() {
         CURSOR,
     )
     .await;
-    // Retiring a job checkpoints its accounting and removes its payload frames.
+    // A terminal retains the accounting evidence after retiring the live job.
     for (store, role) in [(&client_store, "client"), (&provider_store, "provider")] {
-        assert_eq!(
-            store.len(),
-            0,
-            "the {role} journal retired the paid job's records"
+        assert!(
+            store.state().terminal_by_id(id).is_some(),
+            "{role} lost the terminal"
         );
         let state = store.state();
         assert!(state.jobs().next().is_none(), "the {role} job is closed");
@@ -501,6 +500,18 @@ async fn an_uncomputed_job_is_not_paid_for() {
     };
     let service = WorkService::new(context(), provider_endpoint);
 
+    let unknown = Digest::from_bytes([0xab; 32]);
+    let stale = current() + std::time::Duration::from_secs(3600);
+    for work in [id, unknown] {
+        assert!(matches!(
+            endpoint.pay(work, stale).await,
+            Err(PaymentError::Endpoint(EndpointError::ObservationStale))
+        ));
+    }
+    assert!(matches!(
+        endpoint.pay(unknown, current()).await,
+        Err(PaymentError::NoSuchJob)
+    ));
     let paid = endpoint.pay(id, current()).await;
     let Err(PaymentError::NotPayable { phase }) = paid else {
         panic!("an accepted job with no result: {paid:?}");

@@ -73,8 +73,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     #[error("another process holds the content database")]
     Locked,
-    #[error("legacy content database; move the Hellas home aside and start again")]
-    Legacy,
+    #[error("unrecognized content database schema")]
+    Incompatible,
     #[error("content database failed: {0}")]
     Database(#[source] sqlx::Error),
     #[error("content migration failed: {0}")]

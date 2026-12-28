@@ -328,6 +328,42 @@ impl OwnerReshape {
         })
     }
 
+    /// Rebuild exactly the reviewed split, including undelegated change.
+    #[cfg(feature = "gateway")]
+    pub(crate) fn restore_split(
+        network: NetworkId,
+        inputs: &[CoinId],
+        output: Payout,
+        change: Option<u64>,
+        floor: (u64, [u8; 32]),
+    ) -> Result<Self, CoinOwnerError> {
+        if inputs.is_empty()
+            || inputs.len() > MAX_EDGE_INPUTS
+            || inputs
+                .iter()
+                .enumerate()
+                .any(|(i, id)| inputs[..i].contains(id))
+            || output.value() == 0
+            || change == Some(0)
+            || output.value().checked_add(change.unwrap_or(0)).is_none()
+        {
+            return Err(CoinOwnerError::Split);
+        }
+        let mut ids = [inputs[0]; MAX_EDGE_INPUTS];
+        ids[..inputs.len()].copy_from_slice(inputs);
+        let mut outputs = [output; MAX_EDGE_OUTPUTS];
+        if let Some(value) = change {
+            outputs[1] = Payout::new(output.owner(), value);
+        }
+        Ok(Self {
+            network,
+            owner: output.owner(),
+            inputs: List::take(ids, inputs.len()),
+            outputs: List::take(outputs, 1 + usize::from(change.is_some())),
+            floor: Some(floor),
+        })
+    }
+
     pub(crate) const fn floor(&self) -> Option<(u64, [u8; 32])> {
         self.floor
     }

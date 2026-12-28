@@ -46,20 +46,11 @@ impl Document {
         else {
             return Err("backend is not a credentialed HTTP upstream".into());
         };
-        let model_bearing = |operation: &hellas_fetch::resource::Operation| {
-            operation.max_request_body_bytes > 0
-                && (operation.models.is_some()
-                    || operation.metered()
-                    || !operation.formats.is_empty())
-        };
-        if !resource.operations.iter().any(model_bearing) {
-            return Err("upstream has no model-bearing operation".into());
-        }
-        for operation in resource
-            .operations
-            .iter_mut()
-            .filter(|op| model_bearing(op))
-        {
+        let mut routes = Vec::new();
+        for operation in resource.operations.iter_mut().filter(|op| {
+            op.max_request_body_bytes > 0
+                && (op.models.is_some() || op.metered() || !op.formats.is_empty())
+        }) {
             match &mut operation.models {
                 Some(hellas_fetch::resource::ModelPolicy::Only(models)) => {
                     if !models.iter().any(|known| known == model) {
@@ -68,12 +59,7 @@ impl Document {
                 }
                 _ => operation.models = Some(vec![model.into()].into()),
             }
-        }
-        let routes = resource
-            .operations
-            .iter()
-            .filter(|op| model_bearing(op))
-            .map(|operation| Route {
+            routes.push(Route {
                 backends: vec![id.into()],
                 presentation: Presentation::Http {
                     targets: [(
@@ -96,8 +82,11 @@ impl Document {
                     )]
                     .into(),
                 },
-            })
-            .collect::<Vec<_>>();
+            });
+        }
+        if routes.is_empty() {
+            return Err("upstream has no model-bearing operation".into());
+        }
         for route in routes {
             self.add_route(route)?;
         }
@@ -121,11 +110,11 @@ impl Document {
         {
             return Err("route already includes this backend".into());
         }
-        match (&mut existing.presentation, &route.presentation) {
+        match (&mut existing.presentation, route.presentation) {
             (Presentation::Http { targets }, Presentation::Http { targets: added }) => {
-                targets.extend(added.clone())
+                targets.extend(added)
             }
-            (old, new) if old == new => {}
+            (old, new) if *old == new => {}
             _ => return Err("route presentations disagree".into()),
         }
         existing.backends.extend(route.backends);
@@ -190,7 +179,7 @@ impl Upstream {
             plain_http_hosts: vec![],
             allowed_hosts: vec![parsed.host_str().ok_or("upstream has no host")?.into()],
             allow_private_addresses: false,
-            credentials: vec![Credential {
+            credentials: vec![hellas_providers::HttpCredentialConfig {
                 trust_roots: hellas_fetch::HttpTrustRoots::WebPki,
                 origin: origin.clone(),
                 header_name: "authorization".into(),

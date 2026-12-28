@@ -1,11 +1,13 @@
 //! Node authority and Work accounting share one durable writer. Every exported
-//! acceptance is backed by one committed frame covering its entire budget path;
-//! power mode also flushes that commit before export.
-use super::checkpoint::CheckpointBound;
-use super::state::{Change, Frame, JOURNAL_NAMESPACE, Snapshot, State};
+//! acceptance is backed by one transaction covering its entire budget path.
+//! Power mode also flushes that commit before export.
+#[cfg(any(test, feature = "test-support"))]
+use super::GrantOutcome;
+use super::database::ProviderDb;
+use super::state::{Change, State};
 use super::{
-    ChannelId, GrantId, GrantJobAuthorizationV1, GrantOutcome, NodeStoreError, Serialize,
-    SignedResult, ledger,
+    ChannelId, GrantCommand, GrantDecision, GrantDuplicate, GrantEffect, GrantFacts, GrantId,
+    GrantJobAuthorizationV1, NodeStoreError, Serialize, SignedResult, decide_grant, ledger,
 };
 #[cfg(any(test, feature = "test-support"))]
 use crate::model::grant::records::grant_producer;
@@ -22,8 +24,6 @@ use hellas_auth::authority::UnixMillis;
 use hellas_auth::{Digest, ProducerSigningKey, Signature};
 #[cfg(any(test, feature = "test-support"))]
 use hellas_channel::job::WorkContext;
-use hellas_channel::work_store::journal::{Journal, JournalId, JournalKind, MAX_RECORD_BYTES};
-use hellas_channel::work_store::{Applied, JobPhase};
 use hellas_kernel::NetworkId;
 use hellas_private::StoreLocation;
 use hellas_rpc::ProviderEnrollmentBundle;
@@ -36,29 +36,15 @@ pub use bootstrap::{OwnerApproval, PreparedBootstrap, StartupLock};
 #[cfg(test)]
 mod tests;
 
-// Includes a maximum-depth dispatch audit record and terminal/accounting
-// growth: every budget ancestor's calendar counters may grow to nine-byte
-// CBOR integers.
-// A Fetch terminal also persists its classifier row, observed tokens, payment and health.
-pub(super) const TERMINAL_HEADROOM: usize = 2736
-    + 256
-    + crate::model::grant::budget::MAX_BUDGET_PATH_LEN
-        * Meter::ALL.len()
-        * Window::CALENDAR.len()
-        * 2
-        * 8;
 pub(crate) const MAX_OPEN_JOBS: usize = ledger::MAX_CONCURRENT as usize;
-// Every admitted job can still require Dispatch + Terminal, plus the frame
-// crossing the soft boundary. These metadata records fit the common byte tail.
-const DUTY_FRAMES: u64 = 2 * MAX_OPEN_JOBS as u64 + 1;
+const MAX_RECORD_BYTES: usize = 4 * 1024 * 1024;
+
 /// Both profiles deliberately keep bodies outside this store.
 pub struct NodeStore {
     clock: super::clock::ClockBound,
-    journal: Journal,
+    db: ProviderDb,
     _identity_lock: Option<bootstrap::IdentityLock>,
     pub(super) state: State,
-    /// Covers the encoded checkpoint of `state` plus its clock headroom.
-    checkpoint_bound: CheckpointBound,
     pub(super) executions: std::collections::BTreeMap<Digest, super::execution::ActiveExecution>,
     pub(super) deliveries: Vec<(
         hellas_auth::authority::PrincipalId,
@@ -68,11 +54,11 @@ pub struct NodeStore {
 impl NodeStore {
     /// Release the database before returning identity ownership to another opener.
     pub async fn close(&mut self) {
-        self.journal.close().await;
+        self.db.inner.close().await;
         self._identity_lock.take();
     }
 
-    /// Read a replayed snapshot without retaining database ownership.
+    /// Read checked facts without retaining database ownership.
     pub async fn into_state(mut self) -> State {
         self.close().await;
         self.state
@@ -92,49 +78,10 @@ impl NodeStore {
             store.close().await;
             return Err(GrantError::Audience.into());
         }
-        let now = now.max(store.state.now());
-        // Never rerun after opening. This also makes reopening idempotent if a
-        // process crashed while recording recovery itself.
-        let pending: Vec<_> = store
-            .state
-            .channels
-            .iter()
-            .flat_map(|(id, c)| {
-                c.book
-                    .jobs()
-                    .map(|j| (ChannelId(*id), j.work_id(), j.phase()))
-            })
-            .collect();
-        for (channel, work, phase) in pending {
-            let (outcome, observation) = if phase == JobPhase::Accepted {
-                (GrantOutcome::Released, UsageObservation::Unknown)
-            } else {
-                let admission = store
-                    .state
-                    .admission(channel, work)
-                    .ok_or(NodeStoreError::Malformed)?;
-                (
-                    GrantOutcome::Indeterminate,
-                    admission
-                        .recovery_charge()
-                        .map_or(UsageObservation::Unknown, UsageObservation::Unverified),
-                )
-            };
-            store
-                .commit(
-                    now,
-                    Change::Terminal {
-                        channel,
-                        work,
-                        outcome,
-                        result: None,
-                        observation,
-                    },
-                    false,
-                )
-                .await?;
-        }
-        store.tick(now).await?;
+        // Never rerun after opening. Recovery goes through the same pure grant
+        // decision and makes reopening idempotent across mid-recovery crashes.
+        let plan = store.planner(now)?.recover()?;
+        store.apply_decision(plan).await?;
         Ok(store)
     }
     pub fn state(&self) -> &State {
@@ -146,7 +93,7 @@ impl NodeStore {
         Ok(now)
     }
     pub(crate) fn check_authority(&self) -> Result<(), NodeStoreError> {
-        self.journal.check_authority()?;
+        self.db.inner.check_authority()?;
         Ok(())
     }
     pub(crate) async fn administer_authority(
@@ -160,7 +107,13 @@ impl NodeStore {
             .state
             .authority
             .record_administration(caller, command, now)?;
-        self.commit(now, Change::Authority(record.clone()), true)
+        use hellas_auth::authority::{AdministrationCommand, CredentialCommand, GrantCommand};
+        let revoking = matches!(
+            record.command(),
+            AdministrationCommand::Grant(GrantCommand::Revoke { .. })
+                | AdministrationCommand::Credential(CredentialCommand::Revoke { .. })
+        );
+        self.commit(now, Change::Authority(record.clone()), !revoking)
             .await?;
         Ok(record)
     }
@@ -290,12 +243,13 @@ impl NodeStore {
     }
     pub(crate) async fn tick(&mut self, now: UnixMillis) -> Result<(), NodeStoreError> {
         if now > self.state.now() {
-            // Startup and admission clock writes must not spend the emergency
-            // tail reserved for dispatch and terminal obligations.
+            // Unlike cold recovery, admission ticks can be requested repeatedly
+            // and must not spend the reserve for outstanding obligations.
             self.commit(now, Change::Clock, true).await?;
         }
         Ok(())
     }
+
     /// Verifies the signed request and exact current policy before committing
     /// Accepted plus ancestor reserves. Duplicate retries return the original
     /// signature without extending deadlines or reserving again.
@@ -350,24 +304,16 @@ impl NodeStore {
         signer: &ProducerSigningKey,
         now: UnixMillis,
     ) -> Result<Signature, NodeStoreError> {
+        let planner = self.planner(now)?;
         let id = grant_work_id(self.state.network(), &a);
-        let policy = self.state.policy_for(&a)?;
-        let charge = super::admission::reserve_for_selection(policy, facts.fetch(), &a)?;
-        let provider_signature = signer.sign_digest(id).map_err(|_| GrantError::Signature)?;
-        self.commit(
-            now,
-            Change::Accepted {
-                authorization: a,
-                client_signature,
-                provider_signature,
-                charge,
-                selection: facts.fetch(),
-                execution,
-            },
-            true,
-        )
-        .await?;
-        Ok(provider_signature)
+        let plan = planner.accept(GrantCommand {
+            authorization: a,
+            client_signature,
+            provider_signature: signer.sign_digest(id).map_err(|_| GrantError::Signature)?,
+            selection: facts.fetch(),
+            execution,
+        })?;
+        self.apply_decision(plan).await
     }
     /// Verify ownership without requiring the proposal's terms to remain current.
     pub(crate) fn authenticate_proposal(
@@ -376,15 +322,9 @@ impl NodeStore {
         client: crate::model::grant::ChannelClient,
         client_signature: &Signature,
     ) -> Result<Digest, NodeStoreError> {
-        let id = grant_work_id(self.state.network(), a);
-        self.state.check_channel(a, client)?;
-        hellas_auth::signature::verify_digest_signature(
-            &client.node.public_key(),
-            client_signature,
-            id,
-        )
-        .map_err(|_| GrantError::Signature)?;
-        Ok(id)
+        self.check_authority()?;
+        self.state
+            .authenticate_proposal(a, client, client_signature)
     }
 
     /// Probe an uncertain proposal without its body. Authenticate first; known
@@ -398,28 +338,16 @@ impl NodeStore {
         client_signature: &Signature,
         now: UnixMillis,
     ) -> Result<Option<Signature>, NodeStoreError> {
-        let id = self.authenticate_proposal(a, client, client_signature)?;
-        if let Some(channel) = self.state.channel(a.channel_id) {
-            if let Some(job) = channel.job_book().job_by_id(id) {
-                if job.authorization() == a && job.client_signature() == *client_signature {
-                    return Ok(Some(
-                        job.provider_signature().ok_or(NodeStoreError::Malformed)?,
-                    ));
-                }
-                return Err(GrantError::Signature.into());
-            }
-            if let Some(t) = channel.job_book().terminal_by_id(id) {
-                if t.outcome.authorization == *a && t.outcome.client_signature == *client_signature
-                {
-                    return Ok(Some(t.outcome.provider_signature));
-                }
-                return Err(GrantError::Signature.into());
+        self.check_authority()?;
+        match decide_grant(&self.state, now).precheck(a, client, client_signature)? {
+            GrantDuplicate::Accepted(sig) => Ok(Some(sig)),
+            GrantDuplicate::Unknown { at } => {
+                // Persist the authenticated observation before any terms refusal.
+                self.tick(at).await?;
+                self.state.check_terms(a, client, at)?;
+                Ok(None)
             }
         }
-        let now = now.max(self.state.now());
-        self.tick(now).await?;
-        self.state.check_terms(a, client, now)?;
-        Ok(None)
     }
     pub(crate) async fn dispatch(
         &mut self,
@@ -429,34 +357,30 @@ impl NodeStore {
         now: UnixMillis,
     ) -> Result<(), NodeStoreError> {
         self.check_authority()?;
-        let now = now.max(self.state.now());
+        let now = self.time(now)?;
         let allowance = self
             .state
             .channel_binding(channel)
             .ok_or(GrantError::Unauthorized)?
             .grant;
         let execution = super::ExecutionRecord::capture(&self.state, application, allowance, now)?;
-        let admission = self
-            .state
-            .admission(channel, work)
-            .ok_or(NodeStoreError::Malformed)?;
-        if !admission.accepted.same_application(&execution) {
-            return Err(GrantError::Unauthorized.into());
-        }
-        if admission.dispatched.is_some() {
-            return Ok(());
-        }
-        self.commit(
-            now,
-            Change::Dispatched {
-                channel,
-                work,
-                execution,
-            },
-            false,
-        )
-        .await
+        let plan = decide_grant(&self.state, now).dispatch(channel, work, execution)?;
+        self.apply_decision(plan).await
     }
+    pub(crate) async fn complete_work(
+        &mut self,
+        channel: ChannelId,
+        work: Digest,
+        result: Option<SignedResult>,
+        observation: UsageObservation,
+        now: UnixMillis,
+    ) -> Result<super::CompleteOutcome, NodeStoreError> {
+        let plan = self
+            .planner(now)?
+            .complete(channel, work, result, observation)?;
+        self.apply_decision(plan).await
+    }
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) async fn finish(
         &mut self,
         channel: ChannelId,
@@ -479,6 +403,7 @@ impl NodeStore {
         )
         .await
     }
+    #[cfg(test)]
     pub(crate) async fn release(
         &mut self,
         channel: ChannelId,
@@ -498,22 +423,14 @@ impl NodeStore {
         )
         .await
     }
-    pub(crate) async fn rotate(&mut self) -> Result<(), NodeStoreError> {
-        let mut cancellation = self.cancel_on_failure();
-        let checkpoint = encode(&self.state.snapshot()?)?;
-        self.journal.rotate(&checkpoint).await?;
-        self.checkpoint_bound
-            .measured(checkpoint.len() + ledger::clock_headroom(&self.state.ledger));
-        cancellation.0.clear();
-        Ok(())
-    }
     pub(super) async fn commit(
         &mut self,
         now: UnixMillis,
         change: Change,
         new_obligation: bool,
     ) -> Result<(), NodeStoreError> {
-        self.commit_changes(now, vec![change], new_obligation).await
+        let plan = self.planner(now)?.apply(&[change], new_obligation)?;
+        self.apply_decision(plan).await
     }
     pub(super) async fn commit_changes(
         &mut self,
@@ -521,88 +438,47 @@ impl NodeStore {
         changes: Vec<Change>,
         new_obligation: bool,
     ) -> Result<(), NodeStoreError> {
-        let now = self.time(now)?;
-        let frame = Frame {
-            namespace: JOURNAL_NAMESPACE.into(),
-            now,
-            changes,
-        };
-        let mut candidate = self.state.clone();
-        if candidate.apply(&frame, false)? == Applied::Redundant {
-            return Ok(());
-        }
-        let record = encode(&frame)?;
-        let open = candidate
-            .channels
-            .values()
-            .map(|c| c.book.jobs().len())
-            .sum::<usize>();
-        // Every committed state must still fit a rotation after its open jobs
-        // finish. Serializing the whole state to prove it would make each
-        // commit O(state), so that runs only when the bound cannot.
-        let len = record.len();
-        let bound =
-            self.checkpoint_bound.admit(
-                growth(&frame, len),
-                open.saturating_mul(TERMINAL_HEADROOM),
-                || {
-                    Ok(encode(&candidate.snapshot()?)?.len()
-                        + ledger::clock_headroom(&candidate.ledger))
-                },
-            )?;
-        if open > MAX_OPEN_JOBS {
-            return Err(GrantError::StateCapacity.into());
-        }
-        // Observe elapsed deadlines against the old state before an extension
-        // can make it current again. A new grant cannot revive an old response
-        // or execution whose authority already expired.
-        self.refresh_executions(frame.now);
-        self.refresh_deliveries(frame.now);
-        let mut cancellation = self.cancel_on_failure();
-        if self.journal.at_soft_limit_with_frames(DUTY_FRAMES) {
-            let result = self.rotate().await;
-            if new_obligation {
-                result?;
+        let plan = self.planner(now)?.apply(&changes, new_obligation)?;
+        drop(changes);
+        self.apply_decision(plan).await
+    }
+    fn planner(&self, now: UnixMillis) -> Result<GrantFacts<'_>, NodeStoreError> {
+        self.check_authority()?;
+        Ok(decide_grant(&self.state, self.time(now)?))
+    }
+
+    fn refresh_active(&mut self, at: UnixMillis) {
+        self.refresh_executions(at);
+        self.refresh_deliveries(at);
+    }
+
+    async fn apply_decision<T>(&mut self, plan: GrantDecision<T>) -> Result<T, NodeStoreError> {
+        if let Some(GrantEffect {
+            next,
+            new_obligation,
+        }) = plan.transition
+        {
+            let at = next.now();
+            self.refresh_active(at);
+            let mut cancellation = self.cancel_on_failure();
+            let result = self
+                .db
+                .commit(Some(&self.state), &next, new_obligation)
+                .await;
+            // Only a dropped or uncertain write invalidates active work.
+            if self.db.inner.check_authority().is_ok() {
+                cancellation.0.clear();
             }
-            // A rotation refused before writing leaves the reserved tail usable.
-            // A failed write poisons the journal, so append still refuses that case.
+            result?;
+            self.state = *next;
+            self.refresh_active(at);
         }
-        self.journal.append(&record).await?;
-        self.state = candidate;
-        self.checkpoint_bound.commit(bound);
-        self.refresh_executions(frame.now);
-        self.refresh_deliveries(frame.now);
-        cancellation.0.clear();
-        Ok(())
+        Ok(plan.status)
     }
 }
-/// Most `frame` can add to a checkpoint plus its clock headroom, or
-/// `usize::MAX` for a change only exact measurement bounds (configuration,
-/// authority: rare, and able to end every queued job).
-///
-/// Admission, dispatch and settlement copy values from their frame at most
-/// twice (a charge is held by the admission and its reservation). Structure
-/// the frame does not carry is fixed: a work id per map, the reservation's
-/// budget path, a mounted channel's identity, and settlement widening every
-/// counter on that path (11 nodes x 20 counters x 8 bytes). Each fits in
-/// TERMINAL_HEADROOM. Advancing the clock only widens the window ids and high
-/// water that `clock_headroom` already counts; pruning only shrinks.
-fn growth(frame: &Frame, len: usize) -> usize {
-    use Change::{Accepted, Clock, Dispatched, Terminal};
-    let bounded = |c: &Change| {
-        matches!(
-            c,
-            Clock | Accepted { .. } | Dispatched { .. } | Terminal { .. }
-        )
-    };
-    if !frame.changes.iter().all(bounded) {
-        return usize::MAX;
-    }
-    len.saturating_mul(2)
-        .saturating_add(frame.changes.len().saturating_mul(TERMINAL_HEADROOM))
-}
+
 impl State {
-    /// Terminal pruning is reproducible from the frame cursor. Nonce high
+    /// Terminal pruning follows the observed clock. Nonce high
     /// water and old generations remain, so pruning cannot permit replay.
     pub(super) fn prune(&mut self) {
         let now = self.now();
@@ -616,49 +492,34 @@ impl State {
         // Retire superseded channels once they hold no job or retained
         // terminal so repeated resets cannot exhaust MAX_CHANNELS. A
         // current-generation channel keeps its proposal nonce high-water.
-        let current: std::collections::BTreeMap<GrantId, Option<u64>> = self
-            .channels
-            .values()
-            .map(|c| (c.funding.grant, self.generation(c.funding.grant)))
-            .collect();
         self.channels.retain(|_, c| {
-            current.get(&c.funding.grant).copied().flatten() == Some(c.funding.generation)
-                || c.book.jobs().next().is_some()
-                || c.book.terminals().next().is_some()
+            self.generations.get(&c.funding.grant) == Some(&c.funding.generation)
+                || !c.book.jobs.is_empty()
+                || !c.book.terminals.is_empty()
         });
-        let retained: std::collections::BTreeSet<_> = self
-            .channels
-            .values()
-            .flat_map(|c| {
-                c.book
-                    .jobs()
-                    .map(|j| j.work_id())
-                    .chain(c.book.terminals().map(|t| t.work_id))
-            })
-            .collect();
+        let mut retained = std::collections::BTreeSet::new();
+        let mut live = std::collections::BTreeSet::new();
+        for c in self.channels.values() {
+            let jobs = c.book.jobs().map(|j| (j.work_id(), j.authorization()));
+            let terminals = c
+                .book
+                .terminals()
+                .map(|t| (t.work_id, &t.outcome.authorization));
+            for (work, a) in jobs.chain(terminals) {
+                retained.insert(work);
+                live.insert((a.grant_id, a.grant_revision));
+            }
+        }
         self.admissions.retain(|id, _| retained.contains(id));
-        let live: std::collections::BTreeSet<_> = self
-            .channels
-            .values()
-            .flat_map(|c| {
-                c.book
-                    .jobs()
-                    .map(|j| (j.authorization().grant_id, j.authorization().grant_revision))
-                    .chain(c.book.terminals().map(|t| {
-                        (
-                            t.outcome.authorization.grant_id,
-                            t.outcome.authorization.grant_revision,
-                        )
-                    }))
-            })
-            .collect();
         self.history.retain(|key, _| live.contains(key));
     }
 }
-fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, NodeStoreError> {
+pub(super) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, NodeStoreError> {
     encode_bounded(value, MAX_RECORD_BYTES).map_err(Into::into)
 }
-fn decode<T: serde::de::DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T, NodeStoreError> {
+pub(super) fn decode<T: serde::de::DeserializeOwned + Serialize>(
+    bytes: &[u8],
+) -> Result<T, NodeStoreError> {
     decode_canonical_bounded(bytes, MAX_RECORD_BYTES).map_err(Into::into)
 }
 

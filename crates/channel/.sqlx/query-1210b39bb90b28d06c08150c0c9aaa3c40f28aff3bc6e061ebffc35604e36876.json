@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO setup (network, setup_id, side, generation, channel_id)\nVALUES (?, ?, ?, ?, ?);\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "1210b39bb90b28d06c08150c0c9aaa3c40f28aff3bc6e061ebffc35604e36876"
+}

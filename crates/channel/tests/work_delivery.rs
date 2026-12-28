@@ -18,7 +18,7 @@ use hellas_channel::{
         Admitted, BackendFault, ClientChannel as _, CloseEndpoint, DeliverError, PaidEndpoint,
         RunError, RunOutcome, WorkBackend, WorkService, fetch_result_stream, run_accepted_work,
     },
-    work_store::{ChannelRecord, ChannelStore, JobPhase, JobState, TerminalOutcome},
+    work_store::{ChannelStore, JobPhase, JobState, TerminalOutcome},
 };
 use hellas_rpc::{
     OutputEventEnvelope,
@@ -91,35 +91,32 @@ async fn accept_input(
     .unwrap();
     let id = work_id(ready.channel(), &a);
     for store in stores {
-        commit(
-            store,
-            ChannelRecord::JobProposed {
-                selection: None,
-                authorization: a,
-                client_signature: client().sign(
-                    hellas_channel::test_support::channel::job_consent(id, hellas_kernel::Side::A),
-                ),
-                prepared_input: input.canonical_bytes().unwrap().into(),
-
-                retained_tree: None,
-            },
-        )
-        .await;
-        commit(
-            store,
-            ChannelRecord::JobAccepted {
-                work_id: id,
-                provider_signature: provider().sign(
-                    hellas_channel::test_support::channel::job_consent(id, hellas_kernel::Side::B),
-                ),
-
-                retained_tree: None,
-            },
-        )
-        .await;
+        commit_proposal(store, id, a, input.canonical_bytes().unwrap().into()).await;
+        commit_acceptance(store, id).await;
     }
     (id, a)
 }
+async fn accepted_provider(root: &tempfile::TempDir) -> (ReadyChannel, WorkService, Digest) {
+    let ready = ready();
+    let mut ps = store_at(root.path(), &ready, hellas_kernel::Side::B, CURSOR).await;
+    let (id, _) = accept(&work_policy(), &mut [&mut ps], 1).await;
+    let service = WorkService::new(context(), endpoint(ready.clone(), ps, provider()).unwrap());
+    (ready, service, id)
+}
+
+async fn ready_pair(
+    cr: &tempfile::TempDir,
+    pr: &tempfile::TempDir,
+) -> (ReadyChannel, ChannelStore, WorkService, Digest) {
+    let ready = ready();
+    let mut cs = store_at(cr.path(), &ready, hellas_kernel::Side::A, CURSOR).await;
+    let mut ps = store_at(pr.path(), &ready, hellas_kernel::Side::B, CURSOR).await;
+    let (id, _) = accept(&work_policy(), &mut [&mut cs, &mut ps], 1).await;
+    let service = WorkService::new(context(), endpoint(ready.clone(), ps, provider()).unwrap());
+    run_to_result(&service, &ready, id).await;
+    (ready, cs, service, id)
+}
+
 async fn collect(
     service: &WorkService,
     request: StreamResultRequest,
@@ -225,14 +222,14 @@ async fn one_answer_crosses_the_wire_and_is_debited_once() {
         endpoint.state().job_by_id(id).unwrap().phase(),
         JobPhase::Ready
     );
-    let checkpoint = service.with_state(|s| s.checkpoint()).await.unwrap();
+    let snapshot = service.with_state(Clone::clone).await.unwrap();
     let again = fetch_result_stream(transport, &mut endpoint, &ready, id, |_| Ok(()))
         .await
         .unwrap();
     assert_eq!(again, delivered, "the same answer came back");
     assert_eq!(
-        service.with_state(|s| s.checkpoint()).await.unwrap(),
-        checkpoint,
+        service.with_state(Clone::clone).await.unwrap(),
+        snapshot,
         "retry does not debit again"
     );
     assert!(
@@ -274,10 +271,7 @@ async fn one_answer_crosses_the_wire_and_is_debited_once() {
 async fn the_last_height_the_delivery_margin_fits_is_the_last_that_may_release() {
     for (height, may_release) in [(LAST_RELEASE, true), (LAST_RELEASE + 1, false)] {
         let root = temp();
-        let early = ready();
-        let mut ps = store_at(root.path(), &early, hellas_kernel::Side::B, CURSOR).await;
-        let (id, _) = accept(&work_policy(), &mut [&mut ps], 1).await;
-        let service = WorkService::new(context(), endpoint(early.clone(), ps, provider()).unwrap());
+        let (early, service, id) = accepted_provider(&root).await;
         run_to_result(&service, &early, id).await;
         close_service(&service).await;
         drop(service);
@@ -334,10 +328,7 @@ async fn the_last_height_the_delivery_margin_fits_is_the_last_that_may_release()
 #[tokio::test]
 async fn a_job_with_no_result_releases_nothing_yet() {
     let root = temp();
-    let ready = ready();
-    let mut ps = store_at(root.path(), &ready, hellas_kernel::Side::B, CURSOR).await;
-    let (id, _) = accept(&work_policy(), &mut [&mut ps], 1).await;
-    let service = WorkService::new(context(), endpoint(ready.clone(), ps, provider()).unwrap());
+    let (ready, service, id) = accepted_provider(&root).await;
     let mut stream = service
         .stream_result(
             delivery_request(ready.channel(), id),
@@ -374,14 +365,7 @@ async fn a_job_with_no_result_releases_nothing_yet() {
 async fn a_failed_job_returns_its_terminal_after_authentication() {
     struct FailingBackend;
     impl WorkBackend for FailingBackend {
-        fn try_admit(
-            &self,
-            backend: &hellas_channel::work::admission::BackendKey,
-            _caller: hellas_auth::PublicKey,
-        ) -> Result<hellas_channel::work::admission::WorkPermit, BackendFault> {
-            let domain = backend.domain();
-            Err(hellas_channel::work::admission::AdmissionError::Unsupported(domain).into())
-        }
+        hellas_channel::refuse_work_admission!();
         async fn execute(&self, _: Admitted) -> Result<Vec<OutputEventEnvelope>, BackendFault> {
             Err(BackendFault::caused_by(std::io::Error::other(
                 "fixture content unavailable",
@@ -389,10 +373,7 @@ async fn a_failed_job_returns_its_terminal_after_authentication() {
         }
     }
     let root = temp();
-    let ready = ready();
-    let mut ps = store_at(root.path(), &ready, hellas_kernel::Side::B, CURSOR).await;
-    let (id, _) = accept(&work_policy(), &mut [&mut ps], 1).await;
-    let service = WorkService::new(context(), endpoint(ready.clone(), ps, provider()).unwrap());
+    let (ready, service, id) = accepted_provider(&root).await;
     assert!(matches!(
         run_accepted_work(&service, &ready, &FailingBackend, id, None).await,
         Err(RunError::Backend(_))
@@ -409,7 +390,7 @@ async fn a_failed_job_returns_its_terminal_after_authentication() {
         context(),
         CloseEndpoint::new(recovered, provider()).unwrap(),
     );
-    let checkpoint = service.with_state(|s| s.checkpoint()).await.unwrap();
+    let snapshot = service.with_state(Clone::clone).await.unwrap();
     for authenticated in [false, true] {
         let mut request = delivery_request(ready.channel(), id);
         if !authenticated {
@@ -435,10 +416,7 @@ async fn a_failed_job_returns_its_terminal_after_authentication() {
             assert_eq!(refusal(&frames).0, "the job ended permanently as failed");
         }
     }
-    assert_eq!(
-        service.with_state(|s| s.checkpoint()).await.unwrap(),
-        checkpoint
-    );
+    assert_eq!(service.with_state(Clone::clone).await.unwrap(), snapshot);
 }
 
 /// A job whose signed result is a failure — an execution timeout — can never
@@ -509,10 +487,7 @@ async fn a_released_timeout_ends_the_job_and_reserves_nothing() {
 #[tokio::test]
 async fn a_work_id_alone_releases_nothing() {
     let root = temp();
-    let ready = ready();
-    let mut ps = store_at(root.path(), &ready, hellas_kernel::Side::B, CURSOR).await;
-    let (id, _) = accept(&work_policy(), &mut [&mut ps], 1).await;
-    let service = WorkService::new(context(), endpoint(ready.clone(), ps, provider()).unwrap());
+    let (ready, service, id) = accepted_provider(&root).await;
     run_to_result(&service, &ready, id).await;
     for fault in ["bare", "provider", "connection", "job", "route"] {
         let mut request = delivery_request(ready.channel(), id);
@@ -572,10 +547,7 @@ async fn a_work_id_alone_releases_nothing() {
 #[tokio::test]
 async fn a_delivery_named_for_another_job_finds_nothing() {
     let root = temp();
-    let ready = ready();
-    let mut ps = store_at(root.path(), &ready, hellas_kernel::Side::B, CURSOR).await;
-    let (id, _) = accept(&work_policy(), &mut [&mut ps], 1).await;
-    let service = WorkService::new(context(), endpoint(ready.clone(), ps, provider()).unwrap());
+    let (ready, service, id) = accepted_provider(&root).await;
     run_to_result(&service, &ready, id).await;
     let other = Digest::hash(b"another work id");
     assert_eq!(
@@ -603,12 +575,7 @@ async fn a_delivery_named_for_another_job_finds_nothing() {
 async fn a_transport_without_an_exporter_delivers_nothing() {
     let cr = temp();
     let pr = temp();
-    let ready = ready();
-    let mut cs = store_at(cr.path(), &ready, hellas_kernel::Side::A, CURSOR).await;
-    let mut ps = store_at(pr.path(), &ready, hellas_kernel::Side::B, CURSOR).await;
-    let (id, _) = accept(&work_policy(), &mut [&mut cs, &mut ps], 1).await;
-    let service = WorkService::new(context(), endpoint(ready.clone(), ps, provider()).unwrap());
-    run_to_result(&service, &ready, id).await;
+    let (ready, cs, service, id) = ready_pair(&cr, &pr).await;
     let (t, s) = hellas_channel::test_support::transport::transport_pair_without_write_authority(
         Default::default(),
         Default::default(),
@@ -634,12 +601,7 @@ async fn a_transport_without_an_exporter_delivers_nothing() {
 async fn a_transcript_swapped_in_transit_is_not_recorded() {
     let cr = temp();
     let pr = temp();
-    let ready = ready();
-    let mut cs = store_at(cr.path(), &ready, hellas_kernel::Side::A, CURSOR).await;
-    let mut ps = store_at(pr.path(), &ready, hellas_kernel::Side::B, CURSOR).await;
-    let (id, _) = accept(&work_policy(), &mut [&mut cs, &mut ps], 1).await;
-    let service = WorkService::new(context(), endpoint(ready.clone(), ps, provider()).unwrap());
-    run_to_result(&service, &ready, id).await;
+    let (ready, cs, service, id) = ready_pair(&cr, &pr).await;
     let honest = collect(
         &service,
         delivery_request(ready.channel(), id),
@@ -681,12 +643,7 @@ async fn a_transcript_swapped_in_transit_is_not_recorded() {
 async fn a_client_behind_its_readiness_records_no_receipt() {
     let cr = temp();
     let pr = temp();
-    let ready = ready();
-    let mut cs = store_at(cr.path(), &ready, hellas_kernel::Side::A, CURSOR).await;
-    let mut ps = store_at(pr.path(), &ready, hellas_kernel::Side::B, CURSOR).await;
-    let (id, _) = accept(&work_policy(), &mut [&mut cs, &mut ps], 1).await;
-    let service = WorkService::new(context(), endpoint(ready.clone(), ps, provider()).unwrap());
-    run_to_result(&service, &ready, id).await;
+    let (ready, cs, service, id) = ready_pair(&cr, &pr).await;
     let (t, s) = transport_pair();
     let serving = serve(s, service.clone());
     let mut endpoint = fixture::endpoint(ready.clone(), cs, client()).unwrap();
@@ -739,14 +696,7 @@ async fn a_client_refuses_a_frame_over_the_bound_it_signed() {
 async fn a_provider_signs_no_result_the_frame_would_not_carry() {
     struct FetchBackend;
     impl WorkBackend for FetchBackend {
-        fn try_admit(
-            &self,
-            backend: &hellas_channel::work::admission::BackendKey,
-            _caller: hellas_auth::PublicKey,
-        ) -> Result<hellas_channel::work::admission::WorkPermit, BackendFault> {
-            let domain = backend.domain();
-            Err(hellas_channel::work::admission::AdmissionError::Unsupported(domain).into())
-        }
+        hellas_channel::refuse_work_admission!();
         async fn execute(&self, input: Admitted) -> Result<Vec<OutputEventEnvelope>, BackendFault> {
             Ok(fetch_transcript(input.invocation()))
         }
@@ -822,12 +772,7 @@ async fn paid_stream_checks_status_and_terminal_shape_before_recording_delivery(
     ] {
         let cr = temp();
         let pr = temp();
-        let ready = ready();
-        let mut cs = store_at(cr.path(), &ready, hellas_kernel::Side::A, CURSOR).await;
-        let mut ps = store_at(pr.path(), &ready, hellas_kernel::Side::B, CURSOR).await;
-        let (id, _) = accept(&work_policy(), &mut [&mut cs, &mut ps], 1).await;
-        let service = WorkService::new(context(), endpoint(ready.clone(), ps, provider()).unwrap());
-        run_to_result(&service, &ready, id).await;
+        let (ready, cs, service, id) = ready_pair(&cr, &pr).await;
         let honest = collect(
             &service,
             delivery_request(ready.channel(), id),
@@ -876,15 +821,7 @@ async fn live_prefix_precedes_terminal_and_reserves_delivery_credit() {
         release: Arc<tokio::sync::Notify>,
     }
     impl WorkBackend for PausedBackend {
-        fn try_admit(
-            &self,
-            backend: &hellas_channel::work::admission::BackendKey,
-            _caller: hellas_auth::PublicKey,
-        ) -> Result<hellas_channel::work::admission::WorkPermit, hellas_channel::work::BackendFault>
-        {
-            let domain = backend.domain();
-            Err(hellas_channel::work::admission::AdmissionError::Unsupported(domain).into())
-        }
+        hellas_channel::refuse_work_admission!();
 
         async fn execute(
             &self,
@@ -1092,14 +1029,7 @@ async fn one_channel_runs_fetch_then_compute_with_per_job_retention_and_durable_
     use hellas_channel::work::admit_payment;
     struct Backend;
     impl WorkBackend for Backend {
-        fn try_admit(
-            &self,
-            backend: &hellas_channel::work::admission::BackendKey,
-            _caller: hellas_auth::PublicKey,
-        ) -> Result<hellas_channel::work::admission::WorkPermit, BackendFault> {
-            let domain = backend.domain();
-            Err(hellas_channel::work::admission::AdmissionError::Unsupported(domain).into())
-        }
+        hellas_channel::refuse_work_admission!();
         async fn execute(&self, input: Admitted) -> Result<Vec<OutputEventEnvelope>, BackendFault> {
             if input.capacity_domain() == hellas_channel::work::admission::CapacityDomain::Fetch {
                 assert!(matches!(

@@ -1,6 +1,7 @@
 //! The daemon's single configuration document. Runtime credentials are write-only.
 use hellas_attestation::{AppleAppId, AppleCdHash};
 use hellas_auth::authority::ResourceId;
+use hellas_providers::HttpCredentialConfig;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, net::SocketAddr, num::NonZeroUsize, path::PathBuf};
 mod entries;
@@ -45,10 +46,7 @@ pub struct Execution {
 pub struct Limits {
     pub requests_per_minute: Option<std::num::NonZeroU64>,
 }
-const fn default_http_zdr() -> bool {
-    true
-}
-const fn default_http_require_auth() -> bool {
+const fn http_protection_enabled() -> bool {
     true
 }
 
@@ -57,12 +55,12 @@ const fn default_http_require_auth() -> bool {
 pub enum Listener {
     Http {
         bind: SocketAddr,
-        #[serde(default = "default_http_zdr")]
+        #[serde(default = "http_protection_enabled")]
         zdr: bool,
         /// Require a gateway bearer on every request. `false` is accepted only
         /// for a loopback bind, and then admits bearer-less requests whose Host
         /// is loopback and that carry no cross-origin browser `Origin`.
-        #[serde(default = "default_http_require_auth")]
+        #[serde(default = "http_protection_enabled")]
         require_auth: bool,
     },
     Iroh {
@@ -76,8 +74,8 @@ impl Listener {
     pub fn http(bind: SocketAddr) -> Self {
         Self::Http {
             bind,
-            zdr: default_http_zdr(),
-            require_auth: default_http_require_auth(),
+            zdr: http_protection_enabled(),
+            require_auth: http_protection_enabled(),
         }
     }
 }
@@ -150,24 +148,12 @@ pub enum Upstream {
         #[serde(default)]
         allow_private_addresses: bool,
         #[serde(default)]
-        credentials: Vec<Credential>,
+        credentials: Vec<HttpCredentialConfig>,
         /// The operations this backend's credentials serve its own gateway.
         /// Without it the backend is generic egress and sends no credential.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resource: Option<hellas_fetch::HttpResource>,
     },
-}
-/// The value of one header that signed operations at `origin` replace.
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Credential {
-    #[serde(default = "web_pki")]
-    pub trust_roots: hellas_fetch::HttpTrustRoots,
-    pub origin: String,
-    pub header_name: String,
-    /// A literal `secret` is write-only: it is kept in the private journal.
-    #[serde(flatten)]
-    pub source: hellas_providers::HttpSecretConfig,
 }
 
 impl Document {
@@ -248,7 +234,7 @@ impl Document {
     /// credential already at the same backend and position, as the node's
     /// own configuration set it.
     pub fn refuse_new_references(&self, current: &Self) -> Result<(), &'static str> {
-        fn credentials<'d>(document: &'d Document, id: &str) -> &'d [Credential] {
+        fn credentials<'d>(document: &'d Document, id: &str) -> &'d [HttpCredentialConfig] {
             match document.backends.get(id).map(|backend| &backend.kind) {
                 Some(BackendKind::Fetch {
                     upstream: Upstream::Http { credentials, .. },
@@ -436,7 +422,3 @@ impl Document {
 
 #[cfg(test)]
 mod tests;
-
-fn web_pki() -> hellas_fetch::HttpTrustRoots {
-    hellas_fetch::HttpTrustRoots::WebPki
-}

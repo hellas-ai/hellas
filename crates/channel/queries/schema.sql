@@ -1,5 +1,8 @@
+-- Ignore only the implicit primary key index of SQLx's own table.
 SELECT
-    count(*) AS "tables!",
-    count(CASE WHEN name = '_sqlx_migrations' THEN 1 END) AS "managed!"
+    count(*) AS "objects!",
+    count(
+        CASE WHEN type = 'table' AND name = '_sqlx_migrations' THEN 1 END
+    ) AS "managed!"
 FROM sqlite_schema
-WHERE type = 'table';
+WHERE NOT (type = 'index' AND tbl_name = '_sqlx_migrations' AND sql IS NULL);

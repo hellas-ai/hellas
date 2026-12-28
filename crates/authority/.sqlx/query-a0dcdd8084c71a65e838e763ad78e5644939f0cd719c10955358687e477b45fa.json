@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n    resource,\n    policy,\n    health\nFROM provider_resource;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "resource",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_resource",
+            "name": "resource"
+          }
+        }
+      },
+      {
+        "name": "policy",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_resource",
+            "name": "policy"
+          }
+        }
+      },
+      {
+        "name": "health",
+        "ordinal": 2,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_resource",
+            "name": "health"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "a0dcdd8084c71a65e838e763ad78e5644939f0cd719c10955358687e477b45fa"
+}

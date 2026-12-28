@@ -1,0 +1,206 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n    side,\n    work,\n    payer,\n    nonce,\n    authorization,\n    selection,\n    payer_signature,\n    worker_signature,\n    phase,\n    pending,\n    result,\n    result_signature,\n    terminal,\n    cumulative,\n    tree,\n    witness\nFROM paid_work\nWHERE book = ?\nORDER BY payer, cumulative;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "side",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "paid_work",
+            "name": "side"
+          }
+        }
+      },
+      {
+        "name": "work",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_work",
+            "name": "work"
+          }
+        }
+      },
+      {
+        "name": "payer",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "paid_work",
+            "name": "payer"
+          }
+        }
+      },
+      {
+        "name": "nonce",
+        "ordinal": 3,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_work",
+            "name": "nonce"
+          }
+        }
+      },
+      {
+        "name": "authorization",
+        "ordinal": 4,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_work",
+            "name": "authorization"
+          }
+        }
+      },
+      {
+        "name": "selection",
+        "ordinal": 5,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_work",
+            "name": "selection"
+          }
+        }
+      },
+      {
+        "name": "payer_signature",
+        "ordinal": 6,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_work",
+            "name": "payer_signature"
+          }
+        }
+      },
+      {
+        "name": "worker_signature",
+        "ordinal": 7,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_work",
+            "name": "worker_signature"
+          }
+        }
+      },
+      {
+        "name": "phase",
+        "ordinal": 8,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "paid_work",
+            "name": "phase"
+          }
+        }
+      },
+      {
+        "name": "pending",
+        "ordinal": 9,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "paid_work",
+            "name": "pending"
+          }
+        }
+      },
+      {
+        "name": "result",
+        "ordinal": 10,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_work",
+            "name": "result"
+          }
+        }
+      },
+      {
+        "name": "result_signature",
+        "ordinal": 11,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_work",
+            "name": "result_signature"
+          }
+        }
+      },
+      {
+        "name": "terminal",
+        "ordinal": 12,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_work",
+            "name": "terminal"
+          }
+        }
+      },
+      {
+        "name": "cumulative",
+        "ordinal": 13,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_work",
+            "name": "cumulative"
+          }
+        }
+      },
+      {
+        "name": "tree",
+        "ordinal": 14,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_work",
+            "name": "tree"
+          }
+        }
+      },
+      {
+        "name": "witness",
+        "ordinal": 15,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_work",
+            "name": "witness"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "1b98ddf1bbdfbab58cfeb18a2c7c335251af1724e56da94f092ceb1d94a889dd"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO provider_meta (\n    id,\n    format,\n    network,\n    authority_id,\n    revision,\n    clock,\n    budgets,\n    resources,\n    allowances,\n    histories,\n    channels,\n    works,\n    holds\n) VALUES (\n    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?\n);\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 13
+    },
+    "nullable": []
+  },
+  "hash": "ba0d5db5d2aad46ec274618c651ca3a55c231ea6be71ce0818047209aae2ff3d"
+}

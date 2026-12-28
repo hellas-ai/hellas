@@ -22,7 +22,9 @@ use hellas_channel::work_close::{CloseProgress, TxSink};
 use hellas_channel::work_handshake::{PaymentAdmission, SetupEndpoint, SetupService};
 use hellas_channel::work_open::{SetupAdvance, SetupDriveError, SetupProgress, SetupQuery};
 use hellas_channel::work_store::setup::SetupEnd;
-use hellas_channel::work_store::{ChannelStore, SetupStore, discover_setups};
+use hellas_channel::work_store::{
+    ChannelStore, SetupStore, discover_setups, scan_initialized_channels,
+};
 use hellas_kernel::{NetworkId, Secp256k1Signer, Secp256k1Verifier};
 use hellas_rpc::call::{WithTrailer, with_trailer as wt};
 use hellas_rpc::pb::work::{
@@ -51,7 +53,7 @@ pub enum PaidProviderError {
     Store(#[from] hellas_channel::work_store::WorkStoreError),
     #[error("provider setup has no durable offer or its signing identity differs")]
     InvalidOffer,
-    #[error("channel journal has no recovered setup binding: {}", path.display())]
+    #[error("channel has no recovered setup binding: {}", path.display())]
     UnmatchedChannel { path: PathBuf },
     #[error("paid-work observer task failed")]
     Task(#[from] tokio::task::JoinError),
@@ -77,7 +79,7 @@ pub enum PaidProviderError {
     Query(#[from] hellas_chain::QueryError),
     #[error(transparent)]
     CatchUp(#[from] hellas_channel::work_close::CatchUpError),
-    #[error("cannot discover work journals under {}: {source}", path.display())]
+    #[error("cannot discover paid work under {}: {source}", path.display())]
     Discover {
         path: PathBuf,
         source: hellas_channel::work_store::WorkStoreError,
@@ -1262,8 +1264,8 @@ impl WorkRunner {
 }
 
 impl WorkRunner {
-    /// Discovers provider journals and mounts configured routes. Unrouted journals
-    /// are still driven through close. Unreadable or unbound journals fail
+    /// Recover provider books and mount configured routes. Unrouted channels
+    /// are still driven through close. Unreadable or unbound books fail
     /// startup before content recovery can permit collection.
     pub async fn discover(
         config: WorkRunnerConfig,
@@ -1273,49 +1275,26 @@ impl WorkRunner {
         if let Some(content) = &setup_mount.2 {
             crate::chain_home::bind_provider_content(&config.chain, content)?;
         }
-        let found = discover_setups(&config.journal_root(), config.network())
+        let journal_root = config.journal_root();
+        let found = discover_setups(&journal_root, config.network())
             .await
             .map_err(|source| PaidProviderError::Discover {
-                path: config.journal_root().into_path_buf(),
+                path: journal_root.to_path_buf(),
                 source,
             })?;
         if !found.unidentified.is_empty() {
             return Err(PaidProviderError::InvalidOffer);
         }
-        let journal_root = config.journal_root();
         // Every initialized channel must be claimed before the global disk
         // recovery barrier can permit collection or new reservations.
-        use hellas_channel::work_store::journal::{Journal, JournalKind};
-        let mut unmatched = BTreeMap::new();
-        for stem in Journal::stems(&journal_root)
-            .map_err(hellas_channel::work_store::WorkStoreError::from)?
-        {
-            if !stem.starts_with("channel-") {
-                continue;
-            }
-            let (identity, replay) = Journal::inspect(&journal_root, &stem)
-                .await
-                .map_err(hellas_channel::work_store::WorkStoreError::from)?;
-            if identity.kind != JournalKind::Channel
-                || stem != format!("channel-{}", hex::encode(identity.key))
-            {
-                return Err(PaidProviderError::UnmatchedChannel {
-                    path: Journal::path(&journal_root, &stem),
-                });
-            }
-            if replay.checkpoint.is_some() || !replay.records.is_empty() {
-                unmatched.insert(identity.key, Journal::path(&journal_root, &stem));
-            }
-        }
+        let mut unmatched =
+            scan_initialized_channels(&journal_root, config.network(), hellas_kernel::Side::B)
+                .await?;
         let mut clocks = Vec::new();
         let mut registry = BTreeMap::new();
-        for setup in found
-            .setups
-            .into_iter()
-            .filter(|s| s.side == hellas_kernel::Side::B)
-        {
-            let mut store = SetupStore::open(
-                &config.journal_root(),
+        for setup in found.setups {
+            let mut store = SetupStore::open_existing(
+                &journal_root,
                 config.network(),
                 setup.setup_id,
                 hellas_kernel::Side::B,
@@ -1346,7 +1325,7 @@ impl WorkRunner {
                 _ => None,
             };
             if let Some((channel, _)) = &mut recovered {
-                unmatched.remove(&ChannelStore::journal_key(channel.state().channel()));
+                unmatched.remove(&channel.state().channel().id());
                 if channel.state().is_settled() {
                     channel.close().await?;
                     store.close().await;
@@ -1365,8 +1344,10 @@ impl WorkRunner {
             }
             clocks.push(clock);
         }
-        if let Some((_, path)) = unmatched.into_iter().next() {
-            return Err(PaidProviderError::UnmatchedChannel { path });
+        if !unmatched.is_empty() {
+            return Err(PaidProviderError::UnmatchedChannel {
+                path: journal_root.into_path_buf(),
+            });
         }
         work_mount
             .setups

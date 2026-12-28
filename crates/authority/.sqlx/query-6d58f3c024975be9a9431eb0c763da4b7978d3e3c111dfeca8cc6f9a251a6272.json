@@ -1,0 +1,170 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n    id,\n    format,\n    network,\n    authority_id,\n    revision,\n    clock,\n    budgets,\n    resources,\n    allowances,\n    histories,\n    channels,\n    works,\n    holds\nFROM provider_meta;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "provider_meta",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "format",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "provider_meta",
+            "name": "format"
+          }
+        }
+      },
+      {
+        "name": "network",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "provider_meta",
+            "name": "network"
+          }
+        }
+      },
+      {
+        "name": "authority_id",
+        "ordinal": 3,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_meta",
+            "name": "authority_id"
+          }
+        }
+      },
+      {
+        "name": "revision",
+        "ordinal": 4,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_meta",
+            "name": "revision"
+          }
+        }
+      },
+      {
+        "name": "clock",
+        "ordinal": 5,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_meta",
+            "name": "clock"
+          }
+        }
+      },
+      {
+        "name": "budgets",
+        "ordinal": 6,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "provider_meta",
+            "name": "budgets"
+          }
+        }
+      },
+      {
+        "name": "resources",
+        "ordinal": 7,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "provider_meta",
+            "name": "resources"
+          }
+        }
+      },
+      {
+        "name": "allowances",
+        "ordinal": 8,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "provider_meta",
+            "name": "allowances"
+          }
+        }
+      },
+      {
+        "name": "histories",
+        "ordinal": 9,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "provider_meta",
+            "name": "histories"
+          }
+        }
+      },
+      {
+        "name": "channels",
+        "ordinal": 10,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "provider_meta",
+            "name": "channels"
+          }
+        }
+      },
+      {
+        "name": "works",
+        "ordinal": 11,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "provider_meta",
+            "name": "works"
+          }
+        }
+      },
+      {
+        "name": "holds",
+        "ordinal": 12,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "provider_meta",
+            "name": "holds"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "6d58f3c024975be9a9431eb0c763da4b7978d3e3c111dfeca8cc6f9a251a6272"
+}

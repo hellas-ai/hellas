@@ -38,16 +38,7 @@ impl Case {
         allowance.definition.enabled = self != Self::Paused;
         let mut node = Node::bootstrap(path)
             .with_allowance(allowance)
-            .with_grant(
-                ids::FRIEND_GRANT,
-                Rights::new(authority(), FRIEND)
-                    .allow(
-                        crate::grant_service::WORK_EXECUTE,
-                        crate::grant_service::allowance_resource(authority(), ids::ALLOWANCE),
-                    )
-                    .valid_until(UnixMillis(u64::MAX))
-                    .build(),
-            )
+            .with_grant(ids::FRIEND_GRANT, friend_execution())
             .build()
             .await;
         if self == Self::StaleNonce {

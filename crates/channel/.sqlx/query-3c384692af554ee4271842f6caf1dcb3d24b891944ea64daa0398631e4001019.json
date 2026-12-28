@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT revision, predecessor, bundle\nFROM setup_revision\nWHERE network = ? AND setup_id = ?\nORDER BY revision;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "revision",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "setup_revision",
+            "name": "revision"
+          }
+        }
+      },
+      {
+        "name": "predecessor",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "setup_revision",
+            "name": "predecessor"
+          }
+        }
+      },
+      {
+        "name": "bundle",
+        "ordinal": 2,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "setup_revision",
+            "name": "bundle"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "3c384692af554ee4271842f6caf1dcb3d24b891944ea64daa0398631e4001019"
+}

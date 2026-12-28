@@ -14,16 +14,7 @@ async fn compute_node(
     Node::bootstrap(path)
         .with_capacity(Capacity::new(4))
         .with_allowance(allowance)
-        .with_grant(
-            ids::FRIEND_GRANT,
-            Rights::new(authority(), FRIEND)
-                .allow(
-                    crate::grant_service::WORK_EXECUTE,
-                    crate::grant_service::allowance_resource(authority(), ids::ALLOWANCE),
-                )
-                .valid_until(UnixMillis(u64::MAX))
-                .build(),
-        )
+        .with_grant(ids::FRIEND_GRANT, friend_execution())
         .build()
         .await
 }
@@ -93,7 +84,7 @@ async fn small_compute_grant_runs_and_settles_one_request_without_tokens_or_devi
 }
 
 #[tokio::test]
-async fn oversized_compute_grant_is_refused_before_reserving_capacity_or_journaling_acceptance() {
+async fn oversized_compute_grant_is_refused_before_reserving_capacity_or_committing_acceptance() {
     let directory = tempfile::tempdir().unwrap();
     let mut policy = work_policy();
     policy.limits.max_output_bytes = 64 << 20;
@@ -114,7 +105,7 @@ async fn oversized_compute_grant_is_refused_before_reserving_capacity_or_journal
         ),
         GrantRefusalCode::StateCapacity
     );
-    // The refusal may only tick the journal's clock.
+    // The refusal may only tick the store's clock.
     let after = world.snapshot().await;
     assert_eq!(after, before.at(after.now()));
     assert_eq!(backend.calls.load(Ordering::SeqCst), 0);

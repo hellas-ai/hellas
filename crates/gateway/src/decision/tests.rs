@@ -70,9 +70,6 @@ impl WorkExecutionBackend for Fake {
             Ok(WorkEvent::Output(ComputeEvent::Done { output, provider })),
         ])))
     }
-    fn drain(&self) -> futures::future::BoxFuture<'_, Result<(), crate::WorkShutdownError>> {
-        Box::pin(async { Ok(()) })
-    }
 }
 async fn app(work: Arc<Fake>) -> Router {
     crate::router::router(

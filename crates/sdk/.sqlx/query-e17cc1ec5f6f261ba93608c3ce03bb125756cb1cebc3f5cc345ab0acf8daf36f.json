@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE duty SET expired = ?\nWHERE setup = ? AND channel IS NULL AND expired IS NULL;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "e17cc1ec5f6f261ba93608c3ce03bb125756cb1cebc3f5cc345ab0acf8daf36f"
+}

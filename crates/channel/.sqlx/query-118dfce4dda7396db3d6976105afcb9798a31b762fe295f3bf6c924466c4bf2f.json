@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM paid_work\nWHERE book = ? AND work = ? AND terminal IS NOT NULL;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "118dfce4dda7396db3d6976105afcb9798a31b762fe295f3bf6c924466c4bf2f"
+}

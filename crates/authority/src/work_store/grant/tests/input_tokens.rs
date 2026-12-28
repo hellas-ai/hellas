@@ -154,15 +154,15 @@ async fn an_input_token_limit_refuses_windows_that_cannot_count_it() {
 
 #[tokio::test]
 async fn crash_recovery_charges_metered_work_once() {
-    for checkpoint in [false, true] {
+    for inspect in [false, true] {
         let directory = tempfile::tempdir().unwrap();
         let mut node = work_node(directory.path()).build().await;
         let mut jobs = Vec::new();
         for nonce in 1..=3 {
             jobs.push(running(&mut node, nonce).await);
         }
-        if checkpoint {
-            node.store.rotate().await.unwrap();
+        if inspect {
+            node.store.assert_persisted().await.unwrap();
         }
         let expected_input = 3 * crate::test_support::PROPOSAL_BODY.len() as u64;
         let expected_cached = 0;

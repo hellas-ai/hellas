@@ -32,15 +32,7 @@ async fn fetch_streams_before_terminal_then_pays_once_with_metadata_only_journal
 
     struct PausedFetch(Arc<tokio::sync::Notify>);
     impl WorkBackend for PausedFetch {
-        fn try_admit(
-            &self,
-            backend: &hellas_channel::work::admission::BackendKey,
-            _caller: hellas_auth::PublicKey,
-        ) -> Result<hellas_channel::work::admission::WorkPermit, hellas_channel::work::BackendFault>
-        {
-            let domain = backend.domain();
-            Err(hellas_channel::work::admission::AdmissionError::Unsupported(domain).into())
-        }
+        hellas_channel::refuse_work_admission!();
 
         async fn execute(
             &self,
@@ -70,19 +62,7 @@ async fn fetch_streams_before_terminal_then_pays_once_with_metadata_only_journal
         let proposal = JobProposal {
             prepared_input: input_with_assurance(Retention::Ephemeral, assurance),
         };
-        let request = client
-            .propose(
-                &proposal,
-                &hellas_channel::test_support::channel::program_content().await,
-                None,
-            )
-            .await
-            .unwrap();
-        let id = {
-            let response = accept_uploaded_client(&service, &client, &request).await;
-            client.client().await.unwrap().accepted(&response).await
-        }
-        .unwrap();
+        let id = accept_fetch(&service, &mut client, &proposal).await;
         let release = Arc::new(tokio::sync::Notify::new());
         let worker = {
             let service = service.clone();
@@ -190,11 +170,7 @@ async fn invalid_paid_authorizations_never_invoke_fetch() {
         let service = service(provider_dir.path()).await;
         let mut client = client_endpoint(client_dir.path()).await;
         let mut request = client
-            .propose(
-                &proposal(),
-                &hellas_channel::test_support::channel::program_content().await,
-                None,
-            )
+            .propose(&proposal(), &fixture::program_content().await, None)
             .await
             .unwrap();
         let mut authorization = WorkAuthorization::decode(&request.authorization).unwrap();
@@ -375,7 +351,7 @@ async fn store_for(
 ) -> ChannelStore {
     let content = hellas_channel::test_support::channel::content_store(root).await;
     let location = StoreLocation::for_test(root);
-    let mut store = ChannelStore::open(
+    let mut store = ChannelStore::open_fixture(
         &location,
         ready.channel().clone(),
         role,
@@ -397,6 +373,25 @@ async fn service(root: &std::path::Path) -> WorkService {
     )
 }
 
+async fn accept_fetch(
+    service: &WorkService,
+    client: &mut ClientService,
+    proposal: &JobProposal,
+) -> Digest {
+    let request = client
+        .propose(proposal, &fixture::program_content().await, None)
+        .await
+        .unwrap();
+    let response = accept_uploaded_client(service, client, &request).await;
+    client
+        .client()
+        .await
+        .unwrap()
+        .accepted(&response)
+        .await
+        .unwrap()
+}
+
 async fn client_endpoint(root: &std::path::Path) -> ClientService {
     let store = store_for(root, &fetch_ready(), hellas_kernel::Side::A).await;
     hellas_channel::test_support::channel::client_service(
@@ -413,15 +408,7 @@ async fn paid_fetch_larger_than_a_wire_frame_streams_and_pays_without_disk_paylo
     use hellas_wire::{Dispatcher, StreamTransport, mux::MuxTransport};
     struct LargeFetch;
     impl WorkBackend for LargeFetch {
-        fn try_admit(
-            &self,
-            backend: &hellas_channel::work::admission::BackendKey,
-            _caller: hellas_auth::PublicKey,
-        ) -> Result<hellas_channel::work::admission::WorkPermit, hellas_channel::work::BackendFault>
-        {
-            let domain = backend.domain();
-            Err(hellas_channel::work::admission::AdmissionError::Unsupported(domain).into())
-        }
+        hellas_channel::refuse_work_admission!();
 
         async fn execute(
             &self,
@@ -465,21 +452,14 @@ async fn paid_fetch_larger_than_a_wire_frame_streams_and_pays_without_disk_paylo
         .unwrap(),
     );
     let prepared = input_under(&profile, Retention::Ephemeral, Assurance::ProducerSigned);
-    let request = client
-        .propose(
-            &JobProposal {
-                prepared_input: prepared.clone(),
-            },
-            &hellas_channel::test_support::channel::program_content().await,
-            None,
-        )
-        .await
-        .unwrap();
-    let id = {
-        let response = accept_uploaded_client(&service, &client, &request).await;
-        client.client().await.unwrap().accepted(&response).await
-    }
-    .unwrap();
+    let id = accept_fetch(
+        &service,
+        &mut client,
+        &JobProposal {
+            prepared_input: prepared.clone(),
+        },
+    )
+    .await;
     run_accepted_work(&service, &ready, &LargeFetch, id, None)
         .await
         .unwrap();
@@ -552,19 +532,7 @@ async fn streamed_fetch_cannot_pay_without_a_complete_authenticated_terminal() {
         let mut client = client_endpoint(client_dir.path()).await;
         let service = service(provider_dir.path()).await;
         let proposal = proposal();
-        let request = client
-            .propose(
-                &proposal,
-                &hellas_channel::test_support::channel::program_content().await,
-                None,
-            )
-            .await
-            .unwrap();
-        let id = {
-            let response = accept_uploaded_client(&service, &client, &request).await;
-            client.client().await.unwrap().accepted(&response).await
-        }
-        .unwrap();
+        let id = accept_fetch(&service, &mut client, &proposal).await;
         run_accepted_work(&service, &fetch_ready(), &FetchBackend::default(), id, None)
             .await
             .unwrap();
@@ -690,15 +658,7 @@ async fn streamed_fetch_cannot_pay_without_a_complete_authenticated_terminal() {
 struct FetchBackend(AtomicUsize);
 
 impl WorkBackend for FetchBackend {
-    fn try_admit(
-        &self,
-        backend: &hellas_channel::work::admission::BackendKey,
-        _caller: hellas_auth::PublicKey,
-    ) -> Result<hellas_channel::work::admission::WorkPermit, hellas_channel::work::BackendFault>
-    {
-        let domain = backend.domain();
-        Err(hellas_channel::work::admission::AdmissionError::Unsupported(domain).into())
-    }
+    hellas_channel::refuse_work_admission!();
 
     async fn execute(
         &self,
@@ -742,19 +702,7 @@ async fn fetch_is_run_delivered_and_paid_without_provider_disk_bodies() {
     let service = service(provider_dir.path()).await;
     let backend = FetchBackend::default();
     let proposal = proposal();
-    let request = client
-        .propose(
-            &proposal,
-            &hellas_channel::test_support::channel::program_content().await,
-            None,
-        )
-        .await
-        .unwrap();
-    let id = {
-        let response = accept_uploaded_client(&service, &client, &request).await;
-        client.client().await.unwrap().accepted(&response).await
-    }
-    .unwrap();
+    let id = accept_fetch(&service, &mut client, &proposal).await;
     assert_no_bodies(provider_dir.path());
     assert!(matches!(
         run_accepted_work(&service, &fetch_ready(), &backend, id, None)
@@ -858,19 +806,7 @@ async fn restarting_an_accepted_fetch_never_reinvokes_from_a_missing_payload() {
     let client_dir = temp();
     let mut client = client_endpoint(client_dir.path()).await;
     let service_before = service(provider_dir.path()).await;
-    let request = client
-        .propose(
-            &proposal(),
-            &hellas_channel::test_support::channel::program_content().await,
-            None,
-        )
-        .await
-        .unwrap();
-    let id = {
-        let response = accept_uploaded_client(&service_before, &client, &request).await;
-        client.client().await.unwrap().accepted(&response).await
-    }
-    .unwrap();
+    let id = accept_fetch(&service_before, &mut client, &proposal()).await;
     close_content(&service_before).await;
     drop(service_before);
     let backend = FetchBackend::default();
@@ -893,11 +829,7 @@ async fn fetch_refuses_payload_journals_and_retention_requests() {
     };
     assert!(
         client
-            .propose(
-                &retained,
-                &hellas_channel::test_support::channel::program_content().await,
-                None
-            )
+            .propose(&retained, &fixture::program_content().await, None)
             .await
             .is_err()
     );
@@ -971,19 +903,7 @@ async fn fetch_output_limits_include_terminal_and_bad_results_are_never_payable(
     let client_dir = temp();
     let mut client = client_endpoint(client_dir.path()).await;
     let service = service(provider_dir.path()).await;
-    let request = client
-        .propose(
-            &proposal(),
-            &hellas_channel::test_support::channel::program_content().await,
-            None,
-        )
-        .await
-        .unwrap();
-    let id = {
-        let response = accept_uploaded_client(&service, &client, &request).await;
-        client.client().await.unwrap().accepted(&response).await
-    }
-    .unwrap();
+    let id = accept_fetch(&service, &mut client, &proposal()).await;
     let RunAdmission::Invoke(input) = service.begin_run(id, &fetch_ready()).await.unwrap() else {
         panic!("first Fetch dispatch");
     };
@@ -1050,19 +970,7 @@ async fn app_attest_paid_fetch_uses_the_signed_scheme_without_disk_payloads() {
     let proposal = JobProposal {
         prepared_input: input_with_assurance(Retention::Ephemeral, Assurance::AppleAppAttest),
     };
-    let request = client
-        .propose(
-            &proposal,
-            &hellas_channel::test_support::channel::program_content().await,
-            None,
-        )
-        .await
-        .unwrap();
-    let id = {
-        let response = accept_uploaded_client(&service, &client, &request).await;
-        client.client().await.unwrap().accepted(&response).await
-    }
-    .unwrap();
+    let id = accept_fetch(&service, &mut client, &proposal).await;
     let backend = FetchBackend::default();
     assert!(matches!(
         run_accepted_work(&service, &fetch_ready(), &backend, id, None)

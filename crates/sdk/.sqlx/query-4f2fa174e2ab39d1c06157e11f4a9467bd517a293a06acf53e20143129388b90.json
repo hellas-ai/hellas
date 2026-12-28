@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE duty SET pending = NULL WHERE setup = ?;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "4f2fa174e2ab39d1c06157e11f4a9467bd517a293a06acf53e20143129388b90"
+}

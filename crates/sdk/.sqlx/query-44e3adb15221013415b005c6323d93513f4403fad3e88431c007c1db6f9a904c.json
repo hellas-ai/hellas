@@ -1,0 +1,81 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n    output,\n    transcript,\n    provider_key,\n    finished,\n    reported,\n    result IS NOT NULL AS \"available!: bool\"\nFROM completion\nWHERE owner = ? AND network = ? AND operation = ?;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "output",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "completion",
+            "name": "output"
+          }
+        }
+      },
+      {
+        "name": "transcript",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "completion",
+            "name": "transcript"
+          }
+        }
+      },
+      {
+        "name": "provider_key",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "completion",
+            "name": "provider_key"
+          }
+        }
+      },
+      {
+        "name": "finished",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "completion",
+            "name": "finished"
+          }
+        }
+      },
+      {
+        "name": "reported",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "completion",
+            "name": "reported"
+          }
+        }
+      },
+      {
+        "name": "available!: bool",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "44e3adb15221013415b005c6323d93513f4403fad3e88431c007c1db6f9a904c"
+}

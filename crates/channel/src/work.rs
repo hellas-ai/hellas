@@ -128,14 +128,15 @@ pub use stream::{PaidProgress, PaidResultStream, ProgressError, fetch_result_str
 mod content;
 use commonware_runtime::Clock as _;
 use content::content_refusal;
+use hellas_rpc::ContentRef;
 use hellas_rpc::protocol::content::{decode_reference, encode_reference};
-use hellas_rpc::{ContentId, ContentRef};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use crate::endpoint_lock::{EndpointGuard, EndpointLock};
+use crate::work_store::decision::{self, PaymentPlan};
 
 use hellas_kernel::{
     Decode as _, LaneCert, Move, Secp256k1Signer, Secp256k1Verifier, Side, Sig, SigVerifier as _,
@@ -158,7 +159,7 @@ use crate::work_close::{
 
 use crate::work_store::channel::UploadState;
 use crate::work_store::{
-    Channel, ChannelRecord, ChannelStateError, ChannelStore, JobPhase, JobState, PaidCertificate,
+    Channel, ChannelRecord, ChannelStateError, ChannelStore, JobPhase, PaidCertificate,
     TerminalOutcome, WorkStoreError,
 };
 use hellas_auth::Digest;
@@ -337,7 +338,7 @@ impl From<WorkStoreError> for Refusal {
     fn from(error: WorkStoreError) -> Self {
         let code = match &error {
             WorkStoreError::Channel(channel) => channel_refusal(channel),
-            WorkStoreError::Journal(_) | WorkStoreError::Setup(_) | WorkStoreError::Content(_) => {
+            WorkStoreError::Storage(_) | WorkStoreError::Setup(_) | WorkStoreError::Content(_) => {
                 WorkRefusal::Unavailable
             }
         };
@@ -605,42 +606,6 @@ impl PaidEndpoint {
         Ok((authorization, client_signature, work_id))
     }
 
-    fn prior_acceptance(
-        &self,
-        authorization: &WorkAuthorization,
-        work_id: Digest,
-    ) -> Result<Option<Sig>, Refusal> {
-        // A question already answered is answered again, with the same
-        // bytes and without re-deciding it. The deadlines are not
-        // rechecked here on purpose: this co-signature is already
-        // durable and already the client's, and a height that has passed
-        // since cannot unsay it.
-        if let Some(retained) = self.retained_signature(work_id) {
-            return Ok(Some(retained));
-        }
-        if let Some(terminal) = self.state().terminal_by_id(work_id) {
-            return Err(Refusal::new(
-                WorkRefusal::Conflict,
-                format!("the job ended permanently as {}", terminal.outcome.name()),
-            ));
-        }
-        let (finalized_height, _) = self.state().cursor();
-        let acceptance = self
-            .state()
-            .channel()
-            .deadlines(authorization)?
-            .acceptance
-            .get();
-        if finalized_height > acceptance {
-            return Err(PaidWorkError::AcceptanceExpired {
-                height: finalized_height,
-                deadline: acceptance,
-            }
-            .into());
-        }
-        Ok(None)
-    }
-
     async fn decide(
         &mut self,
         request: &AcceptWorkRequest,
@@ -649,7 +614,7 @@ impl PaidEndpoint {
         proposal: (WorkAuthorization, Sig, Digest),
     ) -> Result<(Digest, Sig), Refusal> {
         let (authorization, client_signature, work_id) = proposal;
-        if let Some(retained) = self.prior_acceptance(&authorization, work_id)? {
+        if let Some(retained) = decision::prior_acceptance(self.state(), &authorization, work_id)? {
             self.store.reconcile_content(false).await?;
             return Ok((work_id, retained));
         }
@@ -771,14 +736,6 @@ impl PaidEndpoint {
             accepted(work_id);
         }
         Ok((work_id, signature))
-    }
-
-    /// Returns this endpoint's co-signature over `work_id`, if it has
-    /// already given one.
-    fn retained_signature(&self, work_id: Digest) -> Option<Sig> {
-        self.state()
-            .job_by_id(work_id)
-            .and_then(JobState::provider_signature)
     }
 
     /// Decides whether the backend may be invoked for `work_id`, and
@@ -1108,7 +1065,6 @@ impl PaidEndpoint {
         let certificate = earned_certificate(&request.certificate)
             .ok_or(PaymentError::Malformed("certificate"))?;
         let binding = PaymentBindingV1::decode(&request.binding)?;
-        let work_id = binding.work_id;
         let binding_signature = signature(&request.binding_signature)
             .ok_or(PaymentError::Malformed("binding signature"))?;
         let certificate_signature = signature(&request.certificate_signature)
@@ -1120,78 +1076,22 @@ impl PaidEndpoint {
             self.observation.check(now).is_err()
         };
 
-        let signed_result = self
-            .state()
-            .job_by_id(work_id)
-            .and_then(|job| job.result().copied())
-            .or_else(|| {
-                self.state()
-                    .terminal_by_id(work_id)
-                    .and_then(|terminal| match &terminal.outcome {
-                        TerminalOutcome::Certified { signed_result, .. } => Some(**signed_result),
-                        _ => None,
-                    })
-            })
-            .ok_or_else(|| {
-                WorkStoreError::Channel(
-                    if let Some(terminal) = self.state().terminal_by_id(work_id) {
-                        ChannelStateError::Terminated {
-                            step: "crediting a payment",
-                            outcome: terminal.outcome.name(),
-                        }
-                    } else if let Some(job) = self.state().job_by_id(work_id) {
-                        ChannelStateError::WrongPhase {
-                            step: "crediting a payment",
-                            phase: job.phase().name(),
-                        }
-                    } else {
-                        ChannelStateError::WrongChannel {
-                            field: "binding work_id",
-                        }
-                    },
-                )
-            })?;
-        let outcome = TerminalOutcome::Certified {
-            settlement: self.state().receipt_settlement(work_id),
-            signed_result: Box::new(signed_result),
+        self.store.check_authority()?;
+        let verifier = Secp256k1Verifier::new();
+        let admission = decision::admit_payment(
+            self.state(),
             certificate,
-            binding: Box::new(binding),
+            Box::new(binding),
             binding_signature,
             certificate_signature,
-        };
-        let record = if defer {
-            ChannelRecord::ReceiptRetained { work_id, outcome }
-        } else {
-            ChannelRecord::JobTerminated { work_id, outcome }
-        };
-        let state = self.store.commit(record, &Secp256k1Verifier::new()).await?;
-        let cumulative = certificate.cumulative;
-        if let Some(crate::work_store::ReceiptSettlement::SettledShort { paid, shortfall }) =
-            state.receipt_settlement(work_id)
-        {
-            Err(PaymentError::SettledShort {
-                cumulative,
-                paid,
-                shortfall,
-            })
-        } else if state.receipt_settlement(work_id)
-            == Some(crate::work_store::ReceiptSettlement::Unverifiable)
-        {
-            Err(PaymentError::SettlementUnverifiable { cumulative })
-        } else if state.edge_consumed().is_some() && state.settlement().is_none() {
-            Err(PaymentError::AwaitingConfirmation { cumulative })
-        } else if cumulative <= state.ledger(certificate.payer).credited_cumulative() {
-            Ok(cumulative)
-        } else if state.pending().is_some_and(|record| {
-            !record.can_raise(
-                hellas_kernel::BlockHeight::new(state.cursor().0),
-                state.channel().payment_terms().timing.response,
-            )
-        }) {
-            Err(PaymentError::CooperativeOnly { cumulative })
-        } else {
-            Err(PaymentError::AwaitingConfirmation { cumulative })
+            defer,
+            &verifier,
+        )
+        .map_err(WorkStoreError::from)?;
+        if let Some(record) = admission.record {
+            self.store.commit(record, &verifier).await?;
         }
+        admission.status
     }
 
     /// Ends the open job as this provider's own failure.
@@ -2497,11 +2397,17 @@ impl WorkService {
                 .as_ref()
                 .map_err(|_| EndpointError::Poisoned)
                 .and_then(|endpoint| endpoint.admitting(self.context.current()).cloned());
+            let is_new_proposal = |ep: &PaidEndpoint| {
+                matches!(
+                    decision::prior_acceptance(ep.state(), &proposal.0, proposal.2),
+                    Ok(None)
+                )
+            };
             let waiting = matches!(ready, Err(EndpointError::ObservationStale))
                 && endpoint.as_ref().is_ok_and(|endpoint| {
                     endpoint.accepting
                         && !endpoint.state().is_closing()
-                        && matches!(endpoint.prior_acceptance(&proposal.0, proposal.2), Ok(None))
+                        && is_new_proposal(endpoint)
                 });
             if waiting {
                 drop(endpoint);
@@ -2510,7 +2416,7 @@ impl WorkService {
             }
             if let (Ok(held), Ok(ready)) = (&endpoint, &ready)
                 && !verified
-                && matches!(held.prior_acceptance(&proposal.0, proposal.2), Ok(None))
+                && is_new_proposal(held)
             {
                 let (height, payload) = held.state().cursor();
                 let anchor = proposal.0.anchor;
@@ -3099,11 +3005,20 @@ impl PaidEndpoint {
             if rebuilt != retained {
                 continue;
             }
-            retry = Some(job.work_id());
+            retry = Some((job.work_id(), job.prepared_input().is_empty()));
             break;
         }
 
-        if let Some(id) = retry {
+        if let Some((id, missing_input)) = retry {
+            if missing_input {
+                self.store.restore_client_input(
+                    id,
+                    proposal
+                        .prepared_input
+                        .canonical_bytes()
+                        .map_err(PaidWorkError::from)?,
+                )?;
+            }
             if let Some(proposed) = proposed {
                 proposed.store(true, Ordering::Release);
             }
@@ -3185,13 +3100,13 @@ impl PaidEndpoint {
                         selection: None,
                         authorization,
                         client_signature: signature,
-                        prepared_input: prepared_input.clone().into(),
+                        prepared_input: prepared_input.into(),
                         retained_tree: None,
                     },
                     &Secp256k1Verifier::new(),
                 )
                 .await?;
-            Ok(wire_request(&authorization, signature, prepared_input))
+            Ok(wire_request(&authorization, signature))
         }
         .await;
         if result.is_err()
@@ -3258,46 +3173,21 @@ impl PaidEndpoint {
     /// # Errors
     /// Returns [`ProposeError::NoOpenJob`] for an unknown job and
     /// [`ProposeError::JobInFlight`] if the provider already co-signed it.
+    /// [`ProposeError::Content`] if the original input needs to be supplied again.
     pub async fn resume_proposal(
         &mut self,
         work_id: Digest,
     ) -> Result<AcceptWorkRequest, ProposeError> {
-        self.store.load_retained_content(work_id).await?;
+        self.store.load_retained_input(work_id).await?;
+        let verifier = Secp256k1Verifier::new();
+        if let Some(record) = decision::retry_proposal(self.state(), work_id, &verifier)? {
+            self.store.commit(record, &verifier).await?;
+        }
         let job = self
             .state()
             .job_by_id(work_id)
             .ok_or(ProposeError::NoOpenJob)?;
-        if job.phase() != JobPhase::HalfSigned {
-            return Err(ProposeError::JobInFlight { phase: job.phase() });
-        }
-        let request = wire_request(
-            job.authorization(),
-            job.client_signature(),
-            job.prepared_input().to_vec(),
-        );
-        self.mark_proposal_pending(work_id).await?;
-        Ok(request)
-    }
-
-    async fn mark_proposal_pending(&mut self, work_id: Digest) -> Result<(), ProposeError> {
-        if self
-            .state()
-            .job_book()
-            .pending_proposal()
-            .is_some_and(|held| held != work_id)
-        {
-            return Err(ProposeError::Conflict);
-        }
-        self.store
-            .commit(
-                ChannelRecord::ProposalExchange {
-                    work_id,
-                    pending: true,
-                },
-                &Secp256k1Verifier::new(),
-            )
-            .await?;
-        Ok(())
+        Ok(wire_request(job.authorization(), job.client_signature()))
     }
 
     /// Applies one provider answer, and returns the accepted `work_id`.
@@ -3560,6 +3450,8 @@ impl PaidEndpoint {
                 &Secp256k1Verifier::new(),
             )
             .await?;
+        #[cfg(feature = "test-support")]
+        crate::test_support::paid_step("verified");
         Ok(())
     }
 
@@ -3640,22 +3532,18 @@ impl PaidEndpoint {
         work_id: Digest,
         now: SystemTime,
     ) -> Result<AdmitCertificateRequest, PaymentError> {
-        if let Some(retained) = self.state().payment(work_id) {
-            return Ok(admit_request(self.state().channel().id(), &retained));
-        }
-        if self.state().signatures_frozen() {
-            return Err(EndpointError::NotAdmitting.into());
-        }
-        self.observation.check(now)?;
-        let job = self
-            .state()
-            .job_by_id(work_id)
-            .ok_or(PaymentError::NoSuchJob)?;
-        let Some((result, result_signature)) = job.result() else {
-            return Err(PaymentError::NotPayable { phase: job.phase() });
-        };
+        self.store.check_authority()?;
         let (authorization, result, result_signature) =
-            (*job.authorization(), *result, *result_signature);
+            match decision::plan_payment(self.state(), work_id, self.observation.check(now))? {
+                PaymentPlan::Retained(retained) => {
+                    return Ok(admit_request(self.state().channel().id(), &retained));
+                }
+                PaymentPlan::Sign {
+                    authorization,
+                    result,
+                    signature,
+                } => (*authorization, *result, *signature),
+            };
 
         let (certificate, binding) = next_payment(
             self.state().channel(),
@@ -3803,18 +3691,26 @@ where
     T::Stream: 'static,
 {
     loop {
+        #[cfg(feature = "test-support")]
+        crate::test_support::paid_step("before-payment");
         let (id, request) = endpoint
             .prepare_payment(|payer| payer.next_to_admit(work_id))
             .await?;
+        #[cfg(feature = "test-support")]
+        crate::test_support::paid_step("certificate");
         let response = client.admit_certificate(request).await?;
+        #[cfg(feature = "test-support")]
+        crate::test_support::paid_step("payment-reply");
         let mut local = endpoint.client().await?;
         let credited = local.acknowledged(id, &response)?;
         // Retrying an old payment must never lower the acknowledged amount.
         let state = local.state();
-        if state
-            .payment(id)
-            .is_some_and(|p| p.certificate.payer == state.side())
+        if let Some(terminal) = state.terminal_by_id(id)
+            && terminal.proposal.authorization.worker != state.side()
         {
+            // A retry may be acknowledging a different purchase. Hand it off
+            // before the next signature can make this certificate prunable.
+            local.store.acknowledge_purchase(terminal)?;
             local.acknowledged_cumulative = local.acknowledged_cumulative.max(credited);
         }
         if id == work_id {
@@ -3851,7 +3747,11 @@ where
     T::Error: std::error::Error + Send + Sync + 'static,
     T::Stream: 'static,
 {
+    #[cfg(feature = "test-support")]
+    crate::test_support::paid_step("before-sign");
     let request = endpoint.propose(proposal, content, proposed).await?;
+    #[cfg(feature = "test-support")]
+    crate::test_support::paid_step("signed");
     content::transfer_proposal(transport, endpoint, request, content, hints).await
 }
 
@@ -3897,20 +3797,15 @@ fn acceptance_response(result: Result<(Digest, Sig), Refusal>) -> AcceptWorkResp
     }
 }
 
-fn wire_request(
-    authorization: &WorkAuthorization,
-    client_signature: Sig,
-    prepared_input: Vec<u8>,
-) -> AcceptWorkRequest {
+fn wire_request(authorization: &WorkAuthorization, client_signature: Sig) -> AcceptWorkRequest {
     AcceptWorkRequest {
         route: Some(hellas_rpc::pb::work::WorkRoute::payment(
             authorization.channel_id,
         )),
         authorization: authorization.encode(),
         client_signature: client_signature.as_bytes().to_vec(),
-        prepared_input: encode_reference(ContentRef::new(
-            ContentId::hash(&prepared_input),
-            prepared_input.len() as u64,
+        prepared_input: encode_reference(crate::model::work::rpc_content(
+            authorization.input_content,
         )),
     }
 }

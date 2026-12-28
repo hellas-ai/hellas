@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE reservation SET state = ? WHERE id = ? AND state = ?;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "a69960ec0756b69b1c1a63402ab91da621d7b38d80606b3ddd545468103e5ac2"
+}

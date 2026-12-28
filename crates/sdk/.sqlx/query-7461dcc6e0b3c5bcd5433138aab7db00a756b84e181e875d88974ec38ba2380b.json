@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE operation SET\n    revision = revision + 1,\n    generation = ?,\n    bound = ?,\n    funding = ?,\n    channel = ?,\n    setup = ?,\n    nonce = ?,\n    request = ?,\n    authorization = ?,\n    work = ?,\n    disposition = ?,\n    payment_pending = ?\nWHERE owner = ? AND network = ? AND id = ? AND revision = ?;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 15
+    },
+    "nullable": []
+  },
+  "hash": "7461dcc6e0b3c5bcd5433138aab7db00a756b84e181e875d88974ec38ba2380b"
+}

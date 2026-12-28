@@ -1,10 +1,7 @@
 //! Durable setup only submits after both consents and conclusive funding observations.
 use hellas_channel::{
     test_support::channel as fixture,
-    work_store::{
-        ObservedSetup, SetupAbort, SetupDecision, SetupEnd, SetupFault, SetupRecord,
-        SetupStateError,
-    },
+    work_store::{ObservedSetup, SetupAbort, SetupDecision, SetupRecord},
 };
 use hellas_kernel::{Secp256k1Verifier, Side};
 use std::collections::BTreeSet;
@@ -27,9 +24,9 @@ async fn the_armed_revision_is_atomic_and_replayable_before_and_after_submission
             };
             let authorized = usize::from(stage.revision()) == 2 + side.index();
             let record = if authorized {
-                let before = store.len();
+                let before = store.revision();
                 assert!(store.commit(bare, &verifier).await.is_err());
-                assert_eq!(store.len(), before);
+                assert_eq!(store.revision(), before);
                 SetupRecord::ArmedBundle {
                     bundle: stage.encode(),
                     close_descriptor: Box::new(descriptor.clone()),
@@ -38,9 +35,9 @@ async fn the_armed_revision_is_atomic_and_replayable_before_and_after_submission
                 bare
             };
             store.commit(record.clone(), &verifier).await.unwrap();
-            let len = store.len();
+            let len = store.revision();
             store.commit(record, &verifier).await.unwrap();
-            assert_eq!(store.len(), len);
+            assert_eq!(store.revision(), len);
         }
         let funds = store.state().funding_coins();
         let read = ObservedSetup {
@@ -85,7 +82,6 @@ async fn the_armed_revision_is_atomic_and_replayable_before_and_after_submission
             );
         }
         let bytes = store.state().bundle_bytes().unwrap().to_vec();
-        store.rotate().await.unwrap();
         store.close().await;
         drop(store);
         let recovered = fixture::open_setup_store(root, fixture::network(), edge, side).await;
@@ -93,22 +89,4 @@ async fn the_armed_revision_is_atomic_and_replayable_before_and_after_submission
         assert_eq!(recovered.state().close_descriptor(), Some(&descriptor));
         assert_eq!(recovered.state().open_submission_pending(), side == Side::B);
     }
-}
-
-#[test]
-fn settlement_independent_setup_outcomes_have_exact_canonical_codes() {
-    for (code, outcome) in [
-        (0, SetupEnd::Complete),
-        (1, SetupEnd::Aborted(SetupAbort::OpenExpired)),
-        (2, SetupEnd::Aborted(SetupAbort::FundingSpent)),
-        (3, SetupEnd::Faulted(SetupFault::UnexplainedState)),
-    ] {
-        let record = SetupRecord::Ended { outcome };
-        assert_eq!(record.encode().unwrap(), [3, code]);
-        assert_eq!(SetupRecord::decode(&[3, code]), Ok(record));
-    }
-    assert_eq!(
-        SetupRecord::decode(&[3, 4]),
-        Err(SetupStateError::Malformed)
-    );
 }

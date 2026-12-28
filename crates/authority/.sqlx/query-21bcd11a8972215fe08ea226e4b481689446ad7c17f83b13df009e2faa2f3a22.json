@@ -1,0 +1,122 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT * FROM client_work ORDER BY nonce;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "channel",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "client_work",
+            "name": "channel"
+          }
+        }
+      },
+      {
+        "name": "work",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "client_work",
+            "name": "work"
+          }
+        }
+      },
+      {
+        "name": "nonce",
+        "ordinal": 2,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "client_work",
+            "name": "nonce"
+          }
+        }
+      },
+      {
+        "name": "authorization",
+        "ordinal": 3,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "client_work",
+            "name": "authorization"
+          }
+        }
+      },
+      {
+        "name": "selection",
+        "ordinal": 4,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "client_work",
+            "name": "selection"
+          }
+        }
+      },
+      {
+        "name": "proposal",
+        "ordinal": 5,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "client_work",
+            "name": "proposal"
+          }
+        }
+      },
+      {
+        "name": "acceptance",
+        "ordinal": 6,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "client_work",
+            "name": "acceptance"
+          }
+        }
+      },
+      {
+        "name": "result",
+        "ordinal": 7,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "client_work",
+            "name": "result"
+          }
+        }
+      },
+      {
+        "name": "pending",
+        "ordinal": 8,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "client_work",
+            "name": "pending"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "21bcd11a8972215fe08ea226e4b481689446ad7c17f83b13df009e2faa2f3a22"
+}

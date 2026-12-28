@@ -1,0 +1,98 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n    id,\n    authority,\n    enrollment,\n    configuration,\n    administration,\n    work_administration,\n    paid_policy\nFROM provider_admin;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "provider_admin",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "authority",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_admin",
+            "name": "authority"
+          }
+        }
+      },
+      {
+        "name": "enrollment",
+        "ordinal": 2,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_admin",
+            "name": "enrollment"
+          }
+        }
+      },
+      {
+        "name": "configuration",
+        "ordinal": 3,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_admin",
+            "name": "configuration"
+          }
+        }
+      },
+      {
+        "name": "administration",
+        "ordinal": 4,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_admin",
+            "name": "administration"
+          }
+        }
+      },
+      {
+        "name": "work_administration",
+        "ordinal": 5,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_admin",
+            "name": "work_administration"
+          }
+        }
+      },
+      {
+        "name": "paid_policy",
+        "ordinal": 6,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_admin",
+            "name": "paid_policy"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "2ef7d6790173938c503296560b2e18f04b865a0f572238ca088e660c900353f0"
+}

@@ -28,6 +28,7 @@ use iroh::{Endpoint, EndpointId, SecretKey};
 use tokio::task::JoinSet;
 
 use crate::commands::CliResult;
+use crate::stdio::{line, show};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// One peer's interrogation: a dial and two RPCs.
@@ -102,14 +103,14 @@ pub async fn run(
     let mut hinted_peers = 0usize;
     let mut node_done = false;
 
-    println!(
+    let mut records = vec![format!(
         "event=monitor-start local_peer={} interrogate={} timeout_secs={}",
         endpoint.id(),
         interrogate,
         timeout_secs
             .map(|secs| secs.to_string())
             .unwrap_or_else(|| "none".to_string())
-    );
+    )];
     let mut ready = false;
 
     let deadline = timeout_secs.map(|secs| context.current() + Duration::from_secs(secs));
@@ -119,29 +120,42 @@ pub async fn run(
             None => future::pending::<()>().await,
         }
     };
-    tokio::pin!(monitor_timeout);
-
-    loop {
+    let stop = async {
         tokio::select! {
+            _ = tokio::signal::ctrl_c() => "signal",
+            () = monitor_timeout => "timeout",
+        }
+    };
+    tokio::pin!(stop);
+
+    // At most one event (including its bounded peer hints) awaits output.
+    let reason = loop {
+        if !records.is_empty() {
+            tokio::select! {
+                reason = &mut stop => break reason,
+                result = show(line(records.join("\n"))) => if let Err(error) = result {
+                    endpoint.close().await;
+                    return Err(error);
+                },
+            }
+            records.clear();
+        }
+        if node_done && interrogations.is_empty() {
+            break "discovery-exhausted";
+        }
+        tokio::select! {
+            reason = &mut stop => break reason,
             unavailable = &mut mdns_ready, if !ready => {
                 if let Some(reason) = unavailable {
-                    println!("{}", error_record("discovery-unavailable source=mdns", None, &reason));
+                    records.push(error_record("discovery-unavailable source=mdns", None, &reason));
                 }
                 ready = true;
-                println!("event=monitor-ready message=\"press Ctrl+C to stop\"");
-            }
-            _ = tokio::signal::ctrl_c() => {
-                println!("event=monitor-stop reason=signal");
-                break;
-            }
-            _ = &mut monitor_timeout => {
-                println!("event=monitor-stop reason=timeout");
-                break;
+                records.push("event=monitor-ready message=\"press Ctrl+C to stop\"".into());
             }
             peer = node_discovery.next(), if !node_done => {
                 match peer {
                     Some(Ok(peer)) => {
-                        handle_discovery_event::<Node>(
+                        records.extend(handle_discovery_event::<Node>(
                             "node",
                             &peer,
                             DiscoveryEventContext {
@@ -153,14 +167,14 @@ pub async fn run(
                                 interrogations: &mut interrogations,
                                 admission: &admission,
                             },
-                        );
+                        ));
                     }
                     Some(Err(err)) => {
-                        println!("{}", error_record("discovery-error service=node", None, &err.to_string()));
+                        records.push(error_record("discovery-error service=node", None, &err.to_string()));
                     }
                     None => {
                         node_done = true;
-                        println!("event=discovery-complete service=node");
+                        records.push("event=discovery-complete service=node".into());
                     }
                 }
             }
@@ -168,64 +182,63 @@ pub async fn run(
                 match joined {
                     Some(Ok((peer_id, Ok(outcome), _permit))) => {
                         interrogation_ok += 1;
-                        println!("{}", node_info_record(peer_id, &outcome.node_info));
+                        records.push(node_info_record(peer_id, &outcome.node_info));
 
                         if let Some(err) = outcome.known_peers_error.as_deref() {
-                            println!("{}", error_record("known-peers-error", Some(peer_id), err));
+                            records.push(error_record("known-peers-error", Some(peer_id), err));
                         }
 
                         if outcome.invalid_known_peers > 0 {
-                            println!(
+                            records.push(format!(
                                 "event=known-peers-invalid peer={} invalid_count={}",
                                 peer_id,
                                 outcome.invalid_known_peers
-                            );
+                            ));
                         }
 
-                        println!(
+                        records.push(format!(
                             "event=known-peers peer={} count={}",
                             peer_id,
                             outcome.known_peers.len()
-                        );
+                        ));
 
                         if !outcome.known_peers.is_empty() {
                             hinted_peers += outcome.known_peers.len();
                             for hinted in &outcome.known_peers {
-                                println!("event=peer-hint from={} peer={}", peer_id, hinted);
+                                records.push(format!("event=peer-hint from={peer_id} peer={hinted}"));
                             }
                             peer_exchange.ingest_peers(outcome.known_peers.iter().copied());
                         }
                     }
                     Some(Ok((peer_id, Err(err), _permit))) => {
                         interrogation_failed += 1;
-                        println!("{}", error_record("interrogate-error", Some(peer_id), &format!("{err:#}")));
+                        records.push(error_record("interrogate-error", Some(peer_id), &format!("{err:#}")));
                     }
                     Some(Err(err)) => {
                         interrogation_failed += 1;
-                        println!("{}", error_record("interrogate-error", None, &format!("task join failed: {err}")));
+                        records.push(error_record("interrogate-error", None, &format!("task join failed: {err}")));
                     }
                     None => {}
                 }
             }
         }
-
-        if node_done && interrogations.is_empty() {
-            println!("event=monitor-stop reason=discovery-exhausted");
-            break;
-        }
-    }
+    };
+    drop(interrogations);
 
     let unique_peers = peer_manager
         .with_registry(|registry| registry.len())
         .unwrap_or(0);
 
-    println!(
-        "event=monitor-summary unique_peers={} interrogated={} interrogation_ok={} interrogation_failed={} hinted_peers={}",
+    let summary = line(format!(
+        "event=monitor-stop reason={reason}\nevent=monitor-summary unique_peers={} interrogated={} interrogation_ok={} interrogation_failed={} hinted_peers={}",
         unique_peers, interrogated, interrogation_ok, interrogation_failed, hinted_peers
-    );
+    ));
 
     endpoint.close().await;
-    Ok(())
+    tokio::select! {
+        result = show(summary) => result,
+        () = context.sleep(Duration::from_millis(100)) => Ok(()),
+    }
 }
 
 fn node_info_record(peer_id: EndpointId, info: &GetNodeInfoResponse) -> String {
@@ -265,7 +278,7 @@ fn handle_discovery_event<S: RpcService>(
     service: &str,
     peer: &Peer,
     context: DiscoveryEventContext<'_>,
-) {
+) -> Option<String> {
     let peer_id = peer.id();
     let service_inserted = context
         .peer_manager
@@ -277,10 +290,10 @@ fn handle_discovery_event<S: RpcService>(
         )
         .is_ok_and(|observation| observation.service_inserted && !observation.dropped);
     if !service_inserted {
-        return;
+        return None;
     }
 
-    println!(
+    let mut record = format!(
         "event=discovered service={} peer={} source={} trust={} remote_trust={} source_trust={}",
         service,
         peer_id,
@@ -290,12 +303,10 @@ fn handle_discovery_event<S: RpcService>(
         peer.source_trust()
     );
 
-    if context.interrogate {
-        let Some(permit) = context.admission.try_acquire(None) else {
-            return;
-        };
+    if context.interrogate
+        && let Some(permit) = context.admission.try_acquire(None)
+    {
         *context.interrogated += 1;
-        println!("event=interrogate-start peer={}", peer_id);
         let registry = context.registry.clone();
         let expiry = context.runtime.sleep(INTERROGATION_TIMEOUT);
         context.interrogations.spawn(async move {
@@ -304,7 +315,9 @@ fn handle_discovery_event<S: RpcService>(
             // tasks and their responses as well as active dials and RPCs.
             (peer_id, result, permit)
         });
+        record.push_str(&format!("\nevent=interrogate-start peer={peer_id}"));
     }
+    Some(record)
 }
 
 fn discovery_source(source: &str) -> DiscoverySource {

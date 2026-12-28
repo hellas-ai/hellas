@@ -334,7 +334,7 @@ async fn unowned_refusals_preserve_the_original_stage() {
         GrantRefusalCode::Malformed
     );
     assert!(f.staged());
-    // A durable failure leaves the journal unable to answer authority checks.
+    // A durable failure leaves the store unable to answer authority checks.
     f.service.node().close().await;
     f.service.inner.lock().unwrap().status =
         crate::grant_service::ServiceStatus::Failed(Arc::new(NodeStoreError::WriterPoisoned));
@@ -367,44 +367,74 @@ async fn pending_snapshot(f: &Fixture) -> (u64, bytes::Bytes, u64) {
 }
 
 #[tokio::test]
-async fn a_failed_precheck_journal_append_preserves_the_completed_stage_and_its_reservation() {
+async fn a_failed_precheck_commit_preserves_the_completed_stage_and_its_reservation() {
+    check_failed_precheck(true).await;
+    check_failed_precheck(false).await;
+}
+
+async fn check_failed_precheck(upload: bool) {
+    use hellas_channel::work_store::StorageError;
     let dir = tempfile::tempdir().unwrap();
     let f = Fixture::new(dir.path()).await;
     let before = pending_snapshot(&f).await;
     let node = f.service.node();
-    let (rows, journal_time) = {
+    let (rows, stored_time) = {
         let store = node.writer().await.unwrap();
-        (store.journal_len(), store.state().now())
+        (store.commit_count(), store.state().now())
     };
     node.writer().await.unwrap().refuse_writes().await;
-    // The precheck appends a clock frame only once real time passes the journal's.
+    // The precheck commits the clock only when wall time advances.
     commonware_runtime::Clock::sleep_until(
         &hellas_channel::test_support::context(),
-        std::time::SystemTime::from(journal_time) + std::time::Duration::from_millis(1),
+        std::time::SystemTime::from(stored_time) + std::time::Duration::from_millis(1),
     )
     .await;
-    assert!(
-        upload_grant_frames(
-            &f.work,
-            f.chunks.clone(),
-            context(),
-            hellas_channel::work::admission::Cancellation::new(),
-        )
-        .await
-        .is_err()
+    if upload {
+        assert!(
+            upload_grant_frames(
+                &f.work,
+                f.chunks.clone(),
+                context(),
+                hellas_channel::work::admission::Cancellation::new(),
+            )
+            .await
+            .is_err()
+        );
+    } else {
+        assert_eq!(
+            refusal(f.work.accept(&f.request).await),
+            GrantRefusalCode::StorageUnavailable
+        );
+    }
+    // Neither the same proposal nor a new admission may reuse this writer.
+    assert_eq!(
+        refusal(f.work.accept(&f.request).await),
+        GrantRefusalCode::StorageUnavailable
     );
-    assert!(f.staged());
-    assert_eq!(pending_snapshot(&f).await, before);
-    // The clock append was attempted in SQLite, rather than bypassed by a
-    // failed runtime status. Its journal is now poisoned and no row committed.
-    let store = node.store.lock().await.unwrap();
-    assert_eq!(store.journal_len(), rows);
+    let first = f.service.administer(async |_, _| Ok(())).await.unwrap_err();
+    let NodeStoreError::Completion(first) = first else {
+        panic!("lost the failed write");
+    };
     assert!(matches!(
-        store.check_authority(),
-        Err(NodeStoreError::Journal(
-            hellas_channel::work_store::journal::JournalError::Poisoned
-        ))
+        *first,
+        NodeStoreError::Storage(StorageError::Sqlx(_))
     ));
+    assert_eq!(pending_snapshot(&f).await, before);
+    drop(before);
+    {
+        let store = node.store.lock().await.unwrap();
+        assert_eq!(store.commit_count(), rows);
+        assert!(matches!(
+            store.check_authority(),
+            Err(NodeStoreError::Storage(StorageError::Poisoned))
+        ));
+    }
+    assert!(matches!(
+        f.service.drain().await,
+        Err(NodeStoreError::Completion(error)) if Arc::ptr_eq(&first, &error)
+    ));
+    assert!(!f.staged());
+    assert_eq!(f.service.content.ram_pool().held(), 0);
 }
 
 #[tokio::test]

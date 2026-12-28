@@ -51,9 +51,10 @@ pub fn http_route(backends: &[&str], path: &str, model: Option<&str>) -> Route {
     }
 }
 pub fn selection(work: Arc<dyn WorkExecutionBackend>) -> Selection {
+    let backends = work.backends();
     let routing = Routing::new(
         vec![http_route(&["test"], "/v1/test", None)],
-        work,
+        &backends,
         Default::default(),
     )
     .unwrap();
@@ -65,6 +66,7 @@ pub fn selection(work: Arc<dyn WorkExecutionBackend>) -> Selection {
             None,
             None,
             crate::test_support::job(),
+            work,
         )
         .unwrap()
         .1
@@ -85,7 +87,7 @@ pub async fn execution(
             .unwrap(),
         _ => Default::default(),
     };
-    Arc::new(RouteExecution { work, packages })
+    Arc::new(RouteExecution { packages })
 }
 
 pub fn chat_tool_history() -> [serde_json::Value; 3] {

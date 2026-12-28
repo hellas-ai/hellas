@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE client_book\nSET channel = ?, revision = ?, clock = ?, high_water = ?, jobs = ?\nWHERE\n    id = 1 AND channel = ? AND revision = ?\n    AND clock <= ? AND high_water <= ?;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 9
+    },
+    "nullable": []
+  },
+  "hash": "16ef9aa3039d879002e4e6543cc8328679d2722c439944145a4e5829b9c0cf19"
+}

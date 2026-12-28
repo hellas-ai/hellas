@@ -1,11 +1,11 @@
 //! `hellas run`: one call of a Catena program, written as a job folder at the
 //! price its target quotes and run like `hellas transact --job DIR`. Multi-step loops are
 //! described in a hand-written job.toml.
-use super::{ClientArgs, Context};
+use super::{Asked, ClientArgs, Context};
 use anyhow::Context as _;
 use clap::Args;
 use hellas_rpc::protocol::invocation::{
-    Artifact, MAX_INVOCATION_BYTES,
+    Artifact, InvocationPolicy, MAX_INVOCATION_BYTES,
     compute::{self, Arg, Bind, Call, Declared, OutputKind, Plan, ValueKind},
 };
 use hellas_sdk::job::Job;
@@ -45,7 +45,8 @@ pub struct RunArgs {
     pay: Option<u64>,
     #[command(flatten)]
     target: super::TargetArgs,
-    /// Job folder to write (default: under the client state, by job digest).
+    /// Save the job here. By default, the client names the folder from
+    /// the job and its consumer requirements.
     #[arg(long, value_name = "DIR")]
     save_job: Option<PathBuf>,
     /// Write the signed transcript and decoded outputs to this directory.
@@ -91,31 +92,16 @@ fn parse_returns(value: &str) -> Result<OutputKind, String> {
 }
 
 impl Program {
-    pub(super) async fn job(&self, price: u64, evaluator: String) -> super::super::CliResult<Job> {
+    /// Reads the program's files once, so every job built here is the same one.
+    pub(super) fn builder(&self) -> super::super::CliResult<impl super::BuildJob> {
         let read = |path: &PathBuf, label, limit| {
             super::super::read_bounded_regular_file(path, label, limit)
         };
-        let content = (
-            LocalStore::Memory(MemoryStore::new(Reservations::ram(
-                hellas_channel::content::DEFAULT_MAX_STAGING_BYTES,
-            ))),
-            Scope::Owner,
-        );
-        let mut sources = Vec::new();
-        for path in &self.sources {
-            sources.push(
-                hellas_channel::content::upload_object(
-                    &content.0,
-                    &read(path, "source", compute::MAX_SOURCE_BYTES as usize)?,
-                )
-                .await?,
-            );
-        }
-        let environment = compute::Environment {
-            sources,
-            model: Default::default(),
-        };
-        hellas_channel::content::upload_object(&content.0, &environment.canonical_bytes()?).await?;
+        let sources = self
+            .sources
+            .iter()
+            .map(|path| read(path, "source", compute::MAX_SOURCE_BYTES as usize))
+            .collect::<super::super::CliResult<Vec<_>>>()?;
         let inputs = self
             .inputs
             .iter()
@@ -130,7 +116,37 @@ impl Program {
                     read(path, "input", MAX_INVOCATION_BYTES)?,
                 ))
             })
-            .collect::<super::super::CliResult<_>>()?;
+            .collect::<super::super::CliResult<Vec<_>>>()?;
+        Ok(
+            async move |_: Option<&InvocationPolicy>, price: u64, evaluator: Option<&str>| {
+                let evaluator = evaluator.context("a program names its evaluator")?;
+                self.job(price, evaluator, &sources, inputs.clone()).await
+            },
+        )
+    }
+
+    async fn job(
+        &self,
+        price: u64,
+        evaluator: &str,
+        files: &[Vec<u8>],
+        inputs: Vec<Artifact>,
+    ) -> super::super::CliResult<Job> {
+        let content = (
+            LocalStore::Memory(MemoryStore::new(Reservations::ram(
+                hellas_channel::content::DEFAULT_MAX_STAGING_BYTES,
+            ))),
+            Scope::Owner,
+        );
+        let mut sources = Vec::new();
+        for file in files {
+            sources.push(hellas_channel::content::upload_object(&content.0, file).await?);
+        }
+        let environment = compute::Environment {
+            sources,
+            model: Default::default(),
+        };
+        hellas_channel::content::upload_object(&content.0, &environment.canonical_bytes()?).await?;
         let slot = |index: usize| format!("output-{index:04}");
         let plan = Plan {
             calls: vec![Call {
@@ -151,7 +167,7 @@ impl Program {
                 })
                 .collect(),
         };
-        Ok(Job::compute(price, evaluator, environment, plan, inputs, content).await?)
+        Ok(Job::compute(price, evaluator.into(), environment, plan, inputs, content).await?)
     }
 }
 
@@ -162,8 +178,10 @@ pub async fn run(args: RunArgs, context: &Context) -> super::super::CliResult<()
         args.target,
         context,
         args.pay,
-        args.save_job.clone(),
-        async |price| args.program.job(price, evaluator).await,
+        args.save_job,
+        Asked::Program(evaluator),
+        args.program.builder()?,
+        true,
         |_| args.output.clone(),
         |job, completed, provider| {
             super::present_job(job, completed, provider, args.output.as_deref())

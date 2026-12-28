@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO client_work (\n    channel, work, nonce, authorization, selection, proposal,\n    acceptance, result, pending\n) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)\nON CONFLICT (work) DO UPDATE SET\n    acceptance = excluded.acceptance,\n    result = excluded.result,\n    pending = excluded.pending\nWHERE authorization = excluded.authorization\nAND proposal = excluded.proposal\nAND selection IS excluded.selection\nAND (acceptance IS NULL OR acceptance = excluded.acceptance)\nAND (result IS NULL OR result = excluded.result);\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 9
+    },
+    "nullable": []
+  },
+  "hash": "1a2fba8f3795a1efa3e514a6e71230ffd214bec6ace708c73e0a4bb0aad9e397"
+}

@@ -43,7 +43,7 @@ async fn plaintext_sse_crosses_the_executor_and_gateway_without_waiting_for_eof(
             },
         },
     };
-    let backend = configured
+    let target = configured
         .open_fetch(signer.clone(), hellas_channel::test_support::context())
         .await
         .unwrap();
@@ -51,7 +51,7 @@ async fn plaintext_sse_crosses_the_executor_and_gateway_without_waiting_for_eof(
         [(
             "test".into(),
             BackendEntry {
-                backend,
+                target: Ok(target),
                 evaluator: None,
                 max_in_flight: configured.max_in_flight,
             },
@@ -105,6 +105,9 @@ async fn plaintext_sse_crosses_the_executor_and_gateway_without_waiting_for_eof(
     release.notify_one();
     assert_eq!(body.next().await.unwrap().unwrap(), "data: last\n\n");
     assert!(body.next().await.is_none());
-    server.shutdown().await.unwrap();
+    let listener = server.shutdown().await;
+    let drained = gateway.drain().await;
     upstream.abort();
+    drained.unwrap();
+    listener.unwrap();
 }

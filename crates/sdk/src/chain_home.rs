@@ -85,19 +85,15 @@ pub(crate) fn bind_provider_content(chain: &ChainDir, content: &DiskStore) -> st
 /// Open the chain's shared client content store and recover every provider root
 /// before cleanup, including providers other than the next operation's target.
 pub async fn open_client_content(chain: &ChainDir) -> Result<DiskStore, ChainHomeError> {
-    open_content(chain.client().child("content"), chain, || {
-        chain.client_journal_roots()
-    })
-    .await
+    open_content(chain, None).await
 }
 
-async fn open_content(
-    location: StoreLocation,
+pub(crate) async fn open_content(
     chain: &ChainDir,
-    journals: impl FnOnce() -> std::io::Result<Vec<StoreLocation>>,
+    mut books: Option<&mut Vec<crate::paid_client::RecoveredBook>>,
 ) -> Result<DiskStore, ChainHomeError> {
     let store = DiskStore::open(
-        location,
+        chain.client().child("content"),
         vec![],
         IndexMode::Resume,
         None,
@@ -106,10 +102,14 @@ async fn open_content(
     )
     .await?;
     let restored = async {
-        for root in journals()? {
-            crate::paid_client::recover_content(&root, chain.network(), &store).await?;
+        for root in chain.client_journal_roots()? {
+            crate::paid_client::recover_books(&root, chain.network(), &store, books.as_deref_mut())
+                .await?;
         }
-        store.finish_recovery().await?;
+        // Daemon recovery first matches the recovered writers to the wallet.
+        if books.is_none() {
+            store.finish_recovery().await?;
+        }
         Ok(())
     }
     .await;

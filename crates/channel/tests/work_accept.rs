@@ -66,7 +66,7 @@ fn ready_with_descriptor(descriptor: WorkChannelDescriptor) -> ReadyChannel {
 async fn store(root: &std::path::Path, role: hellas_kernel::Side) -> ChannelStore {
     let content = hellas_channel::test_support::channel::content_store(root).await;
     let location = StoreLocation::for_test(root);
-    let store = match ChannelStore::open(
+    let store = match ChannelStore::open_fixture(
         &location,
         ready().channel().clone(),
         role,
@@ -179,6 +179,48 @@ fn proposal(nonce: u8) -> JobProposal {
     JobProposal {
         prepared_input: bundle(nonce),
     }
+}
+
+async fn propose(
+    endpoint: &mut ClientService,
+    nonce: u8,
+) -> Result<AcceptWorkRequest, ProposeError> {
+    endpoint
+        .propose(
+            &proposal(nonce),
+            &hellas_channel::test_support::channel::program_content().await,
+            None,
+        )
+        .await
+}
+
+async fn pending_id(endpoint: &ClientService) -> Option<Digest> {
+    endpoint
+        .with_state(Channel::pending_proposal)
+        .await
+        .unwrap()
+}
+
+async fn client_phase(endpoint: &ClientService, id: Digest) -> JobPhase {
+    endpoint
+        .with_state(|s| s.job_by_id(id).unwrap().phase())
+        .await
+        .unwrap()
+}
+
+async fn first_job_id(endpoint: &ClientService) -> Digest {
+    endpoint
+        .with_state(|s| s.jobs().next().unwrap().work_id())
+        .await
+        .unwrap()
+}
+
+fn high_water(state: &Channel) -> u64 {
+    state.proposal_nonce_high_water(hellas_kernel::Side::A)
+}
+
+fn no_jobs(state: &Channel) -> bool {
+    state.jobs().next().is_none()
 }
 
 /// The authorization the client would build for one proposal at one
@@ -543,26 +585,8 @@ async fn a_retained_compute_proposal_resumes_after_an_interrupted_preacceptance_
     }
     serving.abort();
     let _ = serving.await;
-    let id = endpoint
-        .client()
-        .await
-        .unwrap()
-        .state()
-        .jobs()
-        .next()
-        .unwrap()
-        .work_id();
-    assert_eq!(
-        endpoint
-            .client()
-            .await
-            .unwrap()
-            .state()
-            .job_by_id(id)
-            .unwrap()
-            .phase(),
-        JobPhase::HalfSigned,
-    );
+    let id = first_job_id(&endpoint).await;
+    assert_eq!(client_phase(&endpoint, id).await, JobPhase::HalfSigned);
     close_client(&mut endpoint).await;
     drop(endpoint);
 
@@ -599,26 +623,10 @@ async fn a_retained_compute_proposal_resumes_after_an_interrupted_preacceptance_
         "the provider holds the same signed job",
     );
     assert_eq!(
-        endpoint
-            .client()
-            .await
-            .unwrap()
-            .state()
-            .job_by_id(id)
-            .unwrap()
-            .phase(),
-        JobPhase::Accepted,
+        endpoint.state().job_by_id(id).unwrap().phase(),
+        JobPhase::Accepted
     );
-    assert_eq!(
-        endpoint
-            .client()
-            .await
-            .unwrap()
-            .state()
-            .job_book()
-            .pending_proposal(),
-        None
-    );
+    assert_eq!(endpoint.state().pending_proposal(), None);
 }
 
 #[tokio::test]
@@ -626,14 +634,7 @@ async fn a_missing_retained_proposal_root_blocks_recovery_and_collection() {
     use hellas_store::content::{ContentStore, Error, Scope};
     let root = temp();
     let mut endpoint = client_endpoint(root.path()).await;
-    let request = endpoint
-        .propose(
-            &proposal(2),
-            &hellas_channel::test_support::channel::program_content().await,
-            None,
-        )
-        .await
-        .unwrap();
+    let request = propose(&mut endpoint, 2).await.unwrap();
     let authorization = WorkAuthorization::decode(&request.authorization).unwrap();
     let id = work_id(ready().channel(), &authorization);
     let missing = endpoint.client().await.unwrap().state().retained_roots()[&id];
@@ -646,7 +647,7 @@ async fn a_missing_retained_proposal_root_blocks_recovery_and_collection() {
     )
     .unwrap();
     let content = hellas_channel::test_support::channel::content_store(root.path()).await;
-    let recovered = ChannelStore::open(
+    let recovered = ChannelStore::open_fixture(
         &hellas_private::StoreLocation::for_test(root.path()),
         ready().channel().clone(),
         hellas_kernel::Side::A,
@@ -677,101 +678,79 @@ async fn a_missing_retained_proposal_root_blocks_recovery_and_collection() {
 /// than reusing the burned one.
 #[tokio::test]
 async fn an_unreconstructable_proposal_releases_the_channel_for_a_fresh_nonce() {
+    use hellas_channel::test_support::channel as fx;
+    use hellas_kernel::Side;
     let root = temp();
-    let ready = ready_with_descriptor(descriptor_with_policy(
-        hellas_channel::test_support::channel::fetch_policy(),
-    ));
-    let mut endpoint = hellas_channel::test_support::channel::client_service(
-        endpoint(
+    let ready = ready_with_descriptor(descriptor_with_policy(fx::fetch_policy()));
+    let open = async || {
+        let store = fx::store_at(root.path(), &ready, Side::A, CURSOR).await;
+        fx::client_service(
+            endpoint(ready.clone(), store, client()).unwrap(),
             ready.clone(),
-            hellas_channel::test_support::channel::store_at(
-                root.path(),
-                &ready,
-                hellas_kernel::Side::A,
-                CURSOR,
-            )
-            .await,
-            client(),
-        )
-        .unwrap(),
-        ready.clone(),
-    )
-    .await;
-    let request = endpoint
-        .propose(
-            &JobProposal {
-                prepared_input: hellas_channel::test_support::channel::fetch_bundle(1),
-            },
-            &hellas_channel::test_support::channel::program_content().await,
-            None,
         )
         .await
-        .unwrap();
-    let authorization = WorkAuthorization::decode(&request.authorization).unwrap();
+    };
+    let content = fx::program_content().await;
+    let [original, fresh] = [1, 2].map(|nonce| JobProposal {
+        prepared_input: fx::fetch_bundle(nonce),
+    });
+    let mut service = open().await;
+    let first = service.propose(&original, &content, None).await.unwrap();
+    let authorization = WorkAuthorization::decode(&first.authorization).unwrap();
     let id = work_id(ready.channel(), &authorization);
+    assert_eq!(pending_id(&service).await, Some(id));
+    close_client(&mut service).await;
+    drop(service);
+
+    // Supplying the original input makes the exact signed request recoverable.
+    let mut service = open().await;
     assert_eq!(
-        endpoint
+        service.propose(&original, &content, None).await.unwrap(),
+        first
+    );
+    assert_eq!(
+        service
             .client()
             .await
             .unwrap()
-            .state()
-            .job_book()
-            .pending_proposal(),
-        Some(id)
+            .resume_proposal(id)
+            .await
+            .unwrap(),
+        first
     );
-    close_client(&mut endpoint).await;
-    drop(endpoint);
+    close_client(&mut service).await;
+    drop(service);
 
-    // Metadata-only replay: the authorization survives, the body does not.
-    let store = hellas_channel::test_support::channel::store_at(
-        root.path(),
-        &ready,
-        hellas_kernel::Side::A,
-        CURSOR,
-    )
-    .await;
-    assert_eq!(
-        store.state().job_book().pending_proposal(),
-        None,
-        "the unreconstructable proposal no longer holds the slot",
+    // Metadata and unrelated bytes cannot reclaim the slot.
+    let mut service = open().await;
+    assert!(
+        service
+            .restore_input(id, &ready, &fresh.prepared_input)
+            .await
+            .is_err()
     );
-    assert_eq!(
-        store
-            .state()
-            .proposal_nonce_high_water(hellas_kernel::Side::A),
-        1
-    );
-    assert_eq!(
-        store.state().job_by_id(id).map(JobState::phase),
-        Some(JobPhase::HalfSigned),
-        "the signed job is kept for a late acceptance",
-    );
-
-    let mut endpoint = hellas_channel::test_support::channel::client_service(
-        hellas_channel::test_support::channel::endpoint(ready.clone(), store, client()).unwrap(),
-        ready.clone(),
-    )
-    .await;
-    let request = endpoint
-        .propose(
-            &JobProposal {
-                prepared_input: hellas_channel::test_support::channel::fetch_bundle(2),
-            },
-            &hellas_channel::test_support::channel::program_content().await,
-            None,
-        )
-        .await
-        .expect("a fresh proposal is admitted after the release");
+    {
+        let mut client = service.client().await.unwrap();
+        assert_eq!(client.state().job_book().pending_proposal(), None);
+        assert_eq!(client.state().proposal_nonce_high_water(Side::A), 1);
+        let before = client.store().await.unwrap().revision();
+        assert!(matches!(
+            client.resume_proposal(id).await,
+            Err(ProposeError::Content(hellas_store::content::Error::Missing))
+        ));
+        assert_eq!(client.store().await.unwrap().revision(), before);
+        assert_eq!(client.state().job_book().pending_proposal(), None);
+        assert_eq!(
+            client.state().job_by_id(id).map(JobState::phase),
+            Some(JobPhase::HalfSigned),
+            "the signed job is kept for a late acceptance"
+        );
+    }
+    let request = service.propose(&fresh, &content, None).await.unwrap();
     let next = WorkAuthorization::decode(&request.authorization).unwrap();
     assert_eq!(next.proposal_nonce, 2, "the burned nonce is not reused");
     assert_eq!(
-        endpoint
-            .client()
-            .await
-            .unwrap()
-            .state()
-            .job_book()
-            .pending_proposal(),
+        pending_id(&service).await,
         Some(work_id(ready.channel(), &next)),
     );
 }
@@ -847,16 +826,7 @@ fn the_service_catalogue_names_the_work_service() {
 async fn a_client_journals_its_signature_before_the_request_leaves() {
     let root = temp();
     let mut endpoint = client_endpoint(root.path()).await;
-    let Ok(request) = endpoint
-        .propose(
-            &proposal(1),
-            &hellas_channel::test_support::channel::program_content().await,
-            None,
-        )
-        .await
-    else {
-        panic!("the fixture proposal is accepted by its own rules");
-    };
+    let request = propose(&mut endpoint, 1).await.unwrap();
     close_client(&mut endpoint).await;
     drop(endpoint);
 
@@ -901,52 +871,20 @@ async fn a_proposal_refused_before_signing_leaves_no_job() {
         matches!(refused, Err(ProposeError::Record(_))),
         "a proposal with the wrong runner is refused, got {refused:?}",
     );
-    assert!(
-        endpoint
-            .client()
-            .await
-            .unwrap()
-            .state()
-            .jobs()
-            .next()
-            .is_none()
-    );
+    assert!(endpoint.with_state(no_jobs).await.unwrap());
     close_client(&mut endpoint).await;
     drop(endpoint);
-    assert!(
-        store(root.path(), hellas_kernel::Side::A)
-            .await
-            .state()
-            .jobs()
-            .next()
-            .is_none()
-    );
+    assert!(no_jobs(
+        store(root.path(), hellas_kernel::Side::A).await.state()
+    ));
 }
 
 #[tokio::test]
 async fn a_repeat_proposal_returns_the_retained_request() {
     let root = temp();
     let mut endpoint = client_endpoint(root.path()).await;
-    let Ok(first) = endpoint
-        .propose(
-            &proposal(1),
-            &hellas_channel::test_support::channel::program_content().await,
-            None,
-        )
-        .await
-    else {
-        panic!("the first proposal is built");
-    };
-    let Ok(second) = endpoint
-        .propose(
-            &proposal(1),
-            &hellas_channel::test_support::channel::program_content().await,
-            None,
-        )
-        .await
-    else {
-        panic!("the same proposal is retained, not rebuilt");
-    };
+    let first = propose(&mut endpoint, 1).await.unwrap();
+    let second = propose(&mut endpoint, 1).await.unwrap();
     assert_eq!(first, second, "the retained bytes come back unchanged");
 }
 
@@ -955,23 +893,8 @@ async fn a_retained_proposal_survives_restart_expiry_and_policy_change() {
     let root = temp();
     let provider_root = temp();
     let mut endpoint = client_endpoint(root.path()).await;
-    let first = endpoint
-        .propose(
-            &proposal(1),
-            &hellas_channel::test_support::channel::program_content().await,
-            None,
-        )
-        .await
-        .unwrap();
-    let work_id = endpoint
-        .client()
-        .await
-        .unwrap()
-        .state()
-        .jobs()
-        .next()
-        .unwrap()
-        .work_id();
+    let first = propose(&mut endpoint, 1).await.unwrap();
+    let work_id = first_job_id(&endpoint).await;
     let provider_service = provider_service(provider_root.path()).await;
     let response = accept_seeded(&provider_service, &first).await;
     {
@@ -1000,79 +923,25 @@ async fn a_retained_proposal_survives_restart_expiry_and_policy_change() {
     .await;
     let mut endpoint =
         hellas_channel::test_support::channel::endpoint(changed, reopened, client()).unwrap();
-    let resumed = endpoint
-        .client()
-        .await
-        .unwrap()
-        .resume_proposal(work_id)
-        .await
-        .unwrap();
+    let resumed = endpoint.resume_proposal(work_id).await.unwrap();
     assert_eq!(resumed, first);
-    assert_eq!(
-        endpoint
-            .client()
-            .await
-            .unwrap()
-            .state()
-            .proposal_nonce_high_water(hellas_kernel::Side::A),
-        1
-    );
+    assert_eq!(high_water(endpoint.state()), 1);
     assert_eq!(accept_seeded(&provider_service, &resumed).await, response);
-    assert_eq!(
-        endpoint
-            .client()
-            .await
-            .unwrap()
-            .accepted(&response)
-            .await
-            .unwrap(),
-        work_id
-    );
+    assert_eq!(endpoint.accepted(&response).await.unwrap(), work_id);
 }
 
 #[tokio::test]
 async fn a_different_proposal_waits_for_the_outstanding_reply() {
     let root = temp();
     let mut endpoint = client_endpoint(root.path()).await;
-    let first = endpoint
-        .propose(
-            &proposal(1),
-            &hellas_channel::test_support::channel::program_content().await,
-            None,
-        )
-        .await
-        .unwrap();
+    let first = propose(&mut endpoint, 1).await.unwrap();
     assert!(matches!(
-        endpoint
-            .propose(
-                &proposal(2),
-                &hellas_channel::test_support::channel::program_content().await,
-                None
-            )
-            .await,
+        propose(&mut endpoint, 2).await,
         Err(ProposeError::Conflict)
     ));
-    assert_eq!(endpoint.client().await.unwrap().state().jobs().len(), 1);
-    assert_eq!(
-        endpoint
-            .client()
-            .await
-            .unwrap()
-            .state()
-            .proposal_nonce_high_water(hellas_kernel::Side::A),
-        1
-    );
-    assert_eq!(
-        endpoint
-            .propose(
-                &proposal(1),
-                &hellas_channel::test_support::channel::program_content().await,
-                None
-            )
-            .await
-            .unwrap(),
-        first
-    );
+    assert_eq!(endpoint.with_state(|s| s.jobs().len()).await.unwrap(), 1);
+    assert_eq!(endpoint.with_state(high_water).await.unwrap(), 1);
+    assert_eq!(propose(&mut endpoint, 1).await.unwrap(), first);
     let provider_root = temp();
     let provider_service = provider_service(provider_root.path()).await;
     let response = accept_seeded(&provider_service, &first).await;
@@ -1083,49 +952,20 @@ async fn a_different_proposal_waits_for_the_outstanding_reply() {
         .accepted(&response)
         .await
         .unwrap();
-    assert!(
-        endpoint
-            .propose(
-                &proposal(2),
-                &hellas_channel::test_support::channel::program_content().await,
-                None
-            )
-            .await
-            .is_ok()
-    );
+    assert!(propose(&mut endpoint, 2).await.is_ok());
     assert_eq!(
-        endpoint.client().await.unwrap().state().jobs().len(),
+        endpoint.with_state(|s| s.jobs().len()).await.unwrap(),
         2,
         "accepted executions still overlap"
     );
-    assert_eq!(
-        endpoint
-            .client()
-            .await
-            .unwrap()
-            .state()
-            .proposal_nonce_high_water(hellas_kernel::Side::A),
-        2
-    );
-    let pending = endpoint
-        .client()
-        .await
-        .unwrap()
-        .state()
-        .job_book()
-        .pending_proposal();
+    assert_eq!(endpoint.with_state(high_water).await.unwrap(), 2);
+    let pending = pending_id(&endpoint).await;
     assert!(matches!(
         endpoint.client().await.unwrap().accepted(&response).await,
         Err(ProposeError::Conflict)
     ));
     assert_eq!(
-        endpoint
-            .client()
-            .await
-            .unwrap()
-            .state()
-            .job_book()
-            .pending_proposal(),
+        pending_id(&endpoint).await,
         pending,
         "a signed reply for another job cannot answer this exchange"
     );
@@ -1135,67 +975,19 @@ async fn a_different_proposal_waits_for_the_outstanding_reply() {
 async fn a_known_refusal_releases_only_the_proposal_slot_durably() {
     let root = temp();
     let mut endpoint = client_endpoint(root.path()).await;
-    let first = endpoint
-        .propose(
-            &proposal(1),
-            &hellas_channel::test_support::channel::program_content().await,
-            None,
-        )
-        .await
-        .unwrap();
-    let id = endpoint
-        .client()
-        .await
-        .unwrap()
-        .state()
-        .job_book()
-        .pending_proposal()
-        .unwrap();
-    let refused = AcceptWorkResponse {
-        outcome: Some(Outcome::Refused(WorkRefused {
-            grant: None,
-            code: WorkRefusalCode::NotReady as i32,
-            reason: String::new(),
-        })),
-    };
+    let first = propose(&mut endpoint, 1).await.unwrap();
+    let id = pending_id(&endpoint).await.unwrap();
+    let refused = refused_response(WorkRefusalCode::NotReady as i32, "");
     assert!(matches!(
         endpoint.client().await.unwrap().accepted(&refused).await,
         Err(ProposeError::Refused { .. })
     ));
-    assert_eq!(
-        endpoint
-            .client()
-            .await
-            .unwrap()
-            .state()
-            .job_book()
-            .pending_proposal(),
-        None
-    );
-    assert_eq!(
-        endpoint
-            .client()
-            .await
-            .unwrap()
-            .state()
-            .job_by_id(id)
-            .unwrap()
-            .phase(),
-        JobPhase::HalfSigned
-    );
+    assert_eq!(pending_id(&endpoint).await, None);
+    assert_eq!(client_phase(&endpoint, id).await, JobPhase::HalfSigned);
     close_client(&mut endpoint).await;
     drop(endpoint);
     let mut reopened = client_endpoint(root.path()).await;
-    assert_eq!(
-        reopened
-            .client()
-            .await
-            .unwrap()
-            .state()
-            .job_book()
-            .pending_proposal(),
-        None
-    );
+    assert_eq!(pending_id(&reopened).await, None);
     assert_eq!(
         reopened
             .client()
@@ -1206,24 +998,9 @@ async fn a_known_refusal_releases_only_the_proposal_slot_durably() {
             .unwrap(),
         first
     );
-    assert_eq!(
-        reopened
-            .client()
-            .await
-            .unwrap()
-            .state()
-            .job_book()
-            .pending_proposal(),
-        Some(id)
-    );
+    assert_eq!(pending_id(&reopened).await, Some(id));
     assert!(matches!(
-        reopened
-            .propose(
-                &proposal(2),
-                &hellas_channel::test_support::channel::program_content().await,
-                None
-            )
-            .await,
+        propose(&mut reopened, 2).await,
         Err(ProposeError::Conflict)
     ));
     reopened
@@ -1233,17 +1010,8 @@ async fn a_known_refusal_releases_only_the_proposal_slot_durably() {
         .accepted(&refused)
         .await
         .unwrap_err();
-    assert!(
-        reopened
-            .propose(
-                &proposal(2),
-                &hellas_channel::test_support::channel::program_content().await,
-                None
-            )
-            .await
-            .is_ok()
-    );
-    assert_eq!(reopened.client().await.unwrap().state().jobs().len(), 2);
+    assert!(propose(&mut reopened, 2).await.is_ok());
+    assert_eq!(reopened.with_state(|s| s.jobs().len()).await.unwrap(), 2);
 }
 
 #[tokio::test]
@@ -1362,16 +1130,7 @@ async fn an_acceptance_with_no_proposal_has_nothing_to_answer() {
 async fn a_co_signature_from_another_key_is_not_an_acceptance() {
     let root = temp();
     let mut endpoint = client_endpoint(root.path()).await;
-    let Ok(_) = endpoint
-        .propose(
-            &proposal(1),
-            &hellas_channel::test_support::channel::program_content().await,
-            None,
-        )
-        .await
-    else {
-        panic!("the proposal is built");
-    };
+    propose(&mut endpoint, 1).await.unwrap();
     let authorization = authorization(1, 1);
     let forged = stranger().sign(ready().channel().job_consent(
         work_id(ready().channel(), &authorization),
@@ -1395,40 +1154,6 @@ async fn a_co_signature_from_another_key_is_not_an_acceptance() {
 }
 
 #[tokio::test]
-async fn a_refusal_is_read_back_as_the_refusal_it_names() {
-    let root = temp();
-    let mut endpoint = client_endpoint(root.path()).await;
-    let Ok(_) = endpoint
-        .propose(
-            &proposal(1),
-            &hellas_channel::test_support::channel::program_content().await,
-            None,
-        )
-        .await
-    else {
-        panic!("the proposal is built");
-    };
-    let response = AcceptWorkResponse {
-        outcome: Some(Outcome::Refused(WorkRefused {
-            grant: None,
-            code: WorkRefusalCode::Declined as i32,
-            reason: "no".into(),
-        })),
-    };
-    let refused = endpoint.client().await.unwrap().accepted(&response).await;
-    assert!(
-        matches!(
-            refused,
-            Err(ProposeError::Refused {
-                refusal: WorkRefusal::Declined,
-                ..
-            })
-        ),
-        "the client reads the code the provider sent, got {refused:?}",
-    );
-}
-
-#[tokio::test]
 async fn every_wire_code_reads_back_as_the_refusal_it_names() {
     // A known refusal releases the proposal slot, so each code is read
     // against its own fresh proposal.
@@ -1442,23 +1167,8 @@ async fn every_wire_code_reads_back_as_the_refusal_it_names() {
     ] {
         let root = temp();
         let mut endpoint = client_endpoint(root.path()).await;
-        let Ok(_) = endpoint
-            .propose(
-                &proposal(1),
-                &hellas_channel::test_support::channel::program_content().await,
-                None,
-            )
-            .await
-        else {
-            panic!("the proposal is built");
-        };
-        let response = AcceptWorkResponse {
-            outcome: Some(Outcome::Refused(WorkRefused {
-                grant: None,
-                code: code as i32,
-                reason: "no".into(),
-            })),
-        };
+        propose(&mut endpoint, 1).await.unwrap();
+        let response = refused_response(code as i32, "no");
         let refused = endpoint.client().await.unwrap().accepted(&response).await;
         assert!(
             matches!(refused, Err(ProposeError::Refused { refusal: got, .. }) if got == refusal),
@@ -1471,38 +1181,14 @@ async fn every_wire_code_reads_back_as_the_refusal_it_names() {
 async fn a_response_this_service_does_not_define_is_malformed() {
     let root = temp();
     let mut endpoint = client_endpoint(root.path()).await;
-    let Ok(_) = endpoint
-        .propose(
-            &proposal(1),
-            &hellas_channel::test_support::channel::program_content().await,
-            None,
-        )
-        .await
-    else {
-        panic!("the proposal is built");
-    };
+    propose(&mut endpoint, 1).await.unwrap();
     for (what, response) in [
         ("no outcome", AcceptWorkResponse { outcome: None }),
         (
             "unspecified refusal",
-            AcceptWorkResponse {
-                outcome: Some(Outcome::Refused(WorkRefused {
-                    grant: None,
-                    code: WorkRefusalCode::Unspecified as i32,
-                    reason: String::new(),
-                })),
-            },
+            refused_response(WorkRefusalCode::Unspecified as i32, ""),
         ),
-        (
-            "unassigned refusal",
-            AcceptWorkResponse {
-                outcome: Some(Outcome::Refused(WorkRefused {
-                    grant: None,
-                    code: 99,
-                    reason: String::new(),
-                })),
-            },
-        ),
+        ("unassigned refusal", refused_response(99, "")),
         (
             "short signature",
             AcceptWorkResponse {
@@ -1518,6 +1204,16 @@ async fn a_response_this_service_does_not_define_is_malformed() {
             matches!(refused, Err(ProposeError::Malformed(_))),
             "{what} is malformed, got {refused:?}",
         );
+    }
+}
+
+fn refused_response(code: i32, reason: &str) -> AcceptWorkResponse {
+    AcceptWorkResponse {
+        outcome: Some(Outcome::Refused(WorkRefused {
+            grant: None,
+            code,
+            reason: reason.into(),
+        })),
     }
 }
 
@@ -1555,42 +1251,33 @@ async fn the_co_signature_is_on_the_disk_before_it_is_answered() {
     assert_eq!(job.provider_signature(), Some(signature));
 }
 
+async fn assert_invalid_without_record(endpoint: &WorkService, authorization: WorkAuthorization) {
+    assert!(endpoint.with_state(no_jobs).await.unwrap());
+    let signature = client().sign(ready().channel().job_consent(
+        work_id(ready().channel(), &authorization),
+        hellas_kernel::Side::A,
+    ));
+    let response = accept_seeded(endpoint, &request(&authorization, signature, 1)).await;
+    assert_eq!(
+        refusal_code(&response),
+        WorkRefusalCode::Invalid,
+        "{}",
+        refusal_text(&response)
+    );
+    assert!(endpoint.with_state(no_jobs).await.unwrap());
+}
+
 #[tokio::test]
 async fn nothing_is_journaled_for_a_proposal_that_is_refused() {
     let root = temp();
     let endpoint = provider_service(root.path()).await;
-    let before = endpoint
-        .with_state(|state| state.jobs().next().is_none())
-        .await
-        .unwrap();
-    // Another channel's authorization: the channel id is the first
-    // thing `check_authorization` compares.
     let mut foreign = authorization(1, 1);
     foreign.channel_id = Digest::from_bytes([0x00; 32]);
-    let signature = client().sign(
-        ready()
-            .channel()
-            .job_consent(work_id(ready().channel(), &foreign), hellas_kernel::Side::A),
-    );
-    let response = accept_seeded(&endpoint, &request(&foreign, signature, 1)).await;
-
-    assert_eq!(refusal_code(&response), WorkRefusalCode::Invalid);
-    assert!(
-        before
-            && endpoint
-                .with_state(|state| state.jobs().next().is_none())
-                .await
-                .unwrap()
-    );
+    assert_invalid_without_record(&endpoint, foreign).await;
     close_provider(endpoint).await;
-    assert!(
-        store(root.path(), hellas_kernel::Side::B)
-            .await
-            .state()
-            .jobs()
-            .next()
-            .is_none()
-    );
+    assert!(no_jobs(
+        store(root.path(), hellas_kernel::Side::B).await.state()
+    ));
 }
 
 /// A proposal the journal's own rules would take, refused by the rules
@@ -1608,33 +1295,11 @@ async fn a_price_the_policy_does_not_fix_is_refused_before_anything_is_journaled
     let endpoint = provider_service(root.path()).await;
     let mut overpriced = authorization(1, 1);
     overpriced.price = PRICE + 1;
-    let signature = client().sign(ready().channel().job_consent(
-        work_id(ready().channel(), &overpriced),
-        hellas_kernel::Side::A,
-    ));
-    let response = accept_seeded(&endpoint, &request(&overpriced, signature, 1)).await;
-
-    assert_eq!(
-        refusal_code(&response),
-        WorkRefusalCode::Invalid,
-        "{}",
-        refusal_text(&response),
-    );
-    assert!(
-        endpoint
-            .with_state(|state| state.jobs().next().is_none())
-            .await
-            .unwrap()
-    );
+    assert_invalid_without_record(&endpoint, overpriced).await;
     close_provider(endpoint).await;
-    assert!(
-        store(root.path(), hellas_kernel::Side::B)
-            .await
-            .state()
-            .jobs()
-            .next()
-            .is_none()
-    );
+    assert!(no_jobs(
+        store(root.path(), hellas_kernel::Side::B).await.state()
+    ));
 }
 
 #[tokio::test]
@@ -1651,12 +1316,7 @@ async fn a_retry_after_the_deadline_still_returns_the_retained_signature() {
     let root = temp();
     let client_root = temp();
     let mut caller = client_endpoint(client_root.path()).await;
-    let request = caller
-        .propose(
-            &proposal(1),
-            &hellas_channel::test_support::channel::program_content().await,
-            None,
-        )
+    let request = propose(&mut caller, 1)
         .await
         .expect("the client journals its proposal");
     let endpoint = provider_service(root.path()).await;
@@ -1673,7 +1333,7 @@ async fn a_retry_after_the_deadline_still_returns_the_retained_signature() {
     )
     .await;
     let service = WorkService::close_only(context(), CloseEndpoint::new(late, provider()).unwrap());
-    let checkpoint = service.with_state(Channel::checkpoint).await.unwrap();
+    let snapshot = service.with_state(Channel::clone).await.unwrap();
     let mut caller = client_endpoint(client_root.path()).await;
     assert_eq!(
         phase_of(caller.client().await.unwrap().state()),
@@ -1707,10 +1367,7 @@ async fn a_retry_after_the_deadline_still_returns_the_retained_signature() {
         "an answer already given is not unsaid by a passing height",
     );
     assert_eq!(accept_uploaded_service(&service, &resumed).await, again);
-    assert_eq!(
-        service.with_state(Channel::checkpoint).await.unwrap(),
-        checkpoint
-    );
+    assert_eq!(service.with_state(Channel::clone).await.unwrap(), snapshot);
     assert_eq!(
         caller
             .client()
@@ -1750,7 +1407,7 @@ async fn a_retry_after_the_deadline_still_returns_the_retained_signature() {
         .unwrap();
     let service =
         WorkService::close_only(context(), CloseEndpoint::new(ended, provider()).unwrap());
-    let checkpoint = service.with_state(Channel::checkpoint).await.unwrap();
+    let snapshot = service.with_state(Channel::clone).await.unwrap();
     assert_eq!(
         refusal_code(&service.accept(&forged, None).await.unwrap()),
         WorkRefusalCode::Invalid
@@ -1759,10 +1416,7 @@ async fn a_retry_after_the_deadline_still_returns_the_retained_signature() {
         refusal_code(&service.accept(&resumed, None).await.unwrap()),
         WorkRefusalCode::Conflict
     );
-    assert_eq!(
-        service.with_state(Channel::checkpoint).await.unwrap(),
-        checkpoint
-    );
+    assert_eq!(service.with_state(Channel::clone).await.unwrap(), snapshot);
 }
 
 #[tokio::test]
@@ -1861,16 +1515,7 @@ async fn expired_upload_returns_the_typed_refusal_and_preserves_the_signed_propo
             ..
         })
     ));
-    assert_eq!(
-        endpoint
-            .client()
-            .await
-            .unwrap()
-            .state()
-            .job_book()
-            .pending_proposal(),
-        None
-    );
+    assert_eq!(pending_id(&endpoint).await, None);
     let job = endpoint
         .client()
         .await
@@ -1921,27 +1566,8 @@ async fn expired_upload_returns_the_typed_refusal_and_preserves_the_signed_propo
     content.close().await;
     drop(endpoint);
     let mut reopened = client_endpoint(client_root.path()).await;
-    assert_eq!(
-        reopened
-            .client()
-            .await
-            .unwrap()
-            .state()
-            .job_book()
-            .pending_proposal(),
-        None
-    );
-    assert_eq!(
-        reopened
-            .client()
-            .await
-            .unwrap()
-            .state()
-            .job_by_id(id)
-            .unwrap()
-            .phase(),
-        JobPhase::HalfSigned
-    );
+    assert_eq!(pending_id(&reopened).await, None);
+    assert_eq!(client_phase(&reopened, id).await, JobPhase::HalfSigned);
     assert_eq!(
         reopened
             .client()
@@ -1977,7 +1603,7 @@ async fn an_authorization_past_its_acceptance_deadline_expires() {
         context(),
         CloseEndpoint::new(store(root.path(), hellas_kernel::Side::B).await, provider()).unwrap(),
     );
-    let checkpoint = service.with_state(Channel::checkpoint).await.unwrap();
+    let snapshot = service.with_state(Channel::clone).await.unwrap();
     let expired = signed_request(1, 1);
     assert_eq!(
         refusal_code(&service.accept(&expired, None).await.unwrap()),
@@ -2009,10 +1635,7 @@ async fn an_authorization_past_its_acceptance_deadline_expires() {
         refusal_code(&accept_uploaded_service(&service, &fresh).await),
         WorkRefusalCode::NotReady
     );
-    assert_eq!(
-        service.with_state(Channel::checkpoint).await.unwrap(),
-        checkpoint
-    );
+    assert_eq!(service.with_state(Channel::clone).await.unwrap(), snapshot);
 }
 
 #[tokio::test]
@@ -2027,12 +1650,7 @@ async fn a_bundle_that_is_not_the_committed_one_is_invalid() {
     ));
     let response = accept_seeded(&endpoint, &request(&authorization, signature, 2)).await;
     assert_eq!(refusal_code(&response), WorkRefusalCode::Invalid);
-    assert!(
-        endpoint
-            .with_state(|state| state.jobs().next().is_none())
-            .await
-            .unwrap()
-    );
+    assert!(endpoint.with_state(no_jobs).await.unwrap());
 }
 
 /// A bundle that hashes to its own authorization and still breaks the
@@ -2100,10 +1718,7 @@ async fn a_bundle_the_policy_does_not_allow_is_refused_though_its_digest_matches
             refusal_text(&response),
         );
         assert!(
-            endpoint
-                .with_state(|state| state.jobs().next().is_none())
-                .await
-                .unwrap(),
+            endpoint.with_state(no_jobs).await.unwrap(),
             "{what} reserved nothing"
         );
     }
@@ -2121,10 +1736,7 @@ async fn a_forged_client_signature_is_invalid() {
     let response = accept_seeded(&endpoint, &request(&authorization, forged, 1)).await;
     assert_eq!(refusal_code(&response), WorkRefusalCode::Invalid);
     assert!(
-        endpoint
-            .with_state(|state| state.jobs().next().is_none())
-            .await
-            .unwrap(),
+        endpoint.with_state(no_jobs).await.unwrap(),
         "a proposal nobody signed reserves nothing",
     );
 }
@@ -2165,10 +1777,7 @@ async fn a_signature_of_any_other_length_is_not_a_signature() {
             "{what} is refused",
         );
         assert!(
-            endpoint
-                .with_state(|state| state.jobs().next().is_none())
-                .await
-                .unwrap(),
+            endpoint.with_state(no_jobs).await.unwrap(),
             "{what} reserved nothing"
         );
     }
@@ -2182,12 +1791,7 @@ async fn a_proposal_cannot_name_a_different_payload_at_the_current_height() {
     anchor.payload = hellas_kernel::PayloadHash::from_bytes([0x55; 32]);
     let response = accept_seeded(&endpoint, &signed_request_with(1, 1, anchor)).await;
     assert_eq!(refusal_code(&response), WorkRefusalCode::Invalid);
-    assert!(
-        endpoint
-            .with_state(|state| state.jobs().next().is_none())
-            .await
-            .unwrap()
-    );
+    assert!(endpoint.with_state(no_jobs).await.unwrap());
 }
 
 #[tokio::test]
@@ -2199,7 +1803,7 @@ async fn a_recovered_worker_accepts_the_opening_anchor_and_refuses_the_preceding
     let location = StoreLocation::for_test(root.path());
     let opened = CURSOR - 1;
     let content = content_store(root.path()).await;
-    let mut journal = ChannelStore::open(
+    let mut journal = ChannelStore::open_fixture(
         &location,
         ready().channel().clone(),
         Side::B,
@@ -2215,7 +1819,6 @@ async fn a_recovered_worker_accepts_the_opening_anchor_and_refuses_the_preceding
     .unwrap();
     content.finish_recovery().await.unwrap();
     advance(&mut journal, CURSOR).await;
-    journal.rotate().await.unwrap();
     journal.close().await.unwrap();
     content.close().await;
     drop(journal);
@@ -2237,12 +1840,7 @@ async fn a_recovered_worker_accepts_the_opening_anchor_and_refuses_the_preceding
     let at_open = signed_request_with(1, 1, anchor_at(opened));
     let denied = accept_uploaded_service(&worker, &before).await;
     assert_eq!(refusal_code(&denied), WorkRefusalCode::Invalid);
-    assert!(
-        worker
-            .with_state(|state| state.jobs().next().is_none())
-            .await
-            .unwrap()
-    );
+    assert!(worker.with_state(no_jobs).await.unwrap());
     let accepted = accept_uploaded_service(&worker, &at_open).await;
     assert!(matches!(accepted.outcome, Some(Outcome::Accepted(_))));
 }
@@ -2350,7 +1948,7 @@ async fn an_endpoint_needs_its_own_store_settlement_role_and_key() {
         ..origin()
     };
     let location = StoreLocation::for_test(fourth.path());
-    let Ok(other_store) = ChannelStore::open(
+    let Ok(other_store) = ChannelStore::open_fixture(
         &location,
         elsewhere,
         hellas_kernel::Side::B,
@@ -2422,16 +2020,7 @@ fn the_authorization_derives_every_field_it_does_not_choose() {
 async fn the_wire_carries_the_authorization_the_signature_covers() {
     let root = temp();
     let mut endpoint = client_endpoint(root.path()).await;
-    let Ok(request) = endpoint
-        .propose(
-            &proposal(1),
-            &hellas_channel::test_support::channel::program_content().await,
-            None,
-        )
-        .await
-    else {
-        panic!("the proposal is built");
-    };
+    let request = propose(&mut endpoint, 1).await.unwrap();
     let authorization = authorization(1, 1);
     assert_eq!(
         request.authorization,
@@ -2491,12 +2080,7 @@ async fn shared_client_can_follow_blocks_while_waiting_for_provider_acceptance()
     });
     // No server is running yet, so the request must wait for its response.
     async {
-        while observer
-            .with_state(|state| state.proposal_nonce_high_water(hellas_kernel::Side::A))
-            .await
-            .unwrap()
-            == 0
-        {
+        while observer.with_state(high_water).await.unwrap() == 0 {
             tokio::task::yield_now().await;
         }
     }
@@ -2621,13 +2205,7 @@ async fn managed_observers_start_closed_and_repeated_tip_cannot_restore_suspende
     let fresh = hellas_channel::test_support::channel::ready_of(&descriptor(), observed.height);
     client.observer().observe_ready(fresh).await.unwrap();
     assert!(client.readiness().await.is_ok());
-    assert_eq!(
-        client
-            .with_state(|state| state.proposal_nonce_high_water(hellas_kernel::Side::A))
-            .await
-            .unwrap(),
-        0
-    );
+    assert_eq!(client.with_state(high_water).await.unwrap(), 0);
     assert_eq!(
         provider
             .with_state(|state| state.jobs().len())

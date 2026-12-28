@@ -4,14 +4,11 @@ use hellas_auth::ProducerSigningKey;
 use hellas_channel::{
     job,
     model::work::{
-        PaidChannel, PaidChannelPolicy, PaidWorkError, PrivateRecord, WorkAuthorization,
-        WorkResult, WorkResultOutcome, check_result, next_payment, private_policy_commitment,
-        result_digest, validate_payment, work_id,
+        PaidChannel, PaidWorkError, PrivateRecord, WorkAuthorization, WorkResult,
+        WorkResultOutcome, check_result, next_payment, result_digest, validate_payment, work_id,
     },
 };
-use hellas_kernel::{
-    BlockHeight, ChannelTerms, EdgeId, NetworkId, Parties, PartyKeys, Secp256k1Signer, Side,
-};
+use hellas_kernel::{EdgeId, NetworkId, Side};
 use hellas_rpc::fetch::{
     build_input_events_with_retention, encode_fetch_event_payload, input_canonicalization,
 };
@@ -28,9 +25,11 @@ use hellas_rpc::{
     },
     scheme_id,
 };
-const NETWORK: &str = "test-network";
-const OTHER_NETWORK: &str = "other-network";
-const SALT: [u8; 32] = [0x5a; 32];
+
+#[path = "support/paid_vectors.rs"]
+mod vectors;
+use vectors::{NETWORK, OTHER_NETWORK, channel, channel_on, hex, network};
+
 const NONCE: [u8; 32] = [7; 32];
 const PROPOSAL_NONCE: u64 = 0x0102_0304_0506_0708;
 const SERVICE: &str = "openai";
@@ -38,94 +37,12 @@ const METHOD: &str = "responses";
 /// An HTTP request whose body is `{"model":"gpt-5.2","input":"paid fetch"}`.
 const REQUEST_BODY: &[u8] = br#"{"url":"https://api.openai.com/v1/responses","method":"POST","headers":[],"body_base64":"eyJtb2RlbCI6ImdwdC01LjIiLCJpbnB1dCI6InBhaWQgZmV0Y2gifQ==","tls":{"roots":{"mode":"web_pki"},"spki_sha256":[]},"max_response_bytes":4096}"#;
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn network() -> NetworkId {
-    NetworkId::new(NETWORK).expect("legal network id")
-}
-
-fn client() -> Secp256k1Signer {
-    Secp256k1Signer::from_secret_scalar([3; 32]).expect("legal scalar")
-}
-
-fn provider() -> Secp256k1Signer {
-    Secp256k1Signer::from_secret_scalar([4; 32]).expect("legal scalar")
-}
-
 fn caller_key() -> ProducerSigningKey {
     ProducerSigningKey::from_secret_bytes([3; 32]).expect("legal scalar")
 }
 
 fn producer_key() -> ProducerSigningKey {
     ProducerSigningKey::from_secret_bytes([4; 32]).expect("legal scalar")
-}
-
-fn channel_policy() -> PaidChannelPolicy {
-    PaidChannelPolicy::one_way(700, 800)
-}
-
-fn payment_terms() -> ChannelTerms {
-    let sides = [(1_000_000, 100, 0, 0), (0, 900, 250, 500)].map(
-        |(cap, deposit, violation, job_price_max)| hellas_kernel::SideTerms {
-            cap,
-            deposit,
-            penalty: hellas_kernel::Penalty {
-                understate: 10,
-                violation,
-                miss: 2,
-            },
-            route: hellas_kernel::PenaltyRoute {
-                award: deposit,
-                remainder: None,
-            },
-            job_price_max,
-        },
-    );
-    ChannelTerms {
-        parties: Parties::new(
-            PartyKeys::sole(client().party_key()),
-            PartyKeys::sole(provider().party_key()),
-        ),
-        horizon: BlockHeight::new(5_000),
-        timing: hellas_kernel::ChannelTiming {
-            admission: 100,
-            dispatch: 25,
-            delivery: 25,
-            grace: 50,
-            response: 8,
-            filing: 1,
-            evidence: 151,
-        },
-        side: sides,
-        fee_payer: Side::A,
-        private_policy_commitment: private_policy_commitment(network(), &SALT, &channel_policy()),
-    }
-}
-
-fn channel() -> PaidChannel {
-    PaidChannel::new(
-        network(),
-        EdgeId::from_bytes([0xe1; 32]),
-        payment_terms(),
-        &SALT,
-        channel_policy(),
-    )
-    .expect("terms that commit to this credit policy")
-}
-
-fn channel_on(network: NetworkId, edge: EdgeId) -> PaidChannel {
-    let terms = ChannelTerms {
-        private_policy_commitment: hellas_channel::model::work::private_policy_commitment(
-            network,
-            &SALT,
-            &channel_policy(),
-        ),
-        ..payment_terms()
-    };
-    PaidChannel::new(network, edge, terms, &SALT, channel_policy())
-        .expect("terms that commit to this credit policy")
 }
 
 fn environment() -> hellas_rpc::FetchContract {

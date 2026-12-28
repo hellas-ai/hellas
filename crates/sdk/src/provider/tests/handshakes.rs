@@ -38,12 +38,7 @@ fn socket(provider: &Daemon) -> SocketAddr {
 }
 
 async fn endpoint() -> Endpoint {
-    Endpoint::builder(presets::Minimal)
-        .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
-        .unwrap()
-        .bind()
-        .await
-        .unwrap()
+    crate::test_support::loopback(iroh::SecretKey::generate(), vec![]).await
 }
 
 async fn info(connection: &Connection, expected: EndpointId) {

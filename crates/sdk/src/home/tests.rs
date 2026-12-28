@@ -1,4 +1,7 @@
 use super::*;
+use crate::job::Job;
+use crate::node::TargetSpec;
+use crate::node::operations::Catalog;
 use hellas_auth::authority::*;
 use hellas_authority::authenticator::Authenticator as _;
 use hellas_authority::model::grant::budget::BudgetNode;
@@ -82,7 +85,7 @@ async fn a_home_contact_receives_access_and_executes_a_compute_job() {
     )
     .unwrap();
     let file = directory.path().join("shared.access");
-    crate::access_bundle::AccessBundle {
+    hellas_client::grant::access_bundle::AccessBundle {
         offers: vec![offer],
         authority: admin.authority(),
         authorization,
@@ -95,7 +98,8 @@ async fn a_home_contact_receives_access_and_executes_a_compute_job() {
     .save(&file)
     .unwrap();
     let target = home
-        .target(TargetSpec::Access {
+        .node()
+        .resolve(TargetSpec::Access {
             file,
             provider: None,
             assurance: Default::default(),
@@ -124,16 +128,15 @@ async fn a_home_contact_receives_access_and_executes_a_compute_job() {
     .unwrap();
     assert!(job.input().admits(target.policy().unwrap(), false).is_err());
     host.revise_policy(revised).await;
-    let run = || {
-        target.executor(&job, None, false).unwrap().run(
-            &home.context,
-            &job,
-            &home.producer,
-            None,
-            crate::execution::stop_on(std::future::pending()),
-            Default::default(),
-            Box::new(|_| Ok(())),
-        )
+    let crate::node::Target::Grant(grant) = &target else {
+        panic!("a grant target")
+    };
+    let id = home.node().select_grant(grant, &job, None).await.unwrap();
+    let run = async || {
+        let mut operation = home.node().submit(id, target.clone(), job.clone()).await?;
+        let completed = operation.result().await?;
+        operation.report_delivered().await?;
+        crate::node::Result::Ok(completed)
     };
     let first = run().await.unwrap();
     assert_eq!(first.output.artifacts[0].bytes.as_bytes(), &[0]);
@@ -143,6 +146,60 @@ async fn a_home_contact_receives_access_and_executes_a_compute_job() {
         host.backend.calls.load(std::sync::atomic::Ordering::SeqCst),
         1
     );
+    // Pins do not change the job's identity, but a software root cannot meet them.
+    let mut pinned = job.clone();
+    pinned.require_apple_cdhash = Some(vec![[0xab; 32].into()]);
+    let strict = home.node().submit(id, target.clone(), pinned).await;
+    let refused = strict.unwrap().result().await.err().unwrap().to_string();
+    assert!(refused.contains("Secure Enclave"), "{refused}");
+    // A grant names its own network, so only its owner decides who may read it.
+    let node = home.node();
+    assert_ne!(grant.offer().network, node.chain().network());
+    assert!(node.operation(id).await.unwrap().unwrap().reported);
+    let mut resumed = node.resume(id).await.unwrap();
+    assert_eq!(resumed.result().await.unwrap().transcript, first.transcript);
+    drop(resumed);
+    // A restarted node has resolved no access that could show stronger evidence.
+    let restarted = Home::open(&location, &chain, hellas_channel::test_support::context()).unwrap();
+    let assurance = hellas_rpc::Assurance::AppleAppAttest;
+    let strict = job.clone().with_requirements(assurance, None, None);
+    let refused = restarted.node().resume_with(id, strict.unwrap()).await;
+    assert!(matches!(
+        refused
+            .map(|_| ())
+            .map_err(crate::node::Error::into_execution),
+        Err(crate::execution::ExecutionError::InsufficientEvidence)
+    ));
+    drop(restarted.node().resume_with(id, job.clone()).await.unwrap());
+    restarted.close().await;
+    let catalog = Catalog::grants(&grant.options.journal_root, false);
+    let catalog = catalog.await.unwrap().unwrap();
+    let network = grant.offer().network;
+    let mut foreign = catalog
+        .row(principal.as_bytes(), network.as_str(), id)
+        .await
+        .unwrap()
+        .unwrap();
+    // Neither another generation nor another owner may hand this result over.
+    let generation = foreign.generation.replace(9_u64.to_be_bytes().into());
+    catalog.replace_for_test(&foreign).await;
+    assert!(matches!(
+        node.resume(id)
+            .await
+            .map(|_| ())
+            .map_err(crate::node::Error::into_execution),
+        Err(crate::execution::ExecutionError::Identity)
+    ));
+    foreign.generation = generation;
+    catalog.forget_for_test(&foreign).await;
+    foreign.owner = vec![0x5a; foreign.owner.len()];
+    catalog.replace_for_test(&foreign).await;
+    drop(catalog);
+    assert!(node.operation(id).await.unwrap().is_none());
+    assert!(matches!(
+        node.resume(id).await,
+        Err(crate::node::Error::Unknown(_))
+    ));
     home.close().await;
     remote.shutdown().await;
     host.world.service.shutdown().await.unwrap();

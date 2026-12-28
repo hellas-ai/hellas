@@ -1,0 +1,74 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT network, setup_id, side, revision, generation\nFROM setup\nORDER BY network, setup_id;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "network",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "setup",
+            "name": "network"
+          }
+        }
+      },
+      {
+        "name": "setup_id",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "setup",
+            "name": "setup_id"
+          }
+        }
+      },
+      {
+        "name": "side",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "setup",
+            "name": "side"
+          }
+        }
+      },
+      {
+        "name": "revision",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "setup",
+            "name": "revision"
+          }
+        }
+      },
+      {
+        "name": "generation",
+        "ordinal": 4,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "setup",
+            "name": "generation"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "80c5b2824e5ad2f7074bdf913a0b88f872c8d9ec7def6631aa9f22f92aec197d"
+}

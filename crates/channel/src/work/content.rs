@@ -318,7 +318,11 @@ where
         }
         return Err(error.into());
     }
+    #[cfg(feature = "test-support")]
+    crate::test_support::paid_step("before-send");
     let response = client.accept_work(request).await?;
+    #[cfg(feature = "test-support")]
+    crate::test_support::paid_step("acceptance-reply");
     endpoint.client().await?.accepted(&response).await
 }
 

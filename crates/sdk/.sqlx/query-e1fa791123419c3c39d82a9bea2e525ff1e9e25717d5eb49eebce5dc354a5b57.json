@@ -1,0 +1,62 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT chain_key, network, principal, delegate FROM wallet;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "chain_key",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "wallet",
+            "name": "chain_key"
+          }
+        }
+      },
+      {
+        "name": "network",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "wallet",
+            "name": "network"
+          }
+        }
+      },
+      {
+        "name": "principal",
+        "ordinal": 2,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "wallet",
+            "name": "principal"
+          }
+        }
+      },
+      {
+        "name": "delegate",
+        "ordinal": 3,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "wallet",
+            "name": "delegate"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "e1fa791123419c3c39d82a9bea2e525ff1e9e25717d5eb49eebce5dc354a5b57"
+}

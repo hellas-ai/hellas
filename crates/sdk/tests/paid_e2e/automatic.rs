@@ -7,6 +7,7 @@ use hellas_authority::node::NodeCoordinator;
 use hellas_authority::work_store::grant::NodeStore;
 use hellas_channel::model::acceptance::ChainNotReady;
 use hellas_channel::model::offer::{SignedPaidOffer, request_digest};
+use hellas_channel::test_support::backend::{Backend, Completion, Reply};
 use hellas_channel::work::{
     BackendFault, WorkBackend,
     admission::{CapacityDomain, WorkPermit},
@@ -23,7 +24,10 @@ use hellas_rpc::protocol::invocation::compute::{
 };
 use hellas_rpc::protocol::invocation::{Admission, Limits};
 use hellas_rpc::services::work_setup::{WorkSetup, WorkSetupServer};
-use hellas_sdk::paid_client::{SessionFundingOptions, SessionOpenMode};
+use hellas_sdk::engine::{
+    ExecutionError, ExecutionResult, ExecutionTarget, Payment, Session, Stored,
+};
+use hellas_sdk::paid_client::SessionOpenMode;
 use hellas_sdk::paid_provider::{
     MountedSetup, MountedWork, WorkRunner, WorkRunnerConfig, WorkWatcher,
 };
@@ -32,6 +36,7 @@ use hellas_wire::{
     Dispatcher, Metadata, ServiceMarker, StreamTransport, WireStatus, iroh::IrohTransport,
 };
 use iroh::{Endpoint, EndpointAddr, TransportAddr, endpoint::presets};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
 const JOB_PRICE: u64 = 20;
 const FUNDING: u64 = 401;
@@ -45,19 +50,19 @@ struct HostCompute(Arc<HostComputeState>);
 #[derive(Default)]
 struct HostComputeState {
     permits: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
-    calls: std::sync::atomic::AtomicUsize,
-    loads: std::sync::atomic::AtomicUsize,
+    calls: AtomicUsize,
+    loads: AtomicUsize,
     store: std::sync::Mutex<Option<LocalStore>>,
-    pause: std::sync::atomic::AtomicBool,
+    pause: AtomicBool,
     started: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
 impl HostCompute {
     fn calls(&self) -> usize {
-        self.0.calls.load(std::sync::atomic::Ordering::SeqCst)
+        self.0.calls.load(SeqCst)
     }
     fn loads(&self) -> usize {
-        self.0.loads.load(std::sync::atomic::Ordering::SeqCst)
+        self.0.loads.load(SeqCst)
     }
     async fn have(&self, object: hellas_rpc::ContentRef) -> bool {
         let store = self.0.store.lock().unwrap().clone();
@@ -110,14 +115,12 @@ impl WorkBackend for HostCompute {
             .await?
             .dispatch(hellas_channel::test_support::current())
             .await?;
-        self.0
-            .calls
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.calls.fetch_add(1, SeqCst);
         *self.0.store.lock().unwrap() = match &content.0 {
             LocalStore::Disk(store) => Some(LocalStore::Disk(store.clone())),
             _ => None,
         };
-        if self.0.pause.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.0.pause.load(SeqCst) {
             self.0.started.notify_one();
             self.0.release.notified().await;
         }
@@ -204,9 +207,7 @@ impl hellas_executor::catena::driver::Device for HostScalarDevice {
         &mut self,
         module: &catena_lang::runtime::RuntimeModule,
     ) -> DeviceResult<hellas_executor::catena::Cancellation> {
-        self.state
-            .loads
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.state.loads.fetch_add(1, SeqCst);
         let dir = self.dir.path();
         std::fs::create_dir_all(dir.join("hip"))?;
         std::fs::write(
@@ -285,13 +286,19 @@ fn composition_policies() -> Vec<hellas_authority::model::grant::records::GrantP
     vec![compute, http]
 }
 
+#[derive(Default)]
+struct OfferControls {
+    funded_held: AtomicBool,
+    offer_held: AtomicBool,
+    unavailable: AtomicUsize,
+    funding_refusal: AtomicUsize,
+    funding_requests: std::sync::Mutex<Vec<RequestOfferRequest>>,
+}
+
 struct Provider {
+    network: hellas_kernel::NetworkId,
     enrollment: hellas_rpc::ProviderEnrollmentBundle,
-    funded_held: Arc<std::sync::atomic::AtomicBool>,
-    offer_held: Arc<std::sync::atomic::AtomicBool>,
-    unavailable: Arc<std::sync::atomic::AtomicUsize>,
-    funding_refusal: Arc<std::sync::atomic::AtomicUsize>,
-    funding_requests: Arc<std::sync::Mutex<Vec<RequestOfferRequest>>>,
+    controls: Arc<OfferControls>,
     endpoint: Endpoint,
     clock: WorkWatcher,
     serving: tokio::task::JoinHandle<()>,
@@ -304,11 +311,7 @@ struct Provider {
 #[derive(Clone)]
 struct RecoveringSetup {
     inner: MountedSetup,
-    funded_held: Arc<std::sync::atomic::AtomicBool>,
-    offer_held: Arc<std::sync::atomic::AtomicBool>,
-    unavailable: Arc<std::sync::atomic::AtomicUsize>,
-    funding_refusal: Arc<std::sync::atomic::AtomicUsize>,
-    funding_requests: Arc<std::sync::Mutex<Vec<RequestOfferRequest>>>,
+    controls: Arc<OfferControls>,
 }
 
 impl hellas_rpc::services::work_setup::WorkSetupHandler for RecoveringSetup {
@@ -318,26 +321,26 @@ impl hellas_rpc::services::work_setup::WorkSetupHandler for RecoveringSetup {
         context: hellas_wire::TransportContext,
     ) -> Result<impl Into<hellas_rpc::call::WithTrailer<RequestOfferResponse>> + Send, WireStatus>
     {
-        if self.offer_held.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.controls.offer_held.load(SeqCst) {
             return Err(WireStatus::new(
                 hellas_wire::WireCode::Unavailable,
                 "held offer response",
             ));
         }
         if !request.funding_coins.is_empty() {
-            if self.funded_held.load(std::sync::atomic::Ordering::SeqCst) {
-                self.unavailable
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.controls.funded_held.load(SeqCst) {
+                self.controls.unavailable.fetch_add(1, SeqCst);
                 return Err(ChainNotReady::StaleTip.into_status());
             }
-            let step = self
-                .funding_refusal
-                .load(std::sync::atomic::Ordering::SeqCst);
+            let step = self.controls.funding_refusal.load(SeqCst);
             if step != 0 {
-                self.funding_requests.lock().unwrap().push(request.clone());
+                self.controls
+                    .funding_requests
+                    .lock()
+                    .unwrap()
+                    .push(request.clone());
                 if step == 1 {
-                    self.funding_refusal
-                        .store(2, std::sync::atomic::Ordering::SeqCst);
+                    self.controls.funding_refusal.store(2, SeqCst);
                     return Ok(RequestOfferResponse {
                         outcome: Some(
                             hellas_rpc::pb::work::request_offer_response::Outcome::Refused(
@@ -351,8 +354,7 @@ impl hellas_rpc::services::work_setup::WorkSetupHandler for RecoveringSetup {
                     }
                     .into());
                 }
-                self.funding_refusal
-                    .store(0, std::sync::atomic::Ordering::SeqCst);
+                self.controls.funding_refusal.store(0, SeqCst);
             }
         }
         let result = self.inner.request_offer(request, context).await;
@@ -360,8 +362,7 @@ impl hellas_rpc::services::work_setup::WorkSetupHandler for RecoveringSetup {
             .as_ref()
             .is_err_and(|status| status.code() == hellas_wire::WireCode::Unavailable)
         {
-            self.unavailable
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.controls.unavailable.fetch_add(1, SeqCst);
         }
         result.map(Into::<hellas_rpc::call::WithTrailer<RequestOfferResponse>>::into)
     }
@@ -393,6 +394,7 @@ impl Provider {
         compute: HostCompute,
         identity: NodeIdentity,
     ) -> Self {
+        let network = config.network();
         let enrollment = provider_enrollment(&identity);
         let location = StoreLocation::for_test(&root.join("authority"));
         let store = NodeStore::open(
@@ -410,16 +412,10 @@ impl Provider {
             authority.clone(),
             &enrollment,
             key.clone(),
-            hellas_channel::test_support::backend::Backend {
+            Backend {
                 signer: key.clone(),
-                finish: hellas_channel::test_support::backend::Completion::Immediate,
-                reply: hellas_channel::test_support::backend::Reply::events(
-                    hellas_channel::test_support::backend::Reply::http(
-                        200,
-                        "application/json",
-                        "{}",
-                    ),
-                ),
+                finish: Completion::Immediate,
+                reply: Reply::events(Reply::http(200, "application/json", "{}")),
                 ..Default::default()
             },
             vec![],
@@ -468,18 +464,10 @@ impl Provider {
         );
         content.finish_recovery().await.unwrap();
         let clock = WorkWatcher::spawn(runner);
-        let funded_held = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let offer_held = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let unavailable = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let funding_refusal = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let funding_requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let controls = Arc::new(OfferControls::default());
         let setup = RecoveringSetup {
             inner: setup,
-            funded_held: funded_held.clone(),
-            offer_held: offer_held.clone(),
-            unavailable: unavailable.clone(),
-            funding_refusal: funding_refusal.clone(),
-            funding_requests: funding_requests.clone(),
+            controls: controls.clone(),
         };
         let router = WorkRouter::both(
             work,
@@ -529,12 +517,9 @@ impl Provider {
             }
         });
         Self {
+            network,
             enrollment,
-            funded_held,
-            offer_held,
-            unavailable,
-            funding_refusal,
-            funding_requests,
+            controls,
             endpoint,
             clock,
             serving,
@@ -563,6 +548,16 @@ impl Provider {
             )
             .await
             .unwrap();
+    }
+    /// Ask for an offer with an unaltered request.
+    async fn offer(
+        &self,
+        client: &Endpoint,
+        owner: Actor,
+        key: &Secp256k1Signer,
+        coins: &[CoinId],
+    ) -> Result<RequestOfferResponse, WireStatus> {
+        request(client, self, owner, key, coins, None).await
     }
     fn addr(&self) -> EndpointAddr {
         EndpointAddr::from_parts(
@@ -616,12 +611,12 @@ async fn connect_offer(client: &Endpoint, provider: &Provider) -> IrohTransport 
 async fn request(
     client: &Endpoint,
     provider: &Provider,
-    network: hellas_kernel::NetworkId,
     owner: Actor,
     key: &Secp256k1Signer,
     coins: &[CoinId],
     mutation: Option<&str>,
 ) -> Result<RequestOfferResponse, WireStatus> {
+    let network = provider.network;
     let transport = connect_offer(client, provider).await;
     let mut request = RequestOfferRequest {
         client_principal: owner.principal().as_bytes().to_vec(),
@@ -690,6 +685,24 @@ async fn request(
     )
     .await
 }
+async fn exchange_setup(
+    transport: &IrohTransport,
+    offer: &SignedPaidOffer,
+    bundle: Vec<u8>,
+) -> Option<exchange_setup_response::Outcome> {
+    let request = ExchangeSetupRequest {
+        setup_id: offer.offer().proposal.setup_id().to_bytes().to_vec(),
+        bundle,
+    };
+    hellas_rpc::call::unary::<_, hellas_rpc::services::work_setup::ExchangeSetup>(
+        transport,
+        request,
+        Metadata::new(),
+    )
+    .await
+    .unwrap()
+    .outcome
+}
 fn granted(response: RequestOfferResponse) -> Box<SignedPaidOffer> {
     let Some(Outcome::Granted(granted)) = response.outcome else {
         panic!("expected offer, got {response:?}")
@@ -740,12 +753,11 @@ fn compute_and_settle<'a>(
     options: PaidWorkOptions,
     endpoint: &'a Endpoint,
     key: &'a Secp256k1Signer,
-    root: &'a std::path::Path,
     provider: &'a Provider,
     original: &'a SignedPaidOffer,
 ) -> impl std::future::Future<Output = ()> + 'a {
     Box::pin(compute_and_settle_inner(
-        devnet, options, endpoint, key, root, provider, original,
+        devnet, options, endpoint, key, provider, original,
     ))
 }
 
@@ -754,7 +766,6 @@ async fn compute_and_settle_inner(
     options: PaidWorkOptions,
     endpoint: &Endpoint,
     key: &Secp256k1Signer,
-    _root: &std::path::Path,
     provider: &Provider,
     original: &SignedPaidOffer,
 ) {
@@ -788,6 +799,15 @@ async fn compute_and_settle_inner(
         .await
         .unwrap();
     drop(setup);
+    // This fixture supplies an already-delegated coin outside the wallet.
+    hellas_sdk::client_owner::seed_fixture_duty(
+        &options.config.chain,
+        owner.principal(),
+        owner.delegate(),
+        original,
+    )
+    .await
+    .unwrap();
     let coin = original
         .offer()
         .proposal
@@ -797,9 +817,7 @@ async fn compute_and_settle_inner(
         .next()
         .copied()
         .unwrap();
-    provider
-        .offer_held
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    provider.controls.offer_held.store(true, SeqCst);
     let budget = Duration::from_millis(100);
     let context = hellas_channel::test_support::context();
     let started = context.current();
@@ -823,51 +841,24 @@ async fn compute_and_settle_inner(
     );
     let elapsed = context.current().duration_since(started).unwrap();
     assert!(elapsed >= budget);
-    provider
-        .offer_held
-        .store(false, std::sync::atomic::Ordering::SeqCst);
+    provider.controls.offer_held.store(false, SeqCst);
     devnet.seal().await;
 
-    provider
-        .funded_held
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    let attempts = provider
-        .unavailable
-        .load(std::sync::atomic::Ordering::SeqCst);
-    let error = request(
-        endpoint,
-        provider,
-        devnet.network(),
-        FRIEND,
-        key,
-        &[coin],
-        None,
-    )
-    .await
-    .unwrap_err();
+    provider.controls.funded_held.store(true, SeqCst);
+    let attempts = provider.controls.unavailable.load(SeqCst);
+    let error = provider
+        .offer(endpoint, FRIEND, key, &[coin])
+        .await
+        .unwrap_err();
     assert_eq!(error.code(), hellas_wire::WireCode::Unavailable);
     assert_eq!(
         ChainNotReady::from_status(&error),
         Some(ChainNotReady::StaleTip)
     );
-    assert!(
-        provider
-            .unavailable
-            .load(std::sync::atomic::Ordering::SeqCst)
-            > attempts
-    );
-    provider
-        .funded_held
-        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(provider.controls.unavailable.load(SeqCst) > attempts);
+    provider.controls.funded_held.store(false, SeqCst);
     devnet.seal().await;
-    let open = PaidWorkSession::open(
-        options.clone(),
-        endpoint.clone(),
-        key.clone(),
-        owner.clone(),
-        SessionOpenMode::Any,
-        SessionFundingOptions::default(),
-    );
+    let open = open_session_as(&options, endpoint, key, owner.clone(), SessionOpenMode::Any);
     tokio::pin!(open);
     let mut session = include_submissions(devnet, &mut open).await.unwrap();
     assert_eq!(
@@ -878,67 +869,54 @@ async fn compute_and_settle_inner(
     // An open channel is resumed from the client's journal. Asking again
     // quotes a new channel, which the consumed payment coin cannot fund.
     refused(
-        request(
-            endpoint,
-            provider,
-            devnet.network(),
-            FRIEND,
-            key,
-            &[coin],
-            None,
-        )
-        .await
-        .unwrap(),
+        provider
+            .offer(endpoint, FRIEND, key, &[coin])
+            .await
+            .unwrap(),
         OfferRefusalCode::NeedsFunding,
     );
     // The sealing driver finishes its last block even when setup wins the
     // race. Reopen from journals on that stable tip before testing payment.
     session.shutdown().await;
     drop(session);
-    let mut session = PaidWorkSession::open(
-        options.clone(),
-        endpoint.clone(),
-        key.clone(),
-        owner.clone(),
-        SessionOpenMode::Any,
-        SessionFundingOptions::default(),
-    )
-    .await
-    .unwrap();
+    let mut session = open_session_as(&options, endpoint, key, owner.clone(), SessionOpenMode::Any)
+        .await
+        .unwrap();
     assert_eq!(session.setup_id(), original.offer().proposal.setup_id());
     // Job 1: A has never seen this program. B uploads it, A compiles and runs
     // it, and B pays exactly the price for the signed result.
-    let client_key = ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap();
+    let client_key = client_producer();
     let (k, nonce) = (u64::from(rand::random::<u32>()), rand::random::<u32>());
     let (job, source) = compute_job(&increment(k), increment_plan(Arg::U64(41))).await;
     let first_job = job.clone();
-    let terms = hellas_sdk::execution::ExecutionTerms::Paid { price: job.price() };
-    let attempt_path = hellas_sdk::transact::PaidAttemptPath::new(
+    let terms = hellas_sdk::engine::ExecutionTerms::Paid { price: job.price() };
+    let attempt_path = Stored::paid(
         &options.config.chain,
         options.provider,
         owner.principal(),
-        job.digest(),
+        &job,
+        [4; 16],
     );
-    let mut attempt =
-        hellas_sdk::execution::ExecutionAttempt::open_paid(&attempt_path, job.input(), job.price())
-            .unwrap();
-    attempt
-        .bind_target(hellas_sdk::execution::ExecutionTarget {
-            network: options.config.network(),
-            provider: options.provider,
-        })
-        .unwrap();
-    let result = execute(
-        hellas_sdk::execution::ExecutionSession::Paid(&mut session),
-        job.input().clone(),
-        terms,
-        &client_key,
-        Default::default(),
-        Some(&mut attempt),
-    )
-    .await
-    .unwrap();
-    let Some(hellas_sdk::execution::ExecutionResult::Paid(result)) = result.live else {
+    let target = ExecutionTarget {
+        network: options.config.network(),
+        provider: options.provider,
+    };
+    let mut attempt = attempt_path.open().await.unwrap();
+    attempt.bind_target(target).await.unwrap();
+    let run = async |session: &mut PaidWorkSession,
+                     attempt: &mut hellas_sdk::engine::ExecutionAttempt| {
+        execute(
+            Session::Paid(session),
+            first_job.input().clone(),
+            terms,
+            &client_key,
+            Default::default(),
+            Some(attempt),
+        )
+        .await
+    };
+    let Some(ExecutionResult::Paid(result)) = run(&mut session, &mut attempt).await.unwrap().live
+    else {
         panic!("paid result")
     };
     let first_work = result.work_id;
@@ -951,90 +929,35 @@ async fn compute_and_settle_inner(
             .channel()
             .job_consent(result.work_id, Side::B),
     ));
-    assert!(attempt.inspect().unwrap().result_available);
-    attempt.reported().unwrap();
-    assert!(attempt.inspect().unwrap().reported);
-    assert!(
-        execute(
-            hellas_sdk::execution::ExecutionSession::Paid(&mut session),
-            job.input().clone(),
-            terms,
-            &client_key,
-            Default::default(),
-            Some(&mut attempt)
-        )
-        .await
-        .is_err()
-    );
+    assert!(attempt.inspect().await.unwrap().result_available);
+    attempt.reported().await.unwrap();
+    assert!(attempt.inspect().await.unwrap().reported);
+    assert!(run(&mut session, &mut attempt).await.is_err());
     assert_eq!(compute.calls(), 1);
-    // A paid marker whose receipt was never written remains paid, with no
-    // locally deliverable output, and cannot authorize another execution.
-    let paid_without_receipt: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(attempt_path.as_path()).unwrap()).unwrap();
-    let paid_without_receipt_path = attempt_path.with_nonce([1; 16]);
-    hellas_private::write_atomically(
-        paid_without_receipt_path.as_path(),
-        ".writing",
-        &serde_json::to_vec(&paid_without_receipt).unwrap(),
-    )
-    .unwrap();
-    let mut paid_without_receipt = hellas_sdk::execution::ExecutionAttempt::open_existing_paid(
-        &paid_without_receipt_path,
-        job.input(),
-        job.price(),
-    )
-    .unwrap();
-    let facts = paid_without_receipt.inspect().unwrap();
-    assert_eq!(facts.payment, hellas_sdk::execution::Payment::Paid);
-    assert!(!facts.result_available);
-    assert!(!facts.reported);
-    assert!(matches!(
-        execute(
-            hellas_sdk::execution::ExecutionSession::Paid(&mut session),
-            job.input().clone(),
-            terms,
-            &client_key,
-            Default::default(),
-            Some(&mut paid_without_receipt)
-        )
-        .await,
-        Err(hellas_sdk::execution::ExecutionError::RecoveryRequired)
-    ));
-    assert_eq!(compute.calls(), 1);
-    // A persisted proposal nonce survives an interrupted caller. Even if the
-    // attempt has no recorded acceptance, it may only be recovered.
-    let mut interrupted_record: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(attempt_path.as_path()).unwrap()).unwrap();
-    interrupted_record["proposal"]
-        .as_object_mut()
-        .unwrap()
-        .remove("outcome");
-    let interrupted_path = attempt_path.with_nonce([2; 16]);
-    hellas_private::write_atomically(
-        interrupted_path.as_path(),
-        ".writing",
-        &serde_json::to_vec(&interrupted_record).unwrap(),
-    )
-    .unwrap();
-    let mut interrupted_attempt = hellas_sdk::execution::ExecutionAttempt::open_existing_paid(
-        &interrupted_path,
-        job.input(),
-        job.price(),
-    )
-    .unwrap();
-    assert!(matches!(
-        execute(
-            hellas_sdk::execution::ExecutionSession::Paid(&mut session),
-            job.input().clone(),
-            terms,
-            &client_key,
-            Default::default(),
-            Some(&mut interrupted_attempt)
-        )
-        .await,
-        Err(hellas_sdk::execution::ExecutionError::RecoveryRequired)
-    ));
-    assert_eq!(compute.calls(), 1);
+    // Missing receipt and interrupted proposal both require recovery without execution.
+    let paid = attempt_path.record().await.unwrap();
+    for (id, has_acceptance) in [(1, true), (2, false)] {
+        let mut record = paid.clone();
+        if !has_acceptance {
+            record.disposition = None;
+            record.authorization = None;
+            record.work = None;
+        }
+        let path = attempt_path.with_id([id; 16]);
+        path.seed(&record).await;
+        let mut reopened = path.reopen().await.unwrap();
+        let facts = reopened.inspect().await.unwrap();
+        if has_acceptance {
+            assert_eq!(facts.payment, Payment::Paid);
+        }
+        assert!(!facts.result_available);
+        assert!(!facts.reported);
+        assert!(matches!(
+            run(&mut session, &mut reopened).await,
+            Err(ExecutionError::RecoveryRequired)
+        ));
+        assert_eq!(compute.calls(), 1);
+    }
     assert_eq!(
         (result.job_price, result.credited_cumulative),
         (JOB_PRICE, JOB_PRICE)
@@ -1067,12 +990,7 @@ async fn compute_and_settle_inner(
     let (job, source) = compute_job(&increment(k ^ 1), over).await;
     assert!(
         session
-            .run(
-                Some(unchecked(&job, &session, nonce)),
-                &job.content(),
-                false,
-                None
-            )
+            .run_for_test(unchecked(&job, &session, nonce), &job.content(), None)
             .await
             .is_err()
     );
@@ -1084,15 +1002,13 @@ async fn compute_and_settle_inner(
     // 8b: a mistyped argument fails validation after acceptance. A signs the
     // Failed terminal, nothing is loaded, and B retires the job unpaid.
     let (job, _) = compute_job(&increment(k ^ 3), increment_plan(Arg::U32(41))).await;
-    let Err(error) = transact(&mut session, &job, &client_key, None).await else {
+    let Err(error) = transact(&mut session, &job, &client_key, None, None).await else {
         panic!("a mistyped argument produced a payable result");
     };
     assert!(
         matches!(
             error,
-            hellas_sdk::transact::TransactError::Client(
-                hellas_sdk::paid_client::PaidClientError::InvocationFailed { .. }
-            )
+            ExecutionError::Paid(hellas_sdk::paid_client::PaidClientError::InvocationFailed { .. })
         ),
         "{error}"
     );
@@ -1111,6 +1027,7 @@ async fn compute_and_settle_inner(
             *progress.lock().unwrap() += 1;
             Ok(())
         })),
+        None,
     )
     .await
     .unwrap();
@@ -1132,13 +1049,19 @@ async fn compute_and_settle_inner(
 
     // 9: interrupted after A accepted, the same work resumes and pays once.
     let (job, _) = compute_job(&increment(k ^ 2), increment_plan(Arg::U64(41))).await;
+    let stored = Stored::paid(
+        &options.config.chain,
+        options.provider,
+        owner.principal(),
+        &job,
+        [5; 16],
+    );
+    let mut attempt = stored.open().await.unwrap();
+    attempt.bind_target(target).await.unwrap();
     let calls = compute.calls();
-    compute
-        .0
-        .pause
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    compute.0.pause.store(true, SeqCst);
     {
-        let first = transact(&mut session, &job, &client_key, None);
+        let first = transact(&mut session, &job, &client_key, None, Some(&mut attempt));
         tokio::pin!(first);
         tokio::select! {
             result = &mut first => panic!("job completed before interruption: {:?}", result.err()),
@@ -1151,22 +1074,12 @@ async fn compute_and_settle_inner(
         .unwrap();
     session.shutdown().await;
     drop(session);
-    let mut session = PaidWorkSession::open(
-        options.clone(),
-        endpoint.clone(),
-        key.clone(),
-        owner.clone(),
-        SessionOpenMode::Any,
-        SessionFundingOptions::default(),
-    )
-    .await
-    .unwrap();
-    compute
-        .0
-        .pause
-        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let mut session = open_session_as(&options, endpoint, key, owner.clone(), SessionOpenMode::Any)
+        .await
+        .unwrap();
+    compute.0.pause.store(false, SeqCst);
     compute.0.release.notify_one();
-    let result = transact(&mut session, &job, &client_key, None)
+    let result = transact(&mut session, &job, &client_key, None, Some(&mut attempt))
         .await
         .unwrap();
     assert_eq!(result.work_id, interrupted);
@@ -1174,30 +1087,11 @@ async fn compute_and_settle_inner(
     assert_eq!(result.credited_cumulative, CREDITED - JOB_PRICE);
 
     // A different explicit attempt is a new purchase, even for identical input.
-    let mut second = hellas_sdk::execution::ExecutionAttempt::open_paid(
-        &attempt_path.with_nonce([3; 16]),
-        first_job.input(),
-        first_job.price(),
-    )
-    .unwrap();
-    second
-        .bind_target(hellas_sdk::execution::ExecutionTarget {
-            network: options.config.network(),
-            provider: options.provider,
-        })
-        .unwrap();
+    let mut second = attempt_path.with_id([3; 16]).open().await.unwrap();
+    second.bind_target(target).await.unwrap();
     let calls = compute.calls();
-    let Some(hellas_sdk::execution::ExecutionResult::Paid(second_result)) = execute(
-        hellas_sdk::execution::ExecutionSession::Paid(&mut session),
-        first_job.input().clone(),
-        terms,
-        &client_key,
-        Default::default(),
-        Some(&mut second),
-    )
-    .await
-    .unwrap()
-    .live
+    let Some(ExecutionResult::Paid(second_result)) =
+        run(&mut session, &mut second).await.unwrap().live
     else {
         panic!("paid result")
     };
@@ -1367,22 +1261,22 @@ fn unchecked(
     )
     .unwrap()
 }
+#[expect(
+    clippy::result_large_err,
+    reason = "tests match the SDK's own error type"
+)]
 async fn transact(
     session: &mut PaidWorkSession,
     job: &hellas_sdk::job::Job,
     key: &ProducerSigningKey,
     progress: Option<hellas_channel::work::PaidProgress>,
-) -> Result<hellas_sdk::paid_client::PaidWorkResult, hellas_sdk::transact::TransactError> {
-    hellas_sdk::transact::transact(
-        session,
-        job,
-        key,
-        hellas_sdk::transact::TransactionOptions {
-            progress,
-            ..Default::default()
-        },
-    )
-    .await
+    attempt: Option<&mut hellas_sdk::engine::ExecutionAttempt>,
+) -> Result<hellas_sdk::paid_client::PaidWorkResult, ExecutionError> {
+    let observers = hellas_sdk::engine::ExecutionObservers {
+        progress,
+        ..Default::default()
+    };
+    hellas_sdk::engine::buy(session, job, key, observers, attempt).await
 }
 async fn credited(session: &PaidWorkSession) -> u64 {
     session
@@ -1402,7 +1296,7 @@ struct Case {
     root: tempfile::TempDir,
     devnet: Devnet,
     owners: [GenesisOwner; 5],
-    keys: Vec<Secp256k1Signer>,
+    keys: [Secp256k1Signer; 5],
     config: WorkConfig,
     compute: HostCompute,
     provider: Provider,
@@ -1437,37 +1331,20 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
     let identity = provider_identity();
     let root = tempfile::tempdir().unwrap();
     let owners = [
-        GenesisOwner {
-            kind: OwnerKind::Passkey,
-            secret_scalar: [0x11; 32],
-            balance: 39,
-        },
-        GenesisOwner {
-            kind: OwnerKind::Passkey,
-            secret_scalar: [0x13; 32],
-            balance: 3 * FUNDING,
-        },
-        GenesisOwner {
-            kind: OwnerKind::Passkey,
-            secret_scalar: [0x12; 32],
-            balance: 2 * FUNDING,
-        },
-        GenesisOwner {
-            kind: OwnerKind::Passkey,
-            secret_scalar: [0x14; 32],
-            balance: FUNDING,
-        },
-        GenesisOwner {
-            kind: OwnerKind::Passkey,
-            secret_scalar: [0x16; 32],
-            balance: FUNDING,
-        },
-    ];
+        (0x11, 39),
+        (0x13, 3 * FUNDING),
+        (0x12, 2 * FUNDING),
+        (0x14, FUNDING),
+        (0x16, FUNDING),
+    ]
+    .map(|(byte, balance)| GenesisOwner {
+        kind: OwnerKind::Passkey,
+        secret_scalar: [byte; 32],
+        balance,
+    });
     let actors = [ROOT, FRIEND, OPERATOR, AGENT, STRANGER];
-    let keys: Vec<_> = [2, 0x21, 0x23, 0x24, 0x25]
-        .into_iter()
-        .map(|n| Secp256k1Signer::from_secret_scalar([n; 32]).unwrap())
-        .collect();
+    let keys = [2, 0x21, 0x23, 0x24, 0x25]
+        .map(|byte| Secp256k1Signer::from_secret_scalar([byte; 32]).unwrap());
     let mut devnet = Devnet::start(
         runtime,
         DevnetConfig {
@@ -1490,43 +1367,72 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
         .await
         .unwrap();
     let mut payment_coins = Vec::new();
-    let mut alternate_funding = Vec::new();
-    let mut short_funding = None;
+    let mut change = Vec::new();
+    let interrupted_chain = devnet.chain_dir(&root.path().join("interrupted-home"), 0);
+    let interrupted_owner = hellas_sdk::client_owner::ClientOwner::new(
+        Arc::new(AGENT.passkey()),
+        keys[3].party_key(),
+        &interrupted_chain,
+    )
+    .unwrap();
     for index in 0..owners.len() {
         assert_eq!(
             owners[index].key().into_kernel().to_bytes(),
             *actors[index].principal().as_bytes()
         );
+        if index == 3 {
+            // The interrupted buyer must have an actual signed reservation
+            // bound to the offer, including its exclusive input claims.
+            let funding = include_submissions(
+                &mut devnet,
+                interrupted_owner.fund(&chain, identity.transport_key().public(), FUNDING),
+            )
+            .await
+            .unwrap();
+            payment_coins.push(funding.get(Side::A).as_slice()[0]);
+            continue;
+        }
         let (tx, coin) = delegate_allocation(
             devnet.allocations(),
             &owners[index],
             keys[index].party_key().into(),
         );
-        if index == 0 {
-            let hellas_chain::domain::Transaction::Kernel(hellas_kernel::Tx::Owner(reshape)) = tx
-            else {
-                panic!("owner delegation")
-            };
-            let selected: Vec<_> = reshape.inputs().iter().copied().collect();
-            let plan = hellas_sdk::coin_owner::OwnerReshape::prepare(
-                &chain,
-                devnet.network(),
-                owners[0].key().into_kernel(),
-                &selected,
-                hellas_kernel::CoinDelegation::Scoped(
-                    keys[0].party_key(),
-                    hellas_kernel::DepositScope {
-                        max_deposit: 12,
-                        max_award: 12,
-                        remainder: hellas_kernel::PayoutDestination::commitment(None),
-                        max_job_price: JOB_PRICE,
-                        expiry: hellas_kernel::BlockHeight::new(100_000),
-                    },
-                ),
-                Some(12),
+        if index > 2 {
+            chain.submit_tx(tx).await.unwrap();
+            payment_coins.push(coin);
+            continue;
+        }
+        let hellas_chain::domain::Transaction::Kernel(hellas_kernel::Tx::Owner(reshape)) = tx
+        else {
+            panic!("owner delegation")
+        };
+        let selected: Vec<_> = reshape.inputs().iter().copied().collect();
+        let key = keys[index].party_key();
+        let delegation = if index == 0 {
+            hellas_kernel::CoinDelegation::Scoped(
+                key,
+                hellas_kernel::DepositScope {
+                    max_deposit: 12,
+                    max_award: 12,
+                    remainder: hellas_kernel::PayoutDestination::commitment(None),
+                    max_job_price: JOB_PRICE,
+                    expiry: hellas_kernel::BlockHeight::new(100_000),
+                },
             )
-            .await
-            .unwrap();
+        } else {
+            hellas_kernel::CoinDelegation::Plain(key)
+        };
+        let plan = hellas_sdk::coin_owner::OwnerReshape::prepare(
+            &chain,
+            devnet.network(),
+            owners[index].key().into_kernel(),
+            &selected,
+            delegation,
+            Some(if index == 0 { 12 } else { FUNDING }),
+        )
+        .await
+        .unwrap();
+        if index == 0 {
             assert_eq!(plan.outputs().len(), 4);
             let outputs: Vec<_> = plan.outputs().iter().cloned().collect();
             assert_eq!(
@@ -1545,95 +1451,59 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
                     .is_err(),
                 "node delegation never grants reshape authority"
             );
-            submit_reshape(&chain, &owners[0], plan).await;
-        } else if index <= 2 {
-            let hellas_chain::domain::Transaction::Kernel(hellas_kernel::Tx::Owner(reshape)) = tx
-            else {
-                panic!("owner delegation")
-            };
-            let selected: Vec<_> = reshape.inputs().iter().copied().collect();
-            let plan = hellas_sdk::coin_owner::OwnerReshape::prepare(
-                &chain,
-                devnet.network(),
-                owners[index].key().into_kernel(),
-                &selected,
-                hellas_kernel::CoinDelegation::Plain(keys[index].party_key()),
-                Some(FUNDING),
-            )
-            .await
-            .unwrap();
+            payment_coins.push(coin);
+        } else {
             let ids: Vec<_> = plan.output_ids().iter().copied().collect();
             assert_eq!(ids.len(), if index == 1 { 3 } else { 2 });
-            if index == 1 {
-                short_funding = Some(ids[2]);
-            }
             payment_coins.push(ids[0]);
-            alternate_funding.push((index, ids[1]));
-            submit_reshape(&chain, &owners[index], plan).await;
-            continue;
-        } else {
-            chain.submit_tx(tx).await.unwrap();
+            change.extend_from_slice(&ids[1..]);
         }
-        payment_coins.push(coin);
+        submit_reshape(&chain, &owners[index], plan).await;
     }
     devnet.seal().await;
-    let mut alternate_coins = std::collections::BTreeMap::new();
-    for (index, coin) in alternate_funding {
-        let other_key = if index == 1 { &keys[2] } else { &keys[1] };
+    // Delegate the buyers' spare splits to one another. A third split is one unit short.
+    let [friend, short, operator] = change[..] else {
+        unreachable!()
+    };
+    let mut modified = Vec::new();
+    for (index, delegate, coin, split) in [
+        (1, 2, friend, None),
+        (2, 1, operator, None),
+        (1, 1, short, Some(FUNDING - 1)),
+    ] {
+        let key = keys[delegate].party_key();
+        let owner = &owners[index];
         let plan = hellas_sdk::coin_owner::OwnerReshape::prepare(
             &chain,
             devnet.network(),
-            owners[index].key().into_kernel(),
+            owner.key().into_kernel(),
             &[coin],
-            hellas_kernel::CoinDelegation::Plain(other_key.party_key()),
-            None,
+            hellas_kernel::CoinDelegation::Plain(key),
+            split,
         )
         .await
         .unwrap();
-        alternate_coins.insert(index, *plan.output_ids().iter().next().unwrap());
-        submit_reshape(&chain, &owners[index], plan).await;
+        let id = *plan.output_ids().iter().next().unwrap();
+        modified.push((id, index, key, split.unwrap_or(FUNDING)));
+        submit_reshape(&chain, owner, plan).await;
     }
-    let short_plan = hellas_sdk::coin_owner::OwnerReshape::prepare(
-        &chain,
-        devnet.network(),
-        owners[1].key().into_kernel(),
-        &[short_funding.unwrap()],
-        hellas_kernel::CoinDelegation::Plain(keys[1].party_key()),
-        Some(FUNDING - 1),
-    )
-    .await
-    .unwrap();
-    let short_coin = *short_plan.output_ids().iter().next().unwrap();
-    submit_reshape(&chain, &owners[1], short_plan).await;
+    let [(friend_alt, ..), (operator_alt, ..), (short_coin, ..)] = modified[..] else {
+        unreachable!()
+    };
     devnet.seal().await;
-    let coin_at = async |id: CoinId| {
-        chain
+    for (id, index, delegate, amount) in modified {
+        let coin = chain
             .get_objects(vec![hellas_chain::domain::ObjectKey::Coin(id)])
             .await
             .unwrap()
             .unwrap()
             .coin(id)
             .unwrap()
-            .expect("a live coin")
-    };
-    for (index, id) in &alternate_coins {
-        let coin = coin_at(*id).await;
-        let delegate = if *index == 1 {
-            keys[2].party_key()
-        } else {
-            keys[1].party_key()
-        };
-        assert_eq!(coin.owner.into_kernel(), owners[*index].key().into_kernel());
+            .expect("a live coin");
+        assert_eq!(coin.owner.into_kernel(), owners[index].key().into_kernel());
         assert_eq!(coin.delegate().map(|key| key.into_kernel()), Some(delegate));
-        assert_eq!(coin.value, FUNDING);
+        assert_eq!(coin.value, amount);
     }
-    let short = coin_at(short_coin).await;
-    assert_eq!(short.owner.into_kernel(), owners[1].key().into_kernel());
-    assert_eq!(
-        short.delegate().map(|key| key.into_kernel()),
-        Some(keys[1].party_key())
-    );
-    assert_eq!(short.value, FUNDING - 1);
     let (store, secret) =
         hellas_authority::test_support::common_node::bootstrap_node_with_credential(
             &root.path().join("authority"),
@@ -1645,32 +1515,28 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
         .unwrap();
     drop(store);
     let config = trust_config;
+    let channels = config.chain.provider().join("channels");
     let compute = HostCompute::default();
-    let mut provider = Provider::start(
-        root.path(),
-        config.clone(),
-        compute.clone(),
-        identity.clone(),
-    )
-    .await;
+    let start = || {
+        Provider::start(
+            root.path(),
+            config.clone(),
+            compute.clone(),
+            identity.clone(),
+        )
+    };
+    let mut provider = start().await;
     let endpoint = bind_paid_endpoint(iroh::SecretKey::generate())
         .await
         .unwrap();
     refused(
-        request(
-            &endpoint,
-            &provider,
-            devnet.network(),
-            FRIEND,
-            &keys[1],
-            &[],
-            None,
-        )
-        .await
-        .unwrap(),
+        provider
+            .offer(&endpoint, FRIEND, &keys[1], &[])
+            .await
+            .unwrap(),
         OfferRefusalCode::NoPolicy,
     );
-    assert_eq!(files(&config.chain.provider().join("channels")), 0);
+    assert_eq!(files(&channels), 0);
     let mut policy = paid_policy();
     policy.invocation_policy = InvocationPolicy {
         admissions: vec![Admission::evaluator(
@@ -1710,7 +1576,6 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
             request(
                 &endpoint,
                 &provider,
-                devnet.network(),
                 FRIEND,
                 &keys[1],
                 &[payment_coins[1]],
@@ -1721,118 +1586,46 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
             "signed {field}"
         );
     }
-    assert_eq!(files(&config.chain.provider().join("channels")), 0);
-    refused(
-        request(
-            &endpoint,
-            &provider,
-            devnet.network(),
-            ROOT,
-            &keys[1],
-            &[payment_coins[1]],
-            None,
-        )
-        .await
-        .unwrap(),
-        OfferRefusalCode::NeedsFunding,
-    );
-    refused(
-        request(
-            &endpoint,
-            &provider,
-            devnet.network(),
-            FRIEND,
-            &keys[2],
-            &[payment_coins[1]],
-            None,
-        )
-        .await
-        .unwrap(),
-        OfferRefusalCode::NeedsFunding,
-    );
+    assert_eq!(files(&channels), 0);
     let delegate = keys[0].party_key().into();
     let stake = devnet.holdings(0, delegate).await.delegated_coins(delegate)[0].0;
-    // The provider's own settlement key cannot buy from it, so its stake
-    // never funds a client side.
-    refused(
-        request(
-            &endpoint,
-            &provider,
-            devnet.network(),
-            ROOT,
-            &keys[0],
-            &[stake],
-            None,
-        )
-        .await
-        .unwrap(),
-        OfferRefusalCode::TermsRefused,
-    );
-    for coins in [vec![short_coin], vec![payment_coins[1], short_coin]] {
+    use OfferRefusalCode::{NeedsFunding, TermsRefused};
+    for (actor, key, coins, expected) in [
+        (ROOT, 1, vec![payment_coins[1]], NeedsFunding),
+        (FRIEND, 2, vec![payment_coins[1]], NeedsFunding),
+        (ROOT, 0, vec![stake], TermsRefused),
+        (FRIEND, 1, vec![short_coin], NeedsFunding),
+        (FRIEND, 1, vec![payment_coins[1], short_coin], NeedsFunding),
+    ] {
         refused(
-            request(
-                &endpoint,
-                &provider,
-                devnet.network(),
-                FRIEND,
-                &keys[1],
-                &coins,
-                None,
-            )
-            .await
-            .unwrap(),
-            OfferRefusalCode::NeedsFunding,
+            provider
+                .offer(&endpoint, actor, &keys[key], &coins)
+                .await
+                .unwrap(),
+            expected,
         );
     }
-    assert_eq!(files(&config.chain.provider().join("channels")), 0);
-    let quote = request(
-        &endpoint,
-        &provider,
-        devnet.network(),
-        FRIEND,
-        &keys[1],
-        &[],
-        None,
-    )
-    .await
-    .unwrap();
+    assert_eq!(files(&channels), 0);
+    let quote = provider
+        .offer(&endpoint, FRIEND, &keys[1], &[])
+        .await
+        .unwrap();
     let Some(Outcome::Quote(quote)) = quote.outcome else {
         panic!("quote")
     };
     assert_eq!(quote.funding_value, FUNDING);
-    assert_eq!(files(&config.chain.provider().join("channels")), 0);
+    assert_eq!(files(&channels), 0);
+    let offer = async |provider: &Provider, endpoint: &Endpoint, i: usize| {
+        provider
+            .offer(endpoint, actors[i], &keys[i], &[payment_coins[i]])
+            .await
+    };
     std::fs::create_dir_all(config.chain.provider()).unwrap();
-    std::fs::write(
-        config.chain.provider().join("channels"),
-        b"blocked journal root",
-    )
-    .unwrap();
+    std::fs::write(&channels, b"blocked journal root").unwrap();
+    assert!(offer(&provider, &endpoint, 1).await.is_err());
+    std::fs::remove_file(&channels).unwrap();
     assert!(
-        request(
-            &endpoint,
-            &provider,
-            devnet.network(),
-            FRIEND,
-            &keys[1],
-            &[payment_coins[1]],
-            None
-        )
-        .await
-        .is_err()
-    );
-    std::fs::remove_file(config.chain.provider().join("channels")).unwrap();
-    assert!(
-        request(
-            &endpoint,
-            &provider,
-            devnet.network(),
-            FRIEND,
-            &keys[1],
-            &[payment_coins[1]],
-            None
-        )
-        .await
-        .is_err(),
+        offer(&provider, &endpoint, 1).await.is_err(),
         "an ambiguous durable failure cannot be followed by another allocation"
     );
     assert!(matches!(
@@ -1842,26 +1635,8 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
         ))
     ));
     let endpoint = restart_client(endpoint).await;
-    provider = Provider::start(
-        root.path(),
-        config.clone(),
-        compute.clone(),
-        identity.clone(),
-    )
-    .await;
-    let first = granted(
-        request(
-            &endpoint,
-            &provider,
-            devnet.network(),
-            FRIEND,
-            &keys[1],
-            &[payment_coins[1]],
-            None,
-        )
-        .await
-        .unwrap(),
-    );
+    provider = start().await;
+    let first = granted(offer(&provider, &endpoint, 1).await.unwrap());
     assert_eq!(
         quote.provider_channel_policy,
         hellas_rpc::protocol::value::encode_bounded(
@@ -1870,88 +1645,33 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
         )
         .unwrap()
     );
-    let before = files(&config.chain.provider().join("channels"));
-    assert!(
-        request(
-            &endpoint,
-            &provider,
-            devnet.network(),
-            FRIEND,
-            &keys[2],
-            &[alternate_coins[&1]],
-            None
-        )
-        .await
-        .is_err(),
-        "one live offer per principal"
-    );
-    assert!(
-        request(
-            &endpoint,
-            &provider,
-            devnet.network(),
-            OPERATOR,
-            &keys[1],
-            &[alternate_coins[&2]],
-            None
-        )
-        .await
-        .is_err(),
-        "one live offer per key"
-    );
-    assert_eq!(
-        granted(
-            request(
-                &endpoint,
-                &provider,
-                devnet.network(),
-                FRIEND,
-                &keys[1],
-                &[payment_coins[1]],
-                None
-            )
-            .await
-            .unwrap()
-        )
-        .encode()
-        .unwrap(),
-        first.encode().unwrap()
-    );
-    assert_eq!(files(&config.chain.provider().join("channels")), before);
+    let replay = async |provider: &Provider, peer: &Endpoint| {
+        let again = offer(provider, peer, 1).await.unwrap();
+        assert_eq!(granted(again).encode().unwrap(), first.encode().unwrap());
+    };
+    let before = files(&channels);
+    for (actor, index, coin, limit) in [
+        (FRIEND, 2, friend_alt, "principal"),
+        (OPERATOR, 1, operator_alt, "key"),
+    ] {
+        assert!(
+            provider
+                .offer(&endpoint, actor, &keys[index], &[coin])
+                .await
+                .is_err(),
+            "one live offer per {limit}"
+        );
+    }
+    replay(&provider, &endpoint).await;
+    assert_eq!(files(&channels), before);
     let other_peer = bind_paid_endpoint(iroh::SecretKey::generate())
         .await
         .unwrap();
-    assert_eq!(
-        granted(
-            request(
-                &other_peer,
-                &provider,
-                devnet.network(),
-                FRIEND,
-                &keys[1],
-                &[payment_coins[1]],
-                None
-            )
-            .await
-            .unwrap()
-        )
-        .encode()
-        .unwrap(),
-        first.encode().unwrap()
-    );
+    replay(&provider, &other_peer).await;
     let transport = connect_offer(&other_peer, &provider).await;
-    let denied = hellas_rpc::call::unary::<_, hellas_rpc::services::work_setup::ExchangeSetup>(
-        &transport,
-        ExchangeSetupRequest {
-            setup_id: first.offer().proposal.setup_id().to_bytes().to_vec(),
-            bundle: vec![],
-        },
-        Metadata::new(),
-    )
-    .await
-    .unwrap();
+    let denied = exchange_setup(&transport, &first, vec![]).await;
     assert!(matches!(
-        denied.outcome,
+        denied,
         Some(exchange_setup_response::Outcome::Refused(_))
     ));
     for change in ["response window", "funding"] {
@@ -1964,88 +1684,30 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
         }
         let proposal = revised_proposal(&first, &keys[1], funding, change == "response window");
         let transport = connect_offer(&endpoint, &provider).await;
-        let refused =
-            hellas_rpc::call::unary::<_, hellas_rpc::services::work_setup::ExchangeSetup>(
-                &transport,
-                ExchangeSetupRequest {
-                    setup_id: first.offer().proposal.setup_id().to_bytes().to_vec(),
-                    bundle: proposal.encode(),
-                },
-                Metadata::new(),
-            )
-            .await
-            .unwrap();
+        let refused = exchange_setup(&transport, &first, proposal.encode()).await;
         assert!(
-            matches!(
-                refused.outcome,
-                Some(exchange_setup_response::Outcome::Refused(_))
-            ),
+            matches!(refused, Some(exchange_setup_response::Outcome::Refused(_))),
             "changed {change} cannot get a provider payment signature"
         );
     }
     refused(
-        request(
-            &endpoint,
-            &provider,
-            devnet.network(),
-            OPERATOR,
-            &keys[2],
-            &[payment_coins[2]],
-            None,
-        )
-        .await
-        .unwrap(),
+        offer(&provider, &endpoint, 2).await.unwrap(),
         OfferRefusalCode::OfferLimit,
     );
-    let second = granted(
-        request(
-            &other_peer,
-            &provider,
-            devnet.network(),
-            OPERATOR,
-            &keys[2],
-            &[payment_coins[2]],
-            None,
-        )
-        .await
-        .unwrap(),
-    );
+    let second = granted(offer(&provider, &other_peer, 2).await.unwrap());
     other_peer.close().await;
     let third_peer = bind_paid_endpoint(iroh::SecretKey::generate())
         .await
         .unwrap();
     refused(
-        request(
-            &third_peer,
-            &provider,
-            devnet.network(),
-            AGENT,
-            &keys[3],
-            &[payment_coins[3]],
-            None,
-        )
-        .await
-        .unwrap(),
+        offer(&provider, &third_peer, 3).await.unwrap(),
         OfferRefusalCode::OfferLimit,
     );
     policy.offers.max_open_offers = 3;
     provider.policy(&secret, 1, policy.clone()).await;
-    let third = granted(
-        request(
-            &third_peer,
-            &provider,
-            devnet.network(),
-            AGENT,
-            &keys[3],
-            &[payment_coins[3]],
-            None,
-        )
-        .await
-        .unwrap(),
-    );
+    let third = granted(offer(&provider, &third_peer, 3).await.unwrap());
     // Simulate a client interrupted after accepting revision one. Its funding
     // stays live; recovery after the horizon must ask for a fresh offer.
-    let interrupted_chain = devnet.chain_dir(&root.path().join("interrupted-home"), 0);
     let interrupted_root = interrupted_chain.client_journals(
         &hellas_client::ProviderAddress::of(&provider.enrollment)
             .unwrap()
@@ -2072,30 +1734,20 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
         .await
         .unwrap();
     drop(interrupted);
+    interrupted_owner.stage_fixture(&third, true).await.unwrap();
+    drop(interrupted_owner);
     policy.offers.max_open_offers = 4;
     provider.policy(&secret, 2, policy.clone()).await;
     for offer in [&first, &second, &third] {
-        assert_eq!(offer.offer().proposal.terms().side[1].deposit, 0);
-        assert!(
-            offer
-                .offer()
-                .proposal
-                .funding()
-                .get(hellas_kernel::Side::B)
-                .is_empty()
-        );
+        let proposal = &offer.offer().proposal;
+        assert_eq!(proposal.terms().side[1].deposit, 0);
+        assert!(proposal.funding().get(Side::B).is_empty());
     }
     // A restart reads both standing terms and original offers from their journals.
     provider.shutdown().await;
     let third_peer = restart_client(third_peer).await;
     let endpoint = restart_client(endpoint).await;
-    provider = Provider::start(
-        root.path(),
-        config.clone(),
-        compute.clone(),
-        identity.clone(),
-    )
-    .await;
+    provider = start().await;
     assert_eq!(
         provider
             .admin
@@ -2107,24 +1759,7 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
             .revision,
         hellas_admission::Revision(3)
     );
-    assert_eq!(
-        granted(
-            request(
-                &endpoint,
-                &provider,
-                devnet.network(),
-                FRIEND,
-                &keys[1],
-                &[payment_coins[1]],
-                None
-            )
-            .await
-            .unwrap()
-        )
-        .encode()
-        .unwrap(),
-        first.encode().unwrap()
-    );
+    replay(&provider, &endpoint).await;
     Box::new(Case {
         identity,
         root,
@@ -2157,8 +1792,8 @@ fn grant_composition<'a>(
         };
         use hellas_authority::test_support::{common_node, definition};
         use hellas_channel::test_support::principal;
-        use hellas_sdk::grant_client::{GrantSessionOptions, GrantTransport, UnpinnedOffer};
-        use hellas_sdk::node_control::profile::ClientProfile;
+        use hellas_client::grant::profile::ClientProfile;
+        use hellas_client::grant::{GrantSessionOptions, GrantTransport, UnpinnedOffer};
 
         let subject = principal(1).0;
         let data_root = root.join("composition-grants");
@@ -2236,21 +1871,19 @@ fn grant_composition<'a>(
             inputs: vec![],
             content: content.into(),
         };
-        let terms = hellas_sdk::execution::ExecutionTerms::Grant {
+        let terms = hellas_sdk::engine::ExecutionTerms::Grant {
             resource: definition.policies[0].resource,
         };
-        let mut attempt = hellas_sdk::execution::ExecutionAttempt::open(
-            &root.join("composition-attempt"),
-            &input,
-            terms,
-        )
-        .unwrap();
-        let mut session = attempt
-            .open_grant_session(options.clone(), GrantTransport::Remote(transport.clone()))
+        let job = hellas_sdk::job::Job::from_input(0, input.clone()).unwrap();
+        let resource = definition.policies[0].resource;
+        let stored = Stored::grant(&options, resource, &job, [1; 16]);
+        let mut attempt = stored.unwrap().open().await.unwrap();
+        let transport = GrantTransport::Remote(transport.clone());
+        let mut session = hellas_sdk::engine::open_grant(options.clone(), transport, &mut attempt)
             .await
             .unwrap();
         let result = execute(
-            hellas_sdk::execution::ExecutionSession::Grant(&mut session),
+            Session::Grant(&mut session),
             input,
             terms,
             &principal(1).1,
@@ -2259,10 +1892,7 @@ fn grant_composition<'a>(
         )
         .await
         .unwrap();
-        assert!(matches!(
-            result.live,
-            Some(hellas_sdk::execution::ExecutionResult::Grant(_))
-        ));
+        assert!(matches!(result.live, Some(ExecutionResult::Grant(_))));
         session.shutdown().await.unwrap();
         drop(session);
     })
@@ -2307,7 +1937,6 @@ async fn finish(case: Box<Case>) {
         options.clone(),
         &endpoint,
         &keys[1],
-        root.path(),
         &provider,
         &first,
     )
@@ -2334,16 +1963,22 @@ async fn finish(case: Box<Case>) {
     let transport = connect_offer(&third_peer, &provider).await;
     async {
         loop {
-            let response = hellas_rpc::call::unary::<_,hellas_rpc::services::work_setup::ExchangeSetup>(
-                &transport, ExchangeSetupRequest { setup_id: third.offer().proposal.setup_id().to_bytes().to_vec(), bundle: vec![] }, Metadata::new(),
-            ).await.unwrap();
-            if matches!(response.outcome, Some(exchange_setup_response::Outcome::Refused(ref r)) if r.code == hellas_channel::work::WorkRefusal::NotReady.code() as i32) { break; }
+            let response = exchange_setup(&transport, &third, vec![]).await;
+            if matches!(response, Some(exchange_setup_response::Outcome::Refused(ref r)) if r.code == hellas_channel::work::WorkRefusal::NotReady.code() as i32) { break; }
             hellas_channel::test_support::context().sleep(hellas_channel::work::OBSERVATION_SETUP_POLL).await;
         }
     }.await;
     drop(transport);
     third_peer.close().await;
     provider.shutdown().await;
+    let start = || {
+        Provider::start(
+            root.path(),
+            config.clone(),
+            compute.clone(),
+            identity.clone(),
+        )
+    };
     let location = StoreLocation::for_test(&config.chain.provider().join("channels"));
     let store = SetupStore::open(
         &location,
@@ -2360,13 +1995,7 @@ async fn finish(case: Box<Case>) {
     );
     drop(store);
     let endpoint = restart_client(endpoint).await;
-    provider = Provider::start(
-        root.path(),
-        config.clone(),
-        compute.clone(),
-        identity.clone(),
-    )
-    .await;
+    provider = start().await;
 
     provider.policy(&secret, 3, policy.clone()).await;
     let mut fresh_args = options;
@@ -2380,34 +2009,36 @@ async fn finish(case: Box<Case>) {
         )
         .unwrap(),
     );
-    provider
-        .funded_held
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    let attempts = provider
-        .unavailable
-        .load(std::sync::atomic::Ordering::SeqCst);
-    let open = PaidWorkSession::open(
-        fresh_args.clone(),
-        endpoint.clone(),
-        keys[3].clone(),
+    provider.controls.funded_held.store(true, SeqCst);
+    let attempts = provider.controls.unavailable.load(SeqCst);
+    let open = open_session_as(
+        &fresh_args,
+        &endpoint,
+        &keys[3],
         agent_owner.clone(),
         SessionOpenMode::Any,
-        SessionFundingOptions::default(),
     );
     let mut fresh = include_submissions(&mut devnet, async {
         tokio::pin!(open);
         // One session retries its funded offer while the provider source is unavailable.
         tokio::select! {
             result = &mut open => panic!("session ended before funded offer recovery: {}", result.err().map_or_else(|| "unexpected success".into(), |error| error.to_string())),
-            () = async { while provider.unavailable.load(std::sync::atomic::Ordering::SeqCst) < attempts + 2 { tokio::task::yield_now().await; } } => {},
+            () = async { while provider.controls.unavailable.load(SeqCst) < attempts + 2 { tokio::task::yield_now().await; } } => {},
         }
-        provider.funding_refusal.store(1, std::sync::atomic::Ordering::SeqCst);
-        provider.funded_held.store(false, std::sync::atomic::Ordering::SeqCst);
+        provider.controls.funding_refusal.store(1, SeqCst);
+        provider.controls.funded_held.store(false, SeqCst);
         open.await
     }).await.unwrap();
     {
-        let requests = provider.funding_requests.lock().unwrap();
+        let requests = provider.controls.funding_requests.lock().unwrap();
         assert_eq!(requests.len(), 2, "one refusal and one retry");
+        assert_eq!(
+            requests[0].funding_coins,
+            [third.offer().proposal.funding().get(Side::A).as_slice()[0]
+                .to_bytes()
+                .to_vec()],
+            "replacement spends the original reserved coin"
+        );
         assert_eq!(
             requests[0], requests[1],
             "retry uses the identical signed request"
@@ -2444,13 +2075,7 @@ async fn finish(case: Box<Case>) {
         0
     );
     let endpoint = restart_client(endpoint).await;
-    provider = Provider::start(
-        root.path(),
-        config.clone(),
-        compute.clone(),
-        identity.clone(),
-    )
-    .await;
+    provider = start().await;
     fresh_args.provider_addrs = provider.endpoint.bound_sockets();
     // The restarted provider can post the deposit under its original delegated scope.
     let mut policy = policy;
@@ -2471,13 +2096,12 @@ async fn finish(case: Box<Case>) {
     provider.policy(&secret, revision.0, policy).await;
     let mut reopened = include_submissions(
         &mut devnet,
-        PaidWorkSession::open(
-            fresh_args.clone(),
-            endpoint.clone(),
-            keys[3].clone(),
+        open_session_as(
+            &fresh_args,
+            &endpoint,
+            &keys[3],
             agent_owner.clone(),
             SessionOpenMode::Any,
-            SessionFundingOptions::default(),
         ),
     )
     .await

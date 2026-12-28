@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE provider_meta SET format = 0;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "d2d387033e33ab2236f072a4f8aa6479f3ae98e46d7c2d60874f5a932574c963"
+}

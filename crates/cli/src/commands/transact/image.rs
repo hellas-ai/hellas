@@ -29,20 +29,21 @@ pub async fn image(mut args: ImageArgs, context: &Context) -> super::super::CliR
     };
     request.validate()?;
     let package = args.placement.open(context, None).await?;
-    let rendered = package.render_job(&ModelRequest::Image(request)).await?;
     args.placement
         .run(
             context,
             &package,
-            rendered,
+            ModelRequest::Image(request),
             |directory| Some(directory.join("result")),
             |response| {
                 let ModelResponse::Image(image) = response else {
                     bail!("expected image");
                 };
-                std::fs::write(&args.output, image.png(args.width, args.height)?)?;
-                println!("{}", args.output.display());
-                Ok(())
+                let (path, bytes) = (args.output.clone(), image.png(args.width, args.height)?);
+                Ok(Box::new(move || {
+                    std::fs::write(&path, bytes)?;
+                    line(path.display().to_string())()
+                }))
             },
         )
         .await

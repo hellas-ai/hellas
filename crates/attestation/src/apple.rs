@@ -188,6 +188,7 @@ impl From<[u8; 32]> for AppleCdHash {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApplePolicy {
     require_apple_app_id: BTreeSet<AppleAppId>,
+    app_ids_explicit: bool,
     require_apple_cdhash: Option<BTreeSet<AppleCdHash>>,
 }
 
@@ -195,6 +196,7 @@ impl Default for ApplePolicy {
     fn default() -> Self {
         Self {
             require_apple_app_id: BTreeSet::from([AppleAppId(DEFAULT_APP_ID.to_owned())]),
+            app_ids_explicit: false,
             require_apple_cdhash: None,
         }
     }
@@ -208,8 +210,15 @@ impl ApplePolicy {
         if require_apple_app_id.is_empty() {
             return Err(AttestationError::Malformed("Apple app ID policy"));
         }
+        if require_apple_cdhash
+            .as_ref()
+            .is_some_and(BTreeSet::is_empty)
+        {
+            return Err(AttestationError::Malformed("Apple CDHash policy"));
+        }
         Ok(Self {
             require_apple_app_id,
+            app_ids_explicit: true,
             require_apple_cdhash,
         })
     }
@@ -218,14 +227,47 @@ impl ApplePolicy {
         app_ids: Option<&[AppleAppId]>,
         cd_hashes: Option<&[AppleCdHash]>,
     ) -> Result<Self, AttestationError> {
-        let app_ids = match app_ids {
-            Some(ids) => ids.iter().cloned().collect(),
-            None => Self::default().require_apple_app_id,
-        };
-        Self::new(
-            app_ids,
-            cd_hashes.map(|hashes| hashes.iter().copied().collect()),
-        )
+        Self::default().narrowed(app_ids, cd_hashes)
+    }
+
+    /// An explicitly configured Gate app is still a pin.
+    pub fn has_explicit_pins(&self) -> bool {
+        self.app_ids_explicit || self.require_apple_cdhash.is_some()
+    }
+
+    /// Intersect explicit app and build pins independently. Only the implicit
+    /// Gate app yields to a supplied app list.
+    pub fn narrowed(
+        &self,
+        app_ids: Option<&[AppleAppId]>,
+        cd_hashes: Option<&[AppleCdHash]>,
+    ) -> Result<Self, AttestationError> {
+        let mut policy = self.clone();
+        if let Some(ids) = app_ids {
+            if self.app_ids_explicit {
+                policy.require_apple_app_id.retain(|id| ids.contains(id));
+            } else {
+                policy.require_apple_app_id = ids.iter().cloned().collect();
+                policy.app_ids_explicit = true;
+            }
+        }
+        if let Some(hashes) = cd_hashes {
+            policy
+                .require_apple_cdhash
+                .get_or_insert_with(|| hashes.iter().copied().collect())
+                .retain(|hash| hashes.contains(hash));
+        }
+        if policy.require_apple_app_id.is_empty()
+            || policy
+                .require_apple_cdhash
+                .as_ref()
+                .is_some_and(BTreeSet::is_empty)
+        {
+            return Err(AttestationError::Malformed(
+                "Apple policy: the job and target pins conflict",
+            ));
+        }
+        Ok(policy)
     }
 
     /// Register a credential whose RP ID is one of the accepted app IDs.

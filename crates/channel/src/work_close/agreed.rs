@@ -71,6 +71,7 @@ pub async fn prepare_agreed(
     signer: &Secp256k1Signer,
     peer: Option<&AgreedConsent>,
 ) -> Result<AgreedConsent, CloseError> {
+    store.check_authority()?;
     let state = store.state();
     let side = state.side();
     let authority = state

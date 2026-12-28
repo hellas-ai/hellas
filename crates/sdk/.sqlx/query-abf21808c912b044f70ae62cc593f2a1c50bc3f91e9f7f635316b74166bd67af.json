@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE operation SET selector = NULL\nWHERE owner = ? AND network = ? AND provider = ? AND selector = ?;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "abf21808c912b044f70ae62cc593f2a1c50bc3f91e9f7f635316b74166bd67af"
+}

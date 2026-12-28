@@ -28,23 +28,10 @@ pub type Error = Box<dyn std::error::Error + Send + Sync>;
 type Result<T> = std::result::Result<T, Error>;
 type ListenerExit = (String, std::sync::Weak<BoundListener>, Result<()>);
 
-/// The configuration this node saved cannot be read, because an older
-/// release wrote fields this one refuses. Hellas does not migrate it or
-/// discard it on its own: the operator clears it.
-#[derive(Debug)]
+/// Restore refuses an invalid configuration without overwriting it.
+#[derive(Debug, thiserror::Error)]
+#[error("cannot read the node's stored configuration ({0})")]
 pub struct StoredConfigurationUnreadable(serde_json::Error);
-
-impl std::fmt::Display for StoredConfigurationUnreadable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "the node's stored configuration cannot be read ({}); an older release saved it and Hellas does not migrate it",
-            self.0
-        )
-    }
-}
-
-impl std::error::Error for StoredConfigurationUnreadable {}
 
 pub struct Core {
     runtime: runtime::Runtime,
@@ -166,6 +153,16 @@ impl Core {
     }
 
     async fn new(mut options: Options, revision: Revision) -> Result<Arc<Self>> {
+        // Check the supplied socket before activating any consumer or listener.
+        if options
+            .endpoint
+            .as_ref()
+            .is_some_and(|endpoint| endpoint.id() != options.transport.public())
+        {
+            return Err(
+                "iroh endpoint identity differs from the configured provider transport".into(),
+            );
+        }
         if options.node.provider().await?.is_some_and(|enrollment| {
             enrollment.genesis.statement.root_kind == hellas_rpc::RootKind::Software
         }) {
@@ -173,15 +170,18 @@ impl Core {
         }
         let limit = Arc::new(RequestLimit::default());
         let jobs = Arc::new(Jobs::new(limit.clone(), options.context.child("gateway")));
+        let runtime = runtime::Runtime::new(options);
         let work = ExecutorGateway::prepare(
             BTreeMap::new(),
-            options.signer.clone(),
+            runtime.options.signer.clone(),
             jobs.clone(),
             None,
             &BTreeSet::new(),
+            &[],
+            Some(runtime.grant_channels()),
         );
         let core = Arc::new(Self {
-            runtime: runtime::Runtime::new(options),
+            runtime,
             snapshot: ArcSwap::from_pointee(Snapshot {
                 revision,
                 document: Document::default(),
@@ -540,13 +540,9 @@ impl Core {
     async fn prepare(
         self: &Arc<Self>,
         document: Document,
-        entries: BTreeMap<String, BackendEntry>,
+        mut entries: BTreeMap<String, BackendEntry>,
         revision: Revision,
     ) -> Result<prepared::Prepared> {
-        let mut entries: BTreeMap<_, _> = entries
-            .into_iter()
-            .map(|(id, entry)| (id, runtime::PreparedBackend::ready(entry)))
-            .collect();
         document.validate()?;
         let old = self.snapshot.load_full();
         let mut reuse = BTreeSet::new();
@@ -555,11 +551,7 @@ impl Core {
                 continue;
             }
             let unchanged = old.document.backends.get(id) == Some(backend);
-            if unchanged
-                && old.work.backend(id).is_some_and(|backend| {
-                    !matches!(backend.state, crate::BackendState::Unavailable(_))
-                })
-            {
+            if unchanged && old.work.target(id).is_some() {
                 reuse.insert(id.clone());
             } else {
                 entries.insert(
@@ -568,7 +560,7 @@ impl Core {
                         .open_backend(backend, &document.execution)
                         .await
                         .unwrap_or_else(|error| {
-                            runtime::PreparedBackend::unavailable(
+                            BackendEntry::unavailable(
                                 backend,
                                 configuration_error(error, &document.redacted().1).to_string(),
                             )
@@ -594,11 +586,10 @@ impl Core {
             }
         }
         let (models, mut index) = self.runtime.models(&document, &info).await;
-        let work = prepared::PreparedWork::new(info.clone());
         document.validate_resolved(&info).map_err(Error::from)?;
         let (router, mut failures) = hellas_gateway::router::with_models(
             document.routes.clone(),
-            work.clone(),
+            &info,
             self.jobs.clone(),
             self.routing.clone(),
             &models,
@@ -614,7 +605,7 @@ impl Core {
             let configured = &document.backends[&id];
             entries.insert(
                 id.clone(),
-                runtime::PreparedBackend::unavailable(configured, error.clone()),
+                BackendEntry::unavailable(configured, error.clone()),
             );
             reuse.remove(&id);
             index.remove(&id);
@@ -698,7 +689,7 @@ impl Core {
                 .collect(),
             entries,
             reuse,
-            work,
+            info,
             routers,
             listeners,
         })
@@ -709,6 +700,7 @@ impl Core {
         self.jobs.change(|| {
             self.limit
                 .configure(next.document.limits.requests_per_minute);
+            next.work.publish_instances();
             previous = Some(self.snapshot.swap(next.clone()));
             Some(Event::Revision {
                 revision: next.revision,
@@ -796,11 +788,14 @@ impl Core {
         previous
     }
 
-    async fn http(&self, listener: &str, request: Request) -> Response {
+    async fn http(&self, listener: &str, mut request: Request) -> Response {
         let snapshot = self.snapshot.load_full();
         let Some(router) = snapshot.routers.get(listener) else {
             return axum::http::StatusCode::NOT_FOUND.into_response();
         };
+        request
+            .extensions_mut()
+            .insert(hellas_gateway::router::ActiveWork(snapshot.work.clone()));
         router
             .clone()
             .oneshot(request)
@@ -834,6 +829,26 @@ impl Core {
         if let Err(error) = snapshot.work.drain().await {
             failure.get_or_insert(Error::from(error));
         }
+        // Release the drained snapshot's backends (and their ClientOwner handles)
+        // even if callers keep this Core alive after shutdown.
+        let empty_work = ExecutorGateway::prepare(
+            BTreeMap::new(),
+            self.runtime.options.signer.clone(),
+            self.jobs.clone(),
+            Some(&snapshot.work),
+            &BTreeSet::new(),
+            &[],
+            Some(self.runtime.grant_channels()),
+        );
+        empty_work.publish_instances();
+        self.snapshot.store(Arc::new(Snapshot {
+            revision: snapshot.revision,
+            document: Document::default(),
+            work: empty_work,
+            routers: BTreeMap::new(),
+            listeners: BTreeMap::new(),
+        }));
+        drop(snapshot);
         if let Err(error) = self.runtime.shutdown().await {
             failure.get_or_insert(error);
         }

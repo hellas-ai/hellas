@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT coalesce(closed, expired) AS \"height!: Vec<u8>\"\nFROM duty\nWHERE\n    provider = ? AND address = ?\n    AND (closed IS NOT NULL OR expired IS NOT NULL)\nORDER BY 1 DESC\nLIMIT 1;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "height!: Vec<u8>",
+        "ordinal": 0,
+        "type_info": "Null",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "059311642278b59b1f2ac82bc3c44b0beeca82366535264b914a478a8f8764d9"
+}

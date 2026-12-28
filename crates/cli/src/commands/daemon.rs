@@ -1,4 +1,5 @@
 //! Both command forms translate into the SDK's single daemon document.
+use crate::stdio::{line, note, show};
 use anyhow::{Context, Result, ensure};
 use commonware_runtime::{Clock as _, Supervisor as _};
 use hellas_auth::authority::{NodeKey, PrincipalId};
@@ -8,8 +9,9 @@ use hellas_gateway::{Presentation, Route};
 use hellas_private::StoreLocation;
 use hellas_sdk::daemon::{Core, Options};
 use hellas_sdk::daemon_config::{
-    Backend, BackendKind, Credential, Document, Listener, Resource, ResourceKind, Upstream,
+    Backend, BackendKind, Document, Listener, Resource, ResourceKind, Upstream,
 };
+use std::io::{IsTerminal, Write};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::{
     path::{Path, PathBuf},
@@ -250,7 +252,7 @@ impl ModelContext {
                 let access = access
                     .as_deref()
                     .with_context(|| format!("grant backend {id} has no access bundle"))?;
-                let bundle = hellas_sdk::access_bundle::AccessBundle::decode(
+                let bundle = hellas_client::grant::access_bundle::AccessBundle::decode(
                     &base64::Engine::decode(&base64::engine::general_purpose::STANDARD, access)?,
                     &self.principal()?,
                     &self.holder,
@@ -264,7 +266,7 @@ impl ModelContext {
             None => {
                 validate_name(id)?;
                 let path = self.home.join("nodes").join(id).join("access");
-                let bundle = hellas_sdk::access_bundle::AccessBundle::load(
+                let bundle = hellas_client::grant::access_bundle::AccessBundle::load(
                     &path,
                     &self.principal()?,
                     &self.holder,
@@ -291,7 +293,7 @@ impl ModelContext {
     /// The one offered resource serving this model, and the evaluator a package matched.
     async fn grant_policy<'a>(
         &self,
-        bundle: &'a hellas_sdk::access_bundle::AccessBundle,
+        bundle: &'a hellas_client::grant::access_bundle::AccessBundle,
         resource: Option<hellas_auth::authority::ResourceId>,
         destination: &str,
         name: &str,
@@ -522,8 +524,6 @@ pub fn validate_name(name: &str) -> Result<()> {
     );
     Ok(())
 }
-/// Says where an unreadable stored configuration lives and how to clear it,
-/// so a fixed `--config` can serve. Hellas never discards it on its own.
 fn stored_configuration_error(
     error: hellas_sdk::daemon::Error,
     home: &StoreLocation,
@@ -531,11 +531,9 @@ fn stored_configuration_error(
     if !error.is::<hellas_sdk::daemon::StoredConfigurationUnreadable>() {
         return anyhow::Error::from_boxed(error);
     }
-    let provider = home.join("provider");
     anyhow::anyhow!(
-        "{error}. It is kept in the node's authority journal, {}. To serve a fixed configuration, stop every process using this home, remove {} (this also forgets the node's owner pairing and grants; `hellas serve --config` sets up its local owner again), then start serve again.",
-        provider.join("authority").display(),
-        provider.display(),
+        "{error}. The authority store at {} was left intact. Restore a valid backup with the node stopped.",
+        home.join("provider/authority").display(),
     )
 }
 
@@ -705,7 +703,7 @@ pub async fn apply(document: &mut Document, edit: Edit, context: &ModelContext) 
                     silence_timeout_seconds: None,
                     plain_http_hosts: vec![],
                     allow_private_addresses: false,
-                    credentials: vec![Credential {
+                    credentials: vec![hellas_providers::HttpCredentialConfig {
                         trust_roots: hellas_fetch::HttpTrustRoots::WebPki,
                         origin: ORIGIN.into(),
                         header_name: "authorization".into(),
@@ -779,8 +777,12 @@ pub async fn apply(document: &mut Document, edit: Edit, context: &ModelContext) 
     Ok(())
 }
 
-pub fn print(view: &hellas_sdk::daemon::View) {
-    println!("MODEL\tMODALITY\tAPI PATH\tBACKEND\tSTATE\tJOBS\tPROVIDER\tSCOPE\tMAX PRICE");
+fn print(view: &hellas_sdk::daemon::View) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    writeln!(
+        out,
+        "MODEL\tMODALITY\tAPI PATH\tBACKEND\tSTATE\tJOBS\tPROVIDER\tSCOPE\tMAX PRICE"
+    )?;
     for route in &view.document.routes {
         let modality = match &route.presentation {
             Presentation::Model { modality, .. } => match modality {
@@ -842,16 +844,18 @@ pub fn print(view: &hellas_sdk::daemon::View) {
                     Some(BackendKind::Grant { resource, .. }) => resource.map(|id| id.to_string()),
                     _ => None,
                 };
-                println!(
+                writeln!(
+                    out,
                     "{}\t{modality}\t{method} {path}\t{id}\t{state}\t{jobs}\t{}\t{}\t{}",
                     model.as_deref().unwrap_or("*"),
                     provider.as_deref().unwrap_or("-"),
                     resource.or(scope).as_deref().unwrap_or("compute"),
                     max_price.as_deref().unwrap_or("-"),
-                );
+                )?;
             }
         }
     }
+    Ok(out.flush()?)
 }
 
 pub async fn control<T>(
@@ -867,8 +871,7 @@ where
     use hellas_rpc::pb::host::ConfigureRequest;
     let view = view(client, authorization).await?;
     let Some(edit) = edit else {
-        print(&view);
-        return Ok(());
+        return show(Box::new(move || print(&view))).await;
     };
     let mut document = view.document;
     apply(&mut document, edit, &context).await?;
@@ -879,8 +882,7 @@ where
             document: serde_json::to_vec(&document)?,
         })
         .await?;
-    println!("Configured revision {}", result.revision);
-    Ok(())
+    show(line(format!("Configured revision {}", result.revision))).await
 }
 
 pub async fn view<T>(
@@ -983,7 +985,7 @@ pub async fn gateway(
     };
     let listener = listener.clone();
     // Without authentication there is no secret that must reach the operator.
-    let mut tty = if require_auth && args.wrap.is_none() && args.bearer_file.is_none() {
+    let tty = if require_auth && args.wrap.is_none() && args.bearer_file.is_none() {
         let terminal = if cfg!(windows) { "CONOUT$" } else { "/dev/tty" };
         Some(
             std::fs::OpenOptions::new()
@@ -1038,7 +1040,8 @@ pub async fn gateway(
         #[cfg(feature = "otel")]
         metrics,
         async |core| {
-            print(&core.watch().0);
+            let shutdown = shutdown_signal()?;
+            let view = core.watch().0;
             let address = *core
                 .http_addresses()
                 .get(&listener)
@@ -1046,40 +1049,41 @@ pub async fn gateway(
             if let Some(path) = args.bearer_file {
                 hellas_private::write_secret_file(&path, ".bearer", access.bearer().as_bytes())?;
             }
-            // The address goes to stderr once; the bearer goes only to the
-            // controlling terminal, never to a redirected stderr or log.
-            eprintln!("Gateway: http://{address}");
-            if !require_auth {
-                eprintln!(
-                    "Authorization: not required for loopback callers (--require-auth to enable)"
-                );
-            }
-            if let Some(command) = args.wrap {
+            let terminal = tty.map(|tty| (tty, access.bearer()));
+            let banner = show(Box::new(move || {
+                print(&view)?;
+                note(format!("Gateway: http://{address}"));
+                if !require_auth {
+                    note("Authorization: not required for loopback callers (--require-auth to enable)".into());
+                }
+                // Never send the bearer to a redirected stream or a log.
+                if let Some((mut tty, bearer)) = terminal {
+                    if !std::io::stderr().is_terminal() {
+                        writeln!(tty, "Gateway: http://{address}")?;
+                    }
+                    writeln!(tty, "Authorization: Bearer {bearer}")?;
+                }
+                Ok(())
+            }));
+            let launch = async {
+                banner.await?;
+                let Some(command) = args.wrap else {
+                    return std::future::pending().await;
+                };
                 let mut child = crate::wrap::spawn(
                     &command,
                     &args.wrap_args,
                     &format!("http://{address}"),
                     &access.bearer(),
                 )?;
-                tokio::select! {
-                    result = shutdown_signal()? => result?,
-                    result = core.wait() => result.map_err(anyhow::Error::from_boxed)?,
-                    status = child.wait() => ensure!(status?.success(), "wrapped command failed"),
-                }
-            } else {
-                use std::io::{IsTerminal, Write};
-                if let Some(tty) = &mut tty {
-                    if !std::io::stderr().is_terminal() {
-                        writeln!(tty, "Gateway: http://{address}")?;
-                    }
-                    writeln!(tty, "Authorization: Bearer {}", access.bearer())?;
-                }
-                tokio::select! {
-                    result = shutdown_signal()? => result?,
-                    result = core.wait() => result.map_err(anyhow::Error::from_boxed)?,
-                }
+                ensure!(child.wait().await?.success(), "wrapped command failed");
+                Ok(())
+            };
+            tokio::select! {
+                result = shutdown => Ok(result?),
+                result = core.wait() => result.map_err(anyhow::Error::from_boxed),
+                result = launch => result,
             }
-            Ok(())
         },
     )
     .await
@@ -1186,7 +1190,7 @@ pub async fn serve(
         #[cfg(feature = "otel")]
         metrics,
         async |core| {
-            let tls = hellas_sdk::node_control::profile::server_identity(
+            let tls = hellas_client::grant::profile::server_identity(
                 &home.join("provider/control.cert.der"),
                 &home.join("provider/control.key.der"),
             )?;
@@ -1194,15 +1198,15 @@ pub async fn serve(
                 .control()
                 .map_err(anyhow::Error::from_boxed)?
                 .bind_local(home.join("provider/control.sock"), tls)?;
-            eprintln!(
+            note(format!(
                 "Provider: {}",
                 hellas_sdk::client::ProviderAddress::of(&identity.enrollment)?
-            );
-            if declarative {
-                eprintln!("Daemon ready; declared configuration reconciled.");
+            ));
+            note(if declarative {
+                "Daemon ready; declared configuration reconciled.".into()
             } else {
-                eprintln!("Daemon ready; configure it with hellas backend and hellas route.");
-            }
+                "Daemon ready; configure it with hellas backend and hellas route.".into()
+            });
             let signal: Result<()> = tokio::select! {
                 result = &mut shutdown => result.map_err(Into::into),
                 result = core.wait() => result.map_err(anyhow::Error::from_boxed),

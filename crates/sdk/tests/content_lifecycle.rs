@@ -73,9 +73,8 @@ async fn child(root: &Path, phase: &str) -> ! {
             .await;
         }
     }
-    if phase == "terminal-checkpoint" {
+    if phase == "terminal-commit" {
         fixture::advance(&mut provider, fixture::deadlines().terminal.get() + 1).await;
-        provider.rotate().await.unwrap();
         assert!(provider.state().job_by_id(work).is_none());
         assert!(!provider.state().retained_roots().is_empty());
     }
@@ -192,7 +191,7 @@ async fn retained_process_loss_restores_authority_before_collect_and_sdk_deliver
         )
         .await;
     }
-    for phase in ["proposal", "accepted", "result", "terminal-checkpoint"] {
+    for phase in ["proposal", "accepted", "result", "terminal-commit"] {
         async {
             let root = tempfile::tempdir().unwrap();
             let log = std::fs::File::create(root.path().join("child.log")).unwrap();
@@ -237,7 +236,7 @@ async fn retained_process_loss_restores_authority_before_collect_and_sdk_deliver
                 assert!(!expected.client_roots.is_empty());
                 return;
             }
-            if phase == "terminal-checkpoint" {
+            if phase == "terminal-commit" {
                 assert!(provider.state().job_by_id(work).is_none());
                 assert!(!provider.state().retained_roots().is_empty());
                 return;

@@ -196,7 +196,8 @@ impl GrantWork {
                 };
                 let probe = store
                     .precheck_acceptance(&a, client, &client_signature, now)
-                    .await;
+                    .await
+                    .map_err(|error| work.service.write_error(error));
                 let probe = if prior.is_some() {
                     work.service
                         .finish_proposal(

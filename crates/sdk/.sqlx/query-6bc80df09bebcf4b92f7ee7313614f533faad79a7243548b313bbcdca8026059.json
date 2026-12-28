@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE completion SET result = NULL\nWHERE owner = ? AND network = ? AND operation = ?;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "6bc80df09bebcf4b92f7ee7313614f533faad79a7243548b313bbcdca8026059"
+}

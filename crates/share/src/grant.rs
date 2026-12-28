@@ -11,9 +11,9 @@ use hellas_authority::model::grant::{
     budget::{BudgetDef, BudgetNode, Limit, Meter, PoolId, Window},
     records::{GrantPolicy, SignedOffer},
 };
+use hellas_client::grant::access_bundle::{AccessBundle, MAX_BUNDLE_OFFERS, MAX_LABEL_BYTES};
 use hellas_rpc::services::host_control::HostControlClientImpl;
 use hellas_sdk::{
-    access_bundle::{AccessBundle, MAX_BUNDLE_OFFERS, MAX_LABEL_BYTES},
     contact::Contact,
     node_control::admin::{grant, inspect, work},
 };

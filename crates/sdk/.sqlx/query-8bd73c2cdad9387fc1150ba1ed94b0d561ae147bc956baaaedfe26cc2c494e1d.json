@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT count(*) AS \"live!\" FROM reservation\nWHERE app IS NOT NULL AND state IN ('Pending', 'Offered');\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "live!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "8bd73c2cdad9387fc1150ba1ed94b0d561ae147bc956baaaedfe26cc2c494e1d"
+}

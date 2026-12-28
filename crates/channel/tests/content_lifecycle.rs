@@ -1,14 +1,17 @@
+use futures::StreamExt;
+use hellas_auth::Digest;
 use hellas_channel::{
     model::setup::WorkChannelDescriptor,
-    model::work::{encode_transcript, result_digest, signing_hash, work_id},
+    model::work::{WorkAuthorization, result_digest, rpc_content, signing_hash, work_id},
     test_support::channel as fixture,
-    work::WorkService,
+    work::{WorkService, admission::Cancellation},
     work_store::{ChannelRecord, ChannelStore},
 };
 use hellas_kernel::Secp256k1Verifier;
 use hellas_rpc::{
     ContentRef,
-    protocol::invocation::output::{FailureReason, InvocationOutput, Outcome},
+    call::ResponseStream,
+    pb::{content as pb, work::AcceptWorkRequest},
 };
 use hellas_store::content::*;
 
@@ -19,14 +22,7 @@ async fn invalid_result_leaves_exact_retained_allowance_available_for_valid_deli
     let authorization = fixture::authorization();
     let prepared = fixture::bundle(fixture::NONCE);
     let input = prepared.canonical_bytes().unwrap();
-    let environment = fixture::environment().canonical_bytes().unwrap();
-    let closure = hellas_channel::job::content_closure(
-        &fixture::work_policy(),
-        &fixture::manifest(),
-        &environment,
-        hellas_channel::model::work::rpc_content(authorization.input_content),
-    )
-    .unwrap();
+    let closure = input_closure(&authorization);
     let initial = Tree::new(
         closure
             .iter()
@@ -68,7 +64,7 @@ async fn invalid_result_leaves_exact_retained_allowance_available_for_valid_deli
     .await
     .unwrap();
     let verifier = Secp256k1Verifier::new();
-    let mut journal = ChannelStore::open(
+    let mut journal = ChannelStore::open_fixture(
         &hellas_private::StoreLocation::for_test(root.path()),
         ready.channel().clone(),
         hellas_kernel::Side::B,
@@ -81,49 +77,19 @@ async fn invalid_result_leaves_exact_retained_allowance_available_for_valid_deli
     node.finish_recovery().await.unwrap();
     fixture::advance(&mut journal, fixture::CURSOR).await;
     let work = work_id(ready.channel(), &authorization);
-    fixture::commit(
-        &mut journal,
-        ChannelRecord::JobProposed {
-            selection: None,
-            authorization,
-            client_signature: fixture::client()
-                .sign(fixture::job_consent(work, hellas_kernel::Side::A)),
-            prepared_input: input.into(),
-            retained_tree: None,
-        },
-    )
-    .await;
-    fixture::commit(
-        &mut journal,
-        ChannelRecord::JobAccepted {
-            work_id: work,
-            provider_signature: fixture::provider()
-                .sign(fixture::job_consent(work, hellas_kernel::Side::B)),
-            retained_tree: None,
-        },
-    )
-    .await;
+    fixture::commit_proposal(&mut journal, work, authorization, input.into()).await;
+    fixture::commit_acceptance(&mut journal, work).await;
     let initial_root = journal.state().retained_roots()[&work];
     fixture::commit(&mut journal, ChannelRecord::JobRunning { work_id: work }).await;
-    let events = InvocationOutput {
-        outcome: Outcome::Failed(FailureReason::Execution),
-        artifacts: vec![],
-        metadata: hellas_rpc::JsonBytes(vec![]),
-    }
-    .sign(&prepared.request, &fixture::provider_producer(), 1024)
-    .unwrap();
-    let result = hellas_channel::job::paid_terminal_result(
+    let (result, transcript) = fixture::failed_result(
         ready.channel(),
         &authorization,
         &fixture::work_policy(),
         &prepared,
-        &events,
-    )
-    .unwrap();
+    );
     let digest = signing_hash(result_digest(ready.channel(), &result));
-    let transcript = encode_transcript(&events).unwrap();
     let before = node.stats().unwrap();
-    let records = journal.len();
+    let records = journal.revision();
     assert!(
         journal
             .commit(
@@ -145,7 +111,7 @@ async fn invalid_result_leaves_exact_retained_allowance_available_for_valid_deli
         (before.used, before.outstanding)
     );
     assert_eq!(after.used + after.outstanding, capacity);
-    assert_eq!(journal.len(), records);
+    assert_eq!(journal.revision(), records);
     assert_eq!(journal.state().retained_roots()[&work], initial_root);
     let valid = ChannelRecord::JobResult {
         work_id: work,
@@ -184,7 +150,6 @@ async fn invalid_result_leaves_exact_retained_allowance_available_for_valid_deli
         .read(&Scope::Owner, &at, 0..transcript.len() as u64)
         .await
         .unwrap();
-    use futures::StreamExt;
     let mut actual = Vec::new();
     while let Some(chunk) = read.bytes.next().await {
         actual.extend_from_slice(&chunk.unwrap());
@@ -212,20 +177,9 @@ fn provider_service(descriptor: &WorkChannelDescriptor, journal: ChannelStore) -
     )
 }
 
-async fn pending_upload_fixture() -> (
-    tempfile::TempDir,
-    WorkService,
-    DiskStore,
-    Vec<hellas_rpc::pb::content::UploadRequest>,
-) {
-    let root = tempfile::tempdir().unwrap();
-    let (descriptor, journal) = provider_journal(root.path()).await;
-    let node = journal.content_store();
-    let service = provider_service(&descriptor, journal);
-    let authorization = fixture::authorization();
-    let work = work_id(descriptor.channel(), &authorization);
+fn signed_request(authorization: &WorkAuthorization, work: Digest) -> AcceptWorkRequest {
     use hellas_channel::model::work::PrivateRecord;
-    let request = hellas_rpc::pb::work::AcceptWorkRequest {
+    AcceptWorkRequest {
         route: Some(hellas_rpc::pb::work::WorkRoute::payment(
             authorization.channel_id,
         )),
@@ -234,16 +188,48 @@ async fn pending_upload_fixture() -> (
             .sign(fixture::job_consent(work, hellas_kernel::Side::A))
             .as_bytes()
             .to_vec(),
-        prepared_input: hellas_rpc::protocol::content::encode_reference(
-            hellas_channel::model::work::rpc_content(authorization.input_content),
-        ),
-    };
+        prepared_input: hellas_rpc::protocol::content::encode_reference(rpc_content(
+            authorization.input_content,
+        )),
+    }
+}
+
+async fn pending_upload_fixture() -> (
+    tempfile::TempDir,
+    WorkService,
+    DiskStore,
+    Vec<pb::UploadRequest>,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let (descriptor, journal) = provider_journal(root.path()).await;
+    let node = journal.content_store();
+    let service = provider_service(&descriptor, journal);
+    let authorization = fixture::authorization();
+    let work = work_id(descriptor.channel(), &authorization);
+    let request = signed_request(&authorization, work);
     let (_, frames) = fixture::input_uploads(
         descriptor.channel(),
         &request,
-        &fixture::bundle(fixture::NONCE).canonical_bytes().unwrap(),
+        &fixture::bundle_bytes(fixture::NONCE),
     );
     (root, service, node, frames)
+}
+
+fn raw_upload(
+    service: &WorkService,
+    frames: Vec<pb::UploadRequest>,
+    exporter: [u8; 32],
+    connection: Cancellation,
+) -> impl Future<Output = std::result::Result<ResponseStream<pb::UploadResponse>, hellas_wire::WireStatus>>
+{
+    service.upload_stream(
+        Box::pin(futures::stream::iter(frames.into_iter().map(Ok))),
+        hellas_wire::TransportContext {
+            open_exporter: Some(exporter),
+            ..Default::default()
+        },
+        connection,
+    )
 }
 
 async fn wait_for_pending_cleanup(node: &DiskStore) {
@@ -258,20 +244,11 @@ async fn wait_for_pending_cleanup(node: &DiskStore) {
 
 #[tokio::test]
 async fn stale_input_staging_preserves_reservations_and_finalized_denial_still_cleans_them() {
-    use futures::StreamExt;
     for end in ["complete", "cancel", "denied", "stopped", "expired"] {
         let (_root, service, node, frames) = pending_upload_fixture().await;
         service.observe_ready(fixture::ready()).await.unwrap();
-        let connection = hellas_channel::work::admission::Cancellation::new();
-        let mut upload = service
-            .upload_stream(
-                Box::pin(futures::stream::iter(frames.into_iter().map(Ok))),
-                hellas_wire::TransportContext {
-                    open_exporter: Some([7; 32]),
-                    ..Default::default()
-                },
-                connection.clone(),
-            )
+        let connection = Cancellation::new();
+        let mut upload = raw_upload(&service, frames, [7; 32], connection.clone())
             .await
             .unwrap();
         upload.next().await.unwrap().unwrap();
@@ -320,18 +297,9 @@ async fn stale_input_staging_preserves_reservations_and_finalized_denial_still_c
 
 #[tokio::test]
 async fn dropping_an_incomplete_stream_releases_its_scope_and_reservation() {
-    use futures::StreamExt;
     let (_root, service, node, frames) = pending_upload_fixture().await;
-    let connection = hellas_channel::work::admission::Cancellation::new();
-    let mut replies = service
-        .upload_stream(
-            Box::pin(futures::stream::iter(frames.into_iter().map(Ok))),
-            hellas_wire::TransportContext {
-                open_exporter: Some([7; 32]),
-                ..Default::default()
-            },
-            connection.clone(),
-        )
+    let connection = Cancellation::new();
+    let mut replies = raw_upload(&service, frames, [7; 32], connection.clone())
         .await
         .unwrap();
     let first = replies.next().await.unwrap().unwrap();
@@ -345,28 +313,13 @@ async fn dropping_an_incomplete_stream_releases_its_scope_and_reservation() {
 #[tokio::test]
 async fn completed_unaccepted_upload_is_deleted_when_its_bound_connection_ends() {
     let (_root, service, node, frames) = pending_upload_fixture().await;
-    let connection = hellas_channel::work::admission::Cancellation::new();
-    let replies = service
-        .upload_stream(
-            Box::pin(futures::stream::iter(frames.into_iter().map(Ok))),
-            hellas_wire::TransportContext {
-                open_exporter: Some([7; 32]),
-                ..Default::default()
-            },
-            connection.clone(),
-        )
-        .await;
+    let connection = Cancellation::new();
+    let replies = raw_upload(&service, frames, [7; 32], connection.clone()).await;
     hellas_channel::test_support::drive_upload(replies)
         .await
         .unwrap();
     assert!(node.stats().unwrap().used > 0);
-    assert!(
-        node.pins(&Scope::Owner, "channel/", Cursor::default())
-            .await
-            .unwrap()
-            .pins
-            .is_empty()
-    );
+    assert!(channel_pins(&node).await.is_empty());
     connection.cancel();
     wait_for_pending_cleanup(&node).await;
 }
@@ -375,16 +328,7 @@ async fn completed_unaccepted_upload_is_deleted_when_its_bound_connection_ends()
 async fn opening_signature_replayed_on_another_connection_reserves_and_stages_nothing() {
     let (_root, service, node, frames) = pending_upload_fixture().await;
     let before = node.stats().unwrap();
-    let replies = service
-        .upload_stream(
-            Box::pin(futures::stream::iter(frames.into_iter().map(Ok))),
-            hellas_wire::TransportContext {
-                open_exporter: Some([8; 32]),
-                ..Default::default()
-            },
-            hellas_channel::work::admission::Cancellation::new(),
-        )
-        .await;
+    let replies = raw_upload(&service, frames, [8; 32], Cancellation::new()).await;
     assert!(replies.is_err());
     let after = node.stats().unwrap();
     assert_eq!(
@@ -395,19 +339,10 @@ async fn opening_signature_replayed_on_another_connection_reserves_and_stages_no
 
 #[tokio::test]
 async fn late_cleanup_of_a_dropped_upload_cannot_remove_its_successor_reservation() {
-    use futures::StreamExt;
     use hellas_channel::work_close::CloseChannel;
     let (_root, service, node, frames) = pending_upload_fixture().await;
-    let connection_a = hellas_channel::work::admission::Cancellation::new();
-    let mut a = service
-        .upload_stream(
-            Box::pin(futures::stream::iter(frames.clone().into_iter().map(Ok))),
-            hellas_wire::TransportContext {
-                open_exporter: Some([7; 32]),
-                ..Default::default()
-            },
-            connection_a.clone(),
-        )
+    let connection_a = Cancellation::new();
+    let mut a = raw_upload(&service, frames.clone(), [7; 32], connection_a.clone())
         .await
         .unwrap();
     a.next().await.unwrap().unwrap();
@@ -417,15 +352,8 @@ async fn late_cleanup_of_a_dropped_upload_cannot_remove_its_successor_reservatio
     // Queue the stream cleanup first, the new opening second, and the old
     // connection's monitor last, behind the actual endpoint writer.
     tokio::task::yield_now().await;
-    let connection_b = hellas_channel::work::admission::Cancellation::new();
-    let mut opening_b = Box::pin(service.upload_stream(
-        Box::pin(futures::stream::iter(frames.into_iter().map(Ok))),
-        hellas_wire::TransportContext {
-            open_exporter: Some([7; 32]),
-            ..Default::default()
-        },
-        connection_b.clone(),
-    ));
+    let connection_b = Cancellation::new();
+    let mut opening_b = Box::pin(raw_upload(&service, frames, [7; 32], connection_b.clone()));
     assert!(futures::poll!(opening_b.as_mut()).is_pending());
     connection_a.cancel();
     tokio::task::yield_now().await;
@@ -478,13 +406,11 @@ async fn cancelling_initial_admission_waits_for_its_core_effect_and_cleans_the_a
             .await
     });
     started.await.unwrap();
-    let connection = hellas_channel::work::admission::Cancellation::new();
-    let mut opening = Box::pin(service.upload_stream(
-        Box::pin(futures::stream::iter(frames.clone().into_iter().map(Ok))),
-        hellas_wire::TransportContext {
-            open_exporter: Some([7; 32]),
-            ..Default::default()
-        },
+    let connection = Cancellation::new();
+    let mut opening = Box::pin(raw_upload(
+        &service,
+        frames.clone(),
+        [7; 32],
         connection.clone(),
     ));
     assert!(futures::poll!(opening.as_mut()).is_pending());
@@ -497,16 +423,8 @@ async fn cancelling_initial_admission_waits_for_its_core_effect_and_cleans_the_a
     service.with_state(|_| ()).await.unwrap();
     wait_for_pending_cleanup(&node).await;
     connection.cancel();
-    let connection = hellas_channel::work::admission::Cancellation::new();
-    let next = service
-        .upload_stream(
-            Box::pin(futures::stream::iter(frames.into_iter().map(Ok))),
-            hellas_wire::TransportContext {
-                open_exporter: Some([7; 32]),
-                ..Default::default()
-            },
-            connection.clone(),
-        )
+    let connection = Cancellation::new();
+    let next = raw_upload(&service, frames, [7; 32], connection.clone())
         .await
         .unwrap();
     assert!(node.stats().unwrap().outstanding > 0);
@@ -522,33 +440,13 @@ async fn a_durable_unaccepted_proposal_can_reupload_and_accept_after_reopening_w
     let node = journal.content_store();
     let authorization = fixture::authorization();
     let work = work_id(descriptor.channel(), &authorization);
-    let bytes = fixture::bundle(fixture::NONCE).canonical_bytes().unwrap();
-    fixture::commit(
-        &mut journal,
-        ChannelRecord::JobProposed {
-            selection: None,
-            authorization,
-            client_signature: fixture::client()
-                .sign(fixture::job_consent(work, hellas_kernel::Side::A)),
-            prepared_input: bytes.into(),
-            retained_tree: None,
-        },
-    )
-    .await;
+    let bytes = fixture::bundle_bytes(fixture::NONCE);
+    fixture::commit_proposal(&mut journal, work, authorization, bytes.into()).await;
     drop(journal);
     node.close().await;
     drop(node);
-    let node = DiskStore::open(
-        hellas_private::StoreLocation::for_test(root.path()).child("content"),
-        vec![],
-        IndexMode::Resume,
-        None,
-        Reservations::ram(hellas_channel::content::DEFAULT_MAX_STAGING_BYTES),
-        false,
-    )
-    .await
-    .unwrap();
-    let journal = ChannelStore::open(
+    let node = fixture::content_store(root.path()).await;
+    let journal = ChannelStore::open_fixture(
         &hellas_private::StoreLocation::for_test(root.path()),
         descriptor.channel().clone(),
         hellas_kernel::Side::B,
@@ -575,20 +473,7 @@ async fn a_durable_unaccepted_proposal_can_reupload_and_accept_after_reopening_w
         (0, 0)
     );
     let service = provider_service(&descriptor, journal);
-    use hellas_channel::model::work::PrivateRecord;
-    let request = hellas_rpc::pb::work::AcceptWorkRequest {
-        route: Some(hellas_rpc::pb::work::WorkRoute::payment(
-            authorization.channel_id,
-        )),
-        authorization: authorization.encode(),
-        client_signature: fixture::client()
-            .sign(fixture::job_consent(work, hellas_kernel::Side::A))
-            .as_bytes()
-            .to_vec(),
-        prepared_input: hellas_rpc::protocol::content::encode_reference(
-            hellas_channel::model::work::rpc_content(authorization.input_content),
-        ),
-    };
+    let request = signed_request(&authorization, work);
     let accepted = fixture::accept_uploaded_service(&service, &request).await;
     assert!(
         matches!(
@@ -597,14 +482,7 @@ async fn a_durable_unaccepted_proposal_can_reupload_and_accept_after_reopening_w
         ),
         "{accepted:?}"
     );
-    assert_eq!(
-        node.pins(&Scope::Owner, "channel/", Cursor::default())
-            .await
-            .unwrap()
-            .pins
-            .len(),
-        1
-    );
+    assert_eq!(channel_pins(&node).await.len(), 1);
 }
 
 #[tokio::test]
@@ -614,7 +492,7 @@ async fn abandoning_an_unaccepted_scope_also_drops_its_cached_prepared_body_char
     let node = journal.content_store();
     let authorization = fixture::authorization();
     let work = work_id(descriptor.channel(), &authorization);
-    let input = fixture::bundle(fixture::NONCE).canonical_bytes().unwrap();
+    let input = fixture::bundle_bytes(fixture::NONCE);
     fixture::seed_content(&mut journal, authorization, input.into()).await;
     let (_, scope) = journal
         .open_content(
@@ -626,17 +504,11 @@ async fn abandoning_an_unaccepted_scope_also_drops_its_cached_prepared_body_char
         .await
         .unwrap();
     let body = node
-        .open_staged(
-            &scope,
-            hellas_channel::model::work::rpc_content(authorization.input_content),
-        )
+        .open_staged(&scope, rpc_content(authorization.input_content))
         .await
         .unwrap()
         .unwrap()
-        .read_all(
-            hellas_channel::model::work::rpc_content(authorization.input_content),
-            &node.ram_pool(),
-        )
+        .read_all(rpc_content(authorization.input_content), &node.ram_pool())
         .await
         .unwrap();
     journal
@@ -655,31 +527,10 @@ async fn abandoning_an_unaccepted_scope_also_drops_its_cached_prepared_body_char
         .unwrap();
     assert_eq!(node.ram_pool().held(), authorization.input_content.bytes);
     let service = provider_service(&descriptor, journal);
-    use hellas_channel::model::work::PrivateRecord;
-    let wire = hellas_rpc::pb::work::AcceptWorkRequest {
-        route: Some(hellas_rpc::pb::work::WorkRoute::payment(
-            authorization.channel_id,
-        )),
-        authorization: authorization.encode(),
-        client_signature: fixture::client()
-            .sign(fixture::job_consent(work, hellas_kernel::Side::A))
-            .as_bytes()
-            .to_vec(),
-        prepared_input: hellas_rpc::protocol::content::encode_reference(
-            hellas_channel::model::work::rpc_content(authorization.input_content),
-        ),
-    };
+    let wire = signed_request(&authorization, work);
     let (_, frames) = fixture::fixture_uploads(descriptor.channel(), &wire);
-    let connection = hellas_channel::work::admission::Cancellation::new();
-    let stream = service
-        .upload_stream(
-            Box::pin(futures::stream::iter(frames.into_iter().map(Ok))),
-            hellas_wire::TransportContext {
-                open_exporter: Some([7; 32]),
-                ..Default::default()
-            },
-            connection.clone(),
-        )
+    let connection = Cancellation::new();
+    let stream = raw_upload(&service, frames, [7; 32], connection.clone())
         .await
         .unwrap();
     drop(stream);
@@ -690,20 +541,9 @@ async fn abandoning_an_unaccepted_scope_also_drops_its_cached_prepared_body_char
 
 #[tokio::test]
 async fn correctly_signed_other_connection_cannot_take_over_an_active_proposal_upload() {
-    use futures::StreamExt;
-    use hellas_channel::work::admission::Cancellation;
-    use hellas_rpc::pb::content as pb;
     let (_root, service, node, frames) = pending_upload_fixture().await;
     let connection_a = Cancellation::new();
-    let mut a = service
-        .upload_stream(
-            Box::pin(futures::stream::iter(frames.clone().into_iter().map(Ok))),
-            hellas_wire::TransportContext {
-                open_exporter: Some([7; 32]),
-                ..Default::default()
-            },
-            connection_a.clone(),
-        )
+    let mut a = raw_upload(&service, frames.clone(), [7; 32], connection_a.clone())
         .await
         .unwrap();
     a.next().await.unwrap().unwrap();
@@ -719,30 +559,16 @@ async fn correctly_signed_other_connection_cannot_take_over_an_active_proposal_u
         )))
         .as_bytes()
         .to_vec();
-    let context_b = hellas_wire::TransportContext {
-        open_exporter: Some([8; 32]),
-        ..Default::default()
-    };
     let connection_b = Cancellation::new();
     assert!(
-        service
-            .upload_stream(
-                Box::pin(futures::stream::iter(frames_b.clone().into_iter().map(Ok))),
-                context_b.clone(),
-                connection_b.clone()
-            )
+        raw_upload(&service, frames_b.clone(), [8; 32], connection_b.clone())
             .await
             .is_err()
     );
     assert_eq!(node.stats().unwrap().outstanding, held);
     drop(a);
     wait_for_pending_cleanup(&node).await;
-    let mut b = service
-        .upload_stream(
-            Box::pin(futures::stream::iter(frames_b.into_iter().map(Ok))),
-            context_b,
-            connection_b.clone(),
-        )
+    let mut b = raw_upload(&service, frames_b, [8; 32], connection_b.clone())
         .await
         .unwrap();
     b.next().await.unwrap().unwrap();
@@ -759,28 +585,16 @@ async fn correctly_signed_other_connection_cannot_take_over_an_active_proposal_u
 
 #[tokio::test]
 async fn accepted_work_releases_disconnected_upload_claim_before_completion() {
-    use hellas_channel::work::admission::Cancellation;
     use prost::Message;
     let (_root, service, _node, frames) = pending_upload_fixture().await;
-    let Some(hellas_rpc::pb::content::upload_request::Part::Open(open)) = &frames[0].part else {
+    let Some(pb::upload_request::Part::Open(open)) = &frames[0].part else {
         panic!()
     };
-    let request = hellas_rpc::pb::work::AcceptWorkRequest::decode(
-        open.work.as_ref().unwrap().signed_opening.as_slice(),
-    )
-    .unwrap();
+    let request =
+        AcceptWorkRequest::decode(open.work.as_ref().unwrap().signed_opening.as_slice()).unwrap();
     let connection = Cancellation::new();
     hellas_channel::test_support::drive_upload(
-        service
-            .upload_stream(
-                Box::pin(futures::stream::iter(frames.into_iter().map(Ok))),
-                hellas_wire::TransportContext {
-                    open_exporter: Some([7; 32]),
-                    ..Default::default()
-                },
-                connection.clone(),
-            )
-            .await,
+        raw_upload(&service, frames, [7; 32], connection.clone()).await,
     )
     .await
     .unwrap();
@@ -809,6 +623,48 @@ async fn accepted_work_releases_disconnected_upload_claim_before_completion() {
     assert_eq!(service.content_upload_count().await.unwrap(), 0);
 }
 
+async fn channel_pins(node: &DiskStore) -> Vec<(PinName, PinValue)> {
+    node.pins(&Scope::Owner, "channel/", Cursor::default())
+        .await
+        .unwrap()
+        .pins
+}
+
+fn input_closure(authorization: &WorkAuthorization) -> Vec<ContentRef> {
+    hellas_channel::job::content_closure(
+        &fixture::work_policy(),
+        &fixture::manifest(),
+        &fixture::environment().canonical_bytes().unwrap(),
+        rpc_content(authorization.input_content),
+    )
+    .unwrap()
+}
+
+async fn open_input(
+    journal: &mut ChannelStore,
+    work: Digest,
+    authorization: &WorkAuthorization,
+    closure: Vec<ContentRef>,
+) -> (LocalStore, Scope) {
+    journal
+        .open_content(
+            work,
+            hellas_rpc::Retention::from(authorization.retention.should_retain()),
+            closure,
+            fixture::work_policy().limits.max_upload_bytes,
+        )
+        .await
+        .unwrap()
+}
+
+async fn has_input(local: &LocalStore, scope: &Scope, authorization: &WorkAuthorization) -> bool {
+    local
+        .open_verified(scope, rpc_content(authorization.input_content), None)
+        .await
+        .unwrap()
+        .is_some()
+}
+
 #[tokio::test]
 async fn owner_lifecycle_pin_policy_survives_acceptance_pin_move_and_boot_recovery() {
     for role in [hellas_kernel::Side::A, hellas_kernel::Side::B] {
@@ -818,38 +674,13 @@ async fn owner_lifecycle_pin_policy_survives_acceptance_pin_move_and_boot_recove
         let node = journal.content_store();
         let authorization = fixture::authorization();
         let work = work_id(ready.channel(), &authorization);
-        let bytes = fixture::bundle(fixture::NONCE).canonical_bytes().unwrap();
+        let bytes = fixture::bundle_bytes(fixture::NONCE);
         fixture::seed_content(&mut journal, authorization, bytes.clone().into()).await;
-        fixture::commit(
-            &mut journal,
-            ChannelRecord::JobProposed {
-                selection: None,
-                authorization,
-                client_signature: fixture::client()
-                    .sign(fixture::job_consent(work, hellas_kernel::Side::A)),
-                prepared_input: bytes.clone().into(),
-                retained_tree: None,
-            },
-        )
-        .await;
+        fixture::commit_proposal(&mut journal, work, authorization, bytes.into()).await;
         if role == hellas_kernel::Side::B {
-            fixture::commit(
-                &mut journal,
-                ChannelRecord::JobAccepted {
-                    work_id: work,
-                    provider_signature: fixture::provider()
-                        .sign(fixture::job_consent(work, hellas_kernel::Side::B)),
-                    retained_tree: None,
-                },
-            )
-            .await;
+            fixture::commit_acceptance(&mut journal, work).await;
         }
-        let (name, old) = node
-            .pins(&Scope::Owner, "channel/", Cursor::default())
-            .await
-            .unwrap()
-            .pins
-            .remove(0);
+        let (name, old) = channel_pins(&node).await.remove(0);
         node.set_pin(
             &Scope::Owner,
             &name,
@@ -861,65 +692,19 @@ async fn owner_lifecycle_pin_policy_survives_acceptance_pin_move_and_boot_recove
         )
         .await
         .unwrap();
-        fixture::commit(
-            &mut journal,
-            ChannelRecord::JobAccepted {
-                work_id: work,
-                provider_signature: fixture::provider()
-                    .sign(fixture::job_consent(work, hellas_kernel::Side::B)),
-                retained_tree: None,
-            },
-        )
-        .await;
-        let pins = node
-            .pins(&Scope::Owner, "channel/", Cursor::default())
-            .await
-            .unwrap()
-            .pins;
+        fixture::commit_acceptance(&mut journal, work).await;
+        let pins = channel_pins(&node).await;
         assert_eq!(pins.len(), 1);
         assert_eq!(pins[0].1.policy, PinPolicy::Owner);
-        let closure = hellas_channel::job::content_closure(
-            &fixture::work_policy(),
-            &fixture::manifest(),
-            &fixture::environment().canonical_bytes().unwrap(),
-            hellas_channel::model::work::rpc_content(authorization.input_content),
-        )
-        .unwrap();
-        let (local, scope) = journal
-            .open_content(
-                work,
-                hellas_rpc::Retention::from(authorization.retention.should_retain()),
-                closure.clone(),
-                fixture::work_policy().limits.max_upload_bytes,
-            )
-            .await
-            .unwrap();
-        assert!(
-            local
-                .open_verified(
-                    &scope,
-                    hellas_channel::model::work::rpc_content(authorization.input_content),
-                    None
-                )
-                .await
-                .unwrap()
-                .is_none()
-        );
+        let closure = input_closure(&authorization);
+        let (local, scope) = open_input(&mut journal, work, &authorization, closure.clone()).await;
+        assert!(!has_input(&local, &scope, &authorization).await);
         drop(local);
         drop(journal);
         node.close().await;
         drop(node);
-        let node = DiskStore::open(
-            hellas_private::StoreLocation::for_test(root.path()).child("content"),
-            vec![],
-            IndexMode::Resume,
-            None,
-            Reservations::ram(hellas_channel::content::DEFAULT_MAX_STAGING_BYTES),
-            false,
-        )
-        .await
-        .unwrap();
-        let mut journal = ChannelStore::open(
+        let node = fixture::content_store(root.path()).await;
+        let mut journal = ChannelStore::open_fixture(
             &hellas_private::StoreLocation::for_test(root.path()),
             ready.channel().clone(),
             role,
@@ -930,33 +715,11 @@ async fn owner_lifecycle_pin_policy_survives_acceptance_pin_move_and_boot_recove
         .await
         .unwrap();
         node.finish_recovery().await.unwrap();
-        let pins = node
-            .pins(&Scope::Owner, "channel/", Cursor::default())
-            .await
-            .unwrap()
-            .pins;
+        let pins = channel_pins(&node).await;
         assert_eq!(pins.len(), 1);
         assert_eq!(pins[0].1.policy, PinPolicy::Owner);
-        let (local, scope) = journal
-            .open_content(
-                work,
-                hellas_rpc::Retention::from(authorization.retention.should_retain()),
-                closure,
-                fixture::work_policy().limits.max_upload_bytes,
-            )
-            .await
-            .unwrap();
-        assert!(
-            local
-                .open_verified(
-                    &scope,
-                    hellas_channel::model::work::rpc_content(authorization.input_content),
-                    None
-                )
-                .await
-                .unwrap()
-                .is_none()
-        );
+        let (local, scope) = open_input(&mut journal, work, &authorization, closure).await;
+        assert!(!has_input(&local, &scope, &authorization).await);
     }
 }
 
@@ -969,46 +732,12 @@ async fn reopening_a_channel_on_a_ready_node_preserves_its_scope_and_spent_outpu
     let node = journal.content_store();
     let authorization = fixture::authorization();
     let work = work_id(ready.channel(), &authorization);
-    let input = fixture::bundle(fixture::NONCE).canonical_bytes().unwrap();
+    let input = fixture::bundle_bytes(fixture::NONCE);
     fixture::seed_content(&mut journal, authorization, input.clone().into()).await;
-    fixture::commit(
-        &mut journal,
-        ChannelRecord::JobProposed {
-            selection: None,
-            authorization,
-            client_signature: fixture::client()
-                .sign(fixture::job_consent(work, hellas_kernel::Side::A)),
-            prepared_input: input.into(),
-            retained_tree: None,
-        },
-    )
-    .await;
-    fixture::commit(
-        &mut journal,
-        ChannelRecord::JobAccepted {
-            work_id: work,
-            provider_signature: fixture::provider()
-                .sign(fixture::job_consent(work, hellas_kernel::Side::B)),
-            retained_tree: None,
-        },
-    )
-    .await;
-    let closure = hellas_channel::job::content_closure(
-        &fixture::work_policy(),
-        &fixture::manifest(),
-        &fixture::environment().canonical_bytes().unwrap(),
-        hellas_channel::model::work::rpc_content(authorization.input_content),
-    )
-    .unwrap();
-    let (local, scope) = journal
-        .open_content(
-            work,
-            hellas_rpc::Retention::from(authorization.retention.should_retain()),
-            closure.clone(),
-            fixture::work_policy().limits.max_upload_bytes,
-        )
-        .await
-        .unwrap();
+    fixture::commit_proposal(&mut journal, work, authorization, input.into()).await;
+    fixture::commit_acceptance(&mut journal, work).await;
+    let closure = input_closure(&authorization);
+    let (local, scope) = open_input(&mut journal, work, &authorization, closure.clone()).await;
     let output = b"private output still being built";
     node.stage_output(&scope, ContentRef::for_bytes(output))
         .await
@@ -1033,26 +762,8 @@ async fn reopening_a_channel_on_a_ready_node_preserves_its_scope_and_spent_outpu
         (after.used, after.outstanding),
         (before.used, before.outstanding)
     );
-    assert!(
-        local
-            .open_verified(
-                &scope,
-                hellas_channel::model::work::rpc_content(authorization.input_content),
-                None
-            )
-            .await
-            .unwrap()
-            .is_some()
-    );
-    let (_, again) = reopened
-        .open_content(
-            work,
-            hellas_rpc::Retention::from(authorization.retention.should_retain()),
-            closure,
-            fixture::work_policy().limits.max_upload_bytes,
-        )
-        .await
-        .unwrap();
+    assert!(has_input(&local, &scope, &authorization).await);
+    let (_, again) = open_input(&mut reopened, work, &authorization, closure).await;
     let reservation = |scope: &Scope| match scope.kind {
         ScopeKind::Work { reservation, .. } => reservation,
         _ => panic!(),
@@ -1096,28 +807,8 @@ async fn recovering_many_retained_jobs_loads_bodies_only_when_each_job_is_used()
         let work = work_id(descriptor.channel(), &authorization);
         let input = prepared.canonical_bytes().unwrap();
         fixture::seed_content(&mut journal, authorization, input.clone().into()).await;
-        fixture::commit(
-            &mut journal,
-            ChannelRecord::JobProposed {
-                selection: None,
-                authorization,
-                client_signature: fixture::client()
-                    .sign(fixture::job_consent(work, hellas_kernel::Side::A)),
-                prepared_input: input.clone().into(),
-                retained_tree: None,
-            },
-        )
-        .await;
-        fixture::commit(
-            &mut journal,
-            ChannelRecord::JobAccepted {
-                work_id: work,
-                provider_signature: fixture::provider()
-                    .sign(fixture::job_consent(work, hellas_kernel::Side::B)),
-                retained_tree: None,
-            },
-        )
-        .await;
+        fixture::commit_proposal(&mut journal, work, authorization, input.clone().into()).await;
+        fixture::commit_acceptance(&mut journal, work).await;
         jobs.push((work, input));
     }
     let before = node.stats().unwrap();
@@ -1214,22 +905,13 @@ async fn paid_root_completion_consults_the_policy_with_the_full_missing_referenc
     let observed = Arc::new(Mutex::new(Vec::new()));
     node.set_on_miss(Arc::new(Recording(observed.clone())))
         .unwrap();
-    let connection = hellas_channel::work::admission::Cancellation::new();
+    let connection = Cancellation::new();
     hellas_channel::test_support::drive_upload(
-        service
-            .upload_stream(
-                Box::pin(futures::stream::iter(frames.into_iter().map(Ok))),
-                hellas_wire::TransportContext {
-                    open_exporter: Some([7; 32]),
-                    ..Default::default()
-                },
-                connection.clone(),
-            )
-            .await,
+        raw_upload(&service, frames, [7; 32], connection.clone()).await,
     )
     .await
     .unwrap();
-    let expected = hellas_channel::model::work::rpc_content(fixture::authorization().input_content);
+    let expected = rpc_content(fixture::authorization().input_content);
     let work = work_id(fixture::ready().channel(), &fixture::authorization());
     assert!(observed.lock().unwrap().iter().any(|(object,scope)| {
         *object==expected && matches!(scope,ScopeKind::Work{job,reservation,..} if job.id==work && *reservation!=0)
@@ -1239,29 +921,9 @@ async fn paid_root_completion_consults_the_policy_with_the_full_missing_referenc
 }
 
 #[tokio::test]
-async fn recovery_defers_an_empty_header_but_refuses_records_without_the_initial_checkpoint() {
-    use hellas_channel::work_store::{
-        ChannelStateError, WorkStoreError,
-        journal::{Journal, JournalId, JournalKind},
-    };
+async fn recovery_defers_an_absent_book_but_refuses_missing_accounting() {
     let root = tempfile::tempdir().unwrap();
     let ready = fixture::ready();
-    let key = ChannelStore::journal_key(ready.channel());
-    let stem = format!("channel-{}", hex::encode(key));
-    let identity = JournalId {
-        kind: JournalKind::Channel,
-        side: hellas_kernel::Side::B,
-        key,
-    };
-    let (mut journal, _) = Journal::open_latest(
-        &hellas_private::StoreLocation::for_test(root.path()),
-        &stem,
-        identity,
-    )
-    .await
-    .unwrap();
-    journal.close().await;
-    drop(journal);
     let node = fixture::content_store(root.path()).await;
     assert!(
         ChannelStore::recover(
@@ -1276,25 +938,46 @@ async fn recovery_defers_an_empty_header_but_refuses_records_without_the_initial
         .is_none()
     );
     assert!(node.collect(&Scope::Owner).await.is_err());
-    let (mut journal, _) = Journal::open_existing(
+    let location = hellas_private::StoreLocation::for_test(root.path());
+    // Production open must not manufacture a setup on a cold path.
+    assert!(
+        ChannelStore::open(
+            &location,
+            ready.channel().clone(),
+            hellas_kernel::Side::B,
+            fixture::origin(),
+            node.clone(),
+            &Secp256k1Verifier::new()
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        hellas_channel::work_store::scan_initialized_channels(
+            &location,
+            ready.channel().network(),
+            hellas_kernel::Side::B
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    let store = ChannelStore::open_fixture(
         &hellas_private::StoreLocation::for_test(root.path()),
-        &stem,
-        identity,
+        ready.channel().clone(),
+        hellas_kernel::Side::B,
+        fixture::origin(),
+        node.clone(),
+        &Secp256k1Verifier::new(),
     )
     .await
     .unwrap();
-    journal
-        .append(
-            &ChannelRecord::EdgeConsumed {
-                height: 1,
-                payload: [0; 32],
-            }
-            .encode(),
-        )
-        .await
-        .unwrap();
-    journal.close().await;
-    drop(journal);
+    drop(store);
+    hellas_channel::test_support::alter_paid_facts(
+        root.path(),
+        "DELETE FROM paid_lane WHERE payer = 0",
+    )
+    .await;
     assert!(matches!(
         ChannelStore::recover(
             &hellas_private::StoreLocation::for_test(root.path()),
@@ -1304,24 +987,23 @@ async fn recovery_defers_an_empty_header_but_refuses_records_without_the_initial
             &Secp256k1Verifier::new()
         )
         .await,
-        Err(WorkStoreError::Channel(ChannelStateError::Malformed))
+        Err(hellas_channel::work_store::WorkStoreError::Channel(
+            hellas_channel::work_store::ChannelStateError::Malformed
+        ))
     ));
     assert!(node.collect(&Scope::Owner).await.is_err());
     node.close().await;
 }
 
 #[tokio::test]
-async fn recovery_refuses_another_channel_or_side_in_the_checkpoint() {
-    use hellas_channel::work_store::{
-        ChannelStateError, WorkStoreError,
-        journal::{Journal, JournalId, JournalKind},
-    };
+async fn recovery_refuses_another_channel_or_side_in_the_book() {
+    use hellas_channel::work_store::{StorageError, WorkStoreError};
     for wrong_side in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let ready = fixture::ready();
 
         let node = fixture::content_store(root.path()).await;
-        let store = ChannelStore::open(
+        let store = ChannelStore::open_fixture(
             &hellas_private::StoreLocation::for_test(root.path()),
             ready.channel().clone(),
             hellas_kernel::Side::B,
@@ -1331,28 +1013,16 @@ async fn recovery_refuses_another_channel_or_side_in_the_checkpoint() {
         )
         .await
         .unwrap();
-        let mut checkpoint = store.state().checkpoint();
         drop(store);
-        if wrong_side {
-            checkpoint[32] = hellas_kernel::Side::A.index() as u8;
-        } else {
-            checkpoint[0] ^= 1;
-        }
-        let key = ChannelStore::journal_key(ready.channel());
-        let (mut journal, _) = Journal::open_existing(
-            &hellas_private::StoreLocation::for_test(root.path()),
-            &format!("channel-{}", hex::encode(key)),
-            JournalId {
-                kind: JournalKind::Channel,
-                side: hellas_kernel::Side::B,
-                key,
+        hellas_channel::test_support::alter_paid_facts(
+            root.path(),
+            if wrong_side {
+                "UPDATE paid_book SET side = 0"
+            } else {
+                "UPDATE paid_book SET setup_id = zeroblob(32)"
             },
         )
-        .await
-        .unwrap();
-        journal.rotate(&checkpoint).await.unwrap();
-        journal.close().await;
-        drop(journal);
+        .await;
         let error = ChannelStore::recover(
             &hellas_private::StoreLocation::for_test(root.path()),
             ready.channel().clone(),
@@ -1363,74 +1033,11 @@ async fn recovery_refuses_another_channel_or_side_in_the_checkpoint() {
         .await;
         assert!(matches!(
             error,
-            Err(WorkStoreError::Channel(
-                ChannelStateError::WrongChannel { .. }
-            ))
+            Err(WorkStoreError::Storage(StorageError::Invalid))
         ));
         assert!(node.collect(&Scope::Owner).await.is_err());
         node.close().await;
     }
-}
-
-/// A paid channel journal written by the previous release names the store to
-/// remove instead of failing to decode its checkpoint.
-#[tokio::test]
-async fn a_previous_format_paid_channel_names_the_store_to_reset() {
-    use hellas_channel::work_store::{
-        WorkStoreError,
-        journal::{Journal, JournalError, JournalKind},
-    };
-    let root = tempfile::tempdir().unwrap();
-    let location = hellas_private::StoreLocation::for_test(root.path());
-    let ready = fixture::ready();
-    let node = fixture::content_store(root.path()).await;
-    let store = ChannelStore::open(
-        &location,
-        ready.channel().clone(),
-        hellas_kernel::Side::B,
-        fixture::origin(),
-        node.clone(),
-        &Secp256k1Verifier::new(),
-    )
-    .await
-    .unwrap();
-    drop(store);
-    let stem = format!(
-        "channel-{}",
-        hex::encode(ChannelStore::journal_key(ready.channel()))
-    );
-    let path = Journal::path(&location, &stem);
-    hellas_channel::work_store::journal::test_support::set_kind(&path, 6).await;
-    let error = ChannelStore::recover(
-        &location,
-        ready.channel().clone(),
-        hellas_kernel::Side::B,
-        node.clone(),
-        &Secp256k1Verifier::new(),
-    )
-    .await
-    .err()
-    .unwrap();
-    let WorkStoreError::Journal(
-        error @ JournalError::Retired {
-            kind: JournalKind::Channel,
-            found: 6,
-            expected: 7,
-            ..
-        },
-    ) = error
-    else {
-        panic!("a previous-format channel was not refused by format: {error:?}");
-    };
-    let message = error.to_string();
-    assert!(message.contains(&path.display().to_string()), "{message}");
-    let remove = format!("remove the store directory {}", root.path().display());
-    assert!(message.contains(&remove), "{message}");
-    assert!(matches!(
-        Journal::inspect(&location, &stem).await,
-        Err(JournalError::Retired { found: 6, .. })
-    ));
-    node.close().await;
 }
 
 #[tokio::test]
@@ -1447,7 +1054,7 @@ async fn even_an_empty_channel_claims_its_upper_before_offline_owner_use() {
     )
     .await
     .unwrap();
-    let channel = ChannelStore::open(
+    let channel = ChannelStore::open_fixture(
         &hellas_private::StoreLocation::for_test(root.path()),
         fixture::ready().channel().clone(),
         hellas_kernel::Side::B,

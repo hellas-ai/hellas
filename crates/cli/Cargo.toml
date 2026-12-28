@@ -46,7 +46,6 @@ otel = [
 
 [dependencies]
 anyhow = { workspace = true }
-async-stream = { workspace = true }
 axum = { workspace = true }
 base64.workspace = true
 clap = { version = "4", features = ["derive"] }
@@ -63,7 +62,7 @@ hellas-chain = { workspace = true, default-features = false, features = [
     "work-watcher",
 ] }
 hellas-channel = { workspace = true }
-hellas-client = { workspace = true, features = ["iroh", "work"] }
+hellas-client = { workspace = true, features = ["grant", "iroh", "work"] }
 hellas-executor = { workspace = true, default-features = false }
 hellas-fetch.workspace = true
 hellas-gateway.workspace = true
@@ -89,7 +88,6 @@ hellas-wire = { workspace = true, features = [
     "discovery-dht",
     "discovery-mdns",
 ] }
-hellas-xet = { workspace = true }
 hex.workspace = true
 iroh = { workspace = true, features = ["tls-aws-lc-rs"] }
 iroh-metrics = { version = "1", default-features = false, features = [
@@ -102,9 +100,7 @@ opentelemetry_sdk = { workspace = true, optional = true }
 prometheus = { workspace = true, optional = true }
 rand.workspace = true
 rcgen = "0.14"
-reqwest.workspace = true
 serde.workspace = true
-serde_ipld_dagcbor.workspace = true
 serde_json.workspace = true
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "process", "signal", "sync"] }
@@ -114,6 +110,7 @@ tracing-opentelemetry = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 
 [dev-dependencies]
+catena-lang.workspace = true
 ciborium.workspace = true
 commonware-cryptography.workspace = true
 hellas-authority = { workspace = true, features = ["test-support"] }
@@ -123,19 +120,10 @@ hellas-client = { workspace = true, features = ["test-support"] }
 hellas-executor = { workspace = true, features = ["compute"] }
 hellas-genesis = { workspace = true, features = ["test-support"] }
 hellas-providers = { workspace = true, features = ["test-support"] }
+hellas-sdk = { workspace = true, features = ["test-support"] }
+hellas-xet.workspace = true
 p256.workspace = true
 reqwest = { workspace = true, features = ["json"] }
-rustls = { version = "0.23", default-features = false, features = [
-    "aws-lc-rs",
-    "std",
-    "tls12",
-] }
-serde_bytes.workspace = true
-sha2.workspace = true
-tokio-rustls = { version = "0.26", default-features = false, features = [
-    "aws-lc-rs",
-    "tls12",
-] }
 
 [[test]]
 name = "grant_http"

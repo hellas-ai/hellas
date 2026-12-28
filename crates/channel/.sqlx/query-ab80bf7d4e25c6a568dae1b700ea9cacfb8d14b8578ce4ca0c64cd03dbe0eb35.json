@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO paid_work (\n    book,\n    side,\n    work,\n    payer,\n    nonce,\n    authorization,\n    selection,\n    payer_signature,\n    worker_signature,\n    phase,\n    pending,\n    result,\n    result_signature,\n    terminal,\n    cumulative,\n    tree,\n    witness\n) VALUES (\n    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?\n)\nON CONFLICT (book, work) DO UPDATE SET\n    worker_signature = excluded.worker_signature,\n    phase = excluded.phase,\n    pending = excluded.pending,\n    result = excluded.result,\n    result_signature = excluded.result_signature,\n    terminal = excluded.terminal,\n    cumulative = excluded.cumulative,\n    tree = excluded.tree,\n    witness = excluded.witness\nWHERE authorization = excluded.authorization\nAND payer_signature = excluded.payer_signature\nAND selection IS excluded.selection\nAND (worker_signature IS NULL OR worker_signature = excluded.worker_signature);\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 17
+    },
+    "nullable": []
+  },
+  "hash": "ab80bf7d4e25c6a568dae1b700ea9cacfb8d14b8578ce4ca0c64cd03dbe0eb35"
+}

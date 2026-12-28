@@ -319,7 +319,7 @@ async fn removing_a_backend_preserves_its_accepted_request_and_routes_the_next_o
             )
             .unwrap();
             let secret = &host.application.credential;
-            let bundle = crate::access_bundle::AccessBundle {
+            let bundle = hellas_client::grant::access_bundle::AccessBundle {
                 offers: vec![offer],
                 authority: host.application.authority,
                 authorization: host.application.authorization,
@@ -381,11 +381,11 @@ async fn removing_a_backend_preserves_its_accepted_request_and_routes_the_next_o
             .await
             .unwrap();
         let execution = core.execution();
-        let outgoing = execution.backend("first").unwrap().endpoint().unwrap();
+        let outgoing = execution.target("first").unwrap().endpoint().unwrap();
         assert_eq!(
             outgoing.id(),
             execution
-                .backend("second")
+                .target("second")
                 .unwrap()
                 .endpoint()
                 .unwrap()
@@ -1252,9 +1252,6 @@ async fn remote_configure_carries_credential_values_not_references() {
     }
 }
 
-/// A configuration saved by an older release with fields this one refuses
-/// stops `serve` with a named error and stays where it is: no silent
-/// discard and no migration.
 #[tokio::test]
 async fn an_unreadable_stored_configuration_stops_restore_by_name() {
     let f = fixture().await;
@@ -1285,7 +1282,7 @@ async fn an_unreadable_stored_configuration_stops_restore_by_name() {
     );
     let message = error.to_string();
     assert!(
-        message.contains("secret_file") && message.contains("does not migrate"),
+        message.contains("secret_file") && message.contains("stored configuration"),
         "{message}"
     );
     assert_eq!(

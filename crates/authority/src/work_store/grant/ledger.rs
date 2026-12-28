@@ -1,5 +1,5 @@
 //! Grant rules over the admission book: the budget tree's shape, revisions,
-//! and the checks a restored checkpoint must pass. Accounting is the core's.
+//! and the checks a restored budget must pass. Accounting is the core's.
 use crate::model::grant::budget::{
     BudgetDef, BudgetNode, Limit, MAX_BUDGET_PATH_LEN, Meter, Window,
 };
@@ -160,35 +160,8 @@ pub fn remaining(book: &Book, node: BudgetNode, limit: Limit, time: UnixMillis) 
             .saturating_sub(book.reserved(key, limit.meter)),
     )
 }
-/// Advancing time can widen every persisted window ID, including budgets
-/// outside the settling job's ancestry. Keep that growth available globally.
-pub(super) fn clock_headroom(book: &Book) -> usize {
-    fn remaining(value: u64) -> usize {
-        9 - match value {
-            0..=23 => 1,
-            24..=255 => 2,
-            256..=65535 => 3,
-            65536..=4294967295 => 5,
-            _ => 9,
-        }
-    }
-    remaining(book.high_water())
-        + book
-            .nodes()
-            .map(|(_, node)| {
-                Meter::ALL
-                    .into_iter()
-                    .flat_map(|meter| {
-                        [Window::Hour, Window::Day, Window::Week]
-                            .map(|window| remaining(node.counter(meter, window).window_id))
-                    })
-                    .sum::<usize>()
-            })
-            .sum::<usize>()
-}
-
 /// A restored reservation backs exactly one live job, over that job's whole
-/// current ancestry. Limits are not checked again: replay is reconstruction.
+/// current ancestry. Lowered limits do not cancel existing holds.
 pub(super) fn validate_reservations(
     book: &Book,
     jobs: impl Iterator<Item = (Digest, BudgetNode)>,

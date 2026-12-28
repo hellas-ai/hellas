@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM operation WHERE owner = ? AND network = ? AND id = ?;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "983749da9ef2d01fc8b26ff4f7fa8136d0ce21aab46f29fe7f42d2c98c30f473"
+}

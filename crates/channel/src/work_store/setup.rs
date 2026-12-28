@@ -1,10 +1,8 @@
 //! Durable state for the channel-opening handshake.
 //!
 //! Each signed revision is committed before export (flushed in power mode);
-//! recovery resumes from the
-//! retained revision and decides from one coherent observed chain state.
+//! recovery resumes from the retained revision and decides from one coherent observed chain state.
 
-use hellas_kernel::Cursor;
 use hex::encode as hex;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -14,29 +12,25 @@ use hellas_xet::XetFileHasher;
 
 use crate::model::bundle::{ChannelSetup, SetupBundleError, SetupId};
 use crate::model::setup::{WorkChannelDescriptor, WorkSetupError};
-use crate::work_store::journal::{
-    Journal, JournalError, JournalId, JournalKind, MAX_CHECKPOINT_BYTES,
-};
-use crate::work_store::{
-    Applied, WorkStoreError, put_bytes, put_option, put_u64, take_bool, take_bytes, take_option,
-};
+use crate::work_store::{Applied, StorageError, WorkStoreError};
 use hellas_auth::Digest;
 
-mod codec;
 mod state;
 mod store;
 
-use codec::describes_bundle;
-use store::check_bundle_signatures;
+pub(in crate::work_store) use store::check_signatures;
+pub(in crate::work_store) use store::read_binding;
+#[cfg(any(test, feature = "test-support"))]
+pub(in crate::work_store) use store::seed_binding;
 pub use store::{
     DiscoveredSetup, SetupDiscovery, SetupDiscoveryError, SetupStore, UnidentifiedSetup,
-    discover_setups, setup_key,
+    discover_setups,
 };
 
-/// Domain of the setup journal's key.
+/// Domain separator for per-setup writer locks.
 const SETUP_KEY: &[u8] = b"hellas.work.setup-journal-key.v2";
 
-/// Why a setup record is not one this journal may hold.
+/// Why a setup fact or transition cannot be accepted.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SetupStateError {
     /// The bundle did not decode, or is not the next revision of the
@@ -44,8 +38,8 @@ pub enum SetupStateError {
     #[error(transparent)]
     Bundle(#[from] SetupBundleError),
     /// The bundle is over another network, or another channel, than this
-    /// journal is keyed to.
-    #[error("the bundle's {field} is not the one this journal is keyed to")]
+    /// setup is keyed to.
+    #[error("the bundle's {field} is not the one this setup is keyed to")]
     WrongChannel {
         /// Which field disagreed.
         field: &'static str,
@@ -55,7 +49,7 @@ pub enum SetupStateError {
     WrongStage {
         /// Step that was attempted.
         step: &'static str,
-        /// Revision the journal holds, if any.
+        /// Revision the endpoint holds, if any.
         revision: Option<u8>,
     },
     /// Setup has already ended, one way or the other.
@@ -70,7 +64,7 @@ pub enum SetupStateError {
         retained: Option<EdgeId>,
     },
     /// Only a provider holds both transactions and submits them.
-    #[error("{step} is a provider step, and this journal is a client's")]
+    #[error("{step} is a provider step, and this setup is a client's")]
     WrongRole {
         /// Step that was attempted.
         step: &'static str,
@@ -174,10 +168,10 @@ pub enum SetupRecord {
         /// The admitted descriptor recovered without operator configuration.
         close_descriptor: Box<WorkChannelDescriptor>,
     },
-    /// A certified read showed an edge live that this journal had not
+    /// A certified read showed an edge live that this endpoint had not
     /// seen live.
     Observed(SetupObservation),
-    /// The endpoint has journaled its intent to submit the signed Open.
+    /// The endpoint has committed its intent to submit the signed Open.
     OpenSubmissionStarted,
     /// The edge was first seen live, by proof, at this block.
     Complete {
@@ -195,15 +189,17 @@ pub enum SetupRecord {
     },
 }
 
-mod tag {
-    pub(super) const BUNDLE: u8 = 0;
-    pub(super) const OPEN_SUBMISSION_STARTED: u8 = 1;
-    pub(super) const COMPLETE: u8 = 2;
-    pub(super) const ENDED: u8 = 3;
-    pub(super) const ARMED_BUNDLE: u8 = 4;
-    pub(super) const OBSERVED: u8 = 5;
-    pub(super) const OFFER: u8 = 6;
+impl SetupRecord {
+    /// Only new signed commitments need admission capacity. Observation, close
+    /// and submission facts discharge obligations already accounted for.
+    pub(in crate::work_store) const fn is_new_work(&self) -> bool {
+        matches!(
+            self,
+            Self::Bundle { .. } | Self::ArmedBundle { .. } | Self::Offer { .. }
+        )
+    }
 }
+
 const fn end_to_code(end: SetupEnd) -> u8 {
     match end {
         SetupEnd::Complete => 0,
@@ -225,7 +221,7 @@ const fn end_from_code(code: u8) -> Option<SetupEnd> {
 /// Where this endpoint first saw the channel it opens.
 ///
 /// Each endpoint records the first certified block where it saw the edge live.
-/// Its journal starts there, so the endpoints may have different origins.
+/// Its cursor starts there, so the endpoints may have different origins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SetupOrigin {
     /// The edge the handshake produced.
@@ -251,4 +247,18 @@ pub struct SetupState {
     open_finalized: bool,
     origin: Option<SetupOrigin>,
     end: Option<SetupEnd>,
+}
+
+#[test]
+fn setup_end_codes_are_exact() {
+    for (code, end) in [
+        (0, SetupEnd::Complete),
+        (1, SetupEnd::Aborted(SetupAbort::OpenExpired)),
+        (2, SetupEnd::Aborted(SetupAbort::FundingSpent)),
+        (3, SetupEnd::Faulted(SetupFault::UnexplainedState)),
+    ] {
+        assert_eq!(end_to_code(end), code);
+        assert_eq!(end_from_code(code), Some(end));
+    }
+    assert_eq!(end_from_code(4), None);
 }

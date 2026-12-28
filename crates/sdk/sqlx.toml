@@ -1,0 +1,3 @@
+[macros.type-overrides]
+# As in channel: only the checkpoint function defines this type.
+NULL = "WalCounter"

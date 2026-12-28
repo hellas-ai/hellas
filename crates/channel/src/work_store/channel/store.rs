@@ -1,4 +1,6 @@
 use super::*;
+use crate::work_store::decision;
+use crate::work_store::facts::Facts;
 use hellas_private::StoreLocation;
 
 type ContentEntry = (
@@ -7,11 +9,18 @@ type ContentEntry = (
     Option<UploadState>,
 );
 
-/// The durable channel journal: the state above and the file it is
-/// replayed from.
+enum Open {
+    Create(SetupOrigin),
+    Existing(Option<SetupOrigin>),
+    #[cfg(any(test, feature = "test-support"))]
+    Fixture(SetupOrigin),
+}
+
+/// One owned book and its last committed generation.
 pub struct ChannelStore {
     root: StoreLocation,
-    journal: Journal,
+    facts: Facts,
+    generation: u64,
     pub(super) state: Channel,
     pub(crate) contents: BTreeMap<Digest, ContentEntry>,
     pub(super) upload_generation: u64,
@@ -21,13 +30,14 @@ pub struct ChannelStore {
 impl std::fmt::Debug for ChannelStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ChannelStore")
-            .field("state", &self.state)
+            .field("book", &self.state.channel().id())
+            .field("generation", &self.generation)
             .finish_non_exhaustive()
     }
 }
 
 impl ChannelStore {
-    /// Finish provider unaccepted content cleanup and release the journal writer.
+    /// Finish provider unaccepted content cleanup and release the book writer.
     /// The host must first stop observers and execution; retained roots stay pinned.
     pub async fn close(&mut self) -> Result<(), WorkStoreError> {
         let pending = self
@@ -50,22 +60,16 @@ impl ChannelStore {
         for (work, reservation) in pending {
             result = result.and(self.discard_unaccepted_content(work, reservation).await);
         }
-        self.journal.close().await;
+        self.facts.close().await;
         result
     }
 
     pub(crate) fn check_authority(&self) -> Result<(), WorkStoreError> {
-        self.journal.check_authority()?;
+        self.facts.check_authority()?;
         Ok(())
     }
 
-    /// Opens one channel's journal, replaying and re-checking every
-    /// record it holds.
-    ///
-    /// `settlement` is what the funded edge can settle, taken
-    /// from the finalized read that established the channel is live. It
-    /// is a channel constant: a edge's value is fixed when it is
-    /// opened, and every payment this store admits is bounded by it.
+    /// Opens one channel and verifies its signed evidence and setup binding.
     ///
     /// `origin` identifies the first finalized block where this endpoint saw
     /// the edge live. Its watcher starts at that cursor on recovery and processes
@@ -77,9 +81,9 @@ impl ChannelStore {
     ///
     /// # Errors
     ///
-    /// [`WorkStoreError::Journal`] when a file is held, corrupt, or
-    /// another journal, and [`WorkStoreError::Channel`] when the origin
-    /// is another channel's or a replayed record does not obey the
+    /// [`WorkStoreError::Storage`] when a file is held, corrupt, or
+    /// incompatible, and [`WorkStoreError::Channel`] when the origin
+    /// is another channel's or a stored fact does not obey the
     /// transition rules.
     pub async fn open<V: SigVerifier>(
         root: &StoreLocation,
@@ -89,12 +93,25 @@ impl ChannelStore {
         content: hellas_store::content::DiskStore,
         verifier: &V,
     ) -> Result<Self, WorkStoreError> {
-        Self::open_inner(root, channel, side, Some(origin), content, verifier, false)
-            .await?
-            .ok_or_else(|| ChannelStateError::Malformed.into())
+        Self::open_inner(root, channel, side, Open::Create(origin), content, verifier).await
     }
 
-    /// Replays an initialized channel without creating an empty replacement.
+    /// Isolated unit fixtures lack a handshake. Explicitly seed an unarmed
+    /// test identity here so normal open always requires a completed setup.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn open_fixture<V: SigVerifier>(
+        root: &StoreLocation,
+        channel: PaidChannel,
+        side: Side,
+        origin: SetupOrigin,
+        content: hellas_store::content::DiskStore,
+        verifier: &V,
+    ) -> Result<Self, WorkStoreError> {
+        let mode = Open::Fixture(origin);
+        Self::open_inner(root, channel, side, mode, content, verifier).await
+    }
+
+    /// Reopens an initialized channel without creating an empty replacement.
     /// Settlement callers must never forget a previously signed payment.
     pub async fn open_existing<V: SigVerifier>(
         root: &StoreLocation,
@@ -104,13 +121,11 @@ impl ChannelStore {
         content: hellas_store::content::DiskStore,
         verifier: &V,
     ) -> Result<Self, WorkStoreError> {
-        Self::open_inner(root, channel, side, Some(origin), content, verifier, true)
-            .await?
-            .ok_or_else(|| ChannelStateError::Malformed.into())
+        let mode = Open::Existing(Some(origin));
+        Self::open_inner(root, channel, side, mode, content, verifier).await
     }
 
-    /// Recover the journal's initialized funding binding without a chain read.
-    /// Missing journals and empty pre-initialization headers carry no channel effects.
+    /// Recover the initialized funding binding without a chain read.
     pub async fn recover<V: SigVerifier>(
         root: &StoreLocation,
         channel: PaidChannel,
@@ -118,13 +133,13 @@ impl ChannelStore {
         content: hellas_store::content::DiskStore,
         verifier: &V,
     ) -> Result<Option<Self>, WorkStoreError> {
-        match Self::open_inner(root, channel, side, None, content, verifier, true).await {
-            Err(WorkStoreError::Journal(JournalError::Missing { .. })) => Ok(None),
-            result => result,
+        match Self::open_inner(root, channel, side, Open::Existing(None), content, verifier).await {
+            Err(WorkStoreError::Storage(StorageError::Missing { .. })) => Ok(None),
+            result => result.map(Some),
         }
     }
 
-    /// Replay the retained channel without taking ownership of its content store.
+    /// Inspect the retained channel without taking ownership of its content store.
     /// An uninitialized or still-open channel has no settlement.
     pub async fn retained_settlement<V: SigVerifier>(
         root: &StoreLocation,
@@ -132,156 +147,164 @@ impl ChannelStore {
         side: Side,
         verifier: &V,
     ) -> Result<Option<Settlement>, WorkStoreError> {
-        let key = Self::journal_key(channel);
-        let stem = format!("channel-{}", hex(key));
-        let id = JournalId {
-            kind: JournalKind::Channel,
-            side,
-            key,
-        };
-        let (mut journal, replay) = match Journal::open_existing(root, &stem, id).await {
-            Ok(opened) => opened,
-            Err(JournalError::Missing { .. }) => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        let state = Self::replay(channel, side, &replay, verifier)?;
-        journal.close().await;
-        Ok(state.and_then(|state| state.funding.settlement.map(|settlement| *settlement)))
+        Ok(Self::retained_status(root, channel, side, verifier)
+            .await?
+            .and_then(|(settlement, _)| settlement))
     }
 
-    fn replay<V: SigVerifier>(
+    /// Distinguish the setup-to-book handoff from a mounted, unsettled
+    /// channel. The cursor and any close evidence come from the same read.
+    pub async fn retained_status<V: SigVerifier>(
+        root: &StoreLocation,
         channel: &PaidChannel,
         side: Side,
-        replay: &crate::work_store::journal::Replay,
+        verifier: &V,
+    ) -> Result<Option<(Option<Settlement>, u64)>, WorkStoreError> {
+        let mut facts = match Facts::open(root, &stem(channel), false).await {
+            Ok(owned) => owned,
+            Err(StorageError::Missing { .. }) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let state = Box::pin(Channel::read(
+            facts.connection()?,
+            channel,
+            side,
+            None,
+            verifier,
+        ))
+        .await?;
+        facts.close().await;
+        Ok(state.map(|(state, _)| {
+            let cursor = state.cursor().0;
+            (
+                state.funding.settlement.map(|settlement| *settlement),
+                cursor,
+            )
+        }))
+    }
+
+    /// Verify a book without acquiring its writer or restoring pins.
+    #[cfg(feature = "test-support")]
+    pub async fn inspect_facts<V: SigVerifier>(
+        root: &StoreLocation,
+        channel: PaidChannel,
+        side: Side,
         verifier: &V,
     ) -> Result<Option<Channel>, WorkStoreError> {
-        let Some(bytes) = &replay.checkpoint else {
-            return if replay.records.is_empty() {
-                Ok(None)
-            } else {
-                Err(ChannelStateError::Malformed.into())
-            };
+        let Some(mut conn) = Facts::inspect(root).await? else {
+            return Ok(None);
         };
-        let mut state = Channel::from_checkpoint(bytes, channel.clone(), side, verifier)?;
-        for bytes in &replay.records {
-            state.apply(&ChannelRecord::decode(bytes)?, verifier, true)?;
-        }
-        Ok(Some(state))
+        Ok(Channel::read(&mut conn, &channel, side, None, verifier)
+            .await?
+            .map(|(state, _)| state))
     }
 
     pub fn journal_key(channel: &PaidChannel) -> [u8; 32] {
         channel_key(channel).into_bytes()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn open_inner<V: SigVerifier>(
-        root: &StoreLocation,
+    // Keep SQL projections out of the futures held by funding and observation loops.
+    fn open_inner<'a, V: SigVerifier>(
+        root: &'a StoreLocation,
         channel: PaidChannel,
         side: Side,
-        origin: Option<SetupOrigin>,
+        mode: Open,
         content: hellas_store::content::DiskStore,
-        verifier: &V,
-        existing: bool,
-    ) -> Result<Option<Self>, WorkStoreError> {
-        content.claim_work().await?;
-        if origin.is_some_and(|origin| origin.edge != channel.edge()) {
-            return Err(ChannelStateError::WrongChannel {
-                field: "setup origin edge",
+        verifier: &'a V,
+    ) -> impl std::future::Future<Output = Result<Self, WorkStoreError>> + 'a {
+        Box::pin(async move {
+            content.claim_work().await?;
+            let (origin, create) = match mode {
+                Open::Existing(origin) => (origin, false),
+                Open::Create(origin) => (Some(origin), true),
+                #[cfg(any(test, feature = "test-support"))]
+                Open::Fixture(origin) => (Some(origin), true),
+            };
+            if origin.is_some_and(|origin| origin.edge != channel.edge()) {
+                return Err(ChannelStateError::WrongChannel {
+                    field: "setup origin edge",
+                }
+                .into());
             }
-            .into());
-        }
-        let key = channel_key(&channel).into_bytes();
-        let stem = format!("channel-{}", hex(key));
-        let replayed = hellas_rpc::observe::Timing::start();
-        let id = JournalId {
-            kind: JournalKind::Channel,
-            side,
-            key,
-        };
-        let (mut journal, replay) = if existing {
-            Journal::open_existing(root, &stem, id).await?
-        } else {
-            Journal::open_latest(root, &stem, id).await?
-        };
-        let mut state = match Self::replay(&channel, side, &replay, verifier)? {
-            Some(state) => state,
-            None => {
-                let Some(origin) = origin else {
-                    return Ok(None);
+            let mut facts = Facts::open(root, &stem(&channel), create).await?;
+            let (state, generation) =
+                match Channel::read(facts.connection()?, &channel, side, origin, verifier).await? {
+                    Some(book) => book,
+                    None if !create => {
+                        return Err(StorageError::Missing {
+                            directory: root.to_path_buf(),
+                        }
+                        .into());
+                    }
+                    None => {
+                        let origin = origin.ok_or(ChannelStateError::Malformed)?;
+                        use crate::work_store::setup;
+                        let db = facts.connection()?;
+                        match setup::read_binding(db, &channel, side, verifier).await? {
+                            #[cfg(any(test, feature = "test-support"))]
+                            None if matches!(mode, Open::Fixture(_)) => {
+                                setup::seed_binding(db, &channel, side).await?
+                            }
+                            Some(setup) if setup.origin() == Some(origin) => {}
+                            _ => {
+                                return Err(ChannelStateError::WrongChannel {
+                                    field: "setup origin",
+                                }
+                                .into());
+                            }
+                        }
+                        let state = Channel::new(channel, side, origin);
+                        let generation = state.save(&mut facts, None).await?;
+                        (state, generation)
+                    }
                 };
-                let state = Channel::new(channel, side, origin);
-                journal.rotate(&state.checkpoint_for_storage()).await?;
-                state
-            }
-        };
-        state.book.indeterminate = state
-            .book
-            .jobs
-            .values()
-            .filter(|job| matches!(job.phase, JobPhase::Running | JobPhase::Streaming))
-            .map(|job| job.work_id)
-            .collect();
-        journal.observe_replay(replayed, replay.records.len());
-        let mut store = Self {
-            root: root.clone(),
-            journal,
-            state,
-            content,
-            contents: BTreeMap::new(),
-            upload_generation: 0,
-        };
-        // A journal reopened past a deadline must not keep an active job the
-        // watcher would have ended on the block that crossed it. A crash can
-        // land between the cursor record and the expiry, and a process from
-        // before a conclusive rule existed may have advanced past a deadline
-        // it never applied. The cursor block is the last finalized height
-        // this endpoint read, so it is what says the job is over now. That
-        // read's timeliness is not retained, so it releases credit.
-        let (height, payload) = store.state().cursor();
-        for (work_id, outcome) in
-            crate::work_close::expiry_at(store.state(), height, payload, false)?
-        {
-            store
-                .commit(ChannelRecord::JobTerminated { work_id, outcome }, verifier)
-                .await?;
-        }
-        store.restore_content().await?;
-        store.release_unresumable_proposal(verifier).await?;
-        Ok(Some(store))
+            let mut store = Self {
+                root: root.clone(),
+                facts,
+                generation,
+                state,
+                content,
+                contents: BTreeMap::new(),
+                upload_generation: 0,
+            };
+            // Cold-open recovery uses the same pure decision as live observation,
+            // without charging released unpaid work since the cursor read's
+            // timeliness is not retained across restarts.
+            store.apply_recovery(true, verifier).await?;
+            store.restore_content().await?;
+            let proposal_recoverable = match store.state.job_book().pending_proposal() {
+                Some(work_id)
+                    if store
+                        .state
+                        .job_by_id(work_id)
+                        .is_some_and(|job| job.phase() == JobPhase::HalfSigned) =>
+                {
+                    store.recoverable_content(work_id)?.is_some()
+                }
+                _ => true,
+            };
+            store.apply_recovery(proposal_recoverable, verifier).await?;
+            Ok(store)
+        })
     }
 
-    /// Releases a pending proposal this journal can no longer send.
-    ///
-    /// A proposal is resumable only from the exact bytes it was signed over.
-    /// Ephemeral input is never journaled, and retained input can be sent
-    /// only when its whole upload closure survived. When neither holds, the
-    /// marker would refuse every later proposal forever while the job it
-    /// names can never leave its half-signed phase except by expiry.
-    /// Clearing the marker is a durable exchange record: the nonce stays
-    /// burned and the job stays open for a late acceptance, so this frees
-    /// the channel's one proposal slot without deciding that the provider
-    /// owes or is owed anything.
-    async fn release_unresumable_proposal<V: SigVerifier>(
+    async fn apply_recovery<V: SigVerifier>(
         &mut self,
+        proposal_recoverable: bool,
         verifier: &V,
     ) -> Result<(), WorkStoreError> {
-        let Some(work_id) = self.state.job_book().pending_proposal() else {
-            return Ok(());
-        };
-        let Some(job) = self.state.job_by_id(work_id) else {
-            return Ok(());
-        };
-        if job.phase() != JobPhase::HalfSigned || self.recoverable_content(work_id)?.is_some() {
-            return Ok(());
+        let records = decision::recover_channel(&self.state, proposal_recoverable, verifier)?;
+        self.commit_records(records, verifier).await
+    }
+
+    pub(crate) async fn commit_records<V: SigVerifier>(
+        &mut self,
+        records: Vec<ChannelRecord>,
+        verifier: &V,
+    ) -> Result<(), WorkStoreError> {
+        for record in records {
+            self.commit(record, verifier).await?;
         }
-        self.commit(
-            ChannelRecord::ProposalExchange {
-                work_id,
-                pending: false,
-            },
-            verifier,
-        )
-        .await?;
         Ok(())
     }
 
@@ -291,13 +314,14 @@ impl ChannelStore {
         &self.state
     }
 
-    /// Reinstalls caller-supplied bytes in memory after metadata-only replay.
+    /// Reinstalls caller-supplied bytes in memory after metadata-only recovery.
     /// The retained authorization authenticates every byte; no body is appended.
     pub(crate) fn restore_client_input(
         &mut self,
         work_id: Digest,
         bytes: Vec<u8>,
     ) -> Result<(), WorkStoreError> {
+        self.check_authority()?;
         if self
             .state
             .job_by_id(work_id)
@@ -312,20 +336,20 @@ impl ChannelStore {
     /// Inspect the actual owned connection, rather than a fresh SQLite connection.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn synchronous_for_test(&mut self) -> i64 {
-        self.journal.synchronous_for_test().await
+        self.facts.synchronous_for_test().await
     }
 
-    #[cfg(test)]
-    pub(crate) async fn pause_next_statement_for_test(
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn pause_next_statement_for_test(
         &mut self,
     ) -> (
         tokio::sync::oneshot::Receiver<()>,
         std::sync::mpsc::Sender<()>,
     ) {
-        self.journal.pause_next_statement().await
+        self.facts.pause_next_statement().await
     }
 
-    /// Journals one committed step under the configured durability policy.
+    /// Commits one validated step under the configured durability policy.
     ///
     /// The rule this exists to enforce: call it *before* the bytes it
     /// records leave the process, and before the side effect it
@@ -337,7 +361,7 @@ impl ChannelStore {
     ///
     /// [`WorkStoreError::Channel`] when the step is not one this state
     /// may take — checked before anything is written — and
-    /// [`WorkStoreError::Journal`] when an append or its sync fails.
+    /// [`WorkStoreError::Storage`] when a transaction fails.
     pub fn commit<'a, V: SigVerifier>(
         &'a mut self,
         record: ChannelRecord,
@@ -348,12 +372,37 @@ impl ChannelStore {
 
     pub(crate) fn commit_with_input<'a, V: SigVerifier>(
         &'a mut self,
-        mut record: ChannelRecord,
+        record: ChannelRecord,
         supplied: Option<&'a PreparedInvocation>,
         verifier: &V,
     ) -> impl std::future::Future<Output = Result<&'a Channel, WorkStoreError>> {
+        self.apply(record, supplied, verifier, true)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub async fn commit_before_reconcile_for_test(
+        &mut self,
+        record: ChannelRecord,
+    ) -> Result<(), WorkStoreError> {
+        self.apply(
+            record,
+            None,
+            &hellas_kernel::Secp256k1Verifier::new(),
+            false,
+        )
+        .await?;
+        Ok(())
+    }
+
+    fn apply<'a, V: SigVerifier>(
+        &'a mut self,
+        mut record: ChannelRecord,
+        supplied: Option<&'a PreparedInvocation>,
+        verifier: &V,
+        reconcile: bool,
+    ) -> impl std::future::Future<Output = Result<&'a Channel, WorkStoreError>> {
         // Like SetupStore::commit, own the validated candidate and content I/O
-        // in this journal boundary rather than every setup/settlement poll frame.
+        // here to keep setup and settlement futures small.
         Box::pin(async move {
             self.check_authority()?;
             if let ChannelRecord::JobResult { work_id, .. }
@@ -383,67 +432,29 @@ impl ChannelStore {
             }
             self.reconcile_content(false).await?;
             let staged = self.prepare_record(&mut record)?;
-            // Applied to a copy first: a record the rules refuse must leave
-            // neither the file nor the state touched. A cheap exact check
-            // first: the stream replay path offers a redundant release per
-            // emitted frame, and the copy would clone the whole transcript.
-            if self.state.is_redundant(&record) {
+            let Some(write) =
+                decision::apply_channel(&self.state, Box::new(record), supplied, verifier)?
+            else {
                 return Ok(&self.state);
+            };
+            for terminal in write.publish {
+                self.publish_purchase(terminal)?;
             }
-            let previous_jobs = self.state.jobs().count();
-            let mut next = self.state.clone();
-            // The `false` keeps commit-time validation at full strength even
-            // for a metadata-only journal: bodies are verified — digest and
-            // transcript-to-result authentication — before they are stripped
-            // from the bytes written. Only replay and checkpoint validation
-            // downgrade for body-less records.
-            if next.apply_with_input(&record, verifier, false, supplied)? == Applied::Changed {
-                // The signature this record carries leaves after this
-                // returns, so the state that authorises it has to be one a
-                // rotation can still carry. The proposed job is charged the
-                // fixed tail it can still add — the result it will be
-                // answered with and the terminal that pays for it — because
-                // by then there is no refusal left that costs nothing.
-                if let Some(tail) = record.checkpoint_tail() {
-                    // Every outstanding proposal can still acquire its own receipt.
-                    let reserved = tail.saturating_mul(next.jobs().len());
-                    let len = next.checkpoint_for_storage().len().saturating_add(reserved);
-                    if len > MAX_CHECKPOINT_BYTES {
-                        return Err(JournalError::CheckpointTooLarge { len }.into());
-                    }
-                }
-                if matches!(record, ChannelRecord::Anchored { .. }) {
-                    for terminal in self
-                        .state
-                        .terminals()
-                        .filter(|t| next.terminal_by_id(t.work_id).is_none())
-                    {
-                        self.publish_purchase(terminal)?;
-                    }
-                }
-                self.rotate_if_full(record.is_new_work()).await?;
-                self.stage_record(&record, staged).await?;
-                if let ChannelRecord::JobProposed {
-                    authorization,
-                    selection,
-                    ..
-                } = &mut record
-                {
-                    let id = work_id(next.channel(), authorization);
-                    *selection = next
-                        .job_by_id(id)
-                        .ok_or(ChannelStateError::Malformed)?
-                        .selection;
-                }
-                self.journal.append(&record.encode_for_storage()).await?;
-                self.state = next;
+            self.stage_record(&write.record, staged).await?;
+            self.generation = write
+                .next
+                .save(&mut self.facts, Some((&self.state, self.generation)))
+                .await?;
+            self.state = *write.next;
+            if reconcile {
                 self.reconcile_content(false).await?;
-                if self.state.jobs().count() < previous_jobs {
-                    self.rotate().await?;
-                }
             }
             Ok(&self.state)
         })
+    }
+
+    fn tracking(&self, request: Digest) -> purchase::PurchaseTracking {
+        purchase::PurchaseTracking::new(&self.root, self.state.channel().id(), request)
     }
 
     fn publish_purchase(&self, terminal: &JobTerminal) -> Result<(), WorkStoreError> {
@@ -451,70 +462,34 @@ impl ChannelStore {
         if authorization.worker != self.state.side()
             && let Some(outcome) = purchase::PurchaseTerminal::from_terminal(terminal)
         {
-            purchase::PurchaseTracking::new(
-                &self.root,
-                self.state.channel().id(),
-                authorization.request_commitment,
-            )
-            .publish(outcome)
-            .map_err(JournalError::from)?;
+            self.tracking(authorization.request_commitment)
+                .publish(outcome)
+                .map_err(StorageError::from)?;
         }
         Ok(())
     }
 
-    /// Moves the journal on to its next generation, carrying this state
-    /// as its first frame.
-    ///
-    /// What [`Self::commit`] does for itself at the soft limit, and what
-    /// an operator may ask for at any time. It is the step that makes a
-    /// close duty outlive the file it is written in: the successor's
-    /// first frame is everything the predecessor said, so the
-    /// predecessor's bytes go and none of its facts do.
-    ///
-    /// # Errors
-    ///
-    /// [`WorkStoreError::Journal`] when the checkpoint does not fit one
-    /// frame or an install step fails.
-    pub async fn rotate(&mut self) -> Result<(), WorkStoreError> {
-        self.journal
-            .rotate(&self.state.checkpoint_for_storage())
-            .await?;
+    pub(crate) fn acknowledge_purchase(
+        &self,
+        terminal: &JobTerminal,
+    ) -> Result<(), WorkStoreError> {
+        self.check_authority()?;
+        let outcome = purchase::PurchaseTerminal::from_terminal(terminal)
+            .ok_or(ChannelStateError::Malformed)?;
+        self.tracking(terminal.proposal.authorization.request_commitment)
+            .acknowledge(outcome)
+            .map_err(StorageError::from)?;
         Ok(())
     }
 
-    /// Rotates at the soft limit, and decides who may go on without it.
-    ///
-    /// New work stops when a rotation cannot complete, because admitting
-    /// it would be promising a duty this journal has no room to finish.
-    /// A duty already exported can use the reserve after a rotation refused
-    /// before writing. [`Journal::append`] still refuses after a failed write,
-    /// until replay, or once the generation's reserve is exhausted.
-    async fn rotate_if_full(&mut self, new_work: bool) -> Result<(), WorkStoreError> {
-        if !self.journal.at_soft_limit() {
-            return Ok(());
-        }
-        match self
-            .journal
-            .rotate(&self.state.checkpoint_for_storage())
-            .await
-        {
-            Ok(()) => Ok(()),
-            Err(error) if new_work => Err(error.into()),
-            Err(_) => Ok(()),
-        }
+    /// Conditional update generation. A redundant command never advances it.
+    pub const fn revision(&self) -> u64 {
+        self.generation
     }
+}
 
-    /// Returns how many records the channel journal holds.
-    #[must_use]
-    pub const fn len(&self) -> u64 {
-        self.journal.len()
-    }
-
-    /// Returns whether the channel journal holds no records.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.journal.is_empty()
-    }
+fn stem(channel: &PaidChannel) -> String {
+    format!("channel-{}", hex(ChannelStore::journal_key(channel)))
 }
 
 /// The channel ID commits to its network, edge and terms hash.
@@ -523,4 +498,38 @@ fn channel_key(channel: &PaidChannel) -> Digest {
     hasher.update(CHANNEL_KEY);
     hasher.update(channel.id().as_bytes());
     hasher.finalize()
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn cached_payment_and_start_require_a_live_writer() {
+    use crate::test_support::{channel::checked_job, current};
+    use crate::work::PaymentError;
+    use crate::work_close::{CloseChannel as _, CloseError};
+    use hellas_auth::assert_err;
+
+    for cancel in [false, true] {
+        let mut job = checked_job().await;
+        let client = &mut job.client;
+        let payment = client.pay(job.id, current()).await.unwrap();
+        let start = client.prepare_close().await.unwrap();
+        assert_eq!(client.pay(job.id, current()).await.unwrap(), payment);
+        assert_eq!(client.prepare_close().await.unwrap(), start);
+        {
+            let mut store = client.store().await.unwrap();
+            if cancel {
+                store.facts.cancel_write().await;
+            } else {
+                store.close().await.unwrap();
+            }
+        }
+        assert_err!(
+            client.pay(job.id, current()).await,
+            PaymentError::Store(WorkStoreError::Storage(StorageError::Poisoned))
+        );
+        assert_err!(
+            client.prepare_close().await,
+            CloseError::Store(WorkStoreError::Storage(StorageError::Poisoned))
+        );
+    }
 }

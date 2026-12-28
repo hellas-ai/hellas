@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n    grant_id,\n    generation,\n    definition\nFROM provider_grant;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "grant_id",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_grant",
+            "name": "grant_id"
+          }
+        }
+      },
+      {
+        "name": "generation",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_grant",
+            "name": "generation"
+          }
+        }
+      },
+      {
+        "name": "definition",
+        "ordinal": 2,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_grant",
+            "name": "definition"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "a5ebbc6f83693b7993ca44f145eb9f814e11db9770c00dc765fca2d9866ecbc9"
+}

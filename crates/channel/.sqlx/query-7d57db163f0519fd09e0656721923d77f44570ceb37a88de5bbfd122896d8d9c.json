@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO paid_book (\n    book,\n    network,\n    setup_id,\n    side,\n    generation,\n    origin_height,\n    height,\n    payload,\n    contest,\n    unpaid_through,\n    close_intent,\n    agreed_consent,\n    close_prepared,\n    close_responded,\n    consumed_height,\n    consumed_payload,\n    live_height,\n    live_a,\n    live_b,\n    settlement,\n    works,\n    roots,\n    witnesses\n)\nSELECT candidate.*\nFROM (VALUES (\n    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?\n)) AS candidate\n-- Creation can only insert. A stale update cannot recreate a vanished book.\nWHERE ? OR EXISTS (SELECT 1 FROM paid_book WHERE book = ?)\nON CONFLICT (book) DO UPDATE SET\n    generation = excluded.generation,\n    height = excluded.height,\n    payload = excluded.payload,\n    contest = excluded.contest,\n    unpaid_through = excluded.unpaid_through,\n    close_intent = excluded.close_intent,\n    agreed_consent = excluded.agreed_consent,\n    close_prepared = excluded.close_prepared,\n    close_responded = excluded.close_responded,\n    consumed_height = excluded.consumed_height,\n    consumed_payload = excluded.consumed_payload,\n    live_height = excluded.live_height,\n    live_a = excluded.live_a,\n    live_b = excluded.live_b,\n    settlement = excluded.settlement,\n    works = excluded.works,\n    roots = excluded.roots,\n    witnesses = excluded.witnesses\nWHERE generation = ?\nAND origin_height = excluded.origin_height\nAND side = excluded.side\nAND network = excluded.network\nAND setup_id = excluded.setup_id;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 26
+    },
+    "nullable": []
+  },
+  "hash": "7d57db163f0519fd09e0656721923d77f44570ceb37a88de5bbfd122896d8d9c"
+}

@@ -1,5 +1,6 @@
 use super::Result;
-use crate::{Backend, BackendEntry, BackendState, daemon_config::BackendKind};
+use crate::node::{Node, NodeConfig, PaidTargetSpec, Target, TargetSpec};
+use crate::{BackendEntry, daemon_config::BackendKind};
 use commonware_runtime::Supervisor as _;
 use hellas_attestation::ApplePolicy;
 use hellas_auth::authority::{NodeKey, PrincipalId};
@@ -9,13 +10,6 @@ mod models;
 #[cfg(feature = "compute")]
 use models::Files;
 pub(super) use models::ModelIndex;
-
-/// Opens the GPU runtime local backends execute on.
-#[cfg(all(feature = "compute", not(test)))]
-const OPEN_GPU: hellas_executor::catena::OpenGpu = hellas_executor::catena::Gpu::open;
-/// Daemon unit tests run local backends on a fake device.
-#[cfg(all(feature = "compute", test))]
-const OPEN_GPU: hellas_executor::catena::OpenGpu = crate::test_support::open_gpu;
 
 pub struct Options {
     pub discovery: bool,
@@ -61,16 +55,7 @@ impl Options {
         ))?)
     }
 
-    /// Outgoing sessions share one endpoint, distinct from the enrolled listener.
-    fn consumer_key(&self) -> iroh::SecretKey {
-        let key = hellas_auth::hash_tuple(
-            "hellas.daemon.client-transport.v1",
-            &[&self.transport.to_bytes()],
-        );
-        iroh::SecretKey::from_bytes(key.as_bytes())
-    }
-
-    fn paid_work(&self, kind: &BackendKind) -> Result<crate::paid_client::PaidWorkOptions> {
+    fn paid_spec(&self, kind: &BackendKind) -> Result<PaidTargetSpec> {
         let BackendKind::Paid {
             addresses,
             timeout_seconds,
@@ -78,30 +63,29 @@ impl Options {
             provider,
             max_price,
             acceptance,
+            evaluator,
             assurance,
             require_apple_app_id,
             require_apple_cdhash,
-            ..
         } = kind
         else {
             return Err("not a paid backend".into());
         };
-        Ok(crate::paid_client::PaidWorkOptions {
-            // Quoting reads no content. Activation supplies the recovered client store.
-            content: self.content.clone(),
-            config: crate::work_config::WorkConfig::from_chain_dir(self.chain_dir(chain)?)?,
-            provider: provider.parse()?,
-            provider_addrs: addresses.clone(),
-            assurance: *assurance,
-            apple_policy: ApplePolicy::from_requirements(
+        Ok(PaidTargetSpec::new(
+            self.chain_dir(chain)?,
+            provider.parse()?,
+            addresses.clone(),
+            *assurance,
+            ApplePolicy::from_requirements(
                 require_apple_app_id.as_deref(),
                 require_apple_cdhash.as_deref(),
             )?,
-            expected_price: *max_price,
-            acceptance: (**acceptance).into(),
-            timeout: timeout_seconds.map(std::time::Duration::from_secs),
-            context: Arc::new(self.context.child("paid_work")),
-        })
+            *max_price,
+            (**acceptance).into(),
+            timeout_seconds.map(std::time::Duration::from_secs),
+            evaluator.clone(),
+        )
+        .observed())
     }
 
     /// The policy a paid backend's provider offers, read by a quote before any funding.
@@ -109,9 +93,14 @@ impl Options {
         &self,
         backend: &crate::daemon_config::Backend,
     ) -> Result<hellas_rpc::protocol::invocation::InvocationPolicy> {
-        let paid = self.paid_work(&backend.kind)?;
+        let spec = self.paid_spec(&backend.kind)?;
+        // Quoting uses the same terms without opening client stores.
+        let paid = spec.work_options(spec.work_config()?, &self.context, self.content.clone());
         paid.config.chain.persist()?;
-        let endpoint = crate::paid_client::bind_paid_endpoint(self.consumer_key()).await?;
+        let endpoint = crate::paid_client::bind_paid_endpoint(crate::node::daemon_consumer_key(
+            &self.transport,
+        ))
+        .await?;
         let quote = crate::paid_client::request_paid_quote(
             &paid,
             &endpoint,
@@ -127,116 +116,73 @@ impl Options {
 
 pub(super) struct Runtime {
     pub options: Options,
+    node: Node,
     pub paid: tokio::sync::Mutex<BTreeMap<PathBuf, Arc<super::iroh_listener::Paid>>>,
     pub endpoint: tokio::sync::Mutex<Option<iroh::Endpoint>>,
-    clients: tokio::sync::Mutex<BTreeMap<PathBuf, ClientResources>>,
-    observers: crate::paid_client::PayerChannels,
-    consumer: tokio::sync::OnceCell<iroh::Endpoint>,
-    #[cfg(feature = "compute")]
-    executors:
-        tokio::sync::Mutex<std::collections::BTreeMap<String, hellas_executor::ExecutorHandle>>,
     #[cfg(feature = "compute")]
     indexed: tokio::sync::Mutex<Files>,
     models: tokio::sync::Mutex<BTreeMap<hellas_client::model::ModelSpec, models::Cached>>,
 }
 
-struct ClientResources {
-    content: DiskStore,
-    owner: Option<Arc<crate::client_owner::ClientOwner>>,
-}
-
-pub(super) enum PreparedBackend {
-    Ready(Box<BackendEntry>),
-    Paid {
-        options: Box<crate::paid_client::PaidWorkOptions>,
-        endpoint: iroh::Endpoint,
-        evaluator: Option<String>,
-        capacity: std::num::NonZeroUsize,
-    },
-}
-impl PreparedBackend {
-    pub fn ready(entry: BackendEntry) -> Self {
-        Self::Ready(Box::new(entry))
-    }
-    pub fn unavailable(configured: &crate::daemon_config::Backend, reason: String) -> Self {
+impl BackendEntry {
+    pub(super) fn unavailable(configured: &crate::daemon_config::Backend, reason: String) -> Self {
         let evaluator = match &configured.kind {
             BackendKind::Local { evaluator, .. }
             | BackendKind::Grant { evaluator, .. }
             | BackendKind::Paid { evaluator, .. } => evaluator.clone(),
             BackendKind::Fetch { .. } => None,
         };
-        Self::ready(BackendEntry {
-            backend: Backend::unavailable(reason),
+        Self {
+            target: Err(reason),
             evaluator,
             max_in_flight: configured.max_in_flight,
-        })
+        }
     }
-    pub fn info(&self, id: &str) -> hellas_gateway::BackendInfo {
-        let (evaluator, capacity) = match self {
-            Self::Ready(entry) => (&entry.evaluator, entry.max_in_flight),
-            Self::Paid {
-                evaluator,
-                capacity,
-                ..
-            } => (evaluator, *capacity),
-        };
+    pub(super) fn info(&self, id: &str) -> hellas_gateway::BackendInfo {
         hellas_gateway::BackendInfo {
             id: id.into(),
-            instance: rand::random(),
-            evaluator: evaluator.clone(),
-            max_in_flight: capacity.get(),
+            instance: self
+                .target
+                .as_ref()
+                .map_or_else(|_| rand::random(), Target::instance),
+            evaluator: self.evaluator.clone(),
+            max_in_flight: self.max_in_flight.get(),
             in_flight: 0,
-            down: matches!(self, Self::Ready(entry) if entry.backend.error().is_some()),
-            error: match self {
-                Self::Ready(entry) => entry.backend.error(),
-                _ => None,
-            },
+            down: self.target.is_err(),
+            error: self.target.as_ref().err().cloned(),
         }
     }
-    pub async fn activate(self, runtime: &Runtime) -> Result<BackendEntry> {
-        match self {
-            Self::Ready(entry) => Ok(*entry),
-            Self::Paid {
-                mut options,
-                endpoint,
-                evaluator,
-                capacity,
-            } => {
-                options.config.chain.persist()?;
-                let (owner, content) = runtime.client_resources(&options.config.chain).await?;
-                options.content = content;
-                Ok(BackendEntry {
-                    backend: Backend::observed_paid(
-                        Some(
-                            runtime
-                                .observers
-                                .provider(&options.config, options.provider.node),
-                        ),
-                        None,
-                        *options,
-                        endpoint,
-                        runtime.options.settlement.clone(),
-                        owner,
-                    ),
-                    evaluator,
-                    max_in_flight: capacity,
-                })
+    /// Open the paid state that waited for the configuration to commit.
+    pub(super) async fn activate(mut self, runtime: &Runtime) -> Result<Self> {
+        if let Ok(target @ Target::Paid(_)) = self.target {
+            if let Target::Paid(paid) = &target
+                && paid.resident().is_none()
+            {
+                runtime.publish_chain_profile(paid.durable_chain())?;
             }
+            self.target = Ok(target.activate().await?);
         }
+        Ok(self)
     }
 }
 
 impl Runtime {
     pub fn new(mut options: Options) -> Self {
+        let node = Node::open_sync(NodeConfig::service(
+            options.home.clone(),
+            options.chain.clone(),
+            options.signer.clone(),
+            &options.transport,
+            options.settlement.clone(),
+            options.owner.clone(),
+            options.context.child("node"),
+        ))
+        .expect("service node config is infallible");
         Self {
             endpoint: tokio::sync::Mutex::new(options.endpoint.take()),
             options,
+            node,
             paid: Default::default(),
-            clients: Default::default(),
-            observers: Default::default(),
-            consumer: Default::default(),
-            #[cfg(feature = "compute")]
-            executors: Default::default(),
             #[cfg(feature = "compute")]
             indexed: Default::default(),
             models: Default::default(),
@@ -244,15 +190,21 @@ impl Runtime {
     }
 
     pub fn consumer_endpoints(&self) -> impl Iterator<Item = iroh::Endpoint> {
-        self.consumer.get().cloned().into_iter()
+        self.node.consumer_endpoints().into_iter()
     }
 
-    pub(super) async fn consumer_endpoint(&self) -> Result<iroh::Endpoint> {
-        Ok(self
-            .consumer
-            .get_or_try_init(|| crate::paid_client::bind_paid_endpoint(self.options.consumer_key()))
-            .await?
-            .clone())
+    pub(super) fn grant_channels(
+        &self,
+    ) -> Arc<std::sync::Mutex<crate::node::grant::GrantChannels>> {
+        self.node.grant_channels()
+    }
+
+    pub(super) fn publish_chain_profile(
+        &self,
+        chain: &hellas_chain::chain_dir::ChainDir,
+    ) -> Result<()> {
+        self.node.publish_chain_profile(chain)?;
+        Ok(())
     }
 
     pub async fn shutdown(&self) -> Result<()> {
@@ -262,98 +214,33 @@ impl Runtime {
                 failure.get_or_insert(error);
             }
         }
-        self.observers.shutdown().await;
-        for resources in self.clients.lock().await.values() {
-            resources.content.close().await;
-        }
-        if let Some(endpoint) = self.consumer.get() {
-            endpoint.close().await;
+        if let Err(error) = self.node.shutdown().await {
+            failure.get_or_insert(error.into());
         }
         failure.map_or(Ok(()), Err)
     }
 
     pub async fn restore_payer_channels(&self) -> Result<()> {
-        let mut clients = self.clients.lock().await;
-        for chain in hellas_chain::chain_dir::ChainDir::discover(&self.options.home)? {
-            let roots = chain.client_journal_roots()?;
-            if roots.is_empty() {
-                continue;
-            }
-            let principal = match self.options.owner {
-                Some(_) => self.options.principal()?,
-                None => self.options.node.owner().await?,
-            };
-            let content = crate::chain_home::open_client_content(&chain).await?;
-            let config = crate::work_config::WorkConfig::from_chain_dir(chain.clone())?;
-            for root in roots {
-                self.observers
-                    .restore(
-                        &self.options.context,
-                        &root,
-                        &config,
-                        &content,
-                        principal,
-                        &self.options.settlement,
-                    )
-                    .await?;
-            }
-            clients.insert(
-                chain.as_path().to_owned(),
-                ClientResources {
-                    content,
-                    owner: None,
-                },
-            );
-        }
-        Ok(())
-    }
-
-    pub async fn client_resources(
-        &self,
-        chain: &hellas_chain::chain_dir::ChainDir,
-    ) -> Result<(Arc<crate::client_owner::ClientOwner>, DiskStore)> {
-        let mut clients = self.clients.lock().await;
-        let resources = match clients.entry(chain.as_path().to_owned()) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(ClientResources {
-                content: crate::chain_home::open_client_content(chain).await?,
-                owner: None,
-            }),
+        let fallback_owner = if self.options.owner.is_none() {
+            self.options.node.owner().await.ok()
+        } else {
+            None
         };
-        if let Some(owner) = &resources.owner {
-            return Ok((owner.clone(), resources.content.clone()));
-        }
-        let principal = self
-            .options
-            .owner
-            .clone()
-            .ok_or("a paid backend requires the owner identity")?;
-        let owner = Arc::new(crate::client_owner::ClientOwner::new(
-            principal,
-            self.options.settlement.party_key(),
-            chain,
-        )?);
-        resources.owner = Some(owner.clone());
-        Ok((owner, resources.content.clone()))
+        self.node.restore_payer_channels(fallback_owner).await?;
+        Ok(())
     }
 
     pub async fn open_backend(
         &self,
         configured: &crate::daemon_config::Backend,
         execution: &crate::daemon_config::Execution,
-    ) -> Result<PreparedBackend> {
+    ) -> Result<BackendEntry> {
         #[cfg(not(feature = "compute"))]
         let _ = execution;
-        let (backend, evaluator) = match &configured.kind {
-            BackendKind::Fetch { .. } => (
-                configured
-                    .open_fetch(
-                        self.options.signer.clone(),
-                        self.options.context.child("fetch"),
-                    )
-                    .await?,
-                None,
-            ),
+        let spec = match &configured.kind {
+            BackendKind::Fetch { .. } => TargetSpec::Fetch {
+                configured: Box::new(configured.clone()),
+            },
             BackendKind::Grant {
                 access,
                 resource,
@@ -364,7 +251,7 @@ impl Runtime {
             } => {
                 let principal = self.options.principal()?;
                 let holder = NodeKey::from_public_key(self.options.signer.public_key())?;
-                let bundle = crate::access_bundle::AccessBundle::decode(
+                let bundle = hellas_client::grant::access_bundle::AccessBundle::decode(
                     &base64::Engine::decode(
                         &base64::engine::general_purpose::STANDARD,
                         access.as_deref().ok_or("missing grant access")?,
@@ -372,44 +259,21 @@ impl Runtime {
                     &principal,
                     &holder,
                 )?;
-                let backend = crate::home::access_target(
-                    bundle,
-                    *resource,
-                    None,
-                    *assurance,
-                    ApplePolicy::from_requirements(
+                TargetSpec::GrantBundle {
+                    bundle: Box::new(bundle),
+                    provider: None,
+                    assurance: *assurance,
+                    apple_policy: ApplePolicy::from_requirements(
                         require_apple_app_id.as_deref(),
                         require_apple_cdhash.as_deref(),
                     )?,
-                    self.options.signer.clone(),
-                    &self.options.home,
-                    self.consumer_endpoint().await?,
-                    self.options.context.child("grant_work"),
-                )?;
-                let advertised = match &backend.state {
-                    BackendState::Grant(grant) => grant.policy.backend_evaluator.as_ref(),
-                    _ => None,
-                };
-                if let (Some(configured), Some(advertised)) = (evaluator, advertised)
-                    && configured != advertised
-                {
-                    return Err(
-                        "grant backend evaluator differs from the provider's advertised evaluator"
-                            .into(),
-                    );
-                }
-                let evaluator = evaluator.as_ref().or(advertised).cloned();
-                (backend, evaluator)
-            }
-            BackendKind::Paid { evaluator, .. } => {
-                let options = self.options.paid_work(&configured.kind)?;
-                let endpoint = self.consumer_endpoint().await?;
-                return Ok(PreparedBackend::Paid {
-                    options: Box::new(options),
-                    endpoint,
+                    resource: *resource,
                     evaluator: evaluator.clone(),
-                    capacity: configured.max_in_flight,
-                });
+                    control_timeout: std::time::Duration::from_secs(90),
+                }
+            }
+            BackendKind::Paid { .. } => {
+                TargetSpec::Paid(Box::new(self.options.paid_spec(&configured.kind)?))
             }
             BackendKind::Local { evaluator, .. } => {
                 #[cfg(not(feature = "compute"))]
@@ -418,41 +282,23 @@ impl Runtime {
                     return Err("local backends require the compute build".into());
                 }
                 #[cfg(feature = "compute")]
-                {
-                    let gpu = hellas_executor::catena::Gpu::select(OPEN_GPU, evaluator.as_deref())?;
-                    let evaluator = gpu.evaluator();
-                    let mut executors = self.executors.lock().await;
-                    let backend = if let Some(backend) = executors.get(&evaluator) {
-                        backend.clone()
-                    } else {
-                        let backend = crate::execution::local::spawn(
-                            self.options.signer.clone(),
-                            hellas_executor::GpuConfig::new(gpu),
-                            execution,
-                            self.options.context.child("executor"),
-                        )
-                        .await?;
-                        executors.insert(evaluator.clone(), backend.clone());
-                        backend
-                    };
-                    drop(executors);
-                    (
-                        Backend::local(
-                            crate::execution::local::LocalExecution {
-                                backend,
-                                content: self.options.content.clone(),
-                            },
-                            std::time::Duration::from_secs(86_400),
-                        ),
-                        Some(evaluator),
-                    )
+                TargetSpec::LocalCompute {
+                    content: self.options.content.clone(),
+                    evaluator: evaluator.clone(),
+                    execution: Box::new(execution.clone()),
+                    timeout: std::time::Duration::from_secs(86_400),
                 }
             }
         };
-        Ok(PreparedBackend::ready(BackendEntry {
-            backend,
-            evaluator,
+        let target = match self.node.resolve(spec).await? {
+            // Paid state opens only once the configuration commits.
+            paid @ Target::Paid(_) => paid,
+            target => target.activate().await?,
+        };
+        Ok(BackendEntry {
+            evaluator: target.evaluator().map(str::to_owned),
+            target: Ok(target),
             max_in_flight: configured.max_in_flight,
-        }))
+        })
     }
 }

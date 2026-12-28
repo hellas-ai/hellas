@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT result FROM completion WHERE owner = ? AND network = ? AND operation = ?;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "result",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "completion",
+            "name": "result"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "907f2669f637fbd9bcb04a52d93e882d29ff8a35d26165016b517c929d521948"
+}

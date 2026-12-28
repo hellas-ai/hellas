@@ -1,7 +1,5 @@
 use super::*;
-use hellas_sdk::paid_client::{
-    FundingApproval, PaidClientError, SessionFundingOptions, SessionOpenMode,
-};
+use hellas_sdk::paid_client::{FundingApproval, PaidClientError, SessionOpenMode};
 use std::{collections::BTreeMap, sync::Mutex};
 
 /// Each purchase reopens the retained channel with no fresh funding allowance.
@@ -59,17 +57,8 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                 }
             }
             let mut case = paid_fixture(runtime).await;
-            let job = hellas_sdk::job::Job::fetch(
-                shared_http_target(),
-                PRICE,
-                hellas_rpc::FetchContract::http().unwrap(),
-                "openai".into(),
-                "responses".into(),
-                BODY.to_vec(),
-                Assurance::ProducerSigned,
-            )
-            .unwrap();
-            let producer = ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap();
+            let job = tracked::job();
+            let producer = client_producer();
             let budget = Arc::new(Budget(Mutex::new(BudgetState {
                 reservation: [7; 16],
                 allocations: BTreeMap::new(),
@@ -79,17 +68,7 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
             for n in 0u64..10 {
                 // The SDK retries funding visibility on the same connection;
                 // a failed session open must fail the test, not start another.
-                let open = PaidWorkSession::open(
-                    capped(&case.options, if n == 0 { 1000 } else { 0 }),
-                    case.endpoint.clone(),
-                    client_settlement(),
-                    case.owner.clone(),
-                    SessionOpenMode::Job(&job),
-                    SessionFundingOptions {
-                        on_quote: None,
-                        approval: Some(budget.clone()),
-                    },
-                );
+                let open = case.open_job(&job, if n == 0 { 1000 } else { 0 }, budget.clone());
                 // Only the first open submits funding. On reconnect the
                 // heartbeat supplies the next certified height.
                 let opened = if n == 0 {
@@ -102,11 +81,12 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                     *setup_id.get_or_insert(session.setup_id()),
                     session.setup_id()
                 );
-                let result = hellas_sdk::transact::transact(
+                let result = hellas_sdk::engine::buy(
                     &mut session,
                     &job,
                     &producer,
-                    hellas_sdk::transact::TransactionOptions::default(),
+                    Default::default(),
+                    None,
                 )
                 .await
                 .unwrap_or_else(|error| panic!("executing job {n}: {error:?}"));
@@ -134,46 +114,12 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
             // Exhaustion does not allocate a replacement. Persist a close, interrupt
             // before any block finalizes it, and reopen that same closing channel.
             let setup_id = setup_id.expect("ten jobs used one retained payment channel");
-            let verifier = hellas_kernel::Secp256k1Verifier::new();
-            let setup = hellas_channel::work_store::SetupStore::open_existing(
-                &case.options.journal_root(),
-                case.options.config.network(),
-                setup_id,
-                hellas_kernel::Side::A,
-                &verifier,
-            )
-            .await
-            .unwrap();
-            let descriptor = setup.state().close_descriptor().unwrap().clone();
-            let origin = setup.state().origin().unwrap();
-            drop(setup);
-            let channel = hellas_channel::work_store::ChannelStore::open_existing(
-                &case.options.journal_root(),
-                descriptor.channel().clone(),
-                hellas_kernel::Side::A,
-                origin,
-                case.options.content.clone(),
-                &verifier,
-            )
-            .await
-            .unwrap();
+            let (descriptor, channel) = case.buyer_book(setup_id).await;
             let mut endpoint =
                 hellas_channel::work::PaidEndpoint::recover(channel, client_settlement()).unwrap();
             endpoint.prepare_close().await.unwrap();
             drop(endpoint); // Crash after the close intent is durable, before submission.
-            let mut session = PaidWorkSession::open(
-                capped(&case.options, 0),
-                case.endpoint.clone(),
-                client_settlement(),
-                case.owner.clone(),
-                SessionOpenMode::Job(&job),
-                SessionFundingOptions {
-                    on_quote: None,
-                    approval: Some(budget.clone()),
-                },
-            )
-            .await
-            .unwrap();
+            let mut session = case.open_job(&job, 0, budget.clone()).await.unwrap();
             assert_eq!(session.setup_id(), setup_id);
             assert!(
                 session
@@ -242,20 +188,11 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                 }
             })
             .await;
-            let refused = PaidWorkSession::open(
-                capped(&case.options, 1000),
-                case.endpoint.clone(),
-                client_settlement(),
-                case.owner.clone(),
-                SessionOpenMode::Job(&job),
-                SessionFundingOptions {
-                    on_quote: None,
-                    approval: Some(budget.clone()),
-                },
-            )
-            .await
-            .err()
-            .expect("replacement channel exceeds the budget");
+            let refused = case
+                .open_job(&job, 1000, budget.clone())
+                .await
+                .err()
+                .expect("replacement channel exceeds the budget");
             assert!(
                 matches!(
                     refused,
@@ -297,9 +234,14 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
             let (up, _, up_c) = start_provider(case.root.path(), cfg, &case.identity).await;
             case.options.provider_addrs = addresses(&up);
             let (s, ep, own) = (client_settlement(), &case.endpoint, case.owner.principal());
-            let (opt, co) = (case.options.clone(), case.owner.clone());
-            let (any, def) = (SessionOpenMode::Any, Default::default());
-            let o0 = PaidWorkSession::open(opt, ep.clone(), s.clone(), co, any, def).await;
+            let o0 = open_session_as(
+                &case.options,
+                ep,
+                &s,
+                case.owner.clone(),
+                SessionOpenMode::Any,
+            )
+            .await;
             assert!(matches!(o0, Err(PaidClientError::OfferRefused(NoPolicy))));
             assert_eq!(case.approvals.0.lock().unwrap().len(), 1);
             let a = up.administration().unwrap();

@@ -15,10 +15,7 @@ fn one_record(m: u8) -> Records {
         len: u + 5,
     };
     Records {
-        state: Mutex::new(State {
-            entries: HashMap::from([(id, val)]),
-            ..State::default()
-        }),
+        entries: Mutex::new(HashMap::from([(id, val)])),
     }
 }
 
@@ -153,15 +150,15 @@ fn excessive_record_count_is_rejected_before_allocation() {
 
 #[cfg(unix)]
 #[test]
-fn save_does_not_follow_the_legacy_fixed_temporary_symlink() {
+fn save_does_not_follow_a_fixed_temporary_symlink() {
     use std::os::unix::fs::symlink;
 
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("legacy-temporary-symlink.bin");
+    let path = directory.path().join("temporary-symlink.bin");
     let victim = directory.path().join("fastresume-victim");
-    let legacy_temporary = path.with_extension("fastresume.tmp");
+    let temporary = path.with_extension("fastresume.tmp");
     std::fs::write(&victim, b"operator data").expect("create victim");
-    symlink(&victim, &legacy_temporary).expect("plant legacy temporary symlink");
+    symlink(&victim, &temporary).expect("plant temporary symlink");
 
     assert_eq!(one_record(1).save(&path).expect("save fastresume"), 1);
     assert_eq!(
@@ -169,8 +166,8 @@ fn save_does_not_follow_the_legacy_fixed_temporary_symlink() {
         b"operator data"
     );
     assert!(
-        std::fs::symlink_metadata(&legacy_temporary)
-            .expect("legacy temporary remains")
+        std::fs::symlink_metadata(&temporary)
+            .expect("temporary remains")
             .file_type()
             .is_symlink()
     );
@@ -199,7 +196,7 @@ fn concurrent_saves_publish_only_complete_parseable_indexes() {
     for thread in threads {
         assert_eq!(thread.join().expect("publisher thread").expect("save"), 1);
         let bytes = std::fs::read(&path).expect("read published index");
-        assert_eq!(parse(&bytes).unwrap().verified.len(), 1);
+        assert_eq!(parse(&bytes).unwrap().len(), 1);
     }
     assert_eq!(
         Records::default().load(&path),
@@ -308,30 +305,37 @@ fn explicit_lower_index_reuses_verified_identity_and_refuses_debris() {
 
 #[cfg(unix)]
 #[test]
-fn v2_checksum_and_v1_partial_migration() {
+fn bounded_index_reopens_and_requires_verified_entries() {
     use crate::content::{IndexMode::Require, Reservations};
     let dir = tempfile::tempdir().unwrap();
-    let (d, ram) = (dir.path(), Reservations::ram(crate::STREAM_BUFFER as u64));
-    let (fa, fb, fc, idx) = (d.join("a"), d.join("b"), d.join("c"), d.join("fr.bin"));
-    for (p, b) in [(&fa, b"A"), (&fb, b"B"), (&fc, b"C")] {
-        std::fs::write(p, b).unwrap();
+    let index = dir.path().join("index");
+    let paths = ["a", "b", "c"].map(|name| dir.path().join(name));
+    let ram = Reservations::ram(crate::STREAM_BUFFER as u64);
+    let records = Records::default();
+    for path in &paths {
+        std::fs::write(path, b"content").unwrap();
+        records.index_file(path, &ram, false).unwrap();
     }
-    let r = Records::default();
-    let ia = r.index_file(&fa, &ram, false).unwrap();
-    r.index_file(&fb, &ram, false).unwrap();
-    r.save(&idx).unwrap();
-    let mut v1 = std::fs::read(&idx).unwrap();
-    v1.truncate(v1.len() - 40);
-    (v1[8], v1[80]) = (1, v1[80] ^ 1);
-    hellas_private::write_atomically(&idx, ".fr.tmp", &v1).unwrap();
-    let ab = verified_record_bytes(&ia).unwrap() + tail_bytes(1).unwrap();
-    let cap = FASTRESUME_HEADER_BYTES + ab + 48;
-    let r = Records::default();
-    assert!(r.load(&idx) == 0 && r.save_with_limits(&idx, 1, cap).is_err());
-    r.index_file(&fa, &ram, false).unwrap();
-    r.index_file(&fc, &ram, false).unwrap();
-    assert_eq!(r.save_with_limits(&idx, 2, cap).unwrap(), 1);
-    let re = Records::default();
-    let ok = |p| re.index_entry(p, Require, &ram, false).is_ok();
-    assert!(re.load(&idx) == 1 && ok(&fa) && ok(&fb) && !ok(&fc));
+    let required = |r: &Records| {
+        paths
+            .each_ref()
+            .map(|p| r.index_entry(p, Require, &ram, false).is_ok())
+    };
+    assert_eq!(records.save_with_limits(&index, 3, 308).unwrap(), 1);
+    let reopened = Records::default();
+    assert_eq!(reopened.load(&index), 1);
+    let hits = required(&reopened);
+    assert_eq!(hits.iter().filter(|&&hit| hit).count(), 1);
+    assert_eq!(reopened.save_with_limits(&index, 3, 308).unwrap(), 1);
+    let again = Records::default();
+    assert_eq!(again.load(&index), 1);
+    assert_eq!(required(&again), hits);
+
+    let mut bytes = std::fs::read(&index).unwrap();
+    assert!(bytes.len() <= 308);
+    bytes[FASTRESUME_HEADER_BYTES] ^= 1;
+    std::fs::write(&index, bytes).unwrap();
+    let damaged = Records::default();
+    assert_eq!(damaged.load(&index), 0);
+    assert_eq!(required(&damaged), [false; 3]);
 }

@@ -114,7 +114,13 @@ async fn checked_administration_persists_caller_audit_and_rechecks_sessions_afte
             .await,
         NodeStoreError::Authority(AuthorityError::Credential)
     );
-    node.store.lock().await.unwrap().rotate().await.unwrap();
+    node.store
+        .lock()
+        .await
+        .unwrap()
+        .assert_persisted()
+        .await
+        .unwrap();
     drop(node);
     let location = StoreLocation::for_test(directory.path());
     let store = NodeStore::open(&location, network(), None, UnixMillis(11))
@@ -208,12 +214,12 @@ fn cancelled_native_append_refuses_authentication_and_administration_until_reope
                 assert_eq!(node.store.lock().await.unwrap().state(), &before);
                 assert_err!(
                     crate::test_support::try_session(&node, &secret).await,
-                    NodeStoreError::Journal(hellas_channel::work_store::journal::JournalError::Poisoned)
+                    NodeStoreError::Storage(hellas_channel::work_store::StorageError::Poisoned)
                 );
                 assert_err!(
                     node.begin_authentication(Digest::hash(b"new session"))
                         .await,
-                    NodeStoreError::Journal(hellas_channel::work_store::journal::JournalError::Poisoned)
+                    NodeStoreError::Storage(hellas_channel::work_store::StorageError::Poisoned)
                 );
                 assert_err!(
                     node.grant(
@@ -221,11 +227,11 @@ fn cancelled_native_append_refuses_authentication_and_administration_until_reope
                         issue(ids::ROOT_GRANT, ids::OPERATOR_GRANT, OPERATOR)
                     )
                     .await,
-                    NodeStoreError::Journal(hellas_channel::work_store::journal::JournalError::Poisoned)
+                    NodeStoreError::Storage(hellas_channel::work_store::StorageError::Poisoned)
                 );
                 assert_err!(
                     node.status(&caller, ids::ROOT_GRANT).await,
-                    NodeStoreError::Journal(hellas_channel::work_store::journal::JournalError::Poisoned)
+                    NodeStoreError::Storage(hellas_channel::work_store::StorageError::Poisoned)
                 );
                 node.store.lock().await.unwrap().resume_statements(release).await;
                 drop(node);

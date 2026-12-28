@@ -259,7 +259,7 @@ mod proposal_tests {
         )
         .await
         .unwrap();
-        let mut store = ChannelStore::open(
+        let mut store = ChannelStore::open_fixture(
             &location,
             ready.channel().clone(),
             hellas_kernel::Side::A,

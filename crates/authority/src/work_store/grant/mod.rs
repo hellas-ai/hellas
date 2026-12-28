@@ -1,12 +1,15 @@
-//! Provider-wide grant journal; its budgets run on the admission book.
+//! Provider-wide grant accounting; its budgets run on the admission book.
 mod administration;
 mod admission;
 pub use admission::{AdmissionRecord, ExecutionRecord};
 mod catalogue;
 pub use catalogue::PaidResourceError;
-mod checkpoint;
+mod database;
+pub(crate) mod db;
+#[cfg(feature = "test-support")]
+pub use db::CommitHook;
 mod client;
-mod codec;
+pub(crate) mod decision;
 pub(crate) mod delivery;
 mod execution;
 pub mod refusal;
@@ -16,6 +19,10 @@ pub use administration::{
     WORK_OFFER_EXPORT, WORK_PAID_POLICY_CONFIGURE, WORK_RESOURCE_REPAIR,
 };
 pub use client::{GrantClientStore, GrantWorkInspection};
+pub(crate) use decision::{
+    CompleteOutcome, GrantCommand, GrantDecision, GrantDuplicate, GrantEffect, GrantFacts,
+    decide_grant,
+};
 pub mod ledger;
 use crate::model::grant::{ChannelId, GrantJobAuthorizationV1};
 use hellas_auth::Signature;
@@ -58,7 +65,7 @@ pub enum NodeStoreError {
     #[error("grant execution task failed: {0}")]
     Task(#[from] tokio::task::JoinError),
     #[error(transparent)]
-    Journal(#[from] super::journal::JournalError),
+    Storage(#[from] hellas_channel::work_store::StorageError),
     #[error(transparent)]
     Channel(#[from] super::ChannelStateError),
     #[error(transparent)]
@@ -74,7 +81,7 @@ pub enum NodeStoreError {
     Input(hellas_channel::model::work::PaidWorkError),
     #[error(transparent)]
     PaidResource(#[from] PaidResourceError),
-    #[error("malformed grant journal state")]
+    #[error("malformed grant state")]
     Malformed,
 }
 
@@ -103,7 +110,7 @@ pub enum NodeStoreErrorKind {
     ClockJump,
     Completion,
     Task,
-    Journal,
+    Storage,
     Channel,
     Grant,
     Ledger,
@@ -114,6 +121,16 @@ pub enum NodeStoreErrorKind {
     Malformed,
 }
 impl NodeStoreError {
+    /// Propagate uncertain commits through completion and service errors.
+    pub fn storage_outcome(&self) -> Option<hellas_channel::work_store::StorageOutcome> {
+        match self {
+            Self::Storage(error) => Some(error.outcome()),
+            Self::WriterPoisoned => Some(hellas_channel::work_store::StorageOutcome::Uncertain),
+            Self::Completion(source) => source.storage_outcome(),
+            _ => None,
+        }
+    }
+
     pub fn kind(&self) -> NodeStoreErrorKind {
         match self {
             Self::Uninitialized => NodeStoreErrorKind::Uninitialized,
@@ -127,7 +144,7 @@ impl NodeStoreError {
             Self::ClockJump => NodeStoreErrorKind::ClockJump,
             Self::Completion(_) => NodeStoreErrorKind::Completion,
             Self::Task(_) => NodeStoreErrorKind::Task,
-            Self::Journal(_) => NodeStoreErrorKind::Journal,
+            Self::Storage(_) => NodeStoreErrorKind::Storage,
             Self::Channel(_) => NodeStoreErrorKind::Channel,
             Self::Grant(_) => NodeStoreErrorKind::Grant,
             Self::Ledger(_) => NodeStoreErrorKind::Ledger,
@@ -153,4 +170,4 @@ impl From<hellas_rpc::protocol::value::BoundedCborError> for NodeStoreError {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

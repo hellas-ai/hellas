@@ -9,8 +9,9 @@ use hellas_authority::{
     test_support as common,
 };
 use hellas_channel::test_support::actors::ROOT;
+use hellas_client::grant::profile;
 use hellas_rpc::ContentRef;
-use hellas_sdk::node_control::{NodeControl, connect_tls, profile};
+use hellas_sdk::node_control::{NodeControl, connect_tls};
 use hellas_store::content::*;
 
 #[tokio::test]

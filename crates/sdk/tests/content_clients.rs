@@ -1,8 +1,8 @@
 //! Native/remote client cutover through the actual generic Content upload path.
 use hellas_authority::test_support as common;
 use hellas_channel::test_support::principal;
+use hellas_client::grant::{GrantSession, GrantTransport};
 use hellas_rpc::protocol::invocation::{PreparedInvocation, compute};
-use hellas_sdk::grant_client::{GrantSession, GrantTransport};
 use hellas_store::content::{LocalStore, MemoryStore, Reservations, Scope};
 use std::sync::{Arc, atomic::Ordering};
 
@@ -216,7 +216,7 @@ async fn missing_local_compute_root_never_journals_a_grant_proposal() {
         .await;
     assert!(matches!(
         result,
-        Err(hellas_sdk::grant_client::GrantClientError::Content(
+        Err(hellas_client::grant::GrantClientError::Content(
             hellas_store::content::Error::Missing
         ))
     ));
@@ -241,7 +241,21 @@ async fn job_loading_reserves_before_opening_oversized_declared_objects() {
         ContentRef::for_bytes(b"declared").id(),
         hellas_channel::content::DEFAULT_MAX_STAGING_BYTES + 1,
     );
-    let mut doc = serde_json::json!({"format":hellas_sdk::job::FORMAT,"application":{"evaluator":hellas_channel::test_support::channel::evaluator(),"adaptor":compute::ADAPTOR},"payment":{"price":0},"compute":{"environment":"environment.cbor","plan":hellas_channel::test_support::channel::plan(),"inputs":[],"objects":[{"object":object,"path":"must-not-be-opened"}]}});
+    let mut doc = serde_json::json!({
+        "format": hellas_sdk::job::FORMAT,
+        "application": {
+            "evaluator": hellas_channel::test_support::channel::evaluator(),
+            "adaptor": compute::ADAPTOR,
+        },
+        "payment": {"price": 0},
+        "compute": {
+            "assurance": "producer-signed",
+            "environment": "environment.cbor",
+            "plan": hellas_channel::test_support::channel::plan(),
+            "inputs": [],
+            "objects": [{"object": object, "path": "must-not-be-opened"}],
+        }
+    });
     doc["compute"]["plan"]
         .as_object_mut()
         .unwrap()

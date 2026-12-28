@@ -89,9 +89,6 @@ impl WorkExecutionBackend for Fake {
             for event in events { yield event; }
         }))
     }
-    fn drain(&self) -> futures::future::BoxFuture<'_, Result<(), crate::WorkShutdownError>> {
-        Box::pin(async { Ok(()) })
-    }
 }
 async fn app(work: Arc<Fake>) -> Router {
     use hellas_client::model::{GpuDialect, evaluator, flux};
@@ -107,6 +104,7 @@ async fn app(work: Arc<Fake>) -> Router {
         .into()),
     )]
     .into();
+    let backends = work.backends();
     let (router, errors) = crate::router::with_models(
         vec![crate::test_support::route(crate::Presentation::Model {
             modality: hellas_client::model::ModelKind::Image,
@@ -114,7 +112,7 @@ async fn app(work: Arc<Fake>) -> Router {
             package: directory.into(),
             max_tokens: 128,
         })],
-        work,
+        &backends,
         crate::test_support::jobs(),
         Default::default(),
         &models,
@@ -122,7 +120,7 @@ async fn app(work: Arc<Fake>) -> Router {
     .await
     .unwrap();
     assert!(errors.is_empty());
-    router.layer(crate::provenance_layer::ProvenanceLayer)
+    crate::router::bind_work(router, work).layer(crate::provenance_layer::ProvenanceLayer)
 }
 fn request(body: serde_json::Value) -> axum::extract::Request {
     axum::extract::Request::post("/v1/images/generations")

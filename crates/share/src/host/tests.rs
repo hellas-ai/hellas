@@ -4,13 +4,12 @@ use hellas_auth::authority::{CredentialSecret, GrantId};
 use hellas_authority::model::grant::{admin::*, budget::*};
 use hellas_authority::test_support::{Allowance, Capacity, Node, authority, ids};
 use hellas_channel::test_support::{Rights, actors::*, context};
+use hellas_client::grant::{GrantSessionOptions, GrantTransport, UnpinnedOffer};
 use hellas_private::StoreLocation;
 use hellas_rpc::Assurance;
 use hellas_sdk::daemon::{Core, testing::Daemon};
 use hellas_sdk::daemon_config::{BackendKind, Document, Listener};
-use hellas_sdk::{
-    FetchRoute, FetchRouteRegistry, NodeIdentity, RootProver, grant_client::UnpinnedOffer,
-};
+use hellas_sdk::{NodeIdentity, RootProver};
 use std::{
     num::NonZeroU64,
     sync::{
@@ -151,7 +150,7 @@ struct ShareFixture {
     address: String,
     bearer: String,
     administrator: CredentialSecret,
-    application: Arc<hellas_sdk::node_control::profile::ClientProfile>,
+    application: Arc<hellas_client::grant::profile::ClientProfile>,
 }
 
 impl ShareFixture {
@@ -185,25 +184,23 @@ impl ShareFixture {
         doc.budgets.push((second.account, unlimited()));
         doc.resources.push(second);
         let cfg = hellas_sdk::daemon::testing::configuration(&doc).await;
-        let mut routes = FetchRouteRegistry::new();
         let cred_cfg = hellas_providers::HttpCredentialConfig {
             origin: upstream.origin.clone(),
-            trust_roots: Some(upstream.roots.clone()),
+            trust_roots: upstream.roots.clone(),
             header_name: "authorization".into(),
             source: hellas_providers::HttpSecretConfig::bearer("fixture-secret".into()),
         };
-        let entry = hellas_providers::HttpProviderConfig {
+        let transport = hellas_providers::HttpProviderConfig {
             allowed_hosts: vec!["localhost".into()],
             silence_timeout_seconds: None,
             plain_http_hosts: vec![],
             allow_private_addresses: true,
             credentials: vec![cred_cfg],
         }
-        .into_entry(context())
+        .into_transport(context())
         .unwrap();
-        routes
-            .register(FetchRoute::new("openai", "fetch"), entry)
-            .unwrap();
+        let route =
+            hellas_executor::BoundHttpRoute::new("openai", "fetch", Arc::new(transport)).unwrap();
         let mut allowance = Allowance::chat(ALLOWANCE, FRIEND);
         allowance.definition.policies = cfg.resources()[..1].to_vec();
         allowance.definition.max_job_millis = NonZeroU64::new(60_000).unwrap();
@@ -226,7 +223,7 @@ impl ShareFixture {
             .await;
         let (rs, fs) = (world.secret(ROOT), world.secret(FRIEND));
         let administrator = CredentialSecret::from_parts(rs.id(), *rs.expose_secret());
-        let application = Arc::new(hellas_sdk::node_control::profile::ClientProfile {
+        let application = Arc::new(hellas_client::grant::profile::ClientProfile {
             authority: authority(),
             authorization: ids::FRIEND_GRANT,
             credential: CredentialSecret::from_parts(fs.id(), *fs.expose_secret()),
@@ -234,18 +231,20 @@ impl ShareFixture {
         });
         let node = NodeCoordinator::new(world.store, context());
         hellas_authority::test_support::common_node::apply_configuration(&node, &cfg).await;
-        let mut exec =
-            hellas_executor::ExecutorSpawnConfig::new(Arc::new(pid.node_key().clone()), routes);
+        let mut exec = hellas_executor::ExecutorSpawnConfig::new(
+            Arc::new(pid.node_key().clone()),
+            Some(route),
+        );
         (exec.fetch_max_in_flight, exec.fetch_queue_capacity) = (2, 0);
         let spawned = hellas_executor::Executor::spawn_configured(exec, context())
             .await
             .unwrap();
         let two = std::num::NonZeroUsize::new(2).unwrap();
         let backend = hellas_sdk::BackendEntry {
-            backend: hellas_sdk::Backend::fetch(
+            target: Ok(hellas_sdk::node::Target::fetch_from_parts(
                 spawned,
                 cfg.resources()[0].invocation_policy.clone(),
-            ),
+            )),
             evaluator: None,
             max_in_flight: two,
         };
@@ -305,7 +304,7 @@ impl ShareFixture {
         let access = hellas_sdk::gateway::GatewayAccess::new(node.clone(), grant, cred)
             .await
             .unwrap();
-        let session = hellas_sdk::grant_client::GrantSessionOptions {
+        let session = GrantSessionOptions {
             control_timeout: std::time::Duration::from_millis(
                 pinned.offer().grant.max_job_millis.get(),
             ),
@@ -321,8 +320,8 @@ impl ShareFixture {
         let gateway_ep = local_endpoint(&cid).await;
         let policy = session.target.offer().grant.policies[0].clone();
         let routes = hellas_sdk::grant_routes(&policy, "friend", None).unwrap();
-        let tr = hellas_sdk::grant_client::GrantTransport::Remote(gateway_ep.clone());
-        let target = hellas_sdk::Backend::grant(policy, session, tr);
+        let tr = GrantTransport::Remote(gateway_ep.clone());
+        let target = hellas_sdk::node::Target::grant_from_parts(policy, session, tr);
         let l = Listener::Http {
             bind: "127.0.0.1:0".parse().unwrap(),
             zdr: true,
@@ -350,7 +349,7 @@ impl ShareFixture {
             ..Default::default()
         };
         let be = hellas_sdk::BackendEntry {
-            backend: target,
+            target: Ok(target),
             evaluator: None,
             max_in_flight: two,
         };
@@ -405,7 +404,8 @@ async fn controlled_gateway_projects_the_shared_tls_response() {
 async fn check_overlap_and_legacy_grant(fx: &ShareFixture) {
     use hellas_auth::authority::{GrantCommand::*, *};
     use hellas_authority::grant_service::{WORK_EXECUTE, allowance_resource};
-    use hellas_sdk::node_control::{NodeControl, connect_tls, profile};
+    use hellas_client::grant::profile;
+    use hellas_sdk::node_control::{NodeControl, connect_tls};
     let now = hellas_channel::test_support::now();
     let node = fx.provider.core.node().clone();
     let svc = NodeControl::new(node.clone())
@@ -542,7 +542,7 @@ fn share_document(
     roots: &hellas_fetch::HttpTrustRoots,
 ) -> anyhow::Result<Document> {
     use hellas_auth::authority::ResourceId;
-    use hellas_sdk::daemon_config::{Credential, ResourceKind};
+    use hellas_sdk::daemon_config::ResourceKind;
     let account = ResourceId(hellas_auth::Digest::hash(b"test account"));
     let mut doc = Document {
         machine: Some(unlimited()),
@@ -566,7 +566,7 @@ fn share_document(
             silence_timeout_seconds: None,
             plain_http_hosts: vec![],
             allow_private_addresses: true,
-            credentials: vec![Credential {
+            credentials: vec![hellas_providers::HttpCredentialConfig {
                 trust_roots: roots.clone(),
                 origin: origin.into(),
                 header_name: "authorization".into(),

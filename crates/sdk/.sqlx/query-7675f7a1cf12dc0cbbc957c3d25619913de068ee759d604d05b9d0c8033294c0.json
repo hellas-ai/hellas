@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id FROM operation\nWHERE\n    owner = ? AND network = ? AND provider = ?\n    AND selector = ? AND funding IS NULL;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "operation",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "7675f7a1cf12dc0cbbc957c3d25619913de068ee759d604d05b9d0c8033294c0"
+}

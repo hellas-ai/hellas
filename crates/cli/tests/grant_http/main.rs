@@ -280,6 +280,17 @@ impl Cli {
         let token = process.wait_for("gateway token ").await;
         (process, url.strip_prefix("http://").unwrap().into(), token)
     }
+    /// Runs `args` with output and errors both going to a full pipe, which stays
+    /// full while the returned reader lives.
+    fn stuck(&self, args: &[&str]) -> (std::io::PipeReader, Child) {
+        use std::io::Write as _;
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let output = writer.try_clone().unwrap();
+        std::thread::spawn(move || while writer.write_all(&[0; 4096]).is_ok() {});
+        let mut command = self.command(args);
+        command.stdout(output.try_clone().unwrap()).stderr(output);
+        (reader, command.spawn().unwrap())
+    }
     fn spawn(&self, args: &[&str], name: &str) -> Process {
         let log = self.root.join(name);
         let file = std::fs::File::create(&log).unwrap();
@@ -370,7 +381,7 @@ fn profile(
 ) -> PathBuf {
     let credential = format!("{name}.credential");
     let output = hellas_private::private_tempfile(root, ".app-", ".issuing").unwrap();
-    hellas_sdk::node_control::profile::save_credential(output, &root.join(&credential), secret)
+    hellas_client::grant::profile::save_credential(output, &root.join(&credential), secret)
         .unwrap();
     let path = root.join(format!("{name}-profile.json"));
     hellas_private::write_atomically(
@@ -410,7 +421,7 @@ fn work_profile(
     authority: hellas_auth::authority::AuthorityId,
     secret: &hellas_auth::authority::CredentialSecret,
 ) -> PathBuf {
-    hellas_sdk::node_control::profile::save_credential(
+    hellas_client::grant::profile::save_credential(
         hellas_private::private_tempfile(root, ".app-", ".issuing").unwrap(),
         &root.join("work.credential"),
         secret,
@@ -460,7 +471,7 @@ async fn issue_work_profile_at(
     allowance: GrantId,
 ) -> PathBuf {
     use hellas_auth::authority as auth;
-    let profile = hellas_sdk::node_control::profile::ClientProfile::load(administrator).unwrap();
+    let profile = hellas_client::grant::profile::ClientProfile::load(administrator).unwrap();
     let now = hellas_channel::test_support::now();
     let scope = auth::GrantSpec {
         authority: profile.authority,
@@ -514,7 +525,7 @@ async fn issue_work_profile_at(
     work_profile(
         root,
         profile.authority,
-        &hellas_sdk::node_control::profile::read_credential(&output).unwrap(),
+        &hellas_client::grant::profile::read_credential(&output).unwrap(),
     )
 }
 /// An HTTP authority whose administrator issues the gateway a separate
@@ -576,8 +587,8 @@ async fn access_file(
     let hellas_auth::authority::CredentialHolder::Node(holder) = client.holder().await else {
         panic!("a device holds the credential")
     };
-    let profile = hellas_sdk::node_control::profile::ClientProfile::load(work_profile).unwrap();
-    hellas_sdk::access_bundle::AccessBundle {
+    let profile = hellas_client::grant::profile::ClientProfile::load(work_profile).unwrap();
+    hellas_client::grant::access_bundle::AccessBundle {
         offers: vec![offer.clone()],
         authority: profile.authority,
         authorization: profile.authorization,

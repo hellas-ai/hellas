@@ -1,6 +1,6 @@
 use super::*;
 use futures::TryStreamExt as _;
-use hellas_gateway::{WorkEvent, WorkExecutionBackend as _};
+use hellas_gateway::WorkEvent;
 use hellas_sdk::paid_client::{SessionFundingOptions, SessionOpenMode};
 
 #[test]
@@ -20,46 +20,16 @@ fn gateway_waits_for_slow_funding_finality() {
             )
             .await
             .unwrap();
-            let gateway = hellas_sdk::ExecutorGateway::new(
-                [(
-                    "test".into(),
-                    hellas_sdk::BackendEntry {
-                        backend: hellas_sdk::Backend::paid(
-                            Some(quote.policy.invocation_policy),
-                            case.options.clone(),
-                            case.endpoint.clone(),
-                            client_settlement(),
-                            case.owner.clone(),
-                        ),
-                        evaluator: None,
-                        max_in_flight: std::num::NonZeroUsize::new(32).unwrap(),
-                    },
-                )]
-                .into(),
-                Arc::new(ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap()),
-                hellas_channel::test_support::context(),
+            let gateway = buyer_gateway(
+                quote.policy.invocation_policy,
+                &case.options,
+                case.endpoint.clone(),
+                case.owner.clone(),
+                32,
             );
             let context = hellas_channel::test_support::context();
             let started = context.current();
-            let request = gateway
-                .fetch(
-                    "test",
-                    gateway
-                        .jobs
-                        .admit(&hellas_gateway::jobs::Request {
-                            origin: hellas_gateway::jobs::Origin::Local,
-                            method: "POST".into(),
-                            path: "/v1/responses".into(),
-                        })
-                        .unwrap(),
-                    hellas_gateway::WorkFetchRequest {
-                        service: "openai".into(),
-                        method: "responses".into(),
-                        body: BODY.to_vec(),
-                    },
-                )
-                .unwrap()
-                .try_collect::<Vec<_>>();
+            let request = buyer_fetch(&gateway, "responses", BODY).try_collect::<Vec<_>>();
             tokio::pin!(request);
             // Owner approval follows the authenticated quote. Leave that actual
             // funding transaction unfinalized beyond the connection allowance.

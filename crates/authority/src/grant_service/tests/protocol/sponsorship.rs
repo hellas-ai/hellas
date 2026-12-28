@@ -108,7 +108,7 @@ async fn sponsored_terms_bind_each_channel_to_its_authenticated_actor_across_rev
         )
         .await
         .unwrap();
-    store.rotate().await.unwrap();
+    store.assert_persisted().await.unwrap();
     drop(store);
     let store = reopen(dir.path(), now.0 + 1).await.unwrap();
     assert_eq!(used(&store, budget(), Meter::Requests), 2);

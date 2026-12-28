@@ -1,0 +1,6 @@
+[common]
+database-url-var = "AUTHORITY_DATABASE_URL"
+
+[macros.type-overrides]
+# PRAGMA wal_checkpoint counters have no declared SQLite type.
+NULL = "WalCounter"

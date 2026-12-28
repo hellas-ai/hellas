@@ -1,0 +1,86 @@
+{
+  "db_name": "SQLite",
+  "query": "-- Drive discovery from books, including those whose setup is missing.\nSELECT\n    b.book,\n    b.network,\n    b.side,\n    b.origin_height,\n    s.origin_height AS \"setup_height?\",\n    s.descriptor AS \"descriptor?\"\nFROM paid_book AS b\nLEFT JOIN setup AS s\n    ON\n        b.network = s.network\n        AND b.setup_id = s.setup_id\n        AND b.side = s.side\n        AND b.book = s.channel_id\nORDER BY b.book;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "book",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_book",
+            "name": "book"
+          }
+        }
+      },
+      {
+        "name": "network",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "paid_book",
+            "name": "network"
+          }
+        }
+      },
+      {
+        "name": "side",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "paid_book",
+            "name": "side"
+          }
+        }
+      },
+      {
+        "name": "origin_height",
+        "ordinal": 3,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_book",
+            "name": "origin_height"
+          }
+        }
+      },
+      {
+        "name": "setup_height?",
+        "ordinal": 4,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "setup",
+            "name": "origin_height"
+          }
+        }
+      },
+      {
+        "name": "descriptor?",
+        "ordinal": 5,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "setup",
+            "name": "descriptor"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "6a31cd5db568a82100a7ade83d9b5b8c34ecc3152f9be65bc3db1c616a281a1a"
+}

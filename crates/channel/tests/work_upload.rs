@@ -1,6 +1,5 @@
 //! Paid application boundaries over generic Content.Upload. Store partition,
 //! paging, reservation and malformed-chunk cases live in the shared store suite.
-use hellas_auth::Digest;
 use hellas_channel::{
     model::{
         setup::ReadyChannel,
@@ -249,24 +248,15 @@ async fn failed_cosign_journal_append_never_pins_and_reupload_after_restart_reco
     let provider_root = root.path().join("provider");
     let (initial, node) = service(&provider_root, &ready).await;
     shutdown(initial, node).await;
-    let path = std::fs::read_dir(provider_root.join("journals"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| path.extension().is_some_and(|ext| ext == "sqlite"))
-        .unwrap();
-    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&path);
-    let mut database = sqlx::SqliteConnection::connect_with(&options)
-        .await
-        .unwrap();
-    let tag = ChannelRecord::JobAccepted {
-        work_id: Digest::hash(b"tag"),
-        provider_signature: Sig::from_bytes([0; 64]),
-        retained_tree: None,
-    }
-    .encode()[0];
-    #[expect(clippy::disallowed_methods, reason = "SQLite triggers cannot bind the encoded record tag")]
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE TRIGGER reject_cosign BEFORE INSERT ON record WHEN hex(substr(NEW.payload,1,1)) = '{tag:02X}' BEGIN SELECT RAISE(ABORT, 'injected cosign storage failure'); END"))).execute(&mut database).await.unwrap();
-    database.close().await.unwrap();
+    let options =
+        sqlx::sqlite::SqliteConnectOptions::new().filename(provider_root.join("paid.sqlite"));
+    hellas_channel::test_support::alter_paid_facts(
+        &provider_root,
+        "CREATE TRIGGER reject_cosign BEFORE UPDATE OF worker_signature ON paid_work
+         WHEN OLD.worker_signature IS NULL AND NEW.worker_signature IS NOT NULL
+         BEGIN SELECT RAISE(ABORT, 'injected cosign storage failure'); END",
+    )
+    .await;
     let (service, node) = self::service(&provider_root, &ready).await;
     let (mut caller, request, bytes) = proposal(
         &root.path().join("client"),
@@ -359,8 +349,8 @@ async fn failed_cosign_journal_append_never_pins_and_reupload_after_restart_reco
             .await;
         assert!(matches!(
             result,
-            Err(hellas_channel::work_store::WorkStoreError::Journal(
-                hellas_channel::work_store::journal::JournalError::Poisoned
+            Err(hellas_channel::work_store::WorkStoreError::Storage(
+                hellas_channel::work_store::StorageError::Poisoned
             ))
         ));
     }
@@ -483,7 +473,7 @@ async fn twelve_mib_compute_input_retries_accepts_reopens_and_reuses_verified_co
     claims_released(&service).await;
     shutdown(service, node).await;
     let node = content_store(&provider_root).await;
-    let mut journal = ChannelStore::open(
+    let mut journal = ChannelStore::open_fixture(
         &hellas_private::StoreLocation::for_test(&provider_root),
         ready.channel().clone(),
         hellas_kernel::Side::B,
@@ -499,7 +489,6 @@ async fn twelve_mib_compute_input_retries_accepts_reopens_and_reuses_verified_co
         journal.state().job_by_id(work).unwrap().prepared_input(),
         bytes
     );
-    journal.rotate().await.unwrap();
     drop(journal);
     node.close().await;
     drop(node);
@@ -715,7 +704,7 @@ async fn unseen_program_requires_complete_verified_source_and_asset_closure() {
 
 #[tokio::test]
 async fn durable_expiry_before_cleanup_releases_unaccepted_payloads_on_reopen() {
-    use hellas_channel::work_store::{TerminalOutcome, journal::Journal};
+    use hellas_channel::work_store::TerminalOutcome;
     let root = tempfile::tempdir().unwrap();
     let ready = ready();
     let authorization = authorization();
@@ -743,24 +732,6 @@ async fn durable_expiry_before_cleanup_releases_unaccepted_payloads_on_reopen() 
         .await
         .unwrap();
     assert!(node.stats().unwrap().used > 0);
-    drop(store);
-    node.close().await;
-    drop(node);
-    let stem = Journal::stems(&hellas_private::StoreLocation::for_test(root.path()))
-        .unwrap()
-        .pop()
-        .unwrap();
-    let (header, _) =
-        Journal::inspect(&hellas_private::StoreLocation::for_test(root.path()), &stem)
-            .await
-            .unwrap();
-    let (mut journal, _) = Journal::open_existing(
-        &hellas_private::StoreLocation::for_test(root.path()),
-        &stem,
-        header,
-    )
-    .await
-    .unwrap();
     let expired = ready
         .channel()
         .deadlines(&authorization)
@@ -768,44 +739,35 @@ async fn durable_expiry_before_cleanup_releases_unaccepted_payloads_on_reopen() 
         .acceptance
         .get()
         + 1;
-    journal
-        .append(
-            &ChannelRecord::JobTerminated {
-                work_id: work,
-                outcome: TerminalOutcome::Expired {
-                    deadline: ready
-                        .channel()
-                        .deadlines(&authorization)
-                        .unwrap()
-                        .acceptance
-                        .get(),
-                    height: expired,
-                    payload: payload_at(expired),
-                },
-            }
-            .encode(),
-        )
-        .await
-        .unwrap();
-    journal
-        .append(
-            &ChannelRecord::Anchored {
-                recent: true,
+    for record in [
+        ChannelRecord::JobTerminated {
+            work_id: work,
+            outcome: TerminalOutcome::Expired {
+                deadline: expired - 1,
                 height: expired,
                 payload: payload_at(expired),
-                pending: None,
-            }
-            .encode(),
-        )
-        .await
-        .unwrap();
-    journal.close().await;
-    drop(journal);
+            },
+        },
+        ChannelRecord::Anchored {
+            recent: true,
+            height: expired,
+            payload: payload_at(expired),
+            pending: None,
+        },
+    ] {
+        store
+            .commit_before_reconcile_for_test(record)
+            .await
+            .unwrap();
+    }
+    drop(store);
+    node.close().await;
+    drop(node);
     // The durable expiry exists without ChannelStore having performed cleanup.
     // Repeat boot and collection to prove the recovered result is stable.
     for _ in 0..2 {
         let node = content_store(root.path()).await;
-        let store = ChannelStore::open(
+        let store = ChannelStore::open_fixture(
             &hellas_private::StoreLocation::for_test(root.path()),
             ready.channel().clone(),
             hellas_kernel::Side::B,

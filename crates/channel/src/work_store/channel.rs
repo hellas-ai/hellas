@@ -1,9 +1,7 @@
 //! Durable state for one paid channel.
 //!
-//! Records are committed before signed artifacts leave the endpoint (flushed
-//! in power mode). Replay
-//! checks every transition at its recorded cursor height, preserving per-job
-//! credit limits and terminal outcomes across restart.
+//! Each transition commits the current book, affected lanes and work before
+//! signed artifacts leave the endpoint. Cold open revalidates retained evidence.
 
 use crate::model::setup::{Settlement, SettlementEvidence};
 use hellas_kernel::Cursor;
@@ -11,7 +9,7 @@ use hex::encode as hex;
 use std::collections::{BTreeMap, BTreeSet};
 
 use hellas_kernel::{
-    ChannelAction, ChannelRecord as Contest, Decode, Encode, LaneCert, Move, NetworkId, Side, Sig,
+    ChannelAction, ChannelRecord as Contest, Decode, LaneCert, Move, NetworkId, Side, Sig,
     SigVerifier, SignedWorkResult, Validity, WorkViolation,
 };
 use hellas_xet::XetFileHasher;
@@ -21,13 +19,9 @@ use crate::model::work::{
     WorkAuthorization, WorkResult, WorkResultOutcome, decode_transcript, payment_binding_digest,
     result_digest, signing_hash, work_id,
 };
-use crate::work_store::journal::{
-    Journal, JournalError, JournalId, JournalKind, MAX_CHECKPOINT_BYTES, Role,
-};
 use crate::work_store::setup::SetupOrigin;
-use crate::work_store::{
-    Applied, WorkStoreError, put_bytes, put_option, put_u64, take_bytes, take_option,
-};
+use crate::work_store::{Applied, WorkStoreError, put_option, put_u64, take_option};
+use crate::work_store::{Role, StorageError};
 use hellas_auth::Digest;
 use hellas_rpc::ContentRef;
 use hellas_rpc::protocol::invocation::PreparedInvocation;
@@ -39,12 +33,14 @@ pub use book::JobBook;
 use funding::{Clock, ClockReading};
 pub use funding::{FinalizedHeight, Funding, PaymentFunding};
 
-mod codec;
 mod content;
+mod evidence;
 pub mod purchase;
+mod rows;
 mod state;
 mod store;
 
+pub use rows::scan_initialized_channels;
 pub use store::ChannelStore;
 
 #[derive(Clone, Copy)]
@@ -583,47 +579,12 @@ pub enum ChannelRecord {
     },
 }
 
-mod tag {
-    pub(super) const PROPOSAL_EXCHANGE: u8 = 12;
-    pub(super) const ANCHORED: u8 = 0;
-    pub(super) const PROPOSED: u8 = 18;
-    pub(super) const ACCEPTED: u8 = 2;
-    pub(super) const RUNNING: u8 = 3;
-    pub(super) const RESULT: u8 = 4;
-    pub(super) const PLAINTEXT: u8 = 5;
-    pub(super) const VERIFIED: u8 = 6;
-    pub(super) const TERMINATED: u8 = 7;
-    pub(super) const RECEIPT_RETAINED: u8 = 15;
-    pub(super) const SETTLEMENT_VERIFIED: u8 = 16;
-    pub(super) const SETTLEMENT_UNVERIFIABLE: u8 = 17;
-    pub(super) const CLOSE_PREPARED: u8 = 8;
-    pub(super) const CLOSE_INTENT: u8 = 9;
-    pub(super) const EDGE_CONSUMED: u8 = 10;
-    pub(super) const CLOSE_RESPONDED: u8 = 11;
-    pub(super) const AGREED_CONSENT: u8 = 14;
-    pub(super) const RESULT_WITNESSED: u8 = 13;
+impl ChannelRecord {
+    /// Only proposals create a new duty. Reserve room for every later step.
+    pub(in crate::work_store) const fn is_new_work(&self) -> bool {
+        matches!(self, Self::JobProposed { .. })
+    }
 }
-
-/// What one job can still add to a checkpoint after it is proposed.
-///
-/// The result the provider will sign, the signature over it, and the
-/// certified terminal that pays for it — all fixed-width. The transcript
-/// is deliberately not in here: it is the one variable-width thing a
-/// proposal cannot know, and it is charged where it is known, at
-/// [`ChannelRecord::JobResult`], which is still ahead of the provider's
-/// own signature leaving the process. A terminal carries forward the active
-/// job's authorization and payer signature and derives the work ID from them.
-const JOB_TAIL_BYTES: usize = 2 * (WorkResult::ENCODED_SIZE + Sig::LENGTH)
-    + PaymentBindingV1::ENCODED_SIZE
-    + LaneCert::MAX_ENCODED_SIZE
-    + 4 * Sig::LENGTH
-    + 64
-    + 33
-    + 2 * std::mem::size_of::<[u8; 32]>()
-    + std::mem::size_of::<u64>()
-    + <SignedWorkResult as hellas_kernel::Encode>::MAX_ENCODED_SIZE
-    + <WorkViolation as hellas_kernel::Encode>::MAX_ENCODED_SIZE
-    + 32;
 
 /// One active job on a channel.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -744,7 +705,7 @@ impl<F: Funding> Channel<F> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaymentState {
     channel: PaidChannel,
-    // Rebuilt from the authenticated terminal archive when opening a checkpoint.
+    // Checked against the retained certificates on every open.
     highest_signed: [u64; 2],
 
     origin_height: u64,

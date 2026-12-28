@@ -10,7 +10,7 @@ pub(crate) mod tree;
 pub(crate) use tree::{job_tree, tree_reservation};
 
 pub const MAX_PROGRAM_ROOT_BYTES: usize = 1 << 20;
-pub const MAX_CONTENT_BYTES: usize = crate::work_store::journal::MAX_ACTIVE_JOURNAL_BYTES as usize;
+pub const MAX_CONTENT_BYTES: usize = 64 << 20;
 pub const DEFAULT_MAX_STAGING_BYTES: u64 = MAX_CONTENT_BYTES as u64;
 
 /// The paid router and both funding services open the first frame exactly once.
@@ -284,4 +284,40 @@ pub(crate) fn channel_pin(
         })?,
         policy: PinPolicy::Channel(channel),
     })
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn content_and_default_staging_allow_exactly_sixty_four_mib() {
+    use hellas_store::content::{JobId, MemoryStore, Reservations};
+
+    let limit = 64 << 20;
+    let job = JobId {
+        channel: Digest::hash(b"channel"),
+        id: Digest::hash(b"job"),
+    };
+    for length in [limit - 1, limit, limit + 1] {
+        // Upload descriptors also consume RAM. Isolate the application's read
+        // bound from the reservation made for a missing work closure.
+        let store = LocalStore::Memory(MemoryStore::new(Reservations::ram(128 << 20)));
+        let bytes = vec![0; length];
+        let object = upload_object(&store, &bytes).await.unwrap();
+        let read = read(&store, &Scope::Owner, object, MAX_CONTENT_BYTES as u64).await;
+        let pool = Reservations::ram(DEFAULT_MAX_STAGING_BYTES);
+        let staging = MemoryStore::new(pool.clone());
+        let reserved = staging.open_work(job, vec![object], u64::MAX).await;
+        if length > limit {
+            assert!(matches!(
+                read,
+                Err(Error::Invalid("application content byte limit"))
+            ));
+            assert!(matches!(reserved, Err(Error::Capacity)));
+            assert_eq!(pool.held(), 0);
+        } else {
+            assert!(read.unwrap().as_ref() == bytes.as_slice());
+            assert_eq!(pool.held(), length as u64);
+            staging.end_work(&reserved.unwrap()).await.unwrap();
+            assert_eq!(pool.held(), 0);
+        }
+    }
 }

@@ -1,11 +1,12 @@
 use super::*;
-use crate::{Presentation, WorkEvent, WorkFetchRequest, WorkGatewayError, WorkShutdownError};
-use futures::{StreamExt, future::BoxFuture};
+use crate::{Presentation, WorkEvent, WorkFetchRequest, WorkGatewayError};
+use futures::StreamExt;
 
 struct Fake {
     backends: Mutex<Vec<BackendInfo>>,
     calls: Mutex<Vec<String>>,
     committed: bool,
+    gate: Option<Arc<tokio::sync::Notify>>,
 }
 impl Fake {
     fn new() -> Arc<Self> {
@@ -25,6 +26,7 @@ impl Fake {
             ),
             calls: Default::default(),
             committed: false,
+            gate: None,
         })
     }
 }
@@ -40,6 +42,10 @@ impl WorkExecutionBackend for Fake {
         _: WorkFetchRequest,
     ) -> Result<crate::WorkFetchStream, WorkGatewayError> {
         self.calls.lock().unwrap().push(backend.into());
+        if let Some(seen) = &self.gate {
+            seen.notify_one();
+            return Ok(Box::pin(futures::stream::pending()));
+        }
         let event = if backend == "a" {
             let error = WorkGatewayError::Unreachable("offline".into());
             Err(if self.committed {
@@ -57,15 +63,13 @@ impl WorkExecutionBackend for Fake {
         };
         Ok(Box::pin(futures::stream::iter([event])))
     }
-    fn drain(&self) -> BoxFuture<'_, Result<(), WorkShutdownError>> {
-        Box::pin(async { Ok(()) })
-    }
 }
 fn row(backends: &[&str], model: Option<&str>) -> Route {
     crate::test_support::http_route(backends, "/v1/responses", model)
 }
-fn choose(
+fn choose<W: WorkExecutionBackend + 'static>(
     routing: &Arc<Routing>,
+    work: &Arc<W>,
     model: Option<&str>,
     session: Option<&str>,
 ) -> Result<Selection, Unavailable> {
@@ -81,8 +85,17 @@ fn choose(
             None,
             None,
             crate::test_support::job(),
+            work.clone(),
         )
         .map(|(_, selection)| selection)
+}
+fn err_status<W: WorkExecutionBackend + 'static>(
+    r: &Arc<Routing>,
+    w: &Arc<W>,
+    m: Option<&str>,
+    s: Option<&str>,
+) -> StatusCode {
+    choose(r, w, m, s).err().unwrap().status
 }
 fn order_of(mut selection: Selection) -> Vec<String> {
     std::iter::from_fn(|| selection.next()).collect()
@@ -115,7 +128,7 @@ async fn discovery_lists_models_from_native_and_fetch_routes_once() {
             row(&["b"], Some("speech")),
             row(&["c"], Some("chat")),
         ],
-        Fake::new(),
+        &Fake::new().backends(),
         crate::test_support::jobs(),
         Default::default(),
         &models,
@@ -147,19 +160,16 @@ fn routes_match_exact_keys_and_order_by_load_then_rotating_ties() {
     let work = Fake::new();
     let routing = Routing::new(
         vec![row(&["b", "a", "c"], Some("model"))],
-        work.clone(),
+        &work.backends(),
         Default::default(),
     )
     .unwrap();
     assert_eq!(
-        choose(&routing, None, None).err().unwrap().status,
+        choose(&routing, &work, None, None).err().unwrap().status,
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
-        choose(&routing, Some("missing"), None)
-            .err()
-            .unwrap()
-            .status,
+        err_status(&routing, &work, Some("missing"), None),
         StatusCode::NOT_FOUND
     );
     assert_eq!(
@@ -170,41 +180,43 @@ fn routes_match_exact_keys_and_order_by_load_then_rotating_ties() {
                 Default::default(),
                 None,
                 None,
-                crate::test_support::job()
+                crate::test_support::job(),
+                work.clone()
             )
             .err()
             .unwrap()
             .status,
         StatusCode::NOT_FOUND
     );
-    let mut first = choose(&routing, Some("model"), None).unwrap();
+    let mut first = choose(&routing, &work, Some("model"), None).unwrap();
     assert_eq!(first.next().as_deref(), Some("b"));
     first.accept("b");
     assert_eq!(
-        order_of(choose(&routing, Some("model"), None).unwrap()),
+        order_of(choose(&routing, &work, Some("model"), None).unwrap()),
         ["a", "c", "b"]
     );
     work.backends.lock().unwrap()[0].in_flight = 1;
     assert_eq!(
-        order_of(choose(&routing, Some("model"), None).unwrap()),
+        order_of(choose(&routing, &work, Some("model"), None).unwrap()),
         ["c", "b", "a"]
     );
     work.backends.lock().unwrap()[2].down = true;
     assert_eq!(
-        order_of(choose(&routing, Some("model"), None).unwrap()),
+        order_of(choose(&routing, &work, Some("model"), None).unwrap()),
         ["b", "a", "c"]
     );
     for backend in work.backends.lock().unwrap().iter_mut() {
         backend.in_flight = 4;
     }
     assert_eq!(
-        choose(&routing, Some("model"), None).err().unwrap().status,
+        err_status(&routing, &work, Some("model"), None),
         StatusCode::SERVICE_UNAVAILABLE
     );
 }
 #[test]
 fn duplicate_unknown_and_ambiguous_rows_are_invalid() {
     let work = Fake::new();
+    let backends = work.backends();
     for rows in [
         vec![row(&[], None)],
         vec![row(&["missing"], None)],
@@ -212,16 +224,16 @@ fn duplicate_unknown_and_ambiguous_rows_are_invalid() {
         vec![row(&["a"], None), row(&["b"], None)],
         vec![row(&["a"], None), row(&["b"], Some("model"))],
     ] {
-        assert!(Routing::new(rows, work.clone(), Default::default()).is_err());
+        assert!(Routing::new(rows, &backends, Default::default()).is_err());
     }
     let routing = Routing::new(
         vec![row(&["a"], Some("one")), row(&["b"], Some("two"))],
-        work,
+        &backends,
         Default::default(),
     )
     .unwrap();
     assert_eq!(
-        order_of(choose(&routing, Some("two"), None).unwrap()),
+        order_of(choose(&routing, &work, Some("two"), None).unwrap()),
         ["b"]
     );
 }
@@ -230,46 +242,41 @@ fn first_session_selection_is_reserved_until_acceptance_and_pins_thereafter() {
     let work = Fake::new();
     let routing = Routing::new(
         vec![row(&["a", "b"], None)],
-        work.clone(),
+        &work.backends(),
         Default::default(),
     )
     .unwrap();
-    let pending = choose(&routing, None, Some("session")).unwrap();
+    let pending = choose(&routing, &work, None, Some("session")).unwrap();
     assert_eq!(
-        choose(&routing, None, Some("session"))
-            .err()
-            .unwrap()
-            .status,
+        err_status(&routing, &work, None, Some("session")),
         StatusCode::SERVICE_UNAVAILABLE
     );
     drop(pending);
-    let mut first = choose(&routing, None, Some("session")).unwrap();
+    let mut first = choose(&routing, &work, None, Some("session")).unwrap();
     assert_eq!(first.next().as_deref(), Some("a"));
     assert_eq!(first.next().as_deref(), Some("b"));
     first.accept("b");
     drop(first);
     assert_eq!(
-        order_of(choose(&routing, None, Some("session")).unwrap()),
+        order_of(choose(&routing, &work, None, Some("session")).unwrap()),
         ["b"]
     );
     work.backends.lock().unwrap()[1].in_flight = 4;
     assert_eq!(
-        choose(&routing, None, Some("session"))
-            .err()
-            .unwrap()
-            .status,
+        err_status(&routing, &work, None, Some("session")),
         StatusCode::SERVICE_UNAVAILABLE
     );
 }
 #[test]
 fn continuation_keys_and_upstream_cooldown_never_move_a_pinned_request() {
+    let work = Fake::new();
     let routing = Routing::new(
         vec![row(&["a", "b"], None)],
-        Fake::new(),
+        &work.backends(),
         Default::default(),
     )
     .unwrap();
-    let mut first = choose(&routing, None, None).unwrap();
+    let mut first = choose(&routing, &work, None, None).unwrap();
     first.next();
     first.accept("a");
     first
@@ -287,6 +294,7 @@ fn continuation_keys_and_upstream_cooldown_never_move_a_pinned_request() {
             None,
             None,
             crate::test_support::job(),
+            work.clone(),
         )
     };
     assert_eq!(order_of(follow("resp").unwrap().1), ["a"]);
@@ -303,7 +311,10 @@ fn continuation_keys_and_upstream_cooldown_never_move_a_pinned_request() {
         follow("resp").err().unwrap().status,
         StatusCode::TOO_MANY_REQUESTS
     );
-    assert_eq!(order_of(choose(&routing, None, None).unwrap()), ["b"]);
+    assert_eq!(
+        order_of(choose(&routing, &work, None, None).unwrap()),
+        ["b"]
+    );
 }
 #[tokio::test]
 async fn failover_stops_at_the_proposal_boundary() {
@@ -311,10 +322,11 @@ async fn failover_stops_at_the_proposal_boundary() {
         let mut work = Fake::new();
         Arc::get_mut(&mut work).unwrap().committed = committed;
         let route = row(&["a", "b"], None);
-        let routing = Routing::new(vec![route.clone()], work.clone(), Default::default()).unwrap();
+        let routing =
+            Routing::new(vec![route.clone()], &work.backends(), Default::default()).unwrap();
         let execution =
             crate::test_support::execution(work.clone(), route.presentation.clone()).await;
-        let mut selection = choose(&routing, None, None).unwrap();
+        let mut selection = choose(&routing, &work, None, None).unwrap();
         let result = execution
             .fetch(&mut selection, |_| {
                 Ok(WorkFetchRequest {
@@ -342,12 +354,12 @@ async fn failover_stops_at_the_proposal_boundary() {
 async fn pinned_pre_proposal_failure_is_not_retried_on_another_backend() {
     let work = Fake::new();
     let route = row(&["a", "b"], None);
-    let routing = Routing::new(vec![route.clone()], work.clone(), Default::default()).unwrap();
-    let mut first = choose(&routing, None, Some("session")).unwrap();
+    let routing = Routing::new(vec![route.clone()], &work.backends(), Default::default()).unwrap();
+    let mut first = choose(&routing, &work, None, Some("session")).unwrap();
     first.next();
     first.accept("a");
     let execution = crate::test_support::execution(work.clone(), route.presentation.clone()).await;
-    let mut pinned = choose(&routing, None, Some("session")).unwrap();
+    let mut pinned = choose(&routing, &work, None, Some("session")).unwrap();
     assert!(
         execution
             .fetch(&mut pinned, |_| Ok(WorkFetchRequest {
@@ -403,9 +415,6 @@ async fn compute_is_rendered_for_each_selected_evaluator() {
                 },
             ))])))
         }
-        fn drain(&self) -> BoxFuture<'_, Result<(), WorkShutdownError>> {
-            Box::pin(async { Ok(()) })
-        }
     }
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../client/src/model/package/mini-qwen3.gguf");
@@ -421,7 +430,7 @@ async fn compute_is_rendered_for_each_selected_evaluator() {
     let work = Arc::new(Renderers {
         calls: Default::default(),
     });
-    let routing = Routing::new(vec![route.clone()], work.clone(), Default::default()).unwrap();
+    let routing = Routing::new(vec![route.clone()], &work.backends(), Default::default()).unwrap();
     let execution = crate::test_support::execution(work.clone(), route.presentation.clone()).await;
     let request = ModelRequest::Text {
         prompt_ids: &[0],
@@ -430,7 +439,7 @@ async fn compute_is_rendered_for_each_selected_evaluator() {
     };
     let (_, mut stream) = execution
         .compute(
-            &mut choose(&routing, Some("tiny"), None).unwrap(),
+            &mut choose(&routing, &work, Some("tiny"), None).unwrap(),
             false,
             |_| request,
         )
@@ -458,24 +467,25 @@ async fn compute_is_rendered_for_each_selected_evaluator() {
 
 #[test]
 fn verified_account_refusals_stay_private_and_throttling_is_model_scoped() {
+    let work = Fake::new();
     let routing = Routing::new(
         vec![row(&["a"], Some("one")), row(&["a"], Some("two"))],
-        Fake::new(),
+        &work.backends(),
         Default::default(),
     )
     .unwrap();
-    let mut one = choose(&routing, Some("one"), None).unwrap();
+    let mut one = choose(&routing, &work, Some("one"), None).unwrap();
     assert_eq!(one.next().as_deref(), Some("a"));
     for status in [401, 402] {
         verified_status(&one, status, &HeaderMap::new());
-        assert!(choose(&routing, Some("one"), None).is_ok());
+        assert!(choose(&routing, &work, Some("one"), None).is_ok());
     }
     verified_status(&one, 429, &HeaderMap::new());
     assert_eq!(
-        choose(&routing, Some("one"), None).err().unwrap().status,
+        err_status(&routing, &work, Some("one"), None),
         StatusCode::TOO_MANY_REQUESTS
     );
-    assert!(choose(&routing, Some("two"), None).is_ok());
+    assert!(choose(&routing, &work, Some("two"), None).is_ok());
 }
 
 /// A gzip 400 is never decoded: a credit refusal in it pays nothing, as in
@@ -484,13 +494,14 @@ fn verified_account_refusals_stay_private_and_throttling_is_model_scoped() {
 #[test]
 fn a_compressed_credit_refusal_pays_nothing_and_blocks_the_model() {
     use std::io::Write as _;
+    let work = Fake::new();
     let routing = Routing::new(
         vec![row(&["a"], Some("one"))],
-        Fake::new(),
+        &work.backends(),
         Default::default(),
     )
     .unwrap();
-    let mut one = choose(&routing, Some("one"), None).unwrap();
+    let mut one = choose(&routing, &work, Some("one"), None).unwrap();
     one.next();
     let refusal = br#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}"#;
     let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -532,17 +543,18 @@ fn a_compressed_credit_refusal_pays_nothing_and_blocks_the_model() {
         routing: Arc::downgrade(&one.routing),
     }
     .apply(&exchange, one.job.now());
-    assert!(choose(&routing, Some("one"), None).is_err());
+    assert!(choose(&routing, &work, Some("one"), None).is_err());
 }
 
 #[test]
 fn throttling_without_retry_after_uses_a_bounded_default() {
-    let routing = Routing::new(vec![row(&["a"], None)], Fake::new(), Default::default()).unwrap();
-    let mut selection = choose(&routing, None, None).unwrap();
+    let (work, d) = (Fake::new(), Default::default());
+    let routing = Routing::new(vec![row(&["a"], None)], &work.backends(), d).unwrap();
+    let mut selection = choose(&routing, &work, None, None).unwrap();
     selection.next();
     verified_status(&selection, 429, &HeaderMap::new());
     assert_eq!(
-        choose(&routing, None, None).err().unwrap().status,
+        choose(&routing, &work, None, None).err().unwrap().status,
         StatusCode::TOO_MANY_REQUESTS
     );
 }
@@ -580,21 +592,24 @@ fn a_late_retry_after_applies_only_to_the_backend_instance_that_sent_it() {
     let routes = vec![row(&["a"], None)];
     let work = Fake::new();
     work.backends.lock().unwrap()[0].instance = 1;
-    let old = Routing::new(routes.clone(), work.clone(), memory.clone()).unwrap();
-    let mut request = choose(&old, None, None).unwrap();
+    let old = Routing::new(routes.clone(), &work.backends(), memory.clone()).unwrap();
+    let mut request = choose(&old, &work, None, None).unwrap();
     request.next();
-    let reused = Routing::new(routes.clone(), work, memory.clone()).unwrap();
+    let reused = Routing::new(routes.clone(), &work.backends(), memory.clone()).unwrap();
     let replacement = Fake::new();
     replacement.backends.lock().unwrap()[0].instance = 2;
-    let replaced = Routing::new(routes, replacement, memory).unwrap();
+    let replaced = Routing::new(routes, &replacement.backends(), memory).unwrap();
 
     let headers = HeaderMap::from_iter([("retry-after".parse().unwrap(), "60".parse().unwrap())]);
     verified_status(&request, 429, &headers);
     assert_eq!(
-        choose(&reused, None, None).err().unwrap().status,
+        choose(&reused, &work, None, None).err().unwrap().status,
         StatusCode::TOO_MANY_REQUESTS
     );
-    assert_eq!(order_of(choose(&replaced, None, None).unwrap()), ["a"]);
+    assert_eq!(
+        order_of(choose(&replaced, &replacement, None, None).unwrap()),
+        ["a"]
+    );
 }
 
 #[test]
@@ -617,11 +632,12 @@ fn retry_after_uses_only_valid_upstream_durations_and_dates() {
 fn snapshot_replacement_retains_pending_sessions_and_continuations() {
     let memory = Arc::new(RoutingState::default());
     let work = Fake::new();
-    let old = Routing::new(vec![row(&["a", "b"], None)], work.clone(), memory.clone()).unwrap();
-    let mut pending = choose(&old, None, Some("session")).unwrap();
-    let next = Routing::new(vec![row(&["b", "a"], None)], work.clone(), memory.clone()).unwrap();
+    let backends = work.backends();
+    let old = Routing::new(vec![row(&["a", "b"], None)], &backends, memory.clone()).unwrap();
+    let mut pending = choose(&old, &work, None, Some("session")).unwrap();
+    let next = Routing::new(vec![row(&["b", "a"], None)], &backends, memory.clone()).unwrap();
     assert_eq!(
-        choose(&next, None, Some("session")).err().unwrap().status,
+        err_status(&next, &work, None, Some("session")),
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(pending.next().as_deref(), Some("a"));
@@ -632,7 +648,7 @@ fn snapshot_replacement_retains_pending_sessions_and_continuations() {
         .observe(&serde_json::json!({"object":"response", "id":"retained"}));
     drop(pending);
     assert_eq!(
-        order_of(choose(&next, None, Some("session")).unwrap()),
+        order_of(choose(&next, &work, None, Some("session")).unwrap()),
         ["a"]
     );
     let continuation = |routing: &Arc<Routing>| {
@@ -646,12 +662,13 @@ fn snapshot_replacement_retains_pending_sessions_and_continuations() {
             None,
             None,
             crate::test_support::job(),
+            work.clone(),
         )
     };
     assert_eq!(order_of(continuation(&next).unwrap().1), ["a"]);
-    let removed = Routing::new(vec![row(&["b"], None)], work, memory).unwrap();
+    let removed = Routing::new(vec![row(&["b"], None)], &backends, memory).unwrap();
     assert_eq!(
-        order_of(choose(&removed, None, Some("session")).unwrap()),
+        order_of(choose(&removed, &work, None, Some("session")).unwrap()),
         ["b"]
     );
     assert_eq!(
@@ -664,23 +681,25 @@ fn snapshot_replacement_retains_pending_sessions_and_continuations() {
 fn replacing_a_backend_reselects_sessions_and_discards_stale_continuations() {
     let memory = Arc::new(RoutingState::default());
     let work = Fake::new();
+    let backends = work.backends();
     let routes = vec![row(&["a", "b"], None)];
-    let old = Routing::new(routes.clone(), work.clone(), memory.clone()).unwrap();
-    let mut selection = choose(&old, None, Some("account-session")).unwrap();
+    let old = Routing::new(routes.clone(), &backends, memory.clone()).unwrap();
+    let mut selection = choose(&old, &work, None, Some("account-session")).unwrap();
     selection.next();
     selection.accept("a");
     selection
         .response_binding("/v1/responses")
         .unwrap()
         .observe(&serde_json::json!({"object":"response", "id":"old-response"}));
-    let reused = Routing::new(routes.clone(), work, memory.clone()).unwrap();
+    let reused = Routing::new(routes.clone(), &backends, memory.clone()).unwrap();
     assert_eq!(
-        order_of(choose(&reused, None, Some("account-session")).unwrap()),
+        order_of(choose(&reused, &work, None, Some("account-session")).unwrap()),
         ["a"]
     );
-    let replaced = Routing::new(routes, Fake::new(), memory).unwrap();
+    let replacement = Fake::new();
+    let replaced = Routing::new(routes, &replacement.backends(), memory).unwrap();
     assert_eq!(
-        order_of(choose(&replaced, None, Some("account-session")).unwrap()).len(),
+        order_of(choose(&replaced, &replacement, None, Some("account-session")).unwrap()).len(),
         2
     );
     assert_eq!(
@@ -695,6 +714,7 @@ fn replacing_a_backend_reselects_sessions_and_discards_stale_continuations() {
                 None,
                 None,
                 crate::test_support::job(),
+                replacement.clone(),
             )
             .err()
             .map(|e| e.status),
@@ -713,18 +733,19 @@ fn replacing_a_backend_reselects_sessions_and_discards_stale_continuations() {
             .bindings
             .contains_key(&key)
     );
-    assert!(choose(&replaced, None, Some("account-session")).is_ok());
+    assert!(choose(&replaced, &replacement, None, Some("account-session")).is_ok());
 }
 
 #[test]
 fn session_pin_outlives_http_selection_once_the_proposal_leaves() {
+    let work = Fake::new();
     let routing = Routing::new(
         vec![row(&["a", "b"], None)],
-        Fake::new(),
+        &work.backends(),
         Default::default(),
     )
     .unwrap();
-    let mut selected = choose(&routing, None, Some("disconnected")).unwrap();
+    let mut selected = choose(&routing, &work, None, Some("disconnected")).unwrap();
     assert_eq!(selected.next().as_deref(), Some("a"));
     let attempt = selected.job.clone();
     attempt
@@ -732,28 +753,28 @@ fn session_pin_outlives_http_selection_once_the_proposal_leaves() {
         .store(true, std::sync::atomic::Ordering::Release);
     drop(selected);
     assert_eq!(
-        order_of(choose(&routing, None, Some("disconnected")).unwrap()),
+        order_of(choose(&routing, &work, None, Some("disconnected")).unwrap()),
         ["a"]
     );
     drop(attempt);
     assert_eq!(
-        order_of(choose(&routing, None, Some("disconnected")).unwrap()),
+        order_of(choose(&routing, &work, None, Some("disconnected")).unwrap()),
         ["a"]
     );
 
-    let mut unproposed = choose(&routing, None, Some("unproposed")).unwrap();
+    let mut unproposed = choose(&routing, &work, None, Some("unproposed")).unwrap();
     unproposed.next();
     let attempt = unproposed.job.clone();
     drop(unproposed);
     assert_eq!(
-        choose(&routing, None, Some("unproposed"))
+        choose(&routing, &work, None, Some("unproposed"))
             .err()
             .map(|e| e.status),
         Some(StatusCode::SERVICE_UNAVAILABLE)
     );
     drop(attempt);
     assert_eq!(
-        order_of(choose(&routing, None, Some("unproposed")).unwrap()).len(),
+        order_of(choose(&routing, &work, None, Some("unproposed")).unwrap()).len(),
         2
     );
 }
@@ -762,8 +783,9 @@ fn session_pin_outlives_http_selection_once_the_proposal_leaves() {
 fn stale_session_and_connection_pins_reselect_after_backend_replacement() {
     let memory = Arc::new(RoutingState::default());
     let routes = vec![row(&["a", "b"], None)];
-    let old = Routing::new(routes.clone(), Fake::new(), memory.clone()).unwrap();
-    let mut selection = choose(&old, None, Some("claude-session")).unwrap();
+    let old_work = Fake::new();
+    let old = Routing::new(routes.clone(), &old_work.backends(), memory.clone()).unwrap();
+    let mut selection = choose(&old, &old_work, None, Some("claude-session")).unwrap();
     selection.next();
     selection.accept("a");
     drop(selection);
@@ -772,7 +794,7 @@ fn stale_session_and_connection_pins_reselect_after_backend_replacement() {
         id: 7,
         alive: Arc::new(()),
     };
-    let by_connection = |routing: &Arc<Routing>| {
+    let by_connection = |routing: &Arc<Routing>, work: &Arc<Fake>| {
         routing.select(
             "/v1/responses",
             "POST",
@@ -780,24 +802,26 @@ fn stale_session_and_connection_pins_reselect_after_backend_replacement() {
             None,
             Some(&connection),
             crate::test_support::job(),
+            work.clone(),
         )
     };
-    let (_, mut selection) = by_connection(&old).unwrap();
+    let (_, mut selection) = by_connection(&old, &old_work).unwrap();
     let first = selection.next().unwrap();
     selection.accept(&first);
     drop(selection);
 
     // Any Configure that re-opens the backends gives them new instances.
-    let replaced = Routing::new(routes, Fake::new(), memory).unwrap();
+    let new_work = Fake::new();
+    let replaced = Routing::new(routes, &new_work.backends(), memory).unwrap();
     let mut statuses = vec![];
     for _ in 0..3 {
         // full context, no previous_response_id: only the soft session hint
         statuses.push(
-            choose(&replaced, None, Some("claude-session"))
+            choose(&replaced, &new_work, None, Some("claude-session"))
                 .err()
                 .map(|e| e.status),
         );
-        statuses.push(by_connection(&replaced).err().map(|e| e.status));
+        statuses.push(by_connection(&replaced, &new_work).err().map(|e| e.status));
     }
     eprintln!("statuses after replacement: {statuses:?}");
     assert!(
@@ -808,13 +832,14 @@ fn stale_session_and_connection_pins_reselect_after_backend_replacement() {
 
 #[test]
 fn wrong_route_refuses_but_keeps_a_continuation() {
+    let work = Fake::new();
     let routing = Routing::new(
         vec![row(&["a"], Some("one")), row(&["b"], Some("two"))],
-        Fake::new(),
+        &work.backends(),
         Default::default(),
     )
     .unwrap();
-    let mut first = choose(&routing, Some("one"), None).unwrap();
+    let mut first = choose(&routing, &work, Some("one"), None).unwrap();
     first.next();
     first.accept("a");
     first
@@ -833,6 +858,7 @@ fn wrong_route_refuses_but_keeps_a_continuation() {
             None,
             None,
             crate::test_support::job(),
+            work.clone(),
         )
     };
     assert_eq!(follow("two").err().unwrap().status, StatusCode::CONFLICT);
@@ -841,8 +867,9 @@ fn wrong_route_refuses_but_keeps_a_continuation() {
 
 #[test]
 fn a_caller_at_its_binding_share_gives_up_its_least_recent_binding() {
-    let routing = Routing::new(vec![row(&["a"], None)], Fake::new(), Default::default()).unwrap();
-    let mut selected = choose(&routing, None, None).unwrap();
+    let (work, d) = (Fake::new(), Default::default());
+    let routing = Routing::new(vec![row(&["a"], None)], &work.backends(), d).unwrap();
+    let mut selected = choose(&routing, &work, None, None).unwrap();
     selected.next().unwrap();
     let responses = selected.response_binding("/v1/responses").unwrap();
     for id in 0..=MAX_BINDINGS_PER_CALLER {
@@ -863,5 +890,60 @@ fn a_caller_at_its_binding_share_gives_up_its_least_recent_binding() {
         assert_eq!(state.bindings.len(), MAX_BINDINGS_PER_CALLER);
         assert!(state.bindings.contains_key(&newest));
     }
-    assert!(choose(&routing, None, Some("new")).is_ok());
+    assert!(choose(&routing, &work, None, Some("new")).is_ok());
+}
+
+#[tokio::test]
+async fn n4_and_n5_instance_fence_and_pre_proposal_cancellation() {
+    use crate::jobs::{Origin, Request as JReq};
+    use crate::router::{bind_work, with_models};
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt as _;
+    let (v1, v2, jobs) = (Fake::new(), Fake::new(), crate::test_support::jobs());
+    let (d, m, p) = (Default::default(), Default::default(), "/v1/responses");
+    let rows = vec![row(&["a"], None)];
+    let (r, e) = with_models(rows, &v1.backends(), jobs.clone(), d, &m)
+        .await
+        .unwrap();
+    let req = Request::post(p)
+        .header("content-type", "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    let res = bind_work(r, v2.clone()).oneshot(req).await.unwrap();
+    assert!(e.is_empty() && res.status() == StatusCode::SERVICE_UNAVAILABLE);
+    assert!(v2.calls.lock().unwrap().is_empty());
+
+    let seen = Arc::new(tokio::sync::Notify::new());
+    let mut w = Fake::new();
+    Arc::get_mut(&mut w).unwrap().gate = Some(seen.clone());
+    let jr = JReq {
+        origin: Origin::Local,
+        method: "POST".into(),
+        path: p.into(),
+    };
+    let (j, d, h) = (
+        jobs.admit(&jr).unwrap(),
+        Default::default(),
+        Hints::default(),
+    );
+    let rt = Routing::new(vec![row(&["a", "b"], None)], &w.backends(), d).unwrap();
+    let (_, mut s) = rt
+        .select(p, "POST", h, None, None, j.clone(), w.clone())
+        .unwrap();
+    let ex = crate::route::RouteExecution {
+        packages: Default::default(),
+    };
+    let f = WorkFetchRequest {
+        service: "s".into(),
+        method: "m".into(),
+        body: vec![],
+    };
+    let t = tokio::spawn(async move {
+        let mut st = ex.fetch(&mut s, |_| Ok(f.clone())).await?;
+        st.next().await.transpose()
+    });
+    seen.notified().await;
+    assert!(jobs.cancel(j.id()));
+    assert!(matches!(t.await.unwrap(), Err(WorkGatewayError::Busy(_))));
+    assert_eq!(*w.calls.lock().unwrap(), ["a"]);
 }

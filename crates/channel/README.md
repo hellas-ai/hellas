@@ -6,7 +6,7 @@ payment certificate, and settlement flow with Compute. A Fetch channel's
 resource limits. The payment policy binds the price. The signed payment terms
 commit the block margins for each job, the response window for closing the
 channel, the evidence maturity window and the minimum filing opportunity. Both profiles use
-SQLite channel journals.
+transactional SQLite channel stores.
 
 Paid HTTP Fetch pays for any complete response that verifies against the
 signed job terms, whatever its HTTP status ([why](../../docs/paid-gateway.md#buy)).
@@ -16,22 +16,21 @@ Canonical paid-work and grant records, prepared inputs, and usage accounting liv
 
 ## Provider storage
 
-The Fetch profile requires `Retention::Ephemeral`. Every channel journal is
-metadata-only; content is retained separately per job. Live requests and responses are
+The Fetch profile requires `Retention::Ephemeral`. Channel books retain metadata.
+Content retention is separate for each job. Live requests and responses are
 fully verified before their accounting records are committed.
 
-The journal persists authorizations, signatures, request/result digests, running
+The channel store persists authorizations, signatures, request/result digests, running
 and delivery markers, payment certificates, ledger state, and close state.
-It omits prepared requests and output transcripts from both append records and
-rotation checkpoints. Those bodies exist in memory while the job is active.
+It omits prepared requests and output transcripts. Those bodies exist in memory while the job is active.
 The paid executor invokes the configured Fetch route directly, without passing
 through a separate transcript store or replay cache. Upstream and projection
 faults are reduced to fixed error messages before they reach the paid-work
 driver's logs.
 
-Fetch channels open metadata-only journals on both endpoints: a client
-restart cannot reconstruct a lost request or replay a received response,
-though a delivered result's retained evidence still settles payment.
+Neither endpoint can reconstruct a lost Fetch body from the channel book.
+A buyer can separately save the input folder and retain verified output in
+the operation catalog. Signed channel evidence still settles payment.
 This policy covers application-managed storage; it does not establish the
 upstream API's retention policy or replace host memory/swap/crash-dump
 controls.
@@ -121,9 +120,9 @@ rejects a weaker output scheme.
 - `paid_client::PaidWorkSession` authenticates the provider, resumes journaled
   jobs, verifies results and pays. A standalone session owns its payer observer.
   The daemon observes each funded channel across requests and configuration changes,
-  and its gateway sessions attach to that channel. `hellas_sdk::transact` executes folders and helper-built jobs.
-- `grant_client::GrantSession` owns a private grant channel and its proposal
-  journal. It lives in `hellas-client` (`hellas_client::grant`, the `grant`
+  and its gateway sessions attach to that channel. `hellas_sdk::node::Node` executes folders and helper-built jobs.
+- `hellas_client::grant::GrantSession` owns a private grant channel and its proposal
+  records. It lives in `hellas-client` (`hellas_client::grant`, the `grant`
   feature), so a device can run granted Fetch without the host parts;
   `hellas_client::grant::AccessClient` opens one access file and runs Fetch
   jobs under it. Both session types use `WorkLink` for authenticated transport
@@ -161,8 +160,7 @@ Apple App Attest requires a provisioned, signed macOS host. The
 `producer-signed` also accepts software roots. The Apple policy applies
 whenever the provider presents a Secure Enclave root.
 
-Tests inspect provider journal files after each commit and rotation, reopen
-them after simulated process loss, verify payment recovery without bodies,
+Tests inspect provider databases after commits, reopen them after process loss, verify payment recovery without bodies,
 and cover both signed result schemes. Local TLS tests exercise roots, pins,
 wrong hostnames, redirects, address restrictions and response bounds. Portable
 App Attest tests cover connection/service binding and replay counters. They do

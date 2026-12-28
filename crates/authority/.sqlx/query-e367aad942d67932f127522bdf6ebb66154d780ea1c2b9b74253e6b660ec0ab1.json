@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE provider_meta SET clock = zeroblob(8);\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "e367aad942d67932f127522bdf6ebb66154d780ea1c2b9b74253e6b660ec0ab1"
+}

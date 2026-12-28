@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM provider_work\nWHERE work_id = ?;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "69a6393a4b1326c69f30b2d01e1726068f64c5fb11386fe2a95dd329a4273232"
+}

@@ -5,6 +5,14 @@ use hellas_store::content::{
     Target, Tree,
 };
 
+impl Channel {
+    fn proposal_pin(&self, work: Digest) -> bool {
+        self.job_by_id(work).is_some_and(|job| {
+            job.authorization.worker != self.side && job.phase() == JobPhase::HalfSigned
+        })
+    }
+}
+
 impl ChannelStore {
     pub(crate) async fn discard_unaccepted_content(
         &mut self,
@@ -318,12 +326,6 @@ impl ChannelStore {
         Ok(())
     }
 
-    fn proposal_pin(&self, work: Digest) -> bool {
-        self.state().job_by_id(work).is_some_and(|job| {
-            job.authorization.worker != self.state().side && job.phase() == JobPhase::HalfSigned
-        })
-    }
-
     pub(crate) async fn reconcile_content(
         &mut self,
         recovering: bool,
@@ -335,8 +337,8 @@ impl ChannelStore {
                 .await?;
         let mut desired = BTreeMap::new();
         for (work, root) in self.state().retained_roots() {
-            let mut pin = channel_pin(channel, *work, self.proposal_pin(*work))?;
-            let previous = channel_pin(channel, *work, !self.proposal_pin(*work))?;
+            let mut pin = channel_pin(channel, *work, self.state.proposal_pin(*work))?;
+            let previous = channel_pin(channel, *work, !self.state.proposal_pin(*work))?;
             if let Some(value) = existing
                 .get(&pin.name)
                 .or_else(|| existing.get(&previous.name))

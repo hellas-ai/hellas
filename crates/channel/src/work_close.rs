@@ -1,18 +1,19 @@
 //! Durable statements and settlement of both payment lanes.
 mod agreed;
-use crate::model::setup::{ObservedChannel, Settlement};
+use crate::model::setup::ObservedChannel;
 use crate::model::work::PaidChannel;
 use crate::work::EndpointError;
+use crate::work_store::decision::{self, Answer, CloseOutcome, StartAction};
 use crate::work_store::{
-    Channel, ChannelRecord, ChannelStateError, ChannelStore, EdgeConsumed, JobPhase, Role,
-    TerminalOutcome, WorkStoreError,
+    Channel, ChannelRecord, ChannelStateError, ChannelStore, EdgeConsumed, WorkStoreError,
 };
 pub(crate) use agreed::facts as agreed_facts;
 pub use agreed::{AgreedConsent, agreed_close, prepare_agreed};
 use hellas_kernel::{
     Authority, BlockHeight, ChannelAction, ChannelRecord as Contest, Edge, LaneCert, Move,
-    PartyAuth, Proof, Secp256k1Signer, Side, Sig, SigVerifier, SignedLane, StartId, Terms,
-    TurnStatus, Tx, Validity, concede_digest, contest_digest, raise_digest, settle, start_digest,
+    PartyAuth, Proof, Secp256k1Signer, Secp256k1Verifier, Side, Sig, SigVerifier, SignedLane,
+    StartId, Terms, Tx, Validity, concede_digest, contest_digest, raise_digest, settle,
+    start_digest,
 };
 /// Why the chain could not be read or would not take a transaction.
 #[derive(Clone, Debug, thiserror::Error)]
@@ -125,7 +126,7 @@ pub enum CatchUpError {
     Close(#[from] CloseError),
 }
 
-fn action(channel: &PaidChannel, action: ChannelAction) -> Move {
+pub(crate) fn action(channel: &PaidChannel, action: ChannelAction) -> Move {
     Move {
         edge: channel.edge(),
         terms: Terms::channel(*channel.payment_terms()),
@@ -144,6 +145,7 @@ pub async fn prepare_start(
     store: &mut ChannelStore,
     signer: &Secp256k1Signer,
 ) -> Result<Move, CloseError> {
+    store.check_authority()?;
     let state = store.state();
     let side = state.side();
     let authority = state
@@ -153,36 +155,22 @@ pub async fn prepare_start(
         .get(side)
         .authority_of(signer.party_key())
         .ok_or(CloseError::UnauthorizedSigner)?;
-    let height = store.state().cursor().0;
-    if let Some(start) = store.state().includable_close_start(height) {
-        return Ok(start.clone());
+    let verifier = Secp256k1Verifier::new();
+    let (intent, start_action) = decision::plan_start(state, &verifier)?;
+    if let Some(record) = intent {
+        store.commit(record, &verifier).await?;
     }
-    let validity = match store.state().close_intent() {
-        Some(held) => held,
-        None => {
-            let through = height
-                .checked_add(hellas_kernel::MAX_START_VALIDITY_BLOCKS)
-                .ok_or(CloseError::WindowOverflow { height })?;
-            let validity = Validity {
-                from: height,
-                through,
-            };
-            store
-                .commit(
-                    ChannelRecord::CloseIntent { validity },
-                    &hellas_kernel::Secp256k1Verifier::new(),
-                )
-                .await?;
-            validity
-        }
+    let (validity, own, owed) = match start_action {
+        StartAction::Retained(start) => return Ok(*start),
+        StartAction::Draining => return Err(CloseError::Draining),
+        StartAction::Sign {
+            validity,
+            own,
+            owed,
+        } => (validity, own, owed),
     };
-    let state = store.state();
-    if state.check_drained().is_err() {
-        return Err(CloseError::Draining);
-    }
-    let ch = state.channel();
-    let own = state.highest_signed_cumulative(side);
-    let owed = state.highest_certificate(side.other()).map(signed_lane);
+    let ch = store.state().channel();
+    let owed = owed.map(signed_lane);
     let digest = start_digest(
         ch.network(),
         ch.edge(),
@@ -207,7 +195,7 @@ pub async fn prepare_start(
             ChannelRecord::ClosePrepared {
                 start: Box::new(start.clone()),
             },
-            &hellas_kernel::Secp256k1Verifier::new(),
+            &verifier,
         )
         .await?;
     Ok(start)
@@ -216,29 +204,15 @@ pub async fn prepare_start(
 pub(crate) async fn answer(
     store: &mut ChannelStore,
     signer: &Secp256k1Signer,
-    id: StartId,
+    start_id: StartId,
 ) -> Result<Option<Tx>, WorkStoreError> {
+    store.check_authority()?;
     let state = store.state();
-    let Some(r) = state.pending().filter(|r| r.start_id == id) else {
+    let Some(plan) = decision::plan_answer(state, start_id) else {
         return Ok(None);
     };
-    let side = state.side();
-    let incoming = side.other();
-    let ch = state.channel();
-    let n = ch.network();
-    let e = ch.edge();
-    let t = ch.payment_terms_hash();
-    let now = BlockHeight::new(state.cursor().0);
-    let response = ch.payment_terms().timing.response;
-    if !r.can_raise(now, response) {
-        return Ok(None);
-    }
-    let higher = state
-        .highest_certificate(incoming)
-        .filter(|(cert, _)| cert.cumulative > r.lanes[incoming.index()]);
-    if higher.is_none() && r.turn(side, now, response) != TurnStatus::Open {
-        return Ok(None);
-    }
+    let (side, ch) = (state.side(), state.channel());
+    let (n, e, t) = (ch.network(), ch.edge(), ch.payment_terms_hash());
     let authority = ch
         .payment_terms()
         .parties
@@ -246,20 +220,20 @@ pub(crate) async fn answer(
         .authority_of(signer.party_key())
         .ok_or(ChannelStateError::Malformed)?;
     let signed = |h| PartyAuth::new(authority, signer.sign(h).into());
-    let a = match higher {
-        Some((cert, sig)) => {
-            let auth = signed(raise_digest(n, e, t, id, side, &cert));
+    let a = match plan {
+        Answer::Raise(cert, sig) => {
+            let auth = signed(raise_digest(n, e, t, start_id, side, &cert));
             ChannelAction::Raise {
-                start_id: id,
+                start_id,
                 side,
                 cert: signed_lane((cert, sig)),
                 auth,
             }
         }
-        _ => ChannelAction::Concede {
-            start_id: id,
+        Answer::Concede => ChannelAction::Concede {
+            start_id,
             side,
-            auth: signed(concede_digest(n, e, t, id, side)),
+            auth: signed(concede_digest(n, e, t, start_id, side)),
         },
     };
     let m = action(ch, a);
@@ -268,7 +242,7 @@ pub(crate) async fn answer(
             ChannelRecord::CloseResponded {
                 answer: Box::new(m.clone()),
             },
-            &hellas_kernel::Secp256k1Verifier::new(),
+            &Secp256k1Verifier::new(),
         )
         .await?;
     Ok(Some(Tx::move_action(m)))
@@ -339,39 +313,9 @@ pub async fn observe_absence<V: SigVerifier>(
     read: &ObservedChannel<'_>,
     verifier: &V,
 ) -> Result<EdgeConsumed, WorkStoreError> {
-    if edge != store.state().channel().edge() || read.payment.is_some() || read.record.is_some() {
-        return Err(ChannelStateError::Malformed.into());
-    }
-    store.state().anchoring(read.height, &read.payload)?;
-    let consumed = if let Some(consumed) = store.state().edge_consumed() {
-        consumed
-    } else {
-        end_open_jobs(store, read.height, read.payload, false, verifier).await?;
-        store
-            .commit(
-                ChannelRecord::EdgeConsumed {
-                    height: read.height,
-                    payload: read.payload,
-                },
-                verifier,
-            )
-            .await?
-            .edge_consumed()
-            .ok_or(ChannelStateError::Malformed)?
-    };
-    if store.state().cursor().0 < consumed.height {
-        store
-            .commit(
-                ChannelRecord::Anchored {
-                    recent: false,
-                    height: consumed.height,
-                    payload: consumed.payload,
-                    pending: None,
-                },
-                verifier,
-            )
-            .await?;
-    }
+    store.check_authority()?;
+    let (records, consumed) = decision::observe_absence(store.state(), edge, read, verifier)?;
+    store.commit_records(records, verifier).await?;
     Ok(consumed)
 }
 
@@ -382,234 +326,10 @@ pub async fn observe<V: SigVerifier>(
     verifier: &V,
     now: std::time::SystemTime,
 ) -> Result<(), WorkStoreError> {
-    let (height, payload) = (observed.height, observed.payload);
-    let state = store.state();
-    state.anchoring(height, &payload)?;
-    let pending = observed.record.copied();
-    if let Some(r) = &pending
-        && r.edge != state.channel().edge()
-    {
-        return Err(ChannelStateError::Malformed.into());
-    }
-    let settlement = match (observed.payment, observed.settlement) {
-        (None, Some(Settlement::Verified(proof)))
-            if observed.record.is_none()
-                && proof.edge == state.channel().edge()
-                && proof.height <= height
-                && (proof.height != height || proof.payload == payload) =>
-        {
-            state.check_settlement(proof)?;
-            Some(ChannelRecord::SettlementVerified(Box::new(proof.clone())))
-        }
-        (None, Some(Settlement::Unverifiable))
-            if observed.record.is_none() && state.edge_consumed().is_some() =>
-        {
-            Some(ChannelRecord::SettlementUnverifiable)
-        }
-        (None, None) => return Err(ChannelStateError::MissingSettlement.into()),
-        (Some(_), None) => None,
-        _ => return Err(ChannelStateError::Malformed.into()),
-    };
-    if observed.payment.is_some() && state.edge_consumed().is_some() {
-        return Err(ChannelStateError::Malformed.into());
-    }
-    if observed.payment.is_some() && pending.is_some() {
-        store
-            .commit(
-                ChannelRecord::Anchored {
-                    recent: crate::work::certified_recent(observed.certified_at_ms, now),
-                    height,
-                    payload,
-                    pending,
-                },
-                verifier,
-            )
-            .await?;
-        return end_open_jobs(store, height, payload, true, verifier).await;
-    }
-    if settlement.is_some() {
-        let edge = store.state().channel().edge();
-        observe_absence(store, edge, observed, verifier).await?;
-    } else if observed.payment.is_some() && pending.is_none() {
-        // A missed window leaves too little local evidence to charge credit.
-        let gap = height.saturating_sub(state.cursor().0);
-        let timely = gap <= 1 || gap < state.channel().payment_terms().timing.response;
-        for (work_id, outcome) in expiry_at(state, height, payload, timely)? {
-            store
-                .commit(ChannelRecord::JobTerminated { work_id, outcome }, verifier)
-                .await?;
-        }
-    }
-    if let Some(record) = settlement {
-        store.commit(record, verifier).await?;
-    }
-    store
-        .commit(
-            ChannelRecord::Anchored {
-                recent: crate::work::certified_recent(observed.certified_at_ms, now),
-                height,
-                payload,
-                pending,
-            },
-            verifier,
-        )
-        .await?;
-    Ok(())
-}
-pub(crate) async fn end_open_jobs<V: SigVerifier>(
-    store: &mut ChannelStore,
-    height: u64,
-    payload: [u8; 32],
-    contest: bool,
-    verifier: &V,
-) -> Result<(), WorkStoreError> {
-    let channel = store.state().channel();
-    let open = store
-        .state()
-        .jobs()
-        .filter(|job| !contest || !store.state().awaiting_contest_receipt(job))
-        .map(|job| {
-            channel
-                .deadlines(job.authorization())
-                .map(|d| (job.work_id(), d.payment.get()))
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(ChannelStateError::from)?;
-    for (work_id, deadline) in open {
-        store
-            .commit(
-                ChannelRecord::JobTerminated {
-                    work_id,
-                    outcome: TerminalOutcome::Expired {
-                        deadline,
-                        height,
-                        payload,
-                    },
-                },
-                verifier,
-            )
-            .await?;
-    }
-    Ok(())
-}
-
-/// Returns the expired terminal the open job has reached at `height`, if
-/// it has reached one.
-///
-/// Three deadlines, and each is a height past which the job can no longer
-/// be paid for.
-///
-/// - **Acceptance.** A proposal the provider never co-signed cannot be
-///   co-signed now, so the job is over. Nobody produced anything.
-/// - **Terminal.** Past it there is no result either party can use: the
-///   client's own journal refuses a receipt, so a result signed now
-///   could never be paid for.
-/// - **Payment.** A result exists, it was in time, and the height the
-///   client signed to pay by has passed. A client that verified a result
-///   and did not pay by then can no longer pay for it, so the job is over;
-///   a job whose payment was already issued is terminal and is not
-///   touched here.
-///
-/// Each is an [`TerminalOutcome::Expired`] naming the deadline it crossed
-/// and the finalized block that crossed it. The party that spent compute
-/// or delivery bears it.
-///
-/// Both roles apply the deadlines, because each is conclusive for the
-/// journal that reached it. A provider's job past one can no longer be
-/// paid for. A client's accepted job past its terminal deadline can no
-/// longer receive a receipt, so it is over. A client's half-signed
-/// proposal is over at the same terminal deadline; at its acceptance
-/// deadline it is over only when its exact bytes did not survive replay,
-/// because a proposal that can still be retried may still recover a
-/// co-signature the provider released before that deadline. A client's
-/// result-bearing job is over at its payment deadline: the result can no
-/// longer be paid for, and an unpaid result is not a funding obligation.
-pub(crate) fn expiry_at(
-    state: &crate::work_store::Channel,
-    height: u64,
-    payload: [u8; 32],
-    timely: bool,
-) -> Result<Vec<(hellas_auth::Digest, TerminalOutcome)>, WorkStoreError> {
-    let mut expired = Vec::new();
-    for job in state
-        .jobs()
-        .filter(|job| !state.awaiting_contest_receipt(job))
-    {
-        let deadlines = state
-            .channel()
-            .deadlines(job.authorization())
-            .map_err(ChannelStateError::from)?;
-        let deadline = match state.job_role(job.authorization().worker) {
-            Role::Provider => {
-                if height > deadlines.payment.get() {
-                    if let Some(default) = state
-                        .released_unpaid_at(job, height, payload)
-                        .filter(|_| timely)
-                    {
-                        expired.push((job.work_id(), default));
-                        continue;
-                    }
-                    deadlines.payment.get()
-                } else if height > deadlines.terminal.get() && job.result().is_none() {
-                    deadlines.terminal.get()
-                } else if height > deadlines.acceptance.get() && job.phase() == JobPhase::HalfSigned
-                {
-                    deadlines.acceptance.get()
-                } else {
-                    continue;
-                }
-            }
-            Role::Client => {
-                // A half-signed proposal whose exact bytes are gone can
-                // never be co-signed now: the client cannot even ask.
-                // One whose bytes survive keeps the acceptance window
-                // open, because the provider may have co-signed before
-                // the deadline and the client may still recover that
-                // signature; ending it would discard a signed
-                // obligation. Past the terminal deadline no result can
-                // be paid for by either party, so every unfinished
-                // phase is over then.
-                if height > deadlines.terminal.get()
-                    && job.result().is_none()
-                    && matches!(
-                        job.phase(),
-                        JobPhase::HalfSigned
-                            | JobPhase::Accepted
-                            | JobPhase::Running
-                            | JobPhase::Streaming
-                    )
-                {
-                    deadlines.terminal.get()
-                } else if height > deadlines.acceptance.get()
-                    && job.phase() == JobPhase::HalfSigned
-                    && job.prepared_input().is_empty()
-                    && !state.retained_roots().contains_key(&job.work_id())
-                {
-                    deadlines.acceptance.get()
-                } else if height > deadlines.payment.get()
-                    && job.result().is_some()
-                    && state.payment(job.work_id()).is_none()
-                {
-                    // The signed window to pay for this result has
-                    // closed. A certified terminal is already off the
-                    // open-job set, so an issued payment is preserved
-                    // untouched rather than re-expired here.
-                    deadlines.payment.get()
-                } else {
-                    continue;
-                }
-            }
-        };
-        expired.push((
-            job.work_id(),
-            TerminalOutcome::Expired {
-                deadline,
-                height,
-                payload,
-            },
-        ));
-    }
-    Ok(expired)
+    store.check_authority()?;
+    let recent = crate::work::certified_recent(observed.certified_at_ms, now);
+    let (records, _) = decision::observe_channel(store.state(), observed, recent, verifier)?;
+    store.commit_records(records, verifier).await
 }
 
 pub fn advance_close<'a, C, T, V>(
@@ -636,66 +356,45 @@ async fn advance_close_inner<C: CloseChannel, T: TxSink + ?Sized, V: SigVerifier
     verifier: &V,
     now: std::time::SystemTime,
 ) -> Result<CloseProgress, CatchUpError> {
-    let (descriptor, start, evidence) = {
+    let recent = crate::work::certified_recent(observed.certified_at_ms, now);
+    let plan = {
         let mut store = channel.store().await?;
-        observe(&mut store, observed, verifier, now).await?;
-        let state = store.state();
-        if state.edge_consumed().is_some() {
-            return Ok(CloseProgress::Settled);
-        }
-        (
-            state.channel().clone(),
-            state.includable_close_start(observed.height).cloned(),
-            Side::ALL
-                .into_iter()
-                .filter_map(|side| due_violation(state, observed, side))
-                .collect::<Vec<_>>(),
-        )
+        store.check_authority()?;
+        let (records, candidate) =
+            decision::observe_channel(store.state(), observed, recent, verifier)
+                .map_err(WorkStoreError::from)?;
+        let plan = decision::plan_close(&candidate, observed)?;
+        drop(candidate);
+        store.commit_records(records, verifier).await?;
+        plan
     };
-    if let Some(record) = observed.record
-        && let Some(answer) = channel.fix_answer(record.start_id).await?
+    // The same read can retry outstanding submissions without advancing the book.
+    if let Some(start_id) = plan.answer
+        && let Some(answer) = channel.fix_answer(start_id).await?
     {
         sink.submit(answer).await?;
     }
-    let awaiting_slash = !evidence.is_empty();
-    for tx in evidence {
+    for tx in plan.violations {
         sink.submit(tx).await?;
     }
-    if let Some(record) = observed.record {
-        // Inclusion of evidence changes the contest commitment and its payouts.
-        if awaiting_slash {
-            return Ok(CloseProgress::Opened {
-                start_id: record.start_id,
-            });
-        }
-        let edge = observed.payment.ok_or(CloseError::NoContest)?;
-        return match contested_close(&descriptor, edge, record, observed.height) {
-            Err(CloseError::NotMature) => Ok(CloseProgress::Opened {
-                start_id: record.start_id,
-            }),
-            Err(e) => Err(e.into()),
-            Ok(tx) => Ok(CloseProgress::ContestedSubmitted {
-                start_id: record.start_id,
-                outcome: sink.submit(tx).await?,
-            }),
-        };
-    }
-    if let Some(m) = start
-        && let ChannelAction::Start { validity, .. } = &m.action
-    {
-        return Ok(CloseProgress::Submitted {
-            valid_through: validity.through,
-            outcome: sink.submit(Tx::move_action(m)).await?,
-        });
-    }
-    if observed.height >= descriptor.payment_terms().horizon.get() {
-        let expiry = Tx::move_action(action(&descriptor, ChannelAction::Expire));
-        return Ok(CloseProgress::ExpirySubmitted {
-            outcome: sink.submit(expiry).await?,
-        });
-    }
-    Ok(CloseProgress::Nothing)
+    Ok(match plan.outcome {
+        CloseOutcome::Settled => CloseProgress::Settled,
+        CloseOutcome::Opened { start_id } => CloseProgress::Opened { start_id },
+        CloseOutcome::Contested { start_id, tx } => CloseProgress::ContestedSubmitted {
+            start_id,
+            outcome: sink.submit(*tx).await?,
+        },
+        CloseOutcome::Start { valid_through, tx } => CloseProgress::Submitted {
+            valid_through,
+            outcome: sink.submit(*tx).await?,
+        },
+        CloseOutcome::Expire { tx } => CloseProgress::ExpirySubmitted {
+            outcome: sink.submit(*tx).await?,
+        },
+        CloseOutcome::Nothing => CloseProgress::Nothing,
+    })
 }
+
 pub trait CloseChannel: Send {
     /// Borrows the journal until the returned guard is dropped.
     ///

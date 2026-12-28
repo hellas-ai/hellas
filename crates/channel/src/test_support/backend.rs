@@ -8,6 +8,21 @@ use std::sync::{
 };
 use tokio::sync::{Notify, Semaphore};
 
+/// A fixture that consumes pre-admitted work but offers no capacity itself.
+#[macro_export]
+macro_rules! refuse_work_admission {
+    () => {
+        fn try_admit(
+            &self,
+            backend: &$crate::work::admission::BackendKey,
+            _: ::hellas_auth::PublicKey,
+        ) -> ::std::result::Result<$crate::work::admission::WorkPermit, $crate::work::BackendFault>
+        {
+            Err($crate::work::admission::AdmissionError::Unsupported(backend.domain()).into())
+        }
+    };
+}
+
 #[derive(Clone)]
 pub enum Completion {
     Immediate,

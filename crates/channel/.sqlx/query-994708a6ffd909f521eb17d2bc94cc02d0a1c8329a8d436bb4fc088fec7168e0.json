@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO setup_revision (network, setup_id, revision, predecessor, bundle)\nVALUES (?, ?, ?, ?, ?);\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "994708a6ffd909f521eb17d2bc94cc02d0a1c8329a8d436bb4fc088fec7168e0"
+}

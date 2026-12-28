@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE completion SET result = substr(result, 1, length(result) / 2)\nWHERE owner = ? AND network = ? AND operation = ?;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "cb69e8da87b5d9e63390fa24a7bde3caa75a5958e3a0ea1558a8f9e787ec5db4"
+}

@@ -1,0 +1,74 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT channel, revision, clock, high_water, jobs FROM client_book WHERE id = 1;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "channel",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "client_book",
+            "name": "channel"
+          }
+        }
+      },
+      {
+        "name": "revision",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "client_book",
+            "name": "revision"
+          }
+        }
+      },
+      {
+        "name": "clock",
+        "ordinal": 2,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "client_book",
+            "name": "clock"
+          }
+        }
+      },
+      {
+        "name": "high_water",
+        "ordinal": 3,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "client_book",
+            "name": "high_water"
+          }
+        }
+      },
+      {
+        "name": "jobs",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "client_book",
+            "name": "jobs"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "d1caef9b9acbdcb752a16765982c2386a778b6d2e998df1c5866382bcc9797cb"
+}

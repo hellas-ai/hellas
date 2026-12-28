@@ -361,10 +361,9 @@ impl RunningWork {
     pub async fn cancelled(&self) {
         cancelled(self.cancellation.clone(), self._permit.stop.clone()).await;
     }
-    /// Whether the work may still run at `now`: neither cancelled nor past its deadline.
-    pub fn check_active(&self, now: SystemTime) -> Result<(), BackendFault> {
-        if self
-            .cancellation
+    /// Check authority and operator cancellation without polling a future.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancellation
             .as_ref()
             .is_some_and(Cancellation::is_cancelled)
             || self
@@ -372,7 +371,10 @@ impl RunningWork {
                 .stop
                 .as_ref()
                 .is_some_and(Cancellation::is_cancelled)
-        {
+    }
+    /// Whether the work may still run at `now`: neither cancelled nor past its deadline.
+    pub fn check_active(&self, now: SystemTime) -> Result<(), BackendFault> {
+        if self.is_cancelled() {
             return Err(AdmissionError::Cancelled.into());
         }
         if self.deadline.is_some_and(|deadline| now >= deadline) {

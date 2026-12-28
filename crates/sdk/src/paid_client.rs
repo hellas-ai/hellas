@@ -12,19 +12,27 @@ mod content;
 mod error;
 mod funding;
 mod observers;
+#[cfg(not(test))]
 use observers::ChannelState;
-pub(crate) use observers::{DaemonObserver, ObserverJournal, PayerChannels, ProviderChannels};
+#[cfg(test)]
+pub(crate) use observers::ChannelState;
+pub(crate) use observers::{
+    DaemonObserver, ObservedChannel, ObserverJournal, PayerChannels, ProviderChannels,
+};
 pub(crate) mod offer;
 mod settlement;
 pub use content::recover_content;
+pub(crate) use content::{RecoveredBook, recover_books};
 pub use error::PaidClientError;
+pub(crate) use funding::client_funding;
 pub use funding::{RecoveredFundingChannel, recover_funding_channels, recover_funding_intent};
 pub use offer::{PaidQuote, request_paid_quote};
+pub(crate) use settlement::recover_close;
 pub use settlement::{
     FinalizedChannelSettlement, RetainedSettlementChannel, channel_is_settled,
-    finalized_channel_settlement, retained_settlement_channels, settle_channel,
+    finalized_channel_settlement, retained_settlement_channels, retained_wallet_channels,
+    settle_channel,
 };
-pub(crate) use settlement::{recover_close, settle_attempt};
 type Result<T, E = PaidClientError> = std::result::Result<T, E>;
 use crate::client_owner::ClientOwner;
 use hellas_chain::client::RemoteLightClient;
@@ -32,7 +40,6 @@ use hellas_chain::{FinalizedWorkView as _, WorkBlocks, WorkChannelQuery};
 use hellas_channel::model::acceptance::ChainNotReady;
 use hellas_channel::model::offer::SignedPaidOffer;
 use hellas_channel::model::setup::{ProviderChannelPolicy, WorkChannelDescriptor};
-use hellas_channel::model::work::work_content;
 use hellas_channel::work::{
     ChannelObserver, ClientChannel as _, ClientService, JobProposal, PaidEndpoint, propose_work,
     resume_work_proposal,
@@ -41,7 +48,7 @@ use hellas_channel::work_handshake::{
     PaymentAdmission, SetupEndpoint, SetupService, send_setup_exchange,
 };
 use hellas_channel::work_open::{SetupAdvance, SetupProgress};
-use hellas_channel::work_store::SetupStore;
+use hellas_channel::work_store::{SetupStore, StorageOutcome};
 use hellas_client::grant::link::WorkLink as ProviderDialer;
 use hellas_client::work::payment::pay_for_result;
 use hellas_kernel::{EdgeId, Funding, Secp256k1Signer, Secp256k1Verifier};
@@ -136,7 +143,53 @@ async fn fresh_readiness(
 /// An open without a caller's timeout: the chain's recovery bound for each
 /// of its five block-waiting stages (source selection, quote, funding, the
 /// funded offer and the first observation).
-const OPEN_TIMEOUT: Duration = Duration::from_secs(5 * OBSERVATION_MAX_AGE.as_secs());
+pub(crate) const OPEN_TIMEOUT: Duration = Duration::from_secs(5 * OBSERVATION_MAX_AGE.as_secs());
+
+impl PaidClientError {
+    pub(crate) fn storage_outcome(&self) -> Option<StorageOutcome> {
+        use crate::client_owner::ClientOwnerError;
+        use crate::transact::PurchaseError;
+        use hellas_channel::work::{DeliverError, EndpointError, PaymentError, ProposeError};
+        use hellas_channel::work_close::{CatchUpError, CloseError};
+        use hellas_channel::work_handshake::SetupExchangeError;
+        use hellas_channel::work_open::SetupDriveError;
+        use hellas_channel::work_store::WorkStoreError;
+        use hellas_client::work::CollectResultError;
+
+        let store = match self {
+            Self::JournalBusy { .. } | Self::Owner(ClientOwnerError::Locked(_)) => {
+                return Some(StorageOutcome::Unavailable);
+            }
+            Self::Owner(ClientOwnerError::Storage(error)) => {
+                return Some(error.outcome());
+            }
+            Self::Owner(
+                ClientOwnerError::Sqlx(_) | ClientOwnerError::Purchase(PurchaseError::Commit(_)),
+            )
+            | Self::Purchase(PurchaseError::Commit(_))
+            | Self::Endpoint(EndpointError::Poisoned)
+            | Self::Propose(ProposeError::Endpoint(EndpointError::Poisoned)) => {
+                return Some(StorageOutcome::Uncertain);
+            }
+            Self::Store(store)
+            | Self::Propose(ProposeError::Store(store))
+            | Self::Deliver(DeliverError::Store(store))
+            | Self::Collect(CollectResultError::Deliver(DeliverError::Store(store)))
+            | Self::Payment(PaymentError::Store(store))
+            | Self::Setup(SetupExchangeError::Store(store))
+            | Self::SetupDrive(SetupDriveError::Store(store))
+            | Self::Close(CloseError::Store(store))
+            | Self::CatchUp(
+                CatchUpError::Store(store) | CatchUpError::Close(CloseError::Store(store)),
+            ) => store,
+            _ => return None,
+        };
+        match store {
+            WorkStoreError::Storage(error) => Some(error.outcome()),
+            _ => None,
+        }
+    }
+}
 
 /// Runs `work` until `deadline`, the one deadline of the operation it
 /// belongs to; without one it waits until done.
@@ -150,15 +203,40 @@ pub(crate) async fn within<T>(
     // through this frame.
     let result = crate::execution::within(context, deadline, Box::pin(work))
         .await
-        .map_err(|_| PaidClientError::Timeout { stage })?;
-    // A stage that gave up at this same deadline, such as source selection,
-    // reports the operation's expiry rather than its own.
+        .map_err(|stop| match stop {
+            crate::execution::RequestStopped::WriteInterrupted => {
+                PaidClientError::Store(hellas_channel::work_store::StorageError::Poisoned.into())
+            }
+            _ => PaidClientError::Timeout { stage },
+        })?;
+    // Report the operation's expiry unless the stage lost confirmation of
+    // a commit. That first error must reach same-operation recovery.
     match result {
+        Err(error) if error.storage_outcome() == Some(StorageOutcome::Uncertain) => Err(error),
         Err(_) if deadline.is_some_and(|deadline| context.current() >= deadline) => {
             Err(PaidClientError::Timeout { stage })
         }
         result => result,
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_paid_deadline_cannot_hide_an_uncertain_commit() {
+    use hellas_channel::work_store::{StorageError, WorkStoreError};
+    let context = hellas_channel::test_support::context();
+    let mut open = Deadline::new(context.current());
+    open.waiting = Some(PaidClientError::FundingTimeout { required: 1 });
+    let result = within::<()>(&context, Some(open.at), "paid open", async {
+        Err(PaidClientError::Store(StorageError::Poisoned.into()))
+    })
+    .await;
+    assert!(matches!(
+        open.finish(result),
+        Err(PaidClientError::Store(WorkStoreError::Storage(
+            StorageError::Poisoned
+        )))
+    ));
 }
 
 /// The one deadline of a quote or an open, with the temporary condition the
@@ -195,10 +273,49 @@ impl Deadline {
     }
 }
 
+/// Only Apple evidence can satisfy an explicit app or build pin.
+pub(crate) fn required_assurance(
+    requested: hellas_rpc::Assurance,
+    policy: &hellas_client::ApplePolicy,
+) -> hellas_rpc::Assurance {
+    if policy.has_explicit_pins() {
+        hellas_rpc::Assurance::AppleAppAttest
+    } else {
+        requested
+    }
+}
+
+/// The assurance and pins a target and a saved job require together.
+pub(crate) fn combined_trust(
+    assurance: hellas_rpc::Assurance,
+    policy: &hellas_client::ApplePolicy,
+    job: Option<&crate::job::Job>,
+) -> Result<(hellas_rpc::Assurance, hellas_client::ApplePolicy), crate::job::JobError> {
+    let policy = policy
+        .narrowed(
+            job.and_then(|job| job.require_apple_app_id.as_deref()),
+            job.and_then(|job| job.require_apple_cdhash.as_deref()),
+        )
+        .map_err(|error| crate::job::JobError::Invalid(error.to_string()))?;
+    let assurance = job.map_or(assurance, |job| assurance.max(job.assurance()));
+    Ok((assurance, policy))
+}
+
 impl PaidWorkOptions {
+    /// Hold every connection to what `job` was saved to require.
+    pub(crate) fn require_job(
+        &mut self,
+        job: &crate::job::Job,
+    ) -> Result<(), crate::job::JobError> {
+        let (assurance, policy) = combined_trust(self.assurance, &self.apple_policy, Some(job))?;
+        self.assurance = required_assurance(assurance, &policy);
+        self.apple_policy = policy;
+        Ok(())
+    }
+
     /// The earlier of the caller's deadline and this session's `timeout`
     /// (or `default` without one), read once per operation.
-    fn deadline(
+    pub(crate) fn deadline(
         &self,
         caller: Option<std::time::SystemTime>,
         default: Duration,
@@ -218,10 +335,24 @@ impl PaidWorkOptions {
         validate_terms(self.expected_price, self.timeout)
     }
 
+    fn check_owner(&self, owner: &ClientOwner, settlement_key: &Secp256k1Signer) -> Result<()> {
+        if owner.chain().as_path() != self.config.chain.as_path() {
+            return Err(PaidClientError::InvalidOptions(
+                "funding owner belongs to another chain directory",
+            ));
+        }
+        if owner.delegate() != settlement_key.party_key() {
+            return Err(PaidClientError::InvalidOptions(
+                "funding delegate differs from the settlement key",
+            ));
+        }
+        Ok(())
+    }
+
     /// The trust every connection to the addressed provider must satisfy.
     pub fn trust(&self) -> hellas_client::ProviderTrustAnchor {
         self.provider.trust(
-            self.assurance,
+            required_assurance(self.assurance, &self.apple_policy),
             self.apple_policy.clone(),
             crate::identity::assertion_counters(self.config.chain.home()),
         )
@@ -249,24 +380,24 @@ async fn propose_client_payment(
         .state()
         .bundle()
         .ok_or(PaidClientError::MissingState("channel proposal"))?;
-    check_client_party(bundle, owner, signer)?;
+    check_client_party(bundle, owner, signer.party_key())?;
     setup.propose_payment().await?;
     Ok(())
 }
 
-fn check_client_party(
+pub(crate) fn check_client_party(
     bundle: &hellas_channel::model::bundle::ChannelSetup,
     owner: hellas_auth::authority::PrincipalId,
-    signer: &Secp256k1Signer,
+    signer: hellas_kernel::Key,
 ) -> Result<()> {
     let party = bundle.parties().get(hellas_kernel::Side::A);
     if party.owner().to_bytes() != *owner.as_bytes() {
         return Err(PaidClientError::InputMismatch("client coin owner"));
     }
-    if party.signer() != signer.party_key() {
+    if party.signer() != signer {
         return Err(PaidClientError::InputMismatch("client settlement identity"));
     }
-    if party.payout_delegation().key() != Some(signer.party_key()) {
+    if party.payout_delegation().key() != Some(signer) {
         return Err(PaidClientError::InputMismatch("client payout delegation"));
     }
     Ok(())
@@ -303,7 +434,7 @@ pub struct PaidWorkSession {
     policy: ProviderChannelPolicy,
     dialer: Arc<ProviderDialer>,
     client: ClientService,
-    observer: Option<SessionObserver>,
+    observer: Option<Arc<observers::ObservedChannel>>,
     needs_recovery: bool,
 }
 
@@ -314,16 +445,12 @@ pub(crate) enum PaidChannelAdmission {
     Settled,
 }
 
-enum SessionObserver {
-    Owned(tokio::task::JoinHandle<()>),
-    Daemon(Arc<observers::ObservedChannel>),
-}
-
 impl Drop for PaidWorkSession {
     fn drop(&mut self) {
-        // Dropping the sole client owner removes payment authority; stop its observer.
-        if let Some(SessionObserver::Owned(observer)) = &self.observer {
-            observer.abort();
+        // Dropping the sole client owner of a scoped session removes payment
+        // authority; stop its observer.
+        if let Some(observer) = &self.observer {
+            observer.abort_scoped();
         }
     }
 }
@@ -447,6 +574,7 @@ async fn run_observer(
     context: commonware_runtime::tokio::Context,
     mut journal: ObserverJournal,
     descriptor: WorkChannelDescriptor,
+    signed: SignedPaidOffer,
     mut config: WorkConfig,
     remote: Option<RemoteLightClient>,
     daemon: Option<DaemonObserver>,
@@ -456,23 +584,59 @@ async fn run_observer(
     } else {
         CloseAt::Horizon
     };
+    let mut routes = daemon.as_ref().and_then(|owner| owner.routes.clone());
+    let mut last_published_validators: Vec<String> = config.chain.validators().to_vec();
     let mut blocks = remote.as_ref().map(RemoteLightClient::watch_finalized);
+    let mut min_floor = remote
+        .as_ref()
+        .map_or(0, RemoteLightClient::verified_height);
     let mut chain = remote.map(WorkBlocks::new);
     let mut health = SourceHealth::default();
     let mut history = None;
     let mut history_source = None;
+    let mut fresh_routes = true;
     loop {
+        if let Some(routes) = &mut routes {
+            let updated = routes.borrow_and_update().clone();
+            if updated.validators() != last_published_validators.as_slice() {
+                last_published_validators = updated.validators().to_vec();
+                config.chain = updated;
+                if let Some(current) = chain.take() {
+                    min_floor = min_floor.max(current.client().verified_height());
+                }
+                blocks = None;
+                fresh_routes = true;
+            }
+        }
         if let ObserverJournal::Channel(client) = &journal
-            && let Ok(Some(floor)) = client
-                .with_state(|s| s.is_settled().then(|| s.cursor().0))
+            && let Ok(Some((floor, verified))) = client
+                .with_state(|s| {
+                    s.is_settled()
+                        .then(|| (s.cursor().0, s.settlement().is_some()))
+                })
                 .await
         {
+            if verified
+                && let Err(error) = async {
+                    funding::Binding::new(&signed)?
+                        .close(&config.chain, floor)
+                        .await
+                }
+                .await
+            {
+                if let Some(owner) = &daemon {
+                    owner.fail(&error);
+                } else {
+                    tracing::warn!(%error,"wallet close requires reconciliation");
+                }
+                break;
+            }
             if let Some(owner) = &daemon {
                 owner.finish(floor).await;
             }
             break;
         }
-        let permit = match &daemon {
+        let mut permit = match &daemon {
             Some(owner) => Some(owner.permit().await),
             None => None,
         };
@@ -480,9 +644,10 @@ async fn run_observer(
             (ObserverJournal::Setup(setup), Some(source)) => {
                 let owner = daemon.as_ref().expect("armed setups have a daemon owner");
                 let woke = context.current();
-                let read = observe_setup(setup, source, None, Some(&mut health), &context);
+                let read = observe_setup(setup, source, None, Some(&mut health), &context, &config);
                 match observer_read(&context, woke, read).await {
                     Ok(Some(store)) => {
+                        let channel_floor = store.state().cursor().0;
                         let admission = PaidChannelAdmission::of(store.state());
                         let client = match PaidEndpoint::recover(store, owner.signer.clone()) {
                             Ok(endpoint) => {
@@ -497,7 +662,26 @@ async fn run_observer(
                         owner
                             .state
                             .send_replace(ChannelState::Funded(client, admission, false));
-                        continue;
+                        let current = chain.take().expect("setup branch matched Some(source)");
+                        let remote = current.client().clone();
+                        min_floor = min_floor.max(channel_floor).max(remote.verified_height());
+                        let deadline = context.current() + OBSERVATION_MAX_AGE;
+                        if observers::check_mounted_floor(
+                            &context,
+                            deadline,
+                            channel_floor,
+                            &remote,
+                        )
+                        .await
+                        {
+                            chain = Some(current.with_min_height(min_floor));
+                            continue;
+                        }
+                        blocks = None;
+                        Err(hellas_chain::QueryError::StateUnavailable(
+                            "mounted channel source behind or silent".into(),
+                        )
+                        .into())
                     }
                     Ok(None) => Ok(()),
                     Err(PaidClientError::SetupEnded(_)) => {
@@ -526,11 +710,9 @@ async fn run_observer(
                     .with_state(|s| (PaidChannelAdmission::of(s), s.cursor().0))
                     .await
                 {
+                    min_floor = min_floor.max(floor);
                     if admission == PaidChannelAdmission::Settled {
-                        if let Some(owner) = &daemon {
-                            owner.finish(floor).await;
-                        }
-                        break;
+                        continue;
                     }
                     if let Some(owner) = &daemon {
                         owner.publish(client, admission).await;
@@ -546,6 +728,8 @@ async fn run_observer(
             }
             tracing::debug!(%error, "paid client observation unavailable");
         }
+        // Release the shared observation permit before waiting to reconnect or retry.
+        drop(permit.take());
         if chain.is_none() || step.is_err() {
             let cursor = match journal.cursor().await {
                 Ok(cursor) => cursor,
@@ -556,24 +740,33 @@ async fn run_observer(
                     break;
                 }
             };
-            let deadline = context.current() + OBSERVATION_MAX_AGE;
             let verified = chain
                 .as_ref()
                 .map_or(0, |chain| chain.client().verified_height());
-            let floor = health.reconnect_floor(cursor).max(verified);
-            match observation_source(&mut config, &context, deadline, floor).await {
-                Ok(next) => {
+            min_floor = min_floor.max(cursor).max(verified);
+            let floor = health.reconnect_floor(cursor).max(min_floor);
+            let deadline = context.current() + OBSERVATION_MAX_AGE;
+            let rotate = !std::mem::replace(&mut fresh_routes, false);
+            let reconnected = tokio::select! {
+                result = observation_source(&mut config, &context, deadline, floor, rotate) => Some(result),
+                () = route_changed(&mut routes) => None,
+            };
+            match reconnected {
+                None => continue,
+                Some(Ok(next)) => {
                     let first = chain.is_none();
+                    min_floor = min_floor.max(next.verified_height());
                     blocks = Some(next.watch_finalized());
                     chain = Some(WorkBlocks::new(next).with_min_height(floor));
                     if first {
                         continue;
                     }
                 }
-                Err(error) => tracing::debug!(%error, "waiting for a verified remote chain source"),
+                Some(Err(error)) => {
+                    tracing::debug!(%error, "waiting for a verified remote chain source")
+                }
             }
         }
-        drop(permit);
         // Poll before the last locally observed advance ages out.
         let client = match &journal {
             ObserverJournal::Channel(client) => Some(client),
@@ -585,12 +778,33 @@ async fn run_observer(
         };
         let poll = OBSERVATION_POLL.min(left / 2).max(OBSERVATION_SETUP_POLL);
         next_wake(&context, blocks.as_mut(), poll, async {
-            match client {
-                Some(client) => client.defense_requested().await,
-                None => std::future::pending().await,
+            tokio::select! {
+                () = async {
+                    match client {
+                        Some(client) => client.defense_requested().await,
+                        None => std::future::pending().await,
+                    }
+                } => {},
+                () = route_changed(&mut routes) => {},
             }
         })
         .await;
+    }
+}
+
+/// Wait for a committed route publication, disabling the watch cleanly if its
+/// sender closes so reconnects and polling never wake early or stall.
+async fn route_changed(
+    routes: &mut Option<tokio::sync::watch::Receiver<hellas_chain::chain_dir::ChainDir>>,
+) {
+    match routes {
+        Some(rx) => {
+            if rx.changed().await.is_err() {
+                *routes = None;
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending::<()>().await,
     }
 }
 
@@ -600,8 +814,11 @@ async fn observation_source(
     context: &commonware_runtime::tokio::Context,
     deadline: std::time::SystemTime,
     floor: u64,
+    rotate: bool,
 ) -> std::result::Result<RemoteLightClient, hellas_chain::QueryError> {
-    config.chain.rotate_validators();
+    if rotate {
+        config.chain.rotate_validators();
+    }
     crate::client_chain::connect_at(config, context, deadline, floor).await
 }
 
@@ -626,16 +843,36 @@ async fn check_payment_window(client: &ClientService, work_id: hellas_auth::Dige
         .await?
 }
 
+/// Reopening a tracked purchase can finish its own signed split. A target
+/// binding alone carries no permission to allocate or replay a split.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OpenFunding {
+    Fresh,
+    Replay([u8; 16]),
+    Retained,
+}
+
+impl OpenFunding {
+    fn replay(self) -> Option<[u8; 16]> {
+        match self {
+            Self::Replay(id) => Some(id),
+            Self::Fresh | Self::Retained => None,
+        }
+    }
+}
+
 pub(crate) struct OpenIntent<'a> {
     pub(crate) job: Option<Box<crate::job::Job>>,
-    pub(crate) allow_funding: bool,
+    pub(crate) funding: OpenFunding,
     pub(crate) quote: Option<PaidQuote>,
     pub(crate) channels: Option<&'a Arc<ProviderChannels>>,
     pub(crate) before_open: Option<crate::client_owner::FundingBinding<'a>>,
+    /// Set before this open asks to fund, or signs a channel payment.
+    pub(crate) signing: Option<&'a AtomicBool>,
 }
 
-/// The empty content a recovery-only run reads.
-pub(crate) fn empty_content() -> (LocalStore, Scope) {
+/// The empty content recovered jobs without a program read.
+fn empty_content() -> (LocalStore, Scope) {
     (
         LocalStore::Memory(hellas_store::content::MemoryStore::new(
             hellas_store::content::Reservations::ram(
@@ -654,19 +891,59 @@ pub enum SessionOpenMode<'a> {
 }
 
 impl PaidWorkSession {
-    pub(crate) fn managed_channel(&self) -> Option<Arc<observers::ObservedChannel>> {
-        match &self.observer {
-            Some(SessionObserver::Daemon(channel)) => Some(channel.clone()),
-            _ => None,
+    /// Exercise the live transport and payment driver against an already mounted test channel.
+    #[cfg(feature = "integration-tests")]
+    pub fn for_test(
+        args: PaidWorkOptions,
+        endpoint: Endpoint,
+        setup_id: SetupId,
+        descriptor: WorkChannelDescriptor,
+        policy: ProviderChannelPolicy,
+        client: ClientService,
+    ) -> Self {
+        let dialer = Arc::new(ProviderDialer::new(
+            args.provider.node,
+            args.provider_addrs.clone(),
+            endpoint,
+            args.trust(),
+            args.context.clone(),
+        ));
+        Self {
+            provider_assurance: hellas_rpc::Assurance::ProducerSigned,
+            args,
+            setup_id,
+            descriptor,
+            policy,
+            dialer,
+            client,
+            observer: None,
+            needs_recovery: true,
         }
+    }
+
+    pub(crate) fn managed_channel(&self) -> Option<Arc<observers::ObservedChannel>> {
+        self.observer.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn client_for_test(&self) -> ClientService {
+        self.client.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_observer_for_test(
+        &mut self,
+        observer: Option<Arc<observers::ObservedChannel>>,
+    ) {
+        self.observer = observer;
     }
 
     pub(crate) async fn admission(&self) -> Result<PaidChannelAdmission> {
         self.with_state(PaidChannelAdmission::of).await
     }
 
-    pub(crate) fn state_key(&self) -> String {
-        self.args.config.chain.state_key()
+    pub(crate) fn chain(&self) -> &hellas_chain::chain_dir::ChainDir {
+        &self.args.config.chain
     }
 
     pub(crate) fn execution_target(&self) -> crate::execution::ExecutionTarget {
@@ -691,10 +968,10 @@ impl PaidWorkSession {
         mode: SessionOpenMode<'_>,
         funding: SessionFundingOptions,
     ) -> impl Future<Output = Result<Self>> {
-        let (job, allow_funding) = match mode {
-            SessionOpenMode::Any => (None, true),
-            SessionOpenMode::Job(job) => (Some(Box::new(job.clone())), true),
-            SessionOpenMode::Retained => (None, false),
+        let (job, open_funding) = match mode {
+            SessionOpenMode::Any => (None, OpenFunding::Fresh),
+            SessionOpenMode::Job(job) => (Some(Box::new(job.clone())), OpenFunding::Fresh),
+            SessionOpenMode::Retained => (None, OpenFunding::Retained),
         };
         Self::open_inner(
             args,
@@ -703,19 +980,20 @@ impl PaidWorkSession {
             owner,
             OpenIntent {
                 job,
-                allow_funding,
+                funding: open_funding,
                 quote: None,
                 channels: None,
                 before_open: None,
+                signing: None,
             },
             funding,
             None,
         )
     }
 
-    /// `before_open` runs after selected-policy admission and application
-    /// reservation, so a refusal there leaves no signature and no reservation
-    /// behind. The earlier of the caller's deadline and the session's
+    /// For a fresh split, `before_open` runs after admission and approval,
+    /// before signing. A binding failure preserves the reservation for retry.
+    /// The earlier of the caller's deadline and the session's
     /// `timeout` (or [`OPEN_TIMEOUT`] without one) is the one deadline of the
     /// whole open: every stage, from source selection to the initial
     /// observation, shares it. Its expiry is what the open was waiting for
@@ -754,7 +1032,7 @@ impl PaidWorkSession {
     }
 
     async fn open_stages(
-        args: PaidWorkOptions,
+        mut args: PaidWorkOptions,
         endpoint: Endpoint,
         settlement_key: Secp256k1Signer,
         owner: Arc<ClientOwner>,
@@ -762,23 +1040,14 @@ impl PaidWorkSession {
         funding: SessionFundingOptions,
         open: &mut Deadline,
     ) -> Result<Self> {
+        args.validate()?;
+        args.check_owner(&owner, &settlement_key)?;
         if let Some(job) = intent.job.as_deref() {
+            args.require_job(job)?;
             job.validate_content().await?;
         }
-
-        args.validate()?;
         let context = &*args.context;
         let config = &args.config;
-        if owner.chain().as_path() != config.chain.as_path() {
-            return Err(PaidClientError::InvalidOptions(
-                "funding owner belongs to another chain directory",
-            ));
-        }
-        if owner.delegate() != settlement_key.party_key() {
-            return Err(PaidClientError::InvalidOptions(
-                "funding delegate differs from the settlement key",
-            ));
-        }
         let _opening = match intent.channels {
             Some(channels) => Some(channels.opening.lock().await),
             None => None,
@@ -802,7 +1071,11 @@ impl PaidWorkSession {
         if let Some(job) = intent.job.as_deref() {
             job.check_policy(&policy)?;
         }
-        check_client_party(&signed.offer().proposal, owner.principal(), &settlement_key)?;
+        check_client_party(
+            &signed.offer().proposal,
+            owner.principal(),
+            settlement_key.party_key(),
+        )?;
         let setup_id = signed.offer().proposal.setup_id();
         // Fresh and retained offers alike must name the addressed enrollment.
         let trust = args.trust();
@@ -814,8 +1087,12 @@ impl PaidWorkSession {
             .statement
             .root_kind
             .assurance();
-        if let Some(bind) = intent.before_open.take() {
-            bind()?;
+        if intent.channels.is_none()
+            && let Some(bind) = intent.before_open.take()
+        {
+            // Funding consumed the callback before signing. A remaining callback
+            // attaches to a retained setup without replacing a saved reservation.
+            bind(None).await?;
         }
         let dialer = Arc::new(ProviderDialer::new(
             args.provider.node,
@@ -841,13 +1118,15 @@ impl PaidWorkSession {
             policy: policy.clone(),
             dialer: Arc::clone(&dialer),
             client,
-            observer: Some(SessionObserver::Daemon(channel)),
+            observer: Some(channel),
             needs_recovery: true,
         };
         let selected = match setup {
             SessionSetup::Observed(channel) => {
                 drop(_opening);
-                owner.claim(args.provider.node, bundle.funding()).await?;
+                owner
+                    .claim(args.provider, setup_id, bundle.funding())
+                    .await?;
                 let client = channel.attach(context, &dialer).await?;
                 return Ok(attached(client, channel));
             }
@@ -869,11 +1148,16 @@ impl PaidWorkSession {
                 .import_offer(*args.provider.node.as_bytes(), signed.clone())
                 .await?;
         }
-        owner.claim(args.provider.node, bundle.funding()).await?;
+        owner
+            .claim(args.provider, setup_id, bundle.funding())
+            .await?;
         if setup.state().revision() == Some(1) {
+            if let Some(signing) = intent.signing {
+                signing.store(true, Ordering::Release);
+            }
             propose_client_payment(&mut setup, owner.principal(), &settlement_key).await?;
         } else {
-            check_client_party(bundle, owner.principal(), &settlement_key)?;
+            check_client_party(bundle, owner.principal(), settlement_key.party_key())?;
         }
         let revision = setup.state().revision();
         if let Some(channels) = intent.channels {
@@ -904,32 +1188,19 @@ impl PaidWorkSession {
                 "countersigned setup revision",
             ));
         }
-        let (client, descriptor, observer) = observe_standalone(
+        let (client, channel) = observers::mount_scoped_channel(
             &setup_service,
             &policy,
             chain,
             remote,
             &args,
             settlement_key,
+            signed,
             open,
         )
         .await?;
         // No suspension between giving the observer ownership and returning it.
-        Ok(Self {
-            provider_assurance,
-            args,
-            descriptor,
-            setup_id,
-            policy,
-            dialer,
-            client,
-            observer: Some(SessionObserver::Owned(observer)),
-            needs_recovery: true,
-        })
-    }
-
-    pub(crate) fn context(&self) -> &Arc<commonware_runtime::tokio::Context> {
-        &self.args.context
+        Ok(attached(client, channel))
     }
 
     /// Identifies this channel's retained setup for settlement recovery.
@@ -937,15 +1208,14 @@ impl PaidWorkSession {
         self.setup_id
     }
 
-    /// After draining jobs, join a standalone observer and release its journal.
-    /// Daemon sessions borrow the journal from their channel observer.
+    /// After draining jobs, join a scoped observer and release its journal.
+    /// Resident daemon sessions borrow the journal from their channel observer.
     pub async fn shutdown(&mut self) {
-        if self.managed_channel().is_some() {
-            return;
-        }
-        if let Some(SessionObserver::Owned(observer)) = self.observer.take() {
-            observer.abort();
-            let _ = observer.await;
+        if let Some(observer) = self.observer.take() {
+            if !observer.is_scoped() {
+                return;
+            }
+            observer.shutdown_scoped().await;
         }
         // The observer can no longer renew readiness after suspension.
         let _ = self.client.observer().suspend().await;
@@ -968,18 +1238,25 @@ impl PaidWorkSession {
     pub(crate) async fn recover_verified_payment(
         &mut self,
         work: hellas_auth::Digest,
+        certified: bool,
     ) -> Result<bool> {
         let payable = self
             .client
             .with_state(|state| {
-                !state.is_closing()
-                    && state.job_by_id(work).is_some_and(|job| {
-                        job.phase() == hellas_channel::work_store::JobPhase::Verified
-                            && job.result().is_some_and(|(result, _)| {
-                                result.outcome
-                                    == hellas_channel::model::work::WorkResultOutcome::Finished
-                            })
-                    })
+                // A Certified terminal may have committed before the provider
+                // received its certificate. pay_on resends exactly those bytes.
+                state
+                    .payment(work)
+                    .is_some_and(|p| p.certificate.payer == state.side())
+                    || (!certified
+                        && !state.is_closing()
+                        && state.job_by_id(work).is_some_and(|job| {
+                            job.phase() == hellas_channel::work_store::JobPhase::Verified
+                                && job.result().is_some_and(|(result, _)| {
+                                    result.outcome
+                                        == hellas_channel::model::work::WorkResultOutcome::Finished
+                                })
+                        }))
             })
             .await?;
         if !payable {
@@ -996,26 +1273,68 @@ impl PaidWorkSession {
         proposed: &Arc<AtomicBool>,
         purchase: Option<&mut crate::transact::Purchase>,
     ) -> std::result::Result<PaidDelivery, crate::transact::TransactError> {
-        if let Some(purchase) = purchase.as_deref() {
-            purchase.ensure_chain(self)?;
+        let prepared = crate::transact::begin(self, job, signer, purchase).await?;
+        self.needs_recovery = true;
+        let content = job.content();
+        Ok(self
+            .deliver(prepared, &content, job.source_hints(), None, Some(proposed))
+            .await?)
+    }
+
+    /// Continue the exact proposal `purchase` recorded for `job`, its original
+    /// input. The catalog holds that proposal before the channel does, so an
+    /// interrupted one may still be unsent and goes out under the same nonce.
+    /// `None` means the channel used the nonce and no longer holds the work.
+    pub(crate) async fn resume_job(
+        &mut self,
+        job: &crate::job::Job,
+        signer: &hellas_auth::ProducerSigningKey,
+        proposed: &Arc<AtomicBool>,
+        purchase: &crate::transact::Purchase,
+    ) -> std::result::Result<Option<PaidDelivery>, crate::transact::TransactError> {
+        let Some((nonce, request)) = purchase.proposal(self.descriptor.channel().id())? else {
+            return Ok(None);
+        };
+        let prepared = crate::transact::prepare(self, job, signer, nonce, Some(purchase))?;
+        if prepared.request.commitment()?.digest() != request {
+            return Err(crate::transact::PurchaseError::Identity.into());
         }
-        let quoted = self.descriptor.fixed_price();
-        if quoted != job.price() {
-            return Err(crate::transact::TransactError::Price {
-                quoted,
-                requested: job.price(),
-            });
+        let accepted = purchase.work_id();
+        let (work, next) = self
+            .with_state(|state| {
+                let work = state
+                    .jobs_paid_by(state.side())
+                    .find(|held| {
+                        held.authorization().proposal_nonce == nonce
+                            && held.authorization().request_commitment == request
+                            && accepted.is_none_or(|work| work == held.work_id())
+                    })
+                    .map(|held| held.work_id());
+                let last = state.proposal_nonce_high_water(state.side());
+                (work, last.checked_add(1))
+            })
+            .await?;
+        if work.is_none() && (accepted.is_some() || next != Some(nonce)) {
+            return Ok(None);
         }
-        let (nonce, prepared) =
-            crate::transact::prepare(self, job, signer, false, purchase.as_deref()).await?;
-        if let Some(purchase) = purchase {
-            purchase.begin(
-                self.descriptor.channel().id(),
-                self.setup_id,
-                nonce,
-                prepared.request.commitment()?.digest(),
-            )?;
-        }
+        self.needs_recovery = true;
+        let content = job.content();
+        let delivery = self
+            .deliver(prepared, &content, job.source_hints(), work, Some(proposed))
+            .await?;
+        Ok(Some(delivery))
+    }
+
+    /// Check `prepared` against this channel, then propose it, or resume the
+    /// `retained` job it belongs to.
+    async fn deliver(
+        &mut self,
+        prepared: PreparedInvocation,
+        content: &(LocalStore, Scope),
+        hints: &hellas_store::content::SourceHints,
+        retained: Option<hellas_auth::Digest>,
+        proposed: Option<&Arc<AtomicBool>>,
+    ) -> Result<PaidDelivery> {
         check_request(
             &self.policy,
             &prepared,
@@ -1028,24 +1347,61 @@ impl PaidWorkSession {
             ),
         )?;
         let ready = fresh_readiness(&self.args, &self.client).await?;
-        self.needs_recovery = true;
-        Ok(propose_paid_job(
+        propose_paid_job(
             self.setup_id,
             prepared,
-            &job.content(),
+            content,
             &self.dialer,
             &self.args,
             &mut self.client,
             &ready,
-            JobLookup::New,
-            Some(proposed),
-            job.source_hints(),
+            retained,
+            proposed,
+            hints,
         )
-        .await?)
+        .await
+    }
+
+    #[cfg(any(test, feature = "integration-tests"))]
+    pub(crate) fn context_for_test(&self) -> Arc<commonware_runtime::tokio::Context> {
+        self.args.context.clone()
+    }
+
+    /// Run one prepared request that no job or purchase tracks.
+    #[cfg(any(test, feature = "integration-tests"))]
+    pub async fn run_for_test(
+        &mut self,
+        prepared: PreparedInvocation,
+        content: &(LocalStore, Scope),
+        progress: Option<hellas_channel::work::PaidProgress>,
+    ) -> Result<PaidWorkResult> {
+        self.needs_recovery = true;
+        let delivery = self
+            .deliver(prepared, content, &Default::default(), None, None)
+            .await?;
+        let result = delivery
+            .collect(progress.as_ref(), None, None, None)
+            .await?;
+        self.pay(result).await
+    }
+
+    /// Cloned backends share a session slot. A different pin policy needs
+    /// its own dialer so every subsequent connection enforces those pins.
+    pub(crate) fn matches_trust(&self, options: &PaidWorkOptions) -> bool {
+        self.args.provider == options.provider
+            && self.args.apple_policy == options.apple_policy
+            && self.provider_assurance
+                >= required_assurance(options.assurance, &options.apple_policy)
     }
 
     pub(crate) fn assurance(&self) -> hellas_rpc::Assurance {
         self.provider_assurance
+    }
+
+    /// The enrollment checked at session open can be verified again offline.
+    pub(crate) fn apple_enrollment(&self) -> Option<&hellas_rpc::ProviderEnrollmentBundle> {
+        let provider = &self.observer.as_ref()?.signed.offer().provider;
+        (self.provider_assurance == hellas_rpc::Assurance::AppleAppAttest).then_some(provider)
     }
 
     pub(crate) async fn pay(&mut self, mut result: PaidWorkResult) -> Result<PaidWorkResult> {
@@ -1069,44 +1425,13 @@ impl PaidWorkSession {
         self.needs_recovery
     }
 
-    /// Runs a request and pays only after verifying its complete result.
-    /// With `recover`, resume payable journaled work first and admit this as a new
-    /// job; otherwise reuse a still-active job matching the input. `None` only
-    /// performs recovery. Prefixes are authenticated before incremental delivery.
-    pub async fn run(
-        &mut self,
-        prepared: Option<PreparedInvocation>,
-        content: &(LocalStore, Scope),
-        recover: bool,
-        progress: Option<hellas_channel::work::PaidProgress>,
-    ) -> Result<Option<PaidWorkResult>> {
-        let hints = Default::default();
-        self.run_prepared(
-            prepared.map(|input| (input, &hints)),
-            content,
-            recover,
-            progress,
-            None,
-            None,
-            None,
-        )
-        .await
-    }
-
-    /// Like `run`, also marking `proposed` before a proposal can leave the process,
-    /// and reporting the provider's acceptance of `prepared` to `accepted`.
-    /// A caller using cancellation must continue payment/recovery once it is set.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn run_prepared(
-        &mut self,
-        prepared: Option<(PreparedInvocation, &hellas_store::content::SourceHints)>,
-        content: &(LocalStore, Scope),
-        recover: bool,
-        progress: Option<hellas_channel::work::PaidProgress>,
-        accepted: Option<crate::transact::Accepted>,
-        proposed: Option<&Arc<AtomicBool>>,
-        purchase: Option<&mut crate::transact::Purchase>,
-    ) -> Result<Option<PaidWorkResult>> {
+    /// Finish what earlier requests left on this channel: resend its last
+    /// payment, then collect and pay for each retained job that still can be.
+    /// This proposes no new work.
+    pub async fn recover_retained(&mut self) -> Result<()> {
+        if !self.needs_recovery || self.with_state(|state| state.is_closing()).await? {
+            return Ok(());
+        }
         let Self {
             provider_assurance,
             args,
@@ -1115,13 +1440,177 @@ impl PaidWorkSession {
             policy,
             dialer,
             client,
-            needs_recovery,
             ..
         } = self;
-        if let Some((prepared, _)) = prepared.as_ref() {
+        // A fresh job still depends on the provider seeing the preceding
+        // certificate. A lost acknowledgement never requires fresh admission:
+        // these exact certificate bytes are already durable on the client.
+        let last = client
+            .with_state(|state| {
+                state
+                    .last_payment(state.side())
+                    .map(|payment| payment.work_id)
+            })
+            .await?;
+        if let Some(work_id) = last {
+            pay_on(dialer, client, work_id).await?;
+        }
+        let ready = fresh_readiness(args, client).await?;
+        enum RecoveredJob {
+            /// The result was delivered, verified and committed before the
+            /// restart; only its payment is outstanding, and settling it
+            /// needs none of the payload a Fetch journal strips.
+            Delivered(hellas_auth::Digest),
+            Failed(hellas_auth::Digest, hellas_auth::Digest),
+            /// No payload and no result: the job can neither execute nor
+            /// settle. Its evidence is retained until the payment deadline
+            /// filters it out, without blocking every later request.
+            Unrecoverable(hellas_auth::Digest),
+            Replay(
+                hellas_auth::Digest,
+                hellas_channel::work_store::JobPhase,
+                Box<PreparedInvocation>,
+            ),
+        }
+        let mut expired = Vec::new();
+        let pending = client
+            .with_state(|state| {
+                state
+                    .jobs_paid_by(state.side())
+                    .filter(|job| {
+                        // The journal forbids signing payment after this height.
+                        // Keep the evidence, but do not let an unpayable old job
+                        // prevent this channel from serving a new request. Retained
+                        // certificates are re-sent separately above.
+                        let failed = job.result().is_some_and(|(result, _)| {
+                            result.outcome == hellas_channel::model::work::WorkResultOutcome::Failed
+                        });
+                        let deadline = state
+                            .channel()
+                            .deadlines(job.authorization())
+                            .map(|d| d.payment.get());
+                        let payable = deadline
+                            .as_ref()
+                            .is_ok_and(|pending| *pending >= state.cursor().0);
+                        if !payable && !failed {
+                            expired.push((job.work_id(), deadline));
+                        }
+                        failed || payable
+                    })
+                    .map(|job| (job.work_id(), job.authorization().request_commitment))
+                    .collect::<Vec<_>>()
+            })
+            .await?;
+        for (work, deadline) in expired {
+            tracing::info!(
+                work_id = %hex::encode(work.as_bytes()),
+                payment_deadline = ?deadline,
+                "retaining expired unpaid job without retrying execution",
+            );
+        }
+        let journals = args.journal_root();
+        for (work, request) in pending {
+            // Only the tracked driver can commit its delivery before payment.
+            if is_tracked(&journals, descriptor.channel().id(), request)? {
+                continue;
+            }
+            let recovered = {
+                let mut endpoint = client.client().await?;
+                let settled = endpoint.state().job_by_id(work).is_some_and(|job| {
+                    job.phase() == hellas_channel::work_store::JobPhase::Verified
+                        || job.result().is_some_and(|(result, _)| {
+                            result.outcome == hellas_channel::model::work::WorkResultOutcome::Failed
+                        })
+                });
+                if !settled {
+                    endpoint.load_retained_input(work).await?;
+                }
+                let job = endpoint
+                    .state()
+                    .job_by_id(work)
+                    .ok_or(PaidClientError::MissingState("recovered job"))?;
+                (|job: &hellas_channel::work_store::JobState| {
+                    if let Some((result, _)) = job.result()
+                        && result.outcome == hellas_channel::model::work::WorkResultOutcome::Failed
+                    {
+                        return Ok(RecoveredJob::Failed(
+                            job.work_id(),
+                            result.transcript_content.id,
+                        ));
+                    }
+                    // Fetch journals retain accounting only. A restart cannot
+                    // reconstruct a lost request or authorize another
+                    // execution, but an already delivered result still
+                    // settles: signing payment needs no payload.
+                    if job.prepared_input().is_empty()
+                        || job.phase() == hellas_channel::work_store::JobPhase::Verified
+                    {
+                        return Ok(
+                            if job.phase() == hellas_channel::work_store::JobPhase::Verified {
+                                RecoveredJob::Delivered(job.work_id())
+                            } else {
+                                RecoveredJob::Unrecoverable(job.work_id())
+                            },
+                        );
+                    }
+                    PreparedInvocation::from_canonical_bytes(
+                        job.prepared_input(),
+                        hellas_channel::content::MAX_CONTENT_BYTES,
+                    )
+                    .map(|input| RecoveredJob::Replay(job.work_id(), job.phase(), Box::new(input)))
+                    .map_err(PaidClientError::from)
+                })(job)?
+            };
+            let (work_id, phase, pending) = match recovered {
+                RecoveredJob::Failed(work_id, evidence) => {
+                    client.client().await?.rejected(work_id, evidence).await?;
+                    continue;
+                }
+                RecoveredJob::Delivered(work_id) => {
+                    pay_on(dialer, client, work_id).await?;
+                    continue;
+                }
+                RecoveredJob::Unrecoverable(work_id) => {
+                    tracing::warn!(
+                        %work_id,
+                        "retaining an unpaid job whose request payload is lost; \
+                         it can neither execute nor settle before its payment deadline"
+                    );
+                    continue;
+                }
+                RecoveredJob::Replay(work_id, phase, input) => (work_id, phase, *input),
+            };
+            // A retained half-signed job resumes from its own durable
+            // closure. Missing content is unresolved, never an empty
+            // program: uploading a fabricated root would sign for work
+            // this process cannot produce.
+            let retained_upload = phase == hellas_channel::work_store::JobPhase::HalfSigned
+                && client
+                    .with_state(|state| {
+                        state
+                            .job_by_id(work_id)
+                            .is_some_and(|job| job.authorization().retention.should_retain())
+                    })
+                    .await?;
+            let job_content = if retained_upload {
+                let content = client.client().await?.retained_content(work_id)?;
+                match content {
+                    Some(content) => content,
+                    None => {
+                        tracing::warn!(
+                            %work_id,
+                            "retaining an unpaid job whose upload never completed; \
+                             it is unresolved rather than an empty program"
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                empty_content()
+            };
             check_request(
                 policy,
-                prepared,
+                &pending,
                 *provider_assurance,
                 hellas_auth::PublicKey::Secp256k1(
                     descriptor
@@ -1130,282 +1619,70 @@ impl PaidWorkSession {
                         .to_bytes(),
                 ),
             )?;
-        }
-        // A fresh job still depends on the provider seeing the preceding
-        // certificate. Repair its acknowledgement even without active-job replay.
-        if client.with_state(|state| state.is_closing()).await? {
-            return if prepared.is_none() {
-                Ok(None)
-            } else {
-                Err(hellas_channel::work::EndpointError::NotAdmitting.into())
-            };
-        }
-        if *needs_recovery
-            && let Some(work_id) = client
-                .with_state(|state| {
-                    state
-                        .last_payment(state.side())
-                        .map(|payment| payment.work_id)
-                })
-                .await?
-        {
-            // A lost acknowledgement never requires fresh admission: these
-            // exact certificate bytes are already durable on the client.
-            pay_on(dialer, client, work_id).await?;
-        }
-        let ready = fresh_readiness(args, client).await?;
-        if recover && *needs_recovery {
-            enum RecoveredJob {
-                /// The result was delivered, verified and committed before the
-                /// restart; only its payment is outstanding, and settling it
-                /// needs none of the payload a Fetch journal strips.
-                Delivered(hellas_auth::Digest),
-                Failed(hellas_auth::Digest, hellas_auth::Digest),
-                /// No payload and no result: the job can neither execute nor
-                /// settle. Its evidence is retained until the payment deadline
-                /// filters it out, without blocking every later request.
-                Unrecoverable(hellas_auth::Digest),
-                Replay(
-                    hellas_auth::Digest,
-                    hellas_channel::work_store::JobPhase,
-                    Box<PreparedInvocation>,
-                ),
-            }
-            let pending = client
-                .with_state(|state| {
-                    state
-                        .jobs_paid_by(state.side())
-                        .filter(|job| {
-                            // The journal forbids signing payment after this height.
-                            // Keep the evidence, but do not let an unpayable old job
-                            // prevent this channel from serving a new request. Retained
-                            // certificates are re-sent separately above.
-                            let failed = job.result().is_some_and(|(result, _)| {
-                                result.outcome
-                                    == hellas_channel::model::work::WorkResultOutcome::Failed
-                            });
-                            let deadline = state
-                                .channel()
-                                .deadlines(job.authorization())
-                                .map(|d| d.payment.get());
-                            let payable = deadline
-                                .as_ref()
-                                .is_ok_and(|pending| *pending >= state.cursor().0);
-                            if !payable && !failed {
-                                tracing::info!(
-                                    work_id = %hex::encode(job.work_id().as_bytes()),
-                                    payment_deadline = ?deadline,
-                                    "retaining expired unpaid job without retrying execution",
-                                );
-                            }
-                            failed || payable
-                        })
-                        .map(|job| job.work_id())
-                        .collect::<Vec<_>>()
-                })
-                .await?;
-            for work in pending {
-                let recovered = {
-                    let mut endpoint = client.client().await?;
-                    let settled = endpoint.state().job_by_id(work).is_some_and(|job| {
-                        job.phase() == hellas_channel::work_store::JobPhase::Verified
-                            || job.result().is_some_and(|(result, _)| {
-                                result.outcome
-                                    == hellas_channel::model::work::WorkResultOutcome::Failed
-                            })
-                    });
-                    if !settled {
-                        endpoint.load_retained_input(work).await?;
-                    }
-                    let job = endpoint
-                        .state()
-                        .job_by_id(work)
-                        .ok_or(PaidClientError::MissingState("recovered job"))?;
-                    (|job: &hellas_channel::work_store::JobState| {
-                        if let Some((result, _)) = job.result()
-                            && result.outcome
-                                == hellas_channel::model::work::WorkResultOutcome::Failed
-                        {
-                            return Ok(RecoveredJob::Failed(
-                                job.work_id(),
-                                result.transcript_content.id,
-                            ));
-                        }
-                        // Fetch journals retain accounting only. A restart cannot
-                        // reconstruct a lost request or authorize another
-                        // execution, but an already delivered result still
-                        // settles: signing payment needs no payload.
-                        if job.prepared_input().is_empty()
-                            || job.phase() == hellas_channel::work_store::JobPhase::Verified
-                        {
-                            return Ok(
-                                if job.phase() == hellas_channel::work_store::JobPhase::Verified {
-                                    RecoveredJob::Delivered(job.work_id())
-                                } else {
-                                    RecoveredJob::Unrecoverable(job.work_id())
-                                },
-                            );
-                        }
-                        PreparedInvocation::from_canonical_bytes(
-                            job.prepared_input(),
-                            hellas_channel::content::MAX_CONTENT_BYTES,
-                        )
-                        .map(|input| {
-                            RecoveredJob::Replay(job.work_id(), job.phase(), Box::new(input))
-                        })
-                        .map_err(PaidClientError::from)
-                    })(job)?
-                };
-                let (work_id, phase, pending) = match recovered {
-                    RecoveredJob::Failed(work_id, evidence) => {
-                        client.client().await?.rejected(work_id, evidence).await?;
-                        continue;
-                    }
-                    RecoveredJob::Delivered(work_id) => {
-                        pay_on(dialer, client, work_id).await?;
-                        continue;
-                    }
-                    RecoveredJob::Unrecoverable(work_id) => {
-                        tracing::warn!(
-                            %work_id,
-                            "retaining an unpaid job whose request payload is lost; \
-                             it can neither execute nor settle before its payment deadline"
-                        );
-                        continue;
-                    }
-                    RecoveredJob::Replay(work_id, phase, input) => (work_id, phase, *input),
-                };
-                // A retained half-signed job resumes from its own durable
-                // closure. Missing content is unresolved, never an empty
-                // program: uploading a fabricated root would sign for work
-                // this process cannot produce.
-                let retained_upload = phase == hellas_channel::work_store::JobPhase::HalfSigned
-                    && client
-                        .with_state(|state| {
-                            state
-                                .job_by_id(work_id)
-                                .is_some_and(|job| job.authorization().retention.should_retain())
-                        })
-                        .await?;
-                let job_content = if retained_upload {
-                    match client.client().await?.retained_content(work_id)? {
-                        Some(content) => content,
-                        None => {
-                            tracing::warn!(
-                                %work_id,
-                                "retaining an unpaid job whose upload never completed; \
-                                 it is unresolved rather than an empty program"
-                            );
-                            continue;
-                        }
-                    }
-                } else {
-                    content.clone()
-                };
-                check_request(
-                    policy,
-                    &pending,
-                    *provider_assurance,
-                    hellas_auth::PublicKey::Secp256k1(
-                        descriptor
-                            .channel()
-                            .signer(hellas_kernel::Side::A)
-                            .to_bytes(),
-                    ),
-                )?;
-                let result = execute_paid_job(
+            let result = async {
+                let delivery = propose_paid_job(
                     *setup_id,
                     pending,
                     &job_content,
+                    dialer,
+                    args,
+                    client,
+                    &ready,
+                    Some(work_id),
+                    None,
                     &Default::default(),
-                    dialer,
-                    args,
-                    client,
-                    &ready,
-                    None,
-                    None,
-                    JobLookup::Retained(work_id),
-                    None,
-                    None,
                 )
-                .await;
-                if let Err(error) = &result
-                    && ((phase == hellas_channel::work_store::JobPhase::HalfSigned
-                        && matches!(
-                            error,
-                            PaidClientError::Propose(hellas_channel::work::ProposeError::Refused {
-                                refusal,
-                                ..
-                            }) if !refusal.is_retryable()
-                        ))
-                        || permanently_refused_delivery(error))
-                {
-                    // Keep the signed evidence without deciding that an unpaid
-                    // job was paid or cancelled. A permanent provider refusal
-                    // cannot be repaired by blocking every later request here.
-                    tracing::info!(%work_id, %error, "retaining an unpaid job refused by the provider");
-                    continue;
-                }
-                if !matches!(&result, Err(PaidClientError::InvocationFailed { .. })) {
-                    result?;
-                }
-            }
-        }
-        // Keep recovery armed across any error or cancellation after acceptance.
-        // A caller that declined recovery keeps the flag for a later run.
-        if prepared.is_some() {
-            *needs_recovery = true;
-        }
-        let result = match prepared {
-            Some((prepared, hints)) => {
-                let ready = fresh_readiness(args, client).await?;
-                execute_paid_job(
-                    *setup_id,
-                    prepared,
-                    content,
-                    hints,
-                    dialer,
-                    args,
-                    client,
-                    &ready,
-                    progress.as_ref(),
-                    accepted.as_ref(),
-                    if recover {
-                        JobLookup::New
-                    } else {
-                        JobLookup::PreparedInput
-                    },
-                    proposed,
-                    purchase,
-                )
-                .await
-                .map(Some)
-            }
-            None => Ok(None),
-        };
-        if (recover && result.is_ok())
-            || matches!(
-                &result,
-                Ok(Some(_)) | Err(PaidClientError::InvocationFailed { .. })
-            )
-        {
-            *needs_recovery = client
-                .with_state(|state| {
-                    state.jobs_paid_by(state.side()).any(|job| {
-                        job.result().is_some_and(|(result, _)| {
-                            result.outcome == hellas_channel::model::work::WorkResultOutcome::Failed
-                        }) || (state
-                            .channel()
-                            .deadlines(job.authorization())
-                            .is_ok_and(|d| d.payment.get() >= state.cursor().0)
-                            && (!job.prepared_input().is_empty()
-                                || job.result().is_some()
-                                || state.retained_roots().contains_key(&job.work_id())))
-                    })
-                })
                 .await?;
+                let result = delivery.collect(None, None, None, None).await?;
+                if result.payable {
+                    pay_on(dialer, client, result.work_id).await?;
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(error) = &result
+                && ((phase == hellas_channel::work_store::JobPhase::HalfSigned
+                    && matches!(
+                        error,
+                        PaidClientError::Propose(hellas_channel::work::ProposeError::Refused {
+                            refusal,
+                            ..
+                        }) if !refusal.is_retryable()
+                    ))
+                    || permanently_refused_delivery(error))
+            {
+                // Keep the signed evidence without deciding that an unpaid
+                // job was paid or cancelled. A permanent provider refusal
+                // cannot be repaired by blocking every later request here.
+                tracing::info!(%work_id, %error, "retaining an unpaid job refused by the provider");
+                continue;
+            }
+            if !matches!(&result, Err(PaidClientError::InvocationFailed { .. })) {
+                result?;
+            }
         }
-        result
+        self.refresh_recovery().await
+    }
+
+    /// Keep recovery armed only while this channel holds work it could finish.
+    async fn refresh_recovery(&mut self) -> Result<()> {
+        self.needs_recovery = self
+            .client
+            .with_state(|state| {
+                state.jobs_paid_by(state.side()).any(|job| {
+                    job.result().is_some_and(|(result, _)| {
+                        result.outcome == hellas_channel::model::work::WorkResultOutcome::Failed
+                    }) || (state
+                        .channel()
+                        .deadlines(job.authorization())
+                        .is_ok_and(|d| d.payment.get() >= state.cursor().0)
+                        && (!job.prepared_input().is_empty()
+                            || job.result().is_some()
+                            || state.retained_roots().contains_key(&job.work_id())))
+                })
+            })
+            .await?;
+        Ok(())
     }
 }
 
@@ -1461,43 +1738,15 @@ async fn pay_on(
     Ok(pay_for_result(dialer.work().await?, client, work_id).await?)
 }
 
-enum JobLookup {
-    Retained(hellas_auth::Digest),
-    PreparedInput,
-    New,
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn execute_paid_job(
-    setup_id: SetupId,
-    prepared: PreparedInvocation,
-    content: &(LocalStore, Scope),
-    hints: &hellas_store::content::SourceHints,
-    dialer: &Arc<ProviderDialer>,
-    args: &PaidWorkOptions,
-    client: &mut ClientService,
-    ready: &hellas_channel::model::setup::ReadyChannel,
-    progress: Option<&hellas_channel::work::PaidProgress>,
-    accepted: Option<&crate::transact::Accepted>,
-    lookup: JobLookup,
-    proposed: Option<&Arc<AtomicBool>>,
-    purchase: Option<&mut crate::transact::Purchase>,
-) -> Result<PaidWorkResult> {
-    let delivery = propose_paid_job(
-        setup_id, prepared, content, dialer, args, client, ready, lookup, proposed, hints,
-    )
-    .await?;
-    let mut purchase = purchase;
-    let mut result = delivery
-        .collect(progress, accepted, None, purchase.as_deref_mut())
-        .await?;
-    if result.payable {
-        result.credited_cumulative = pay_on(dialer, client, result.work_id).await?;
-        if let Some(purchase) = purchase {
-            purchase.paid(result.work_id)?;
-        }
-    }
-    Ok(result)
+fn is_tracked(
+    journals: &StoreLocation,
+    channel: hellas_auth::Digest,
+    request: hellas_auth::Digest,
+) -> Result<bool> {
+    use hellas_channel::work_store::channel::purchase::PurchaseTracking;
+    Ok(PurchaseTracking::new(journals, channel, request)
+        .registered()
+        .map_err(crate::transact::PurchaseError::from)?)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1509,56 +1758,31 @@ async fn propose_paid_job(
     args: &PaidWorkOptions,
     client: &mut ClientService,
     ready: &hellas_channel::model::setup::ReadyChannel,
-    lookup: JobLookup,
+    retained: Option<hellas_auth::Digest>,
     proposed: Option<&Arc<AtomicBool>>,
     hints: &hellas_store::content::SourceHints,
 ) -> Result<PaidDelivery> {
-    let prepared_bytes = prepared.canonical_bytes()?;
-    let current = client.with_state(|state| state.cursor().0).await?;
     let proposal = JobProposal {
         prepared_input: prepared,
     };
-    let existing = client
-        .with_state(|state| {
-            state
-                .jobs_paid_by(state.side())
-                .filter(|job| match &lookup {
-                    JobLookup::Retained(work_id) => job.work_id() == *work_id,
-                    JobLookup::New => false,
-                    JobLookup::PreparedInput => {
-                        job.authorization().input_content
-                            == work_content(hellas_rpc::ContentRef::for_bytes(&prepared_bytes))
-                            && state
-                                .channel()
-                                .deadlines(job.authorization())
-                                .is_ok_and(|d| {
-                                    d.payment.get() >= current
-                                        && (job.phase()
-                                            != hellas_channel::work_store::JobPhase::HalfSigned
-                                            || d.acceptance.get() >= current)
-                                })
-                    }
-                })
-                .map(|job| (job.work_id(), job.phase(), *job.authorization()))
-                .collect::<Vec<_>>()
-        })
-        .await?;
-    if existing.len() > 1 {
-        return Err(PaidClientError::AmbiguousRecovery);
-    }
-    if !existing.is_empty()
-        && let Some(proposed) = proposed
-    {
-        proposed.store(true, Ordering::Release);
-    }
-    if let Some((work_id, _, _)) = existing.first() {
-        client
-            .restore_input(*work_id, ready, &proposal.prepared_input)
-            .await?;
-        tracing::debug!(%work_id, "retained job input restored");
-    }
-    let (work_id, collected) = match existing.first().copied() {
-        Some((work_id, hellas_channel::work_store::JobPhase::HalfSigned, _)) => (
+    let existing = match retained {
+        Some(work_id) => {
+            let phase = client
+                .with_state(|state| state.job_by_id(work_id).map(|job| job.phase()))
+                .await?
+                .ok_or(PaidClientError::MissingState("retained job"))?;
+            if let Some(proposed) = proposed {
+                proposed.store(true, Ordering::Release);
+            }
+            client
+                .restore_input(work_id, ready, &proposal.prepared_input)
+                .await?;
+            Some((work_id, phase))
+        }
+        None => None,
+    };
+    let (work_id, collected) = match existing {
+        Some((work_id, hellas_channel::work_store::JobPhase::HalfSigned)) => (
             propose_on(
                 dialer,
                 client,
@@ -1571,8 +1795,11 @@ async fn propose_paid_job(
             .await?,
             None,
         ),
-        Some((work_id, hellas_channel::work_store::JobPhase::Ready, _))
-        | Some((work_id, hellas_channel::work_store::JobPhase::Verified, _)) => {
+        Some((
+            work_id,
+            hellas_channel::work_store::JobPhase::Ready
+            | hellas_channel::work_store::JobPhase::Verified,
+        )) => {
             let mut endpoint = client.client().await?;
             endpoint
                 .load_retained_transcript(work_id, &proposal.prepared_input)
@@ -1584,7 +1811,7 @@ async fn propose_paid_job(
                 .map(|job| job.transcript.to_vec());
             (work_id, retained)
         }
-        Some((work_id, _, _)) => (work_id, None),
+        Some((work_id, _)) => (work_id, None),
         None => (
             propose_on(dialer, client, &proposal, content, None, hints, proposed).await?,
             None,
@@ -1648,9 +1875,10 @@ impl PaidDelivery {
         let client = &mut client;
         let ready = &ready;
         if let Some(purchase) = purchase.as_deref_mut() {
-            client
-                .with_state(|state| purchase.accepted_work(state))
+            let finding = client
+                .with_state(|state| purchase.accepted(state))
                 .await??;
+            purchase.note(finding).await?;
         }
         if let Some(accepted) = accepted {
             accepted(hellas_rpc::provenance::ExecutionProvenance {
@@ -1748,7 +1976,7 @@ impl PaidDelivery {
                 .rejected(work_id, verified.transcript.id().digest())
                 .await?;
             if let Some(purchase) = purchase {
-                purchase.unpaid(work_id)?;
+                purchase.unpaid(work_id).await?;
             }
             if let hellas_rpc::protocol::invocation::output::Outcome::Failed(reason) =
                 output.outcome
@@ -1870,6 +2098,18 @@ enum SessionSetup {
     Selected(Box<SelectedSetup>),
 }
 
+pub(super) fn open_floor(
+    setups: &offer::RetainedSetups,
+    channels: Option<&Arc<ProviderChannels>>,
+) -> (Option<u64>, u64) {
+    let retained_floor = setups.floor();
+    let floor = setups
+        .settled_floor()
+        .max(channels.map_or(0, |channels| channels.floor()))
+        .max(retained_floor.unwrap_or(0));
+    (retained_floor, floor)
+}
+
 impl OpenIntent<'_> {
     // The funding and setup futures carry kernel witnesses. Allocate each stage
     // outside the session opener's poll frame, including for standalone clients.
@@ -1893,48 +2133,63 @@ impl OpenIntent<'_> {
                     path: journal_root.clone().into_path_buf(),
                     source,
                 })?;
+            funding::check_inventory(owner, args.provider).await?;
             // Retained journals can already depend on a height a fast validator
             // has not reached. Establish that floor before a source is chosen;
             // recovery reads below it would only be refused by the same guard.
-            let setups = offer::RetainedSetups::discover(args).await?;
-            setups.retire_settled(args, owner).await?;
-            let floor = setups
-                .floor()
-                .map(|height| height.max(self.channels.map_or(0, |channels| channels.floor())));
-            let retained = match floor {
-                Some(floor) => {
-                    let remote =
-                        crate::client_chain::connect_at(config, context, open.at, floor).await?;
-                    open.chain = Some(remote.clone());
-                    let chain = WorkBlocks::new(remote.clone()).with_min_height(floor);
-                    setups
-                        .select(&chain)
-                        .await?
-                        .map(|(store, offer)| (remote, store, offer))
-                }
-                None => None,
+            let setups =
+                offer::RetainedSetups::lookup(args, owner.principal(), owner.delegate()).await?;
+            let (retained_floor, mut floor) = open_floor(&setups, self.channels);
+            let retained = if retained_floor.is_some() {
+                let remote =
+                    crate::client_chain::connect_at(config, context, open.at, floor).await?;
+                open.chain = Some(remote.clone());
+                let chain = WorkBlocks::new(remote.clone()).with_min_height(floor);
+                setups
+                    .select(&chain, owner, &mut floor)
+                    .await?
+                    .map(|(store, offer)| (remote, store, offer))
+            } else {
+                None
             };
             let (remote, store, signed) = match retained {
-                Some(retained) => retained,
-                None if !self.allow_funding => {
+                Some((remote, store, signed)) => {
+                    if let OpenFunding::Replay(id) = self.funding {
+                        let duty = crate::client_owner::duty(
+                            &config.chain,
+                            owner.principal(),
+                            owner.delegate(),
+                            args.provider,
+                            store.state().setup_id(),
+                        )
+                        .await?;
+                        if duty.reservation.as_deref() != Some(id.as_slice()) {
+                            return Err(PaidClientError::InputMismatch(
+                                "attempt funding reservation",
+                            ));
+                        }
+                    }
+                    (remote, store, signed)
+                }
+                None if self.funding == OpenFunding::Retained => {
                     return Err(PaidClientError::NoRetainedChannel);
                 }
                 None => {
+                    if let OpenFunding::Replay(id) = self.funding {
+                        owner
+                            .check_replay(args.provider.node, id, funding.approval.as_deref())
+                            .await?;
+                    }
                     // Funding decisions rest on a recent certified tip at or
-                    // above the journal floor; the quote's own height is waited
-                    // for at each tip below.
-                    let (remote, _) = crate::client_chain::connect_recent(
-                        config,
-                        context,
-                        open.at,
-                        floor.unwrap_or(0),
-                    )
-                    .await?;
+                    // above the journal and settled floor; the quote's own
+                    // height is waited for at each tip below.
+                    let (remote, _) =
+                        crate::client_chain::connect_recent(config, context, open.at, floor)
+                            .await?;
                     open.chain = Some(remote.clone());
-                    // A quote the caller kept is used only if it can still fund a
-                    // channel; one of a setup that has since ended, or one past its
-                    // horizon, gives way to a fresh quote.
-                    let cached = match self.quote.take() {
+                    // Expiring a retained offer can restore a pending split.
+                    // Requote with its original delegation in that case.
+                    let cached = match self.quote.take().filter(|_| retained_floor.is_none()) {
                         Some(quote) => quote
                             .fundable(args, settlement_key, owner.principal(), &remote, open)
                             .await
@@ -1973,6 +2228,8 @@ impl OpenIntent<'_> {
                         quote,
                         crate::client_owner::FundingControls {
                             approval: funding.approval.as_deref(),
+                            committed: self.signing,
+                            replay: self.funding.replay(),
                             before_sign: self.before_open.take(),
                         },
                         open,
@@ -1981,8 +2238,11 @@ impl OpenIntent<'_> {
                     check_client_party(
                         &signed.offer().proposal,
                         owner.principal(),
-                        settlement_key,
+                        settlement_key.party_key(),
                     )?;
+                    signed.check()?;
+                    args.trust().verify_enrollment(&signed.offer().provider)?;
+                    owner.stage(args.provider, &signed).await?;
                     let store = SetupStore::open(
                         &args.journal_root(),
                         config.network(),
@@ -1994,7 +2254,7 @@ impl OpenIntent<'_> {
                     (remote, store, signed)
                 }
             };
-            let chain = WorkBlocks::new(remote.clone()).with_min_height(floor.unwrap_or(0));
+            let chain = WorkBlocks::new(remote.clone()).with_min_height(floor);
             Ok((
                 Box::new(SelectedSetup {
                     store,
@@ -2007,159 +2267,6 @@ impl OpenIntent<'_> {
     }
 }
 
-fn observe_standalone<'a>(
-    setup_service: &'a SetupService,
-    policy: &'a ProviderChannelPolicy,
-    chain: WorkBlocks<RemoteLightClient>,
-    remote: RemoteLightClient,
-    args: &'a PaidWorkOptions,
-    settlement_key: Secp256k1Signer,
-    open: &'a mut Deadline,
-) -> futures::future::BoxFuture<
-    'a,
-    Result<(
-        ClientService,
-        WorkChannelDescriptor,
-        tokio::task::JoinHandle<()>,
-    )>,
-> {
-    Box::pin(async move {
-        let config = &args.config;
-        let context = &*args.context;
-        let deadline = open.at;
-        let result = drive_setup(setup_service, policy, &chain, context).await;
-        setup_service.close().await;
-        let (mounted, descriptor) = result?;
-        // A completed setup journal stops at the height that finished the
-        // handshake, while the channel journal it mounted keeps advancing.
-        // The source chosen for the setup floor can therefore be behind the
-        // channel's own cursor by the time the channel is mounted. Reselect
-        // at that cursor before the readiness read: a source below it is
-        // refused by the journal's own height guard, and waiting for the
-        // same fast source to catch up would never mount.
-        // Recheck the applied checkpoint on the selected source. Its archive
-        // can already contain blocks the executor has yet to apply.
-        let channel_floor = mounted.state().cursor().0;
-        let applied = crate::client_chain::applied_height(&remote).await;
-        let (mut remote, chain) = if !matches!(applied, Ok(height) if height >= channel_floor) {
-            let remote = crate::client_chain::connect_at(
-                config,
-                context,
-                deadline,
-                channel_floor.max(remote.verified_height()),
-            )
-            .await?;
-            let chain = WorkBlocks::new(remote.clone()).with_min_height(channel_floor);
-            (remote, chain)
-        } else {
-            (remote, chain.with_min_height(channel_floor))
-        };
-        open.chain = Some(remote.clone());
-        let mut blocks = remote.watch_finalized();
-        let snapshot = crate::client_chain::read_applied(&mut blocks, || {
-            chain.work_channel_snapshot(WorkChannelQuery {
-                edge: descriptor.channel().edge(),
-                funding: Default::default(),
-            })
-        })
-        .await?;
-        let ready = descriptor.check_ready(&snapshot.observed_channel()).ok();
-        let initially_ready = ready.is_some();
-        let client = ClientService::new(
-            args.context.child("paid_channel"),
-            PaidEndpoint::recover(mounted, settlement_key)?,
-        );
-        if snapshot.edge().is_some() {
-            client
-                .observer()
-                .drive()?
-                .advance_close(&snapshot.observed_channel(), &chain)
-                .await?;
-        } else {
-            // The observer recovers the Close from the blocks this journal missed.
-            client
-                .observer()
-                .observe_absence(snapshot.query().edge, &snapshot.observed_channel())
-                .await?;
-        }
-        if let Some(ready) = ready {
-            // A recovered cursor needs a newer finalized height to renew admission.
-            match client.observer().observe_ready(ready).await {
-                Ok(()) | Err(hellas_channel::work::EndpointError::ObservationStale) => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        if initially_ready {
-            // Keep initial observation in the opening future. Cancellation must
-            // release this journal before a caller can immediately reopen it.
-            let mut source_config = config.clone();
-            async {
-                // Readiness changes only with a read of a newer block, so a
-                // read that leaves the channel unready waits for one.
-                let mut health = SourceHealth::default();
-                let mut history = None;
-                let mut history_source = None;
-                while client.readiness().await.is_err()
-                    && !client.with_state(|state| state.is_closing()).await?
-                {
-                    let cursor = client.with_state(|state| state.cursor().0).await?;
-                    let chain = WorkBlocks::new(remote.clone()).with_min_height(cursor);
-                    let observer = client.observer();
-                    let observed = observe_client(&observer, &descriptor, &chain, &mut health, (&mut history, &mut history_source), Some(config), context, CloseAt::Horizon).await;
-                    if observed.is_ok() && client.readiness().await.is_err() {
-                        next_wake(context, Some(&mut blocks), OBSERVATION_POLL, observer.defense_requested()).await;
-                    }
-                    if let Err(error) = observed {
-                        observer.suspend().await?;
-                        tracing::debug!(%error, "paid client observation unavailable");
-                        match observation_source(
-                            &mut source_config, context, deadline, health.reconnect_floor(cursor).max(remote.verified_height()),
-                        ).await {
-                            Ok(next) => {
-                                blocks = next.watch_finalized();
-                                open.chain = Some(next.clone());
-                                remote = next;
-                            }
-                            Err(error) => tracing::debug!(%error, "waiting for a verified remote chain source"),
-                        }
-                    }
-                }
-                Ok::<_, PaidClientError>(())
-            }
-            .await?;
-        }
-        let observer = tokio::spawn(run_observer(
-            args.context.child("paid_observer"),
-            ObserverJournal::Channel(client.observer()),
-            descriptor.clone(),
-            config.clone(),
-            Some(remote),
-            None,
-        ));
-        Ok((client, descriptor, observer))
-    })
-}
-
-async fn drive_setup(
-    setup: &SetupService,
-    policy: &ProviderChannelPolicy,
-    chain: &WorkBlocks<RemoteLightClient>,
-    context: &commonware_runtime::tokio::Context,
-) -> Result<(
-    hellas_channel::work_store::ChannelStore,
-    WorkChannelDescriptor,
-)> {
-    let mut blocks = chain.client().finalized_blocks().await?;
-    loop {
-        if let Some(store) = observe_setup(setup, chain, Some(&mut blocks), None, context).await? {
-            let channel = store.state().channel();
-            let descriptor = policy.admit(channel.edge(), *channel.payment_terms())?;
-            return Ok((store, descriptor));
-        }
-        blocks.next().await?;
-    }
-}
-
 /// One step of a setup on certified state. With `blocks`, the read waits for
 /// the source to apply the state it asks for; without, a source that cannot
 /// answer it fails the step.
@@ -2169,6 +2276,7 @@ async fn observe_setup(
     blocks: Option<&mut hellas_chain::client::FinalizedBlocks>,
     health: Option<&mut SourceHealth>,
     context: &commonware_runtime::tokio::Context,
+    config: &WorkConfig,
 ) -> Result<Option<hellas_channel::work_store::ChannelStore>> {
     let query = setup
         .query()
@@ -2193,6 +2301,9 @@ async fn observe_setup(
         ))?;
     let SetupAdvance { progress, mounted } =
         setup.advance_setup(&read, chain, context.current()).await?;
+    if mounted.is_some() {
+        funding::mounted(&config.chain, &setup.state().await?).await?;
+    }
     if mounted.is_none()
         && let Some(health) = health
         && !health.record(

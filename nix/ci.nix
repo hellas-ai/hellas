@@ -118,6 +118,20 @@ let
     ++ workspaceNativeBuildInputs;
   };
 
+  # Inspect each production graph in isolation. Workspace/dev feature
+  # unification would include the very fixtures these boundaries exclude.
+  graphGuard = ''
+    assert_without() {
+      local forbidden="$1" dependencies
+      shift
+      dependencies="$(cargo tree --locked --edges normal,build --prefix none "$@")"
+      if grep -E "^($forbidden) v" <<< "$dependencies"; then
+        echo "forbidden dependencies in $*" >&2
+        exit 1
+      fi
+    }
+  '';
+
   # CI-gating checks. These surface as `apps.<sys>.check-<name>` for local and
   # external matrix runners.
   baseChecks = {
@@ -147,7 +161,7 @@ let
         (cargoEnv rustToolchain);
     sqlx-prepare = mkCargo "check-sqlx-prepare" (lib.getExe sqlxPrepare) (cargoEnv rustToolchain);
     sqruff = mk "check-sqruff" ''
-      sqruff lint --dialect sqlite crates/*/{migrations,queries}/*.sql
+      sqruff lint --dialect sqlite crates/*/{migrations,client_migrations,wallet_migrations,queries}/*.sql
     '' [ pkgs.sqruff ];
     fmt = mk "check-fmt" "cargo fmt --all -- --check" [ rustToolchain ];
     clippy = mkCargo "check-clippy" "cargo clippy ${clippyArgs}" (cargoEnv rustToolchain);
@@ -197,45 +211,41 @@ let
     # Money-only consumers keep node authority, attestation and compression out
     # of their production dependency graph. Grant-aware dev fixtures are separate.
     channel-dependencies = mkCargoNoDeps "check-channel-dependencies" ''
-      assert_money_graph() {
-        dependencies="$(cargo tree --locked --edges normal,build --prefix none "$@")"
-        if grep -Eq '^(hellas-authority|hellas-attestation|brotli|flate2) v' <<< "$dependencies"; then
-          printf '%s\n' "$dependencies"
-          echo "authority, attestation or compression reached a money-only consumer" >&2
-          exit 1
-        fi
-      }
-      assert_money_graph -p hellas-channel --no-default-features
-      assert_money_graph -p hellas-client --no-default-features --features work
-      assert_money_graph -p hellas-chain --no-default-features --features work-watcher
-      # Chain work-watcher already gets zstd through consensus storage. Guard
-      # the lightweight channel and client graphs against adding it here.
-      for package in hellas-channel hellas-client; do
-        features=()
-        if [[ "$package" == hellas-client ]]; then features=(--features work); fi
-        dependencies="$(cargo tree --locked --edges normal,build --prefix none -p "$package" --no-default-features "''${features[@]}")"
-        if grep -Eq '^zstd v' <<< "$dependencies"; then
-          echo "zstd reached a lightweight $package consumer" >&2
-          exit 1
-        fi
-      done
+      ${graphGuard}
+      money='hellas-authority|hellas-attestation|brotli|flate2'
+      assert_without "$money|zstd" -p hellas-channel --no-default-features
+      assert_without "$money|zstd" -p hellas-client --no-default-features --features work
+      # Chain work-watcher already gets zstd through consensus storage.
+      assert_without "$money" -p hellas-chain --no-default-features --features work-watcher
     '' ((cargoEnv rustToolchain) // { inputs = (cargoEnv rustToolchain).inputs ++ [ pkgs.gnugrep ]; });
-    # The keyhole: providers run generic compute and know no models. Provider
-    # crates must not reach client model code, and the provider half of the
-    # CLI and SDK must not name it. Client model code stays client-side.
+    # Device clients exclude host and model code. Providers run generic
+    # Compute, and the provider side of the CLI and SDK never names models.
     provider-dependencies = mkCargoNoDeps "check-provider-dependencies" ''
-      for package in hellas-executor hellas-authority hellas-providers hellas-rpc hellas-channel hellas-admission hellas-store hellas-chain hellas-kernel; do
-        dependencies="$(cargo tree --locked --edges normal,build --prefix none -p "$package")"
-        if grep -Eq '^(hellas-client|hellas-gateway|hellas-presentation|catena-models|tokenizers|hound|png|safetensors) v' <<< "$dependencies"; then
-          printf '%s\n' "$dependencies"
-          echo "client model code reached provider crate $package" >&2
-          exit 1
-        fi
+      ${graphGuard}
+      rendering='hellas-adaptors|hellas-presentation|catena-models|tokenizers|hound|png|safetensors'
+      host='hellas-cli|hellas-share|hellas-cloud|hellas-chain|hellas-executor|hellas-providers'
+      device="$host|hellas-gateway|catena-lang|metacat|$rendering"
+      assert_without "$device" ${s.sdk-client}
+      assert_without "$device|hellas-sdk" ${s.client-grant}
+      assert_without "$device|hellas-sdk|hellas-authority" ${s.client-fetch}
+      # Gateway renders models but delegates execution to the host.
+      assert_without "$host|hellas-sdk" -p hellas-gateway
+
+      upper="hellas-cli|hellas-share|hellas-sdk|hellas-gateway|hellas-client|$rendering"
+      assert_without "$upper|hellas-chain|catena-lang|metacat" -p hellas-providers
+      executor="$upper|hellas-chain|hellas-providers"
+      assert_without "$executor|catena-lang|metacat" ${s.executor-fetch}
+      assert_without "$executor" ${s.executor}
+      base="$upper|hellas-providers|hellas-executor"
+      assert_without "$base|hellas-chain" ${s.kernel}
+      for package in hellas-authority hellas-rpc hellas-channel hellas-admission hellas-store hellas-chain; do
+        assert_without "$base" -p "$package"
       done
       provider_paths=(
         crates/cli/src/commands/bootstrap.rs
         crates/cli/src/compute.rs
         crates/cli/src/content_configuration.rs
+        crates/sdk/src/gateway_work/provider.rs
         crates/sdk/src/provider
         crates/sdk/src/provider.rs
         crates/sdk/src/paid_provider

@@ -45,6 +45,22 @@ impl ChainDir {
             .write_atomically(&self.root.join("profile.json"), ".profile", &bytes)
     }
 
+    /// Publish the validated profile only when this chain directory does not yet
+    /// have one on disk, without overwriting a concurrent durable publication.
+    pub fn persist_if_missing(&self) -> io::Result<()> {
+        let path = self.root.join("profile.json");
+        if path.try_exists()? {
+            return Ok(());
+        }
+        let bytes = self.profile_bytes()?;
+        self.root.durability().create_dir_all(&self.root)?;
+        let _ = self
+            .root
+            .durability()
+            .write_if_absent(&path, ".profile", &bytes)?;
+        Ok(())
+    }
+
     fn profile_bytes(&self) -> io::Result<Vec<u8>> {
         let bytes = serde_json::to_vec(&self.profile.to_file()).map_err(invalid_profile)?;
         if bytes.len() > MAX_PROFILE_BYTES {
@@ -284,5 +300,60 @@ mod tests {
             std::fs::read(resumed.client().join("wallet.json")).unwrap(),
             b"a-only"
         );
+    }
+
+    #[test]
+    fn n2_persist_if_missing_never_overwrites_concurrent_durable_update() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = StoreLocation::from_home(directory.path(), Crash);
+        let stale = ChainProfile::known(Chain::Devnet)
+            .with_validators(vec!["ws://127.0.0.1:10001".into()])
+            .unwrap();
+        let fresh = ChainProfile::known(Chain::Devnet)
+            .with_validators(vec!["ws://127.0.0.1:10002".into()])
+            .unwrap();
+        let stale_dir = ChainDir::prepare(&home, &stale).unwrap();
+        let fresh_dir = ChainDir::prepare(&home, &fresh).unwrap();
+        let path = stale_dir.as_path().join("profile.json");
+
+        // Gate durable publication on `t_absent` observing `profile.json` absent,
+        // then release `t_absent` only after `fresh_dir.persist()` completes.
+        let b_absent = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let b_published = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let (a1, p1) = (b_absent.clone(), b_published.clone());
+        let (a2, p2) = (b_absent.clone(), b_published.clone());
+        let stale_bytes = stale_dir.profile_bytes().unwrap();
+        let t_absent = std::thread::spawn(move || {
+            assert!(!path.exists());
+            stale_dir
+                .root
+                .durability()
+                .create_dir_all(&stale_dir.root)
+                .unwrap();
+            a1.wait();
+            p1.wait();
+            // Even after passing an absence check, write_if_absent must not clobber fresh_dir.
+            let written = stale_dir
+                .root
+                .durability()
+                .write_if_absent(&path, ".profile", &stale_bytes)
+                .unwrap();
+            assert!(
+                !written,
+                "stale publisher must not overwrite durable profile"
+            );
+        });
+        let fresh_for_thread = fresh_dir.clone();
+        let t_durable = std::thread::spawn(move || {
+            a2.wait();
+            fresh_for_thread.persist().unwrap();
+            p2.wait();
+        });
+        t_absent.join().unwrap();
+        t_durable.join().unwrap();
+
+        let discovered = ChainDir::discover(&home).unwrap();
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].validators(), fresh_dir.validators());
     }
 }

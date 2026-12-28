@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO reservation (\n    id, app, provider, requested, approved, coin, inputs, delegation,\n    change_value, floor_height, floor_payload, signed, state\n) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 13
+    },
+    "nullable": []
+  },
+  "hash": "bd808d6f7a1438915299cef33ec3020e3fb2bc3aff0add00a3207e8863b6a8b7"
+}

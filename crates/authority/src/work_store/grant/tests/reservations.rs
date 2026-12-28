@@ -169,7 +169,7 @@ async fn recovery_charges_running_jobs_once_and_reopens_the_shared_slot() {
     run(&mut house.node, &house.laptop, &laptop).await;
     house.node.now = UnixMillis(1001);
     for _ in 0..2 {
-        house.node.store.rotate().await.unwrap();
+        house.node.store.assert_persisted().await.unwrap();
         house.node = house.node.reopen().await;
         let available = house
             .node

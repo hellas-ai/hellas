@@ -25,21 +25,19 @@ use hellas_channel::{
     },
 };
 use hellas_kernel::{
-    BlockHeight, ChannelTerms, EdgeId, LaneCert, NetworkId, Parties, PartyKeys, Secp256k1Signer,
-    Secp256k1Verifier, Side, SigVerifier, TermsHash, WorkAnchor, WorkContentRef, WorkRetention,
+    BlockHeight, ChannelTerms, EdgeId, LaneCert, NetworkId, Secp256k1Verifier, Side, SigVerifier,
+    TermsHash, WorkAnchor, WorkContentRef, WorkRetention,
 };
 use hellas_rpc::protocol::invocation::{InvocationPolicy, PreparedInvocation};
 
 // ── Fixtures ──────────────────────────────────────────────────────────
 
-const NETWORK: &str = "test-network";
-const OTHER_NETWORK: &str = "other-network";
-
-const SALT: [u8; 32] = [0x5a; 32];
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
+#[path = "support/paid_vectors.rs"]
+mod vectors;
+use vectors::{
+    NETWORK, OTHER_NETWORK, SALT, channel, channel_on, channel_policy, client, hex, network,
+    payment_terms, provider,
+};
 
 /// The three fallible digests over variable-length bodies, unwrapped.
 ///
@@ -48,85 +46,6 @@ fn hex(bytes: &[u8]) -> String {
 /// noise at each of their sixteen call sites.
 fn input_digest(channel: &PaidChannel, bundle: &PreparedInvocation) -> Digest {
     prepared_input_digest(channel, bundle).expect("a representable bundle")
-}
-
-fn network() -> NetworkId {
-    NetworkId::new(NETWORK).expect("legal network id")
-}
-
-fn client() -> Secp256k1Signer {
-    Secp256k1Signer::from_secret_scalar([3; 32]).expect("legal scalar")
-}
-
-fn provider() -> Secp256k1Signer {
-    Secp256k1Signer::from_secret_scalar([4; 32]).expect("legal scalar")
-}
-
-fn payment_terms() -> ChannelTerms {
-    let sides = [(1_000_000, 100, 0, 0), (0, 900, 250, 500)].map(
-        |(cap, deposit, violation, job_price_max)| hellas_kernel::SideTerms {
-            cap,
-            deposit,
-            penalty: hellas_kernel::Penalty {
-                understate: 10,
-                violation,
-                miss: 2,
-            },
-            route: hellas_kernel::PenaltyRoute {
-                award: deposit,
-                remainder: None,
-            },
-            job_price_max,
-        },
-    );
-    ChannelTerms {
-        parties: Parties::new(
-            PartyKeys::sole(client().party_key()),
-            PartyKeys::sole(provider().party_key()),
-        ),
-        horizon: BlockHeight::new(5_000),
-        timing: hellas_kernel::ChannelTiming {
-            admission: 100,
-            dispatch: 25,
-            delivery: 25,
-            grace: 50,
-            response: 8,
-            filing: 1,
-            evidence: 151,
-        },
-        side: sides,
-        fee_payer: Side::A,
-        private_policy_commitment: private_policy_commitment(network(), &SALT, &channel_policy()),
-    }
-}
-
-fn channel() -> PaidChannel {
-    PaidChannel::new(
-        network(),
-        EdgeId::from_bytes([0xe1; 32]),
-        payment_terms(),
-        &SALT,
-        channel_policy(),
-    )
-    .expect("terms that commit to this credit policy")
-}
-
-/// A channel on another network, or another edge.
-///
-/// The credit commitment binds the network, so terms minted for one
-/// network do not open on another: a foreign channel is built from
-/// foreign terms, which is what a foreign channel is.
-fn channel_on(network: NetworkId, edge: EdgeId) -> PaidChannel {
-    let terms = ChannelTerms {
-        private_policy_commitment: private_policy_commitment(network, &SALT, &channel_policy()),
-        ..payment_terms()
-    };
-    PaidChannel::new(network, edge, terms, &SALT, channel_policy())
-        .expect("terms that commit to this credit policy")
-}
-
-fn channel_policy() -> PaidChannelPolicy {
-    PaidChannelPolicy::one_way(700, 800)
 }
 
 fn bundle() -> PreparedInvocation {
@@ -579,7 +498,7 @@ fn authorization_rules_reject_their_violations() {
 /// not commit to is a channel that cannot be built.
 #[test]
 fn a_channel_cannot_be_built_on_an_uncommitted_credit_policy() {
-    let terms = payment_terms();
+    let terms = payment_terms(network());
     let edge = EdgeId::from_bytes([0xe1; 32]);
     let build = |network: NetworkId, salt: &[u8; 32], policy: PaidChannelPolicy| {
         PaidChannel::new(network, edge, terms, salt, policy)
@@ -631,7 +550,7 @@ fn a_price_above_the_channel_credit_limits_is_refused() {
     let thin = PaidChannelPolicy::one_way(300, 800);
     let terms = ChannelTerms {
         private_policy_commitment: private_policy_commitment(network(), &SALT, &thin),
-        ..payment_terms()
+        ..payment_terms(network())
     };
     let channel = PaidChannel::new(
         network(),
@@ -666,7 +585,7 @@ fn a_price_above_the_channel_credit_limits_is_refused() {
     let both = PaidChannelPolicy::one_way(500, 499);
     let terms = ChannelTerms {
         private_policy_commitment: private_policy_commitment(network(), &SALT, &both),
-        ..payment_terms()
+        ..payment_terms(network())
     };
     let channel = PaidChannel::new(
         network(),

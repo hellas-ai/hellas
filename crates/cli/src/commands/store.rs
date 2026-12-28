@@ -1,13 +1,14 @@
 //! Owner content operations over authenticated daemon RPC or a checked local upper.
 use crate::commands::CliResult;
+use crate::stdio::{line, show};
 use anyhow::{Context as _, ensure};
 use clap::{Args, Subcommand};
 use futures::StreamExt as _;
 use hellas_authority::{authenticator::Authenticator, node::SessionKey};
+use hellas_client::grant::profile::ClientProfile;
 use hellas_private::StoreLocation;
 use hellas_rpc::ContentRef;
 use hellas_sdk::identity::LocalIdentity;
-use hellas_sdk::node_control::profile::ClientProfile;
 use hellas_store::content::{self, config::Reconciler, owner_pin as find_pin, *};
 use hellas_wire::StreamTransport;
 use std::{io::Write as _, net::SocketAddr, path::PathBuf};
@@ -114,16 +115,23 @@ pub enum PinCommand {
 fn ram() -> Reservations {
     Reservations::ram(hellas_channel::content::DEFAULT_MAX_STAGING_BYTES)
 }
-fn target(value: Target) {
+fn target(value: Target) -> String {
     let kind = match value {
         Target::Object(_) => "object",
         Target::Tree(_) => "tree",
     };
-    println!(
+    format!(
         "{kind}\t{}\t{}",
         value.object().id(),
         value.object().bytes()
-    );
+    )
+}
+
+async fn output(rows: Vec<String>) -> CliResult<()> {
+    if !rows.is_empty() {
+        show(line(rows.join("\n"))).await?;
+    }
+    Ok(())
 }
 
 pub async fn run(
@@ -170,7 +178,7 @@ pub async fn run(
         }
         .await;
         store.close().await;
-        return result;
+        return output(result?).await;
     }
     ensure!(
         !matches!(args.command, StoreCommand::Index { .. }),
@@ -213,21 +221,38 @@ where
     T::Error: std::error::Error + Send + Sync + 'static,
     T::Stream: Send + 'static,
 {
-    execute(&RemoteStore::new(transport, ram()), command).await
+    output(execute(&RemoteStore::new(transport, ram()), command).await?).await
 }
 
-async fn execute<S: ContentStore>(store: &S, command: StoreCommand) -> CliResult<()> {
+async fn execute<S: ContentStore>(store: &S, command: StoreCommand) -> CliResult<Vec<String>> {
+    // Only reads stream while the store is open. Keep one chunk or page in
+    // flight and listen for Ctrl-C throughout, including between writes.
+    let streaming = matches!(
+        command,
+        StoreCommand::Read { .. }
+            | StoreCommand::Pin {
+                command: PinCommand::Ls { .. }
+            }
+    );
+    tokio::select! {
+        result = perform(store, command) => result,
+        _ = tokio::signal::ctrl_c(), if streaming => anyhow::bail!("store output interrupted"),
+    }
+}
+
+async fn perform<S: ContentStore>(store: &S, command: StoreCommand) -> CliResult<Vec<String>> {
+    let mut rows = Vec::new();
     match command {
         StoreCommand::Index { .. } => unreachable!("index handled before connection"),
         StoreCommand::Stat { pin, path } => {
             let at = Path::new(PinName::new(pin)?, path)?;
-            target(
+            rows.push(target(
                 store
                     .stat(&Scope::Owner, &at)
                     .await?
                     .context("content not found")?
                     .target,
-            );
+            ));
         }
         StoreCommand::Read {
             pin,
@@ -246,14 +271,20 @@ async fn execute<S: ContentStore>(store: &S, command: StoreCommand) -> CliResult
             let mut reader = store
                 .read(&Scope::Owner, &at, start..end.unwrap_or(object.bytes()))
                 .await?;
-            let mut out: Box<dyn std::io::Write + Send> = match out {
-                Some(path) => Box::new(std::fs::File::create(path)?),
-                None => Box::new(std::io::stdout()),
-            };
+            let mut file = out.map(std::fs::File::create).transpose()?;
             while let Some(chunk) = reader.bytes.next().await {
-                out.write_all(&chunk?)?;
+                let chunk = chunk?;
+                if let Some(file) = &mut file {
+                    file.write_all(&chunk)?;
+                } else {
+                    show(Box::new(move || {
+                        let mut out = std::io::stdout().lock();
+                        out.write_all(&chunk)?;
+                        Ok(out.flush()?)
+                    }))
+                    .await?;
+                }
             }
-            out.flush()?;
         }
         StoreCommand::Acquire {
             source,
@@ -272,17 +303,17 @@ async fn execute<S: ContentStore>(store: &S, command: StoreCommand) -> CliResult
             };
             let acquired = store.acquire(&Scope::Owner, source, expect, roots).await?;
             if let Some(commit) = acquired.commit {
-                println!("commit\t{commit}");
+                rows.push(format!("commit\t{commit}"));
             }
-            target(acquired.target);
-            println!("root\t{}", acquired.root.as_str());
+            rows.push(target(acquired.target));
+            rows.push(format!("root\t{}", acquired.root.as_str()));
             if let Some(hub) = &acquired.hub_alias {
-                println!("root\t{}", hub.as_str());
+                rows.push(format!("root\t{}", hub.as_str()));
             }
             if let Some(alias) = alias.filter(|alias| {
                 alias != &acquired.root && Some(alias) != acquired.hub_alias.as_ref()
             }) {
-                println!("root\t{}", alias.as_str());
+                rows.push(format!("root\t{}", alias.as_str()));
             }
         }
         StoreCommand::Pin { command } => match command {
@@ -326,14 +357,18 @@ async fn execute<S: ContentStore>(store: &S, command: StoreCommand) -> CliResult
                 loop {
                     let page = store.pins(&Scope::Owner, &prefix, cursor).await?;
                     for (name, value) in page.pins {
-                        println!(
+                        rows.push(format!(
                             "{}\t{}\t{}\t{:?}\t{:?}",
                             name.as_str(),
                             value.target.object().id(),
                             value.target.object().bytes(),
                             value.policy,
                             value.expires
-                        );
+                        ));
+                    }
+                    if !rows.is_empty() {
+                        show(line(rows.join("\n"))).await?;
+                        rows.clear();
                     }
                     match page.next {
                         Some(next) => cursor = next,
@@ -344,10 +379,13 @@ async fn execute<S: ContentStore>(store: &S, command: StoreCommand) -> CliResult
         },
         StoreCommand::Collect => {
             let result = store.collect(&Scope::Owner).await?;
-            println!("objects\t{}\nbytes\t{}", result.objects, result.bytes);
+            rows.push(format!(
+                "objects\t{}\nbytes\t{}",
+                result.objects, result.bytes
+            ));
         }
     }
-    Ok(())
+    Ok(rows)
 }
 
 async fn index(
@@ -379,7 +417,7 @@ async fn index(
             Ok(())
         })?;
         let saved = records.save(&upper.join("fastresume.bin"))?;
-        eprintln!("indexed {saved} file identities");
+        crate::stdio::note(format!("indexed {saved} file identities"));
         Ok(())
     })
     .await?

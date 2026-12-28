@@ -1,0 +1,28 @@
+{
+  "db_name": "SQLite",
+  "query": "-- Ignore only the implicit primary key index of SQLx's own table.\nSELECT\n    count(*) AS \"objects!\",\n    count(\n        CASE WHEN type = 'table' AND name = '_sqlx_migrations' THEN 1 END\n    ) AS \"managed!\"\nFROM sqlite_schema\nWHERE NOT (type = 'index' AND tbl_name = '_sqlx_migrations' AND sql IS NULL);\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "objects!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "managed!",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "63701ba9cde9d3f7d149c2d46fb97ecd8bcbfcb98844dd6f0927ad40cd6965f4"
+}

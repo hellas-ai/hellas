@@ -4,7 +4,6 @@ use crate::{WorkExecutionBackend, WorkGatewayError as Wge};
 use base64::Engine as _;
 use hellas_rpc::provenance::{MAX_INLINE_TRANSCRIPT_BYTES, TRANSCRIPT_DIGEST_KEY, encode_hex};
 use sha2::Digest as _;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use tower::ServiceExt;
 
 fn b64(b: &[u8]) -> String {
@@ -50,10 +49,10 @@ fn head(status: u16, dropped_non_ascii: bool, hs: &str) -> WorkEvent<OutputEvent
 
 type Res = Result<crate::WorkFetchStream, Wge>;
 type FnF = Box<dyn Fn(WorkFetchRequest) -> Res + Send + Sync>;
-struct FnBe(AtomicBool, FnF);
+struct FnBe(FnF);
 impl FnBe {
     fn new(f: impl Fn(WorkFetchRequest) -> Res + Send + Sync + 'static) -> Arc<Self> {
-        Arc::new(Self(AtomicBool::new(false), Box::new(f)))
+        Arc::new(Self(Box::new(f)))
     }
 }
 impl WorkExecutionBackend for FnBe {
@@ -62,13 +61,7 @@ impl WorkExecutionBackend for FnBe {
         crate::test_support::backend(None)
     }
     fn fetch(&self, _: &str, _: Arc<crate::jobs::Job>, req: WorkFetchRequest) -> Res {
-        (self.1)(req)
-    }
-    fn drain(&self) -> futures::future::BoxFuture<'_, Result<(), crate::WorkShutdownError>> {
-        Box::pin(async {
-            self.0.store(true, SeqCst);
-            Ok(())
-        })
+        (self.0)(req)
     }
 }
 
@@ -99,7 +92,7 @@ async fn srv_req(be: Arc<FnBe>, rt: crate::Route, path: &str) -> Vec<u8> {
     };
     let (n, b) = (fix.access.node(), fix.access.bearer());
     let j = crate::test_support::jobs();
-    let fut = crate::test_support::server::serve(n, b, opt, be.clone(), j, vec![rt]);
+    let fut = crate::test_support::server::serve(n, b, opt, be, j.clone(), vec![rt]);
     let srv = fut.await.unwrap();
     let mut s = tokio::net::TcpStream::connect(srv.address()).await.unwrap();
     let auth = srv.bearer();
@@ -110,8 +103,9 @@ async fn srv_req(be: Arc<FnBe>, rt: crate::Route, path: &str) -> Vec<u8> {
     s.write_all(raw.as_bytes()).await.unwrap();
     let mut out = Vec::new();
     s.read_to_end(&mut out).await.unwrap();
+    assert!(!j.is_closed());
     srv.shutdown().await.unwrap();
-    assert!(be.0.load(SeqCst));
+    assert!(j.is_closed());
     out
 }
 async fn call(be: Arc<FnBe>, rt: crate::Route, m: &str, p: &str, b: &str) -> (u16, String) {

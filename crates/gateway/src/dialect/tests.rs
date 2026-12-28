@@ -75,9 +75,6 @@ impl crate::WorkExecutionBackend for Mock {
         bs[1].id = "other".into();
         bs
     }
-    fn drain(&self) -> futures::future::BoxFuture<'_, Result<(), crate::WorkShutdownError>> {
-        Box::pin(async { Ok(()) })
-    }
     fn fetch(
         &self,
         _: &str,

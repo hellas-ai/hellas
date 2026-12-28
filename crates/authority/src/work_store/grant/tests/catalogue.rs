@@ -175,7 +175,7 @@ async fn signed_model_and_settings_limits_reject_before_client_signing_and_provi
         0
     );
     assert_eq!(store.state().policy_for(&template).unwrap(), &policy());
-    store.rotate().await.unwrap();
+    store.assert_persisted().await.unwrap();
     drop(store);
     let other_location = StoreLocation::for_test(&directory.path().join("provider"));
     let store = NodeStore::open(
@@ -309,7 +309,7 @@ async fn identical_interpreters_keep_separate_accounts_and_exact_signed_resource
             .reserved(BudgetNode::Machine.key(), Meter::Requests),
         2
     );
-    store.rotate().await.unwrap();
+    store.assert_persisted().await.unwrap();
     drop(store);
     let location = StoreLocation::for_test(directory.path());
     let store = NodeStore::open(
@@ -425,7 +425,7 @@ async fn a_resource_cannot_move_to_another_account() {
 }
 
 #[tokio::test]
-async fn checkpoints_bind_every_policy_copy_to_its_account() {
+async fn persisted_policy_copies_are_bound_to_their_accounts() {
     use {crate::test_support::ids, hellas_channel::test_support::actors::FRIEND};
     let directory = tempfile::tempdir().unwrap();
     let mut node = work_node(directory.path()).build().await;
@@ -447,13 +447,10 @@ async fn checkpoints_bind_every_policy_copy_to_its_account() {
         false,
     )
     .await;
-    let checkpoint = serde_json::to_value(node.store.state().snapshot().unwrap()).unwrap();
     for copy in PolicyCopy::ALL {
-        let mut corrupt = checkpoint.clone();
-        let policy = copy.get_mut(&mut corrupt);
-        policy["account"] =
-            serde_json::to_value(ResourceId(Digest::hash(b"wrong account"))).unwrap();
-        let result = super::super::State::restore(serde_json::from_value(corrupt).unwrap());
+        let mut corrupt = node.store.state().clone();
+        copy.get_mut(&mut corrupt).account = ResourceId(Digest::hash(b"wrong account"));
+        let result = reopen_facts(&corrupt).await;
         match copy {
             PolicyCopy::History => {
                 assert_err!(result, NodeStoreError::Grant(GrantError::OutOfScope))
@@ -497,7 +494,7 @@ async fn keep_retains_accepted_terms_but_refuses_stale_new_proposals() {
         node.accept(FRIEND, ids::FRIEND_GRANT, &stale).await,
         NodeStoreError::Grant(GrantError::OutOfScope)
     );
-    node.store.rotate().await.unwrap();
+    node.store.assert_persisted().await.unwrap();
     let node = node.reopen().await;
     node.store
         .state()

@@ -11,7 +11,12 @@ use std::sync::Arc;
 #[tokio::test]
 async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_refuse() {
     async {
-        let fixture = PaidFixture::new();
+        let owner = hellas_auth::test_support::actors::FRIEND.principal();
+        let fixture = PaidFixture::with_client_owner(
+            hellas_kernel::NetworkId::new("sdk-paid-test").unwrap(),
+            [11, 12],
+            Some(hellas_kernel::Key::from_bytes(*owner.as_bytes())),
+        );
         let server = Endpoint::builder(presets::Minimal)
             .alpns(vec![Work::ALPN.as_bytes().to_vec()])
             .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
@@ -45,8 +50,8 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
         );
         let trust = hellas_client::ProviderTrustAnchor::new(imported.offer().provider.content_id(), Assurance::ProducerSigned, Default::default(), crate::identity::assertion_counters(fixture.root.path()));
         trust.verify_enrollment(&imported.offer().provider).unwrap();
-        use crate::grant_client::tests::principal;
-        use crate::grant_client::{GrantSessionOptions, GrantTransport, UnpinnedOffer};
+        use hellas_channel::test_support::principal;
+        use hellas_client::grant::{GrantSessionOptions, GrantTransport, UnpinnedOffer};
         use hellas_auth::authority::{GrantId, UnixMillis};
         use hellas_authority::model::grant::{
             budget::{Limit, Meter, Window},
@@ -217,35 +222,18 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
                 }
             }
         });
-        let mut session = PaidWorkSession {
-            provider_assurance: Assurance::ProducerSigned,
-            setup_id: fixture.proposal.setup_id(),
-            args: PaidWorkOptions {
-                content,
-                config: fixture.config.clone(),
-                provider: crate::test_support::address(server.id()),
-                provider_addrs: server.bound_sockets(),
-                apple_policy: Default::default(),
-                assurance: Assurance::ProducerSigned,
-                expected_price: crate::test_support::PRICE,
-                acceptance: Default::default(),
-                timeout: Some(Duration::from_secs(5)),
-                context: std::sync::Arc::new(hellas_channel::test_support::context()),
-            },
-            descriptor: fixture.descriptor.clone(),
-            policy: fixture.policy.clone(),
-            dialer: Arc::new(ProviderDialer::new(
-                server.id(),
-                server.bound_sockets(),
-                client_endpoint.clone(),
-                trust.clone(),
-                std::sync::Arc::new(hellas_channel::test_support::context()),
-            )),
-            client,
-            observer: None,
-            needs_recovery: false,
-        };
-        let error = session.run(Some(fixture.proposal().prepared_input), &hellas_channel::test_support::channel::program_content().await, false, None).await.err().expect("interrupted before acknowledgement");
+        let args = super::concurrency::work_options(
+            &fixture, server.id(), server.bound_sockets(), content, Some(Duration::from_secs(5)),
+        );
+        let dialer = Arc::new(ProviderDialer::new(
+            server.id(),
+            server.bound_sockets(),
+            client_endpoint.clone(),
+            trust.clone(),
+            std::sync::Arc::new(hellas_channel::test_support::context()),
+        ));
+        let mut session = super::concurrency::funded_session(&fixture, args, dialer, client);
+        let error = session.run_for_test(fixture.proposal().prepared_input, &hellas_channel::test_support::channel::program_content().await, None).await.err().expect("interrupted before acknowledgement");
         assert!(matches!(error, PaidClientError::Payment(hellas_channel::work::PaymentError::Transport(ref status)) if status.code() == hellas_wire::WireCode::Cancelled), "{error:?}");
         let first = session.with_state(|state| {
             assert_eq!(state.proposal_nonce_high_water(hellas_kernel::Side::A), 1);
@@ -279,8 +267,7 @@ crate::test_support::PRICE, hellas_rpc::FetchContract::http().unwrap(), "openai"
         // work and the provider whose transcript the result carries.
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (on_accept, on_output) = (seen.clone(), seen.clone());
-        let options = crate::transact::TransactionOptions {
-            new_purchase: true,
+        let observers = crate::execution::ExecutionObservers {
             accepted: Some(Arc::new(move |provenance| on_accept.lock().unwrap().push(Some(provenance)))),
             progress: Some(Arc::new(move |_| {
                 on_output.lock().unwrap().push(None);
@@ -288,7 +275,7 @@ crate::test_support::PRICE, hellas_rpc::FetchContract::http().unwrap(), "openai"
             })),
             ..Default::default()
         };
-        let result = crate::transact::transact(&mut session, &job, &ProducerSigningKey::from_secret_bytes([1; 32]).unwrap(), options).await.unwrap();
+        let result = crate::engine::buy(&mut session, &job, &ProducerSigningKey::from_secret_bytes([1; 32]).unwrap(), observers, None).await.unwrap();
         assert_eq!(received_hints.try_recv().unwrap(), hints.encode());
         let seen = std::mem::take(&mut *seen.lock().unwrap());
         assert!(seen.len() > 1, "acceptance and output were reported");
@@ -297,7 +284,7 @@ crate::test_support::PRICE, hellas_rpc::FetchContract::http().unwrap(), "openai"
             Some(hellas_rpc::provenance::ExecutionProvenance { commitment_id: *result.work_id.as_bytes(), provider: result.provider_key })
         );
         assert!(seen[1..].iter().all(Option::is_none), "one acceptance, before any output");
-        for envelope in hellas_channel::model::work::decode_transcript(&result.transcript, hellas_channel::work_store::journal::MAX_RECORD_BYTES).unwrap() {
+        for envelope in hellas_channel::model::work::decode_transcript(&result.transcript, 4 << 20).unwrap() {
             envelope.verify(&result.provider_key).unwrap();
         }
         assert_ne!(result.work_id, first);
@@ -311,7 +298,7 @@ crate::test_support::PRICE, hellas_rpc::FetchContract::http().unwrap(), "openai"
         }).await.unwrap();
         assert_eq!(backend_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
         let location = StoreLocation::for_test(&fixture.root.path().join("grant-client"));
-        let mut authorized = crate::grant_client::GrantSession::open(
+        let mut authorized = hellas_client::grant::GrantSession::open(
             GrantSessionOptions {
                 target: grant_target,
                 principal: principal(1).0,
@@ -370,19 +357,18 @@ crate::test_support::PRICE, hellas_rpc::FetchContract::http().unwrap(), "openai"
             .connection()
             .close(0u32.into(), b"new connection");
         {
-            use crate::{execution::*, paid_client::offer::check_quote, transact::*};
-            use hellas_channel::{model::bundle::ChannelSetup, work_store::*};
-            use hellas_kernel::{BlockHeight, CoinDelegation, Key, Parties, PartyKeys, Secp256k1Verifier, Side};
+            use crate::{engine::*, paid_client::offer::check_quote};
+            use hellas_channel::work_store::*;
+            use hellas_kernel::{BlockHeight, CoinDelegation, Secp256k1Verifier, Side};
             use hellas_rpc::{FetchContract, fetch::FetchTarget::Generic, protocol::invocation::Admission};
-            let (sgn, owner) = (signer(1), hellas_auth::test_support::actors::FRIEND.principal());
+            let sgn = signer(1);
             let (del, v3) = (CoinDelegation::Plain(sgn.party_key()), FetchContract::http_for(hellas_fetch::HttpAdaptorVersion::V0_0_3).unwrap());
             let mut v3_pol = fixture.policy.clone();
             let Admission::Fetch { admission } = &mut v3_pol.invocation_policy.admissions[0] else { panic!() };
             admission.contract = v3.clone();
-            let mut terms = *fixture.proposal.terms();
-            terms.parties = Parties::new(PartyKeys::new(Key::from_bytes(*owner.as_bytes()), sgn.party_key(), del), terms.parties.get(Side::B));
+            let prop = fixture.proposal.clone();
+            let terms = *prop.terms();
             let net = v3_pol.network;
-            let prop = ChannelSetup::offer(net, fixture.proposal.funding().clone(), terms).unwrap();
             let fv = terms.funding_value(Side::A, BlockHeight::new(10), 2, hellas_chain::domain::KERNEL_FEES).unwrap();
             let q = hellas_rpc::pb::work::Quote {
                 provider_channel_policy: hellas_rpc::protocol::value::encode_bounded(&v3_pol, hellas_authority::model::grant::records::MAX_OFFER_BYTES).unwrap(),
@@ -395,21 +381,24 @@ crate::test_support::PRICE, hellas_rpc::FetchContract::http().unwrap(), "openai"
             let (kv, qsid) = (Secp256k1Verifier::new(), prop.setup_id());
             let po = PaidOffer { provider: imported.offer().provider.clone(), proposal: prop, policy: v3_pol.clone(), addresses: vec!["127.0.0.1:1".into()] };
             let mut ss = SetupStore::open(&session.args.journal_root(), net, qsid, Side::A, &kv).await.unwrap();
-            ss.commit(SetupRecord::Offer { peer: [7; 32], offer: Box::new(SignedPaidOffer::sign(po, &signer(2)).unwrap()) }, &kv).await.unwrap();
+            let signed=SignedPaidOffer::sign(po, &signer(2)).unwrap();
+            crate::client_owner::seed_fixture_duty(&session.args.config.chain,owner,sgn.party_key(),&signed).await.unwrap();
+            ss.commit(SetupRecord::Offer { peer:*session.args.provider.node.as_bytes(), offer: Box::new(signed) }, &kv).await.unwrap();
             ss.close().await;
             assert_eq!(chk().await.unwrap().retained_setup(), Some(qsid));
             let price = crate::test_support::PRICE;
             let v3_job = crate::job::Job::fetch(Generic, price, v3, "openai".into(), "responses".into(), crate::test_support::BODY.to_vec(), Assurance::ProducerSigned).unwrap();
-            let path = PaidAttemptPath::new(&session.args.config.chain, session.args.provider, owner, v3_job.digest());
-            ExecutionAttempt::open_paid(&path, v3_job.input(), price).unwrap().bind_target(ExecutionTarget { network: net, provider: session.args.provider }).unwrap();
-            Purchase::open_tracked(&path, &v3_job).unwrap().begin(fixture.descriptor.channel().id(), fixture.proposal.setup_id(), 9, hellas_auth::Digest::hash(b"req")).unwrap();
+            let stored = Stored::paid(&session.args.config.chain, session.args.provider, owner, &v3_job, [1; 16]);
+            let mut att = stored.open().await.unwrap();
+            att.bind_target(ExecutionTarget { network: net, provider: session.args.provider }).await.unwrap();
+            att.paid_purchase_mut().unwrap().begin(fixture.descriptor.channel().id(), fixture.proposal.setup_id(), 9, hellas_auth::Digest::hash(b"req")).await.unwrap();
+            drop(att);
             session.policy = v3_pol;
-            let mut att = ExecutionAttempt::open_existing_paid(&path, v3_job.input(), price).unwrap();
+            let mut att = stored.reopen().await.unwrap();
             let req = crate::gateway_work::WorkRequest::Job(v3_job.input().clone(), Default::default());
-            let mut es = ExecutionSession::Paid(&mut session);
-            let err = es.run(&req, ExecutionTerms::Paid { price }, &ProducerSigningKey::from_secret_bytes([1; 32]).unwrap(), Default::default(), Some(&mut att)).await.err().unwrap();
+            let err = Session::Paid(&mut session).execute(&req, ExecutionTerms::Paid { price }, &ProducerSigningKey::from_secret_bytes([1; 32]).unwrap(), Default::default(), Some(&mut att)).await.err().unwrap();
             assert!(matches!(err, AttemptError::Committed(e) if matches!(*e, ExecutionError::RecoveryRequired)));
-            let f = es.recover(&mut att).await.unwrap();
+            let f = Session::Paid(&mut session).recover(&mut att).await.unwrap();
             assert_eq!((f.payment, f.result_available), (Payment::Pending, false));
         }
         session.shutdown().await;

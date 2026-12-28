@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO completion (\n    owner,\n    network,\n    operation,\n    output,\n    transcript,\n    provider_key,\n    finished,\n    reported,\n    result\n)\nVALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 9
+    },
+    "nullable": []
+  },
+  "hash": "f23693a39fd90e2e787310f71fb012622956654f79ae1ea954124d3496acbf36"
+}

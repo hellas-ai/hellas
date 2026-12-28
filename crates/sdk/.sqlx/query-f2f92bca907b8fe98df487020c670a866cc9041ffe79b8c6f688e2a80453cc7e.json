@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE reservation SET approved = requested WHERE id = ? AND approved IS NULL;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "f2f92bca907b8fe98df487020c670a866cc9041ffe79b8c6f688e2a80453cc7e"
+}

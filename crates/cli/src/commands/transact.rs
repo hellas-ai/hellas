@@ -1,26 +1,31 @@
 //! Job folders and helpers share the SDK transaction and its existing journals.
+use crate::stdio::{Sink, line, note, show};
 use anyhow::{Context as _, bail, ensure};
 use clap::Args;
-use commonware_runtime::{Clock as _, Supervisor as _};
+use commonware_runtime::Clock as _;
 use hellas_attestation::{AppleAppId, AppleCdHash, ApplePolicy, AttestationError};
-use hellas_auth::authority::ResourceId;
-use hellas_client::model::{ComputeJob, ModelPackage, ModelResponse};
+use hellas_auth::{Digest, authority::ResourceId, hash_tuple};
+use hellas_client::fetch::FetchProduct;
+use hellas_client::model::{ModelPackage, ModelRequest, ModelResponse};
 use hellas_rpc::Assurance;
-use hellas_rpc::protocol::invocation::output::{FailureReason, InvocationOutput, Outcome};
-use hellas_sdk::BackendState;
+use hellas_rpc::fetch::FetchTarget;
+use hellas_rpc::protocol::invocation::InvocationPolicy;
+use hellas_rpc::protocol::invocation::output::{FailureReason, Outcome};
 use hellas_sdk::daemon_config::PaidAcceptance;
 use hellas_sdk::{
-    Backend,
-    execution::{Completed, ExecutionError, Executor, RequestStopped},
     job::{Job, JobInput},
-    paid_client::{PaidQuote, PaidWorkOptions},
+    node::{
+        ChannelRef, Completed, ExecutionError, OperationId, Ownership, PurchaseIntent,
+        RequestStopped, RunOptions, Stop,
+    },
+    paid_client::{PaidQuote, SessionFundingOptions},
 };
 use std::{
     io::Write as _,
     net::SocketAddr,
     num::NonZeroU64,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
 
@@ -265,7 +270,7 @@ pub(super) struct TargetArgs {
     /// Select a resource ID when the access file's offer has several.
     #[arg(long, requires = "access")]
     resource: Option<ResourceId>,
-    /// Durable attempt record (default: under the client state, by offer and job).
+    /// File that keeps a durable attempt's ID (default: the attempt for this offer and job).
     #[arg(long, requires = "access", value_name = "FILE")]
     attempt: Option<PathBuf>,
     /// Run on this machine's executor under your own limits; nothing is
@@ -291,6 +296,15 @@ struct FetchProductArgs {
     /// Buy generic HTTP egress without a seller credential.
     #[arg(long, conflicts_with = "fetch_resource")]
     generic: bool,
+}
+impl FetchProductArgs {
+    fn product(&self) -> FetchProduct {
+        match (self.fetch_resource, self.generic) {
+            (Some(resource), _) => FetchProduct::Resource(resource),
+            (None, true) => FetchProduct::Generic,
+            (None, false) => FetchProduct::Any,
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -325,13 +339,16 @@ pub struct FetchArgs {
     spki_sha256: Vec<String>,
     #[arg(short = 'o', long = "output", value_name = "FILE")]
     output: Option<PathBuf>,
+    /// Save the job here. By default, the client names the folder from
+    /// the job and its consumer requirements.
     #[arg(long, value_name = "DIR")]
     save_job: Option<PathBuf>,
     #[command(flatten)]
     target: TargetArgs,
 }
 
-use hellas_sdk::home::{Home as Context, TargetSpec};
+use hellas_sdk::home::Home as Context;
+use hellas_sdk::node::{PaidTargetSpec, Target, TargetSpec};
 
 impl ClientArgs {
     fn paid_provider(&self) -> super::CliResult<&Provider> {
@@ -340,29 +357,26 @@ impl ClientArgs {
             .context("paid execution requires --provider")
     }
 
-    fn options_with_config(
+    fn paid_spec(
         &self,
         price: u64,
         assurance: Assurance,
-        config: hellas_sdk::work_config::WorkConfig,
-        content: hellas_store::content::DiskStore,
-        runtime: &commonware_runtime::tokio::Context,
-    ) -> super::CliResult<PaidWorkOptions> {
+        chain: hellas_chain::chain_dir::ChainDir,
+    ) -> super::CliResult<PaidTargetSpec> {
         let provider = self.paid_provider()?;
-        Ok(PaidWorkOptions {
-            content,
-            config,
-            provider: provider.address,
-            provider_addrs: provider
+        Ok(PaidTargetSpec::new(
+            chain,
+            provider.address,
+            provider
                 .addresses
                 .iter()
                 .chain(&self.addresses)
                 .copied()
                 .collect(),
-            apple_policy: self.apple_policy()?,
             assurance,
-            expected_price: price,
-            acceptance: PaidAcceptance {
+            self.apple_policy()?,
+            price,
+            PaidAcceptance {
                 max_payment_blocks: self.max_payment_blocks,
                 max_close_window: self.max_close_window,
                 max_horizon_blocks: self.max_horizon_blocks,
@@ -377,9 +391,51 @@ impl ClientArgs {
                 allow_uncovered_deposit: self.allow_uncovered_deposit,
             }
             .into(),
-            timeout: self.timeout,
-            context: std::sync::Arc::new(runtime.child("paid_work")),
-        })
+            self.timeout,
+            None,
+        ))
+    }
+
+    /// Save `job` under the client state, and in `save` when it names a folder.
+    /// `request` then binds the saved job to what was asked, so a retry continues
+    /// it. The caller owns that request.
+    async fn save_job(
+        &self,
+        chain: &hellas_chain::chain_dir::ChainDir,
+        job: Job,
+        save: Option<PathBuf>,
+        request: Option<&(PathBuf, Digest)>,
+    ) -> super::CliResult<(Job, PathBuf)> {
+        let job = job.with_requirements(
+            self.assurance.unwrap_or_default(),
+            self.require_apple_app_id.clone(),
+            self.require_apple_cdhash.clone(),
+        )?;
+        let folder = job.folder_digest().to_string();
+        let mut directory = jobs(chain).join(&folder);
+        if save.is_none() || request.is_some() {
+            chain.persist_if_missing()?;
+            job.save(&directory).await?;
+        }
+        if let Some(save) = save {
+            job.save(&save).await?;
+            directory = save;
+        }
+        if let Some((request, asked)) = request {
+            let durability = chain.client().durability();
+            let bound = format!("{folder} {asked}");
+            durability.write_atomically(request, ".writing", bound.as_bytes())?;
+        }
+        note(format!("job: {}", directory.display()));
+        Ok((job, directory))
+    }
+
+    /// `channel` through this command's validators and trust.
+    fn reach(&self, channel: ChannelRef) -> super::CliResult<ChannelRef> {
+        let assurance = self.assurance.unwrap_or_default().max(channel.assurance());
+        Ok(channel
+            .with_validators(self.validators.clone())
+            .with_trust(assurance, self.apple_policy()?))
     }
 
     fn apple_policy(&self) -> Result<ApplePolicy, AttestationError> {
@@ -391,50 +447,95 @@ impl ClientArgs {
 }
 
 #[cfg(test)]
-use hellas_sdk::home::select_attempt;
-#[cfg(test)]
-use hellas_sdk::{home::select_policy, transact::PaidAttemptPath};
+use hellas_client::grant::select_policy;
 
-/// One deadline for the whole command, from `--timeout` on the command's
-/// clock; without one, wait until it is done.
+fn interrupted() -> anyhow::Error {
+    anyhow::anyhow!("interrupted; rerun to continue")
+}
+
+/// What ends the whole command early: `--timeout` on the command's clock, or
+/// Ctrl-C. Without either, wait until it is done.
+struct Limits<'a> {
+    context: &'a commonware_runtime::tokio::Context,
+    deadline: Option<SystemTime>,
+    stop: Stop,
+}
+impl Limits<'_> {
+    /// Refuse the next step once the deadline has passed.
+    fn check(&self) -> super::CliResult<()> {
+        match self.deadline {
+            Some(deadline) if self.context.current() >= deadline => {
+                Err(ExecutionError::Stopped(RequestStopped::Deadline).into())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    async fn deadline<T>(
+        &self,
+        work: impl Future<Output = super::CliResult<T>>,
+    ) -> super::CliResult<T> {
+        self.check()?;
+        hellas_sdk::node::within(self.context, self.deadline, work)
+            .await
+            .map_err(ExecutionError::Stopped)?
+    }
+
+    /// A step that leaves nothing running when either limit abandons it.
+    async fn step<T>(
+        &self,
+        work: impl Future<Output = super::CliResult<T>>,
+    ) -> super::CliResult<T> {
+        tokio::select! {
+            biased;
+            () = self.stop.clone() => Err(interrupted()),
+            result = self.deadline(work) => result,
+        }
+    }
+
+    /// Show a finished result. The Ctrl-C that ended its work still shows it;
+    /// the next one gives up on a reader that stopped reading.
+    async fn show(&self, sink: Sink, answered: bool) -> super::CliResult<()> {
+        tokio::select! {
+            biased;
+            () = self.stop.clone(), if !answered => Err(interrupted()),
+            Ok(()) = tokio::signal::ctrl_c(), if answered => Err(interrupted()),
+            result = self.deadline(show(sink)) => result,
+        }
+    }
+}
+
+/// Run a command's work under its limits. Ctrl-C is caught before any of it.
 async fn bounded<T>(
     context: &commonware_runtime::tokio::Context,
     timeout: Option<Duration>,
-    work: impl AsyncFnOnce(Option<SystemTime>) -> super::CliResult<T>,
+    work: impl AsyncFnOnce(Limits<'_>) -> super::CliResult<T>,
 ) -> super::CliResult<T> {
-    let deadline = timeout.map(|timeout| context.current() + timeout);
-    work(deadline).await.map_err(|error| {
+    let mut stop = hellas_sdk::node::stop_on(async {
+        let _ = tokio::signal::ctrl_c().await;
+    });
+    // The first poll installs the handler.
+    let _ = futures::poll!(&mut stop);
+    let limits = Limits {
+        context,
+        deadline: timeout.map(|timeout| context.current() + timeout),
+        stop,
+    };
+    Box::pin(work(limits)).await.map_err(|error| {
         match (timeout, error.downcast_ref::<ExecutionError>()) {
             (_, Some(e)) if e.unsupported_method() => {
                 error.context(hellas_gateway::WorkGatewayError::IncompatiblePeer)
             }
-            (Some(timeout), Some(ExecutionError::Stopped(RequestStopped::Deadline))) => {
-                anyhow::anyhow!(
-                    "exceeded --timeout {timeout:?}; rerun with the same job folder to recover its attempt"
-                )
-            }
+            (Some(_), Some(ExecutionError::Stopped(RequestStopped::Deadline))) => anyhow::anyhow!(
+                "exceeded --timeout; rerun with the same job folder to recover its attempt"
+            ),
             _ => error,
         }
     })
 }
 
-/// Preparation under the command's deadline.
-async fn within<T>(
-    context: &commonware_runtime::tokio::Context,
-    deadline: Option<SystemTime>,
-    work: impl std::future::Future<Output = super::CliResult<T>>,
-) -> super::CliResult<T> {
-    hellas_sdk::execution::within(context, deadline, work)
-        .await
-        .map_err(ExecutionError::Stopped)?
-}
-
-/// A resolved backend and the command-owned attempt.
-struct ResolvedBackend {
-    backend: Backend,
-    attempt: Option<PathBuf>,
-    displayed_quote: Option<(hellas_kernel::TermsHash, u64, u64)>,
-}
+/// The last quote this command printed, so an unchanged one prints once.
+type ShownQuote = Arc<Mutex<Option<(hellas_kernel::TermsHash, u64, u64)>>>;
 
 /// Shared model selection, placement and payment flags for rendered jobs.
 #[derive(Debug, Args)]
@@ -451,7 +552,53 @@ struct ModelArgs {
     target: TargetArgs,
 }
 impl ModelArgs {
+    /// Reading stdin and opening the model spend the same timeout as execution.
+    async fn prepare<T>(
+        &mut self,
+        context: &Context,
+        work: impl AsyncFnOnce(&mut Self) -> super::CliResult<T>,
+    ) -> super::CliResult<T> {
+        let (runtime, timeout) = (&context.context, self.client.timeout);
+        let started = runtime.current();
+        let result = bounded(runtime, timeout, async |limits| {
+            limits.step(work(self)).await
+        })
+        .await?;
+        let spent = runtime
+            .current()
+            .duration_since(started)
+            .unwrap_or_default();
+        self.client.timeout = timeout.map(|timeout| timeout.saturating_sub(spent));
+        Ok(result)
+    }
+
+    /// One command can claim stdin once. A detached reader may wait for EOF,
+    /// but cannot keep the runtime alive after a timeout or interrupt.
+    async fn read_stdin<T: Send + 'static>(
+        &mut self,
+        context: &Context,
+        read: impl FnOnce() -> super::CliResult<T> + Send + 'static,
+    ) -> super::CliResult<T> {
+        self.prepare(context, async move |_| {
+            let (sender, input) = tokio::sync::oneshot::channel();
+            std::thread::Builder::new().spawn(move || {
+                let _ = sender.send(read());
+            })?;
+            input.await.context("stdin reader stopped")?
+        })
+        .await
+    }
+
     async fn open(
+        &mut self,
+        context: &Context,
+        companions: Option<&crate::hub::Companions>,
+    ) -> super::CliResult<Arc<ModelPackage>> {
+        self.prepare(context, async |model| model.load(context, companions).await)
+            .await
+    }
+
+    async fn load(
         &mut self,
         context: &Context,
         companions: Option<&crate::hub::Companions>,
@@ -472,10 +619,12 @@ impl ModelArgs {
                     &self.client,
                     self.client.assurance.unwrap_or_default(),
                 )?;
-                let BackendState::Grant(grant) = context.target(spec).await?.state else {
+                let Target::Grant(grant) =
+                    context.node().resolve(spec).await.map_err(node_error)?
+                else {
                     unreachable!("access selects a grant")
                 };
-                let offer = grant.options.target.offer();
+                let offer = grant.offer();
                 let node = hellas_sdk::client::ProviderAddress::of(&offer.provider)?.node;
                 provider = Some((node, offer.addresses.clone()));
                 if seeds.is_empty() || seeds.iter().any(|seed| seed.id == node) {
@@ -506,7 +655,7 @@ impl ModelArgs {
         let content = self.target.content(context, Some(&pinned)).await?;
         let package = match (pinned.open(&evaluator, content.as_ref()).await, private) {
             (Err(error), Some((id, node, grant))) if error.is::<ModelUnavailable>() => {
-                let store = grant.options.model_content(node, &grant.transport).await?;
+                let store = grant.model_content(node).await?;
                 ModelPackage::open_peer(id, store, &evaluator).await?
             }
             (result, _) => result?,
@@ -518,9 +667,9 @@ impl ModelArgs {
         self,
         context: &Context,
         package: &ModelPackage,
-        job: ComputeJob,
+        request: ModelRequest<'_>,
         evidence: impl FnOnce(&Path) -> Option<PathBuf>,
-        show: impl FnOnce(ModelResponse) -> super::CliResult<()> + Send,
+        show: impl FnOnce(ModelResponse) -> super::CliResult<Sink> + Send,
     ) -> super::CliResult<()> {
         let evaluator = self.target.renderer()?;
         run_quoted(
@@ -529,32 +678,32 @@ impl ModelArgs {
             context,
             self.pay,
             None,
-            async |price| {
-                Ok(Job::compute(
-                    price,
-                    evaluator,
-                    job.environment,
-                    job.plan,
-                    job.inputs,
-                    job.content,
-                )
-                .await?)
-            },
+            Asked::Program(evaluator),
+            model_job(package, request),
+            true,
             evidence,
-            |_, completed, _| show_model_output(package, &completed.output, show),
+            |_, completed, _| show(package.decode(&completed.output)?),
         )
         .await
     }
 }
 
-fn show_model_output(
-    package: &ModelPackage,
-    output: &InvocationOutput,
-    show: impl FnOnce(ModelResponse) -> super::CliResult<()>,
-) -> super::CliResult<()> {
-    show(package.decode(output)?)?;
-    std::io::stdout().lock().flush()?;
-    Ok(())
+/// Renders a model request for each evaluator asked of it.
+fn model_job(package: &ModelPackage, request: ModelRequest<'_>) -> impl BuildJob {
+    async move |_: Option<&InvocationPolicy>, price: u64, evaluator: Option<&str>| {
+        let evaluator = evaluator.context("a model job names its renderer")?;
+        let job = package.render_for(evaluator, &request).await?;
+        let (environment, plan) = (job.environment, job.plan);
+        Ok(Job::compute(
+            price,
+            evaluator.into(),
+            environment,
+            plan,
+            job.inputs,
+            job.content,
+        )
+        .await?)
+    }
 }
 
 impl TargetArgs {
@@ -587,7 +736,7 @@ impl TargetArgs {
         #[cfg(feature = "compute")]
         if self.local {
             let store = context
-                .local_content
+                .local_content()
                 .get_or_try_init(|| async {
                     let files = match model {
                         Some(model) => model.files().await?,
@@ -633,12 +782,13 @@ impl TargetArgs {
 
     /// `pay` is the most a paid job may cost; free targets take 0.
     async fn resolve(
-        self,
+        &self,
         client: &ClientArgs,
         context: &Context,
         pay: u64,
         assurance: Assurance,
-    ) -> super::CliResult<ResolvedBackend> {
+        shown: &ShownQuote,
+    ) -> super::CliResult<Target> {
         #[cfg(feature = "compute")]
         if self.local {
             ensure!(pay == 0, "local work is not paid; drop --pay");
@@ -646,95 +796,56 @@ impl TargetArgs {
                 .content(context, None)
                 .await?
                 .context("local content is not prepared")?;
-            return Ok(ResolvedBackend {
-                backend: context
-                    .target(TargetSpec::Local {
-                        content,
-                        gpu: self.native.gpu.config()?,
-                        timeout: client.timeout.unwrap_or(Duration::from_secs(86_400)),
-                    })
-                    .await?,
-                attempt: None,
-                displayed_quote: None,
-            });
+            let spec = TargetSpec::Local {
+                content,
+                gpu: self.native.gpu.config()?,
+                timeout: client.timeout.unwrap_or(Duration::from_secs(86_400)),
+            };
+            return context.node().resolve(spec).await.map_err(node_error);
         }
         let spec = match self.access {
             Some(ref file) => self.access_spec(file.clone(), client, assurance)?,
-            None => TargetSpec::Paid(Box::new(client.options_with_config(
-                pay,
-                assurance,
-                client::config(client, context).await?,
-                hellas_sdk::chain_home::open_client_content(&context.chain).await?,
-                &context.context,
-            )?)),
+            None => {
+                let shown = shown.clone();
+                let funding = SessionFundingOptions {
+                    on_quote: Some(Arc::new(move |quote| {
+                        if let Some(text) = new_quote(&shown, quote) {
+                            note(text);
+                        }
+                    })),
+                    ..Default::default()
+                };
+                TargetSpec::Paid(Box::new(
+                    client
+                        .paid_spec(pay, assurance, context.chain.clone())?
+                        .with_validators(client.validators.clone())
+                        .with_funding(funding),
+                ))
+            }
         };
-        Ok(ResolvedBackend {
-            backend: context.target(spec).await?,
-            attempt: self.attempt,
-            displayed_quote: None,
-        })
+        context.node().resolve(spec).await.map_err(node_error)
     }
 }
 
-impl ResolvedBackend {
-    async fn quote_price(&mut self, deadline: Option<SystemTime>) -> super::CliResult<u64> {
-        let Some(quote) = self
-            .backend
-            .quote(deadline)
-            .await
-            .map_err(ExecutionError::from)?
-        else {
-            return Ok(0);
-        };
-        print_quote(&quote);
-        self.displayed_quote = Some(quote_commitment(&quote));
-        Ok(quote.policy.fixed_price)
-    }
-
-    /// Commands add their durable attempt to the same executor gateways use.
-    async fn executor(
-        &self,
-        client: &ClientArgs,
-        context: &Context,
-        job: &Job,
-    ) -> super::CliResult<(Executor, String)> {
-        let mut executor = self
-            .backend
-            .executor(job, self.attempt.as_deref(), client.buy_again)?;
-        executor.settle = client.settle;
-        let displayed = self.displayed_quote;
-        executor.funding.on_quote = Some(Arc::new(move |actual| {
-            if displayed != Some(quote_commitment(actual)) {
-                print_quote(actual);
-            }
-        }));
-        let provider = match &self.backend.state {
-            BackendState::Paid(paid) => paid.options.provider.to_string(),
-            BackendState::Grant(grant) => {
-                hellas_sdk::client::ProviderAddress::of(&grant.options.target.offer().provider)?
-                    .to_string()
-            }
-            _ => hex::encode(context.producer.public_key().bytes()),
-        };
-        Ok((executor, provider))
-    }
-
-    async fn close(self) {
-        if let BackendState::Paid(paid) = self.backend.state {
-            paid.options.content.close().await;
-        }
+/// The execution error itself, which `bounded` explains.
+fn node_error(error: hellas_sdk::node::Error) -> anyhow::Error {
+    match error {
+        hellas_sdk::node::Error::Execution(error) => (*error).into(),
+        error => error.into(),
     }
 }
 
-fn quote_commitment(quote: &PaidQuote) -> (hellas_kernel::TermsHash, u64, u64) {
-    (
+/// The text of `quote`, unless it is the one last shown.
+fn new_quote(shown: &ShownQuote, quote: &PaidQuote) -> Option<String> {
+    let key = (
         quote.terms.hash(),
         quote.policy.fixed_price,
         quote.funding_value,
-    )
+    );
+    (shown.lock().unwrap().replace(key) != Some(key)).then(|| describe_quote(quote))
 }
 
-fn print_quote(quote: &PaidQuote) {
+fn describe_quote(quote: &PaidQuote) -> String {
     let price = quote.policy.fixed_price;
     let deadlines = quote.deadline_offsets;
     let terms = &quote.terms;
@@ -755,31 +866,31 @@ fn print_quote(quote: &PaidQuote) {
         Some(_) => "already funded".to_owned(),
         None => format!("{} funding", quote.funding_value),
     };
-    eprintln!(
+    let mut lines = vec![format!(
         "Paid quote: {price} per job, {funding}. Fee payer {:?}.",
         terms.fee_payer
-    );
-    eprintln!(
+    )];
+    lines.push(format!(
         "Job deadlines from proposal (blocks): acceptance +{}, dispatch +{}, delivery +{}, payment +{}.",
         deadlines.acceptance.get(),
         deadlines.dispatch.get(),
         deadlines.terminal.get(),
         deadlines.payment.get()
-    );
-    eprintln!(
+    ));
+    lines.push(format!(
         "Horizon at height {}. Response {}, filing {}, evidence {}. Maximum unilateral wait after a start {}.",
         terms.horizon.get(),
         window(timing.response),
         window(timing.filing),
         window(timing.evidence),
         window(wait)
-    );
-    match quote.observed_block_ms {
+    ));
+    lines.push(match quote.observed_block_ms {
         Some(ms) => {
-            eprintln!("Estimates use {ms} ms per observed block. A chain halt freezes the windows.")
+            format!("Estimates use {ms} ms per observed block. A chain halt freezes the windows.")
         }
-        None => eprintln!("Block-rate estimate unavailable. A chain halt freezes the windows."),
-    }
+        None => "Block-rate estimate unavailable. A chain halt freezes the windows.".into(),
+    });
     for side in hellas_kernel::Side::ALL {
         let t = side.get(&terms.side);
         let p = t.penalty;
@@ -816,18 +927,173 @@ fn print_quote(quote: &PaidQuote) {
                 shortfall.deposit, shortfall.violation
             )
         };
-        eprintln!(
+        lines.push(format!(
             "Side {side:?}: cap {}, deposit {}, job price max {}. Penalties: understate {}, violation {}, missed turn {}. First {} of forfeitures goes to the other side, remainder to {remainder}. Deposit {coverage}.",
             t.cap, t.deposit, t.job_price_max, p.understate, p.violation, p.miss, route.award
-        );
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Builds a command's job for one seller's policy, price and evaluator. It keeps
+/// the command's inputs, so it can build again for another seller.
+trait BuildJob:
+    AsyncFnMut(Option<&InvocationPolicy>, u64, Option<&str>) -> super::CliResult<Job>
+{
+}
+impl<T> BuildJob for T where
+    T: AsyncFnMut(Option<&InvocationPolicy>, u64, Option<&str>) -> super::CliResult<Job>
+{
+}
+
+/// What a helper command asks for, whatever its seller's price and policy.
+enum Asked {
+    /// A Compute job for this evaluator, identified by building it unpriced.
+    Program(String),
+    Fetch {
+        digest: Digest,
+        contract: hellas_rpc::FetchContract,
+        request: Box<hellas_fetch::http::HttpFetchRequest>,
+        product: FetchProduct,
+        /// The caller named no response cap, so the seller's applies.
+        default_cap: bool,
+    },
+}
+impl Asked {
+    /// Whether `saved` answers this request, whose digest is `asked`. A resource
+    /// may rewrite the headers and body it was given, but nothing else. The
+    /// digest beside the saved job covers what was given.
+    fn became(&self, asked: Digest, saved: &Job) -> super::CliResult<bool> {
+        Ok(match (self, saved.input()) {
+            (Self::Program(_), input) => Job::from_input(0, input.clone())?.digest() == asked,
+            (
+                Self::Fetch {
+                    contract,
+                    request,
+                    product,
+                    default_cap,
+                    ..
+                },
+                JobInput::Fetch {
+                    target,
+                    contract: sold,
+                    request: sent,
+                    ..
+                },
+            ) => {
+                let mut sent = hellas_fetch::http::HttpFetchRequest::decode(sent)?;
+                if *default_cap {
+                    sent.max_response_bytes = request.max_response_bytes;
+                }
+                let sold_product = match target {
+                    FetchTarget::Generic => FetchProduct::Generic,
+                    FetchTarget::Resource { resource, .. } => {
+                        sent.headers.clone_from(&request.headers);
+                        sent.body_base64.clone_from(&request.body_base64);
+                        FetchProduct::Resource(*resource)
+                    }
+                };
+                contract == sold
+                    && **request == sent
+                    && (*product == FetchProduct::Any || *product == sold_product)
+            }
+            _ => false,
+        })
     }
 }
 
-/// A rendered model job at `price`.
-/// Helper commands quote first: resolve the target, take its price (a paid
-/// provider's quote, at most `pay`), build the job at that price, save it
-/// (in `save`, or under the client state by digest) and run it once.
-/// `evidence` names where the signed evidence goes, given the job folder.
+/// Where this client keeps the jobs it saved.
+fn jobs(chain: &hellas_chain::chain_dir::ChainDir) -> PathBuf {
+    chain.client().join("jobs")
+}
+
+/// The file naming the job `asked` last became at `target`. Local work keeps
+/// no record.
+fn request_file(
+    chain: &hellas_chain::chain_dir::ChainDir,
+    target: &Target,
+    attempt: Option<&Path>,
+    asked: Digest,
+) -> super::CliResult<Option<PathBuf>> {
+    let scope = match target {
+        Target::Paid(paid) => paid.provider().to_string(),
+        Target::Grant(grant) => {
+            let attempt = attempt.map(std::path::absolute).transpose()?;
+            let resource = grant.policy().resource;
+            format!(
+                "{}/{resource}/{attempt:?}",
+                hex::encode(grant.offer().grant.id.0)
+            )
+        }
+        Target::Local(_) => return Ok(None),
+    };
+    let request = hash_tuple(
+        "hellas.job.request.v1",
+        &[scope.as_bytes(), asked.as_bytes()],
+    );
+    Ok(Some(jobs(chain).join("requests").join(request.to_string())))
+}
+
+/// Take this request until its job is selected, waiting for any other helper.
+async fn own_request(
+    chain: &hellas_chain::chain_dir::ChainDir,
+    request: &Path,
+) -> super::CliResult<Ownership> {
+    chain.persist_if_missing()?;
+    let folder = request.parent().context("a request file has a folder")?;
+    chain.client().durability().create_dir_all(folder)?;
+    Ok(hellas_sdk::node::exclusive(request).await?)
+}
+
+/// The saved job `request` names, while its attempt at `target` still stands.
+/// Neither a new quote nor a new render may replace it.
+async fn prior(
+    context: &Context,
+    target: &Target,
+    attempt: Option<&Path>,
+    (request, digest): &(PathBuf, Digest),
+    asked: &Asked,
+) -> super::CliResult<Option<(Job, PathBuf)>> {
+    if !request.try_exists()? || attempt.is_some_and(|file| !file.exists()) {
+        return Ok(None);
+    }
+    let folder = super::read_bounded_regular_file(request, "saved request", 256)?;
+    let bound = String::from_utf8(folder)?;
+    let (folder, answers) = bound
+        .split_once(' ')
+        .context("the saved request is damaged")?;
+    let directory = jobs(&context.chain).join(folder);
+    let job = Job::load(&directory).await.with_context(|| {
+        format!(
+            "this request already ran as the saved job {}, which cannot be read",
+            directory.display()
+        )
+    })?;
+    ensure!(
+        job.folder_digest().to_string() == folder,
+        "the saved job {} has changed",
+        directory.display()
+    );
+    ensure!(
+        answers == digest.to_string() && asked.became(*digest, &job)?,
+        "the saved job {} does not match this request",
+        directory.display()
+    );
+    // An unreadable or ambiguous history is left for the selection to refuse.
+    if let Target::Paid(paid) = target
+        && let Ok(found) = context.node().find_paid(&job).await
+        && found.is_none_or(|(_, provider)| provider != paid.provider())
+    {
+        return Ok(None);
+    }
+    Ok(Some((job, directory)))
+}
+
+/// Helper commands continue the job this request last became. Otherwise they
+/// quote: resolve the target, take its price (a paid provider's quote, at most
+/// `pay`), build the job for its policy, price and evaluator, save it (in
+/// `save`, or under the client state by digest) and run it once. `evidence`
+/// names where the signed evidence goes, given the job folder.
 #[allow(clippy::too_many_arguments)]
 async fn run_quoted(
     client: &ClientArgs,
@@ -835,105 +1101,155 @@ async fn run_quoted(
     context: &Context,
     pay: Option<u64>,
     save: Option<PathBuf>,
-    build: impl AsyncFnOnce(u64) -> super::CliResult<Job>,
+    asked: Asked,
+    mut build: impl BuildJob,
+    needs_stdout: bool,
     evidence: impl FnOnce(&Path) -> Option<PathBuf>,
-    present: impl FnOnce(&Job, &Completed, &str) -> super::CliResult<()> + Send,
+    present: impl FnOnce(&Job, &Completed, &str) -> super::CliResult<Sink> + Send,
 ) -> super::CliResult<()> {
-    bounded(&context.context, client.timeout, async |deadline| {
-        let mut target = within(
-            &context.context,
-            deadline,
-            target.resolve(
-                client,
-                context,
-                pay.unwrap_or(0),
-                client.assurance.unwrap_or_default(),
-            ),
-        )
-        .await?;
-        let result = async {
-            let price = target.quote_price(deadline).await?;
-            let job = build(price).await?;
-            let directory = save.unwrap_or_else(|| {
-                context
-                    .chain
-                    .client()
-                    .join("jobs")
-                    .join(job.digest().to_string())
-            });
-            job.save(&directory).await?;
-            eprintln!("job: {}", directory.display());
+    let (shown, attempt) = (ShownQuote::default(), target.attempt.as_deref());
+    let (pay, assurance) = (pay.unwrap_or(0), client.assurance.unwrap_or_default());
+    bounded(&context.context, client.timeout, async |limits| {
+        // Whoever owns the request quotes, publishes and selects its job before
+        // another helper looks for it.
+        let (request, owned, resolved, held) = limits
+            .step(async {
+                let resolve = target.resolve(client, context, pay, assurance, &shown);
+                let resolved = resolve.await?;
+                let digest = match &asked {
+                    Asked::Program(evaluator) => build(None, 0, Some(evaluator)).await?.digest(),
+                    Asked::Fetch { digest, .. } => *digest,
+                };
+                let request = request_file(&context.chain, &resolved, attempt, digest)?
+                    .map(|file| (file, digest));
+                let owned = match &request {
+                    Some((request, _)) => {
+                        Some((own_request(&context.chain, request).await?, needs_stdout))
+                    }
+                    None => None,
+                };
+                let held = match &request {
+                    Some(request) if !client.buy_again => {
+                        prior(context, &resolved, attempt, request, &asked).await?
+                    }
+                    _ => None,
+                };
+                Ok((request, owned, resolved, held))
+            })
+            .await?;
+        if let Some((job, directory)) = held {
+            ensure!(
+                job.price() <= pay || matches!(resolved, Target::Grant(_)),
+                "this request already ran as the saved job {} at {}, above --pay {pay}",
+                directory.display(),
+                job.price()
+            );
+            let directory = match save {
+                Some(save) => limits
+                    .step(async { Ok(job.save(&save).await?) })
+                    .await
+                    .map(|()| save)?,
+                None => directory,
+            };
+            note(format!("job: {}", directory.display()));
             let evidence = evidence(&directory);
-            execute(
+            let present =
+                |completed: &Completed, provider: &str| present(&job, completed, provider);
+            return run_saved(
                 client,
+                &target,
                 context,
-                &mut target,
                 &job,
-                deadline,
+                &limits,
                 evidence.as_deref(),
-                |completed, provider| present(&job, completed, provider),
+                owned,
+                present,
             )
-            .await
+            .await;
         }
-        .await;
-        target.close().await;
-        result
+        let mut resolved = resolved;
+        let (job, directory) = limits
+            .step(async {
+                let quote = resolved.quote(limits.deadline).await.map_err(node_error)?;
+                if let Some(text) = quote.as_ref().and_then(|quote| new_quote(&shown, quote)) {
+                    note(text);
+                }
+                let (policy, evaluator) = match &asked {
+                    // The evaluator alone fixes a rendered job.
+                    Asked::Program(evaluator) => (resolved.policy().cloned(), Some(&**evaluator)),
+                    Asked::Fetch { .. } => {
+                        (resolved.render_policy().await.map_err(node_error)?, None)
+                    }
+                };
+                let price = quote.map_or(0, |quote| quote.policy.fixed_price);
+                let job = build(policy.as_ref(), price, evaluator).await?;
+                client
+                    .save_job(&context.chain, job, save, request.as_ref())
+                    .await
+            })
+            .await?;
+        execute(
+            client,
+            context,
+            resolved,
+            attempt,
+            &job,
+            &limits,
+            evidence(&directory).as_deref(),
+            owned,
+            |completed, provider| present(&job, completed, provider),
+        )
+        .await
     })
     .await
 }
 
 /// A saved job folder keeps its exact signed price: resolve its target, run
-/// it once through the executor, keep the signed evidence in `evidence`,
-/// then present it.
-async fn run_job(
+/// it once, keep the signed evidence in `evidence`, then present it.
+#[allow(clippy::too_many_arguments)]
+async fn run_saved(
     client: &ClientArgs,
-    target: TargetArgs,
+    target: &TargetArgs,
     context: &Context,
     job: &Job,
+    limits: &Limits<'_>,
     evidence: Option<&Path>,
-    present: impl FnOnce(&Completed, &str) -> super::CliResult<()> + Send,
+    owned: Option<(Ownership, bool)>,
+    present: impl FnOnce(&Completed, &str) -> super::CliResult<Sink> + Send,
 ) -> super::CliResult<()> {
+    let job = &job.clone().with_added_pins(
+        client.require_apple_app_id.as_deref(),
+        client.require_apple_cdhash.as_deref(),
+    )?;
     let mut effective = client.clone();
-    effective.require_apple_app_id = client
-        .require_apple_app_id
-        .clone()
-        .or_else(|| job.require_apple_app_id.clone());
-    effective.require_apple_cdhash = client
-        .require_apple_cdhash
-        .clone()
-        .or_else(|| job.require_apple_cdhash.clone());
+    effective.require_apple_app_id = job.require_apple_app_id.clone();
+    effective.require_apple_cdhash = job.require_apple_cdhash.clone();
     let assurance = effective.assurance.unwrap_or_default().max(job.assurance());
-    bounded(&context.context, client.timeout, async |deadline| {
-        let mut target = within(
-            &context.context,
-            deadline,
-            target.resolve(&effective, context, job.price(), assurance),
-        )
-        .await?;
-        let result = execute(
-            client,
-            context,
-            &mut target,
-            job,
-            deadline,
-            evidence,
-            present,
-        )
-        .await;
-        target.close().await;
-        result
-    })
+    let shown = ShownQuote::default();
+    let resolve = target.resolve(&effective, context, job.price(), assurance, &shown);
+    let resolved = limits.step(resolve).await?;
+    let attempt = target.attempt.as_deref();
+    execute(
+        &effective, context, resolved, attempt, job, limits, evidence, owned, present,
+    )
     .await
 }
 
+/// Continue this job's operation at `target`, or start one, and hand its result
+/// over. Only a result that was saved and presented in time is reported
+/// delivered. `owned` keeps other helpers off the request until its job is
+/// selected.
+#[allow(clippy::too_many_arguments)]
 async fn execute(
     client: &ClientArgs,
     context: &Context,
-    target: &mut ResolvedBackend,
+    target: Target,
+    attempt: Option<&Path>,
     job: &Job,
-    deadline: Option<SystemTime>,
+    limits: &Limits<'_>,
     evidence: Option<&Path>,
-    present: impl FnOnce(&Completed, &str) -> super::CliResult<()> + Send,
+    owned: Option<(Ownership, bool)>,
+    present: impl FnOnce(&Completed, &str) -> super::CliResult<Sink> + Send,
 ) -> super::CliResult<()> {
     let mut sources = std::collections::BTreeMap::<_, Vec<_>>::new();
     for hint in &client.source_hints {
@@ -942,53 +1258,90 @@ async fn execute(
             .or_default()
             .push(hint.source.clone());
     }
-    let job = &job
+    let submitted = job
         .clone()
         .with_source_hints(hellas_store::content::SourceHints::new(sources)?);
-    let runtime = &context.context;
-    let (executor, provider) =
-        within(runtime, deadline, target.executor(client, context, job)).await?;
-    let stop = hellas_sdk::execution::stop_on(async {
-        let _ = tokio::signal::ctrl_c().await;
-    });
-    let deliver = |completed: &Completed| -> super::CliResult<()> {
-        if let Some(directory) = evidence {
-            save_outputs(directory, job, completed, &provider)?;
+    let node = context.node();
+    let provider = target.provider_label(&context.producer);
+    let submit = async {
+        let id = match &target {
+            Target::Paid(paid) => {
+                let intent = match client.buy_again {
+                    true => PurchaseIntent::BuyAgain,
+                    false => PurchaseIntent::ContinueOrStart,
+                };
+                node.select_paid(paid, &submitted, intent).await
+            }
+            Target::Grant(grant) => node.select_grant(grant, &submitted, attempt).await,
+            Target::Local(_) => OperationId::generate(),
+        };
+        let id = id.map_err(node_error)?;
+        #[cfg(unix)]
+        let needs_stdout = matches!(owned, Some((_, true)));
+        drop(owned);
+        // A helper should not start work with a full result pipe, including
+        // merged output. Wait under the command limits after releasing its lock.
+        #[cfg(unix)]
+        if needs_stdout {
+            let mut output = libc::pollfd {
+                fd: libc::STDOUT_FILENO,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            // SAFETY: poll borrows this single descriptor with a zero timeout.
+            while unsafe { libc::poll(&mut output, 1, 0) } == 0 {
+                context.context.sleep(Duration::from_millis(20)).await;
+            }
         }
-        let cut = is_cut(job, completed);
-        if let Outcome::Failed(reason) = &completed.output.outcome
-            && !cut
-        {
-            bail!("work {} failed: {reason:?}", completed.work_id);
-        }
-        present(completed, &provider)?;
-        // The caller's cap cut a response it still pays for: the prefix is
-        // delivered above, and the exit status says it is incomplete.
-        if cut {
-            bail!(
-                "work {}: the response was cut by the response cap you signed; its delivered prefix is the output",
-                completed.work_id
-            );
-        }
-        Ok(())
+        let options = RunOptions {
+            deadline: limits.deadline,
+            stop: Some(limits.stop.clone()),
+            ..Default::default()
+        };
+        node.submit_with(id, target, submitted, options)
+            .await
+            .map_err(node_error)
     };
-    let completed = executor
-        .run(
-            runtime,
-            job,
-            &context.producer,
-            deadline,
-            stop,
-            Default::default(),
-            Box::new(|completed| deliver(completed).map_err(Into::into)),
-        )
-        .await?;
-    if let Some(paid) = completed.paid
-        && let Some(payout) = paid.settled
+    let mut operation = limits.step(submit).await?;
+    // The operation answers Ctrl-C itself: it stops the work or collects it.
+    let result = async { operation.result().await.map_err(node_error) };
+    let completed = limits.deadline(result).await?;
+    let answered = futures::poll!(limits.stop.clone()).is_ready();
+    if let Some(directory) = evidence {
+        save_outputs(directory, job, &completed, &provider)?;
+        limits.check()?;
+    }
+    let cut = is_cut(job, &completed);
+    if let Outcome::Failed(reason) = &completed.output.outcome
+        && !cut
     {
-        eprintln!(
-            "settled channel {}: provider payout {payout}",
-            paid.channel_id
+        bail!("work {} failed: {reason:?}", completed.work_id);
+    }
+    let sink = present(&completed, &provider)?;
+    limits.show(sink, answered).await?;
+    let report = async { operation.report_delivered().await.map_err(node_error) };
+    limits.deadline(report).await?;
+    if client.settle {
+        let settle = async {
+            let channel = node.channel(operation.id()).await.map_err(node_error)?;
+            let receipt = node
+                .settle(client.reach(channel)?)
+                .await
+                .map_err(node_error)?;
+            note(format!(
+                "settled channel {}: provider payout {}",
+                receipt.channel, receipt.provider_payout
+            ));
+            Ok(())
+        };
+        limits.step(settle).await?;
+    }
+    // The caller's cap cut a response it still pays for: the prefix is
+    // delivered above, and the exit status says it is incomplete.
+    if cut {
+        bail!(
+            "work {}: the response was cut by the response cap you signed; its delivered prefix is the output",
+            completed.work_id
         );
     }
     Ok(())
@@ -997,22 +1350,32 @@ async fn execute(
 pub async fn run(args: TransactArgs, context: &Context) -> super::CliResult<()> {
     // Load every input before network activity or an owner approval.
     let Some(job) = args.job.as_deref() else {
-        let runtime = &context.context;
-        return bounded(runtime, args.client.timeout, async |deadline| {
-            within(runtime, deadline, client::settle(&args.client, context)).await
+        return bounded(&context.context, args.client.timeout, async |limits| {
+            limits.step(client::settle(&args.client, context)).await
         })
         .await;
     };
     let job = Job::load(job).await?;
     let output = args.output.as_deref();
-    run_job(
-        &args.client,
-        args.target,
-        context,
-        &job,
-        output,
-        |completed, provider| present_job(&job, completed, provider, output),
-    )
+    #[cfg(feature = "compute")]
+    if args.target.local {
+        job.check_local_requirements()?;
+    }
+    let present =
+        |completed: &Completed, provider: &str| present_job(&job, completed, provider, output);
+    bounded(&context.context, args.client.timeout, async |limits| {
+        run_saved(
+            &args.client,
+            &args.target,
+            context,
+            &job,
+            &limits,
+            output,
+            None,
+            present,
+        )
+        .await
+    })
     .await
 }
 
@@ -1023,117 +1386,105 @@ fn present_job(
     completed: &Completed,
     provider: &str,
     output: Option<&Path>,
-) -> super::CliResult<()> {
+) -> super::CliResult<Sink> {
+    let mut text = String::new();
     if output.is_none() {
         if is_https(job) {
             use base64::{Engine as _, engine::general_purpose::STANDARD};
-            println!(
-                "output-0000 (base64): {}",
-                STANDARD.encode(http_body(job, completed)?)
-            );
+            let body = STANDARD.encode(http_body(job, completed)?);
+            text = format!("output-0000 (base64): {body}\n");
         } else {
-            println!("output: {}", serde_json::to_string(&completed.output)?);
+            text = format!("output: {}\n", serde_json::to_string(&completed.output)?);
         }
     }
-    println!("{}", wording(provider, job, completed));
-    std::io::stdout().lock().flush()?;
-    Ok(())
+    text.push_str(&wording(provider, job, completed));
+    Ok(line(text))
 }
 
 pub async fn fetch(args: FetchArgs, context: &Context) -> super::CliResult<()> {
     let request = args.request()?;
     let contract = args.contract()?;
+    let default_cap = args.max_response_bytes.is_none();
     let assurance = args.client.assurance.unwrap_or_default();
-    let target = args.target;
-    bounded(&context.context, args.client.timeout, async |deadline| {
-        let mut target = within(
-            &context.context,
-            deadline,
-            target.resolve(&args.client, context, args.pay.unwrap_or(0), assurance),
-        )
-        .await?;
-        let result = async {
-            let price = target.quote_price(deadline).await?;
-            let policy = within(&context.context, deadline, async {
-                Ok(target
-                    .backend
-                    .render_policy()
-                    .await
-                    .map_err(ExecutionError::from)?)
-            })
-            .await?;
-            let policy = policy
-                .context("local execution runs Compute jobs; Fetch needs --provider or --access")?;
-            let mut job = quoted_fetch_job(
-                &policy,
-                &contract,
-                request,
-                &args.product,
-                args.max_response_bytes.is_none(),
-                price,
-                assurance,
-            )?;
-            job.require_apple_app_id = args.client.require_apple_app_id.clone();
-            job.require_apple_cdhash = args.client.require_apple_cdhash.clone();
-            let directory = args.save_job.clone().unwrap_or_else(|| {
-                context
-                    .chain
-                    .client()
-                    .join("jobs")
-                    .join(job.folder_digest().to_string())
-            });
-            job.save(&directory).await?;
-            eprintln!("job: {}", directory.display());
-            execute(
-                &args.client,
-                context,
-                &mut target,
-                &job,
-                deadline,
-                None,
-                |completed, provider| {
-                    let body = http_body(&job, completed)?;
-                    if let Some(path) = &args.output {
-                        write(path, &body)?;
-                    } else {
-                        std::io::stdout().lock().write_all(&body)?;
+    let (resource, generic) = (args.product.fetch_resource, args.product.generic);
+    let terms = (
+        &request,
+        default_cap,
+        resource,
+        generic,
+        assurance.to_byte(),
+    );
+    let terms = serde_json::to_vec(&terms)?;
+    let digest = hash_tuple(
+        "hellas.fetch.request.v1",
+        &[&contract.canonical_bytes(), &terms],
+    );
+    run_quoted(
+        &args.client,
+        args.target,
+        context,
+        args.pay,
+        args.save_job,
+        Asked::Fetch {
+            digest,
+            contract: contract.clone(),
+            request: request.clone().into(),
+            product: args.product.product(),
+            default_cap,
+        },
+        fetch_job(contract, request, &args.product, default_cap, assurance),
+        args.output.is_none(),
+        |_| None,
+        |job, completed, provider| {
+            let (body, wording) = (
+                http_body(job, completed)?,
+                wording(provider, job, completed),
+            );
+            let path = args.output.clone();
+            Ok(Box::new(move || {
+                match path {
+                    Some(path) => write(&path, &body)?,
+                    None => {
+                        let mut output = std::io::stdout().lock();
+                        output.write_all(&body)?;
+                        output.flush()?;
                     }
-                    eprintln!("{}", wording(provider, &job, completed));
-                    std::io::stdout().lock().flush()?;
-                    std::io::stderr().lock().flush()?;
-                    Ok(())
-                },
-            )
-            .await
-        }
-        .await;
-        target.close().await;
-        result
-    })
+                }
+                note(wording);
+                Ok(())
+            }))
+        },
+    )
     .await
 }
 
-fn quoted_fetch_job(
-    policy: &hellas_rpc::protocol::invocation::InvocationPolicy,
-    contract: &hellas_rpc::FetchContract,
+/// Builds the Fetch job each seller's policy admits.
+fn fetch_job(
+    contract: hellas_rpc::FetchContract,
     request: hellas_fetch::http::HttpFetchRequest,
     product: &FetchProductArgs,
     default_cap: bool,
-    price: u64,
     assurance: Assurance,
-) -> super::CliResult<Job> {
-    use hellas_client::fetch::{FetchProduct, FetchSelectError, ResponseCap};
-    let product = match (product.fetch_resource, product.generic) {
-        (Some(resource), _) => FetchProduct::Resource(resource),
-        (None, true) => FetchProduct::Generic,
-        (None, false) => FetchProduct::Any,
-    };
+) -> impl BuildJob {
+    use hellas_client::fetch::{FetchSelectError, ResponseCap};
+    let product = product.product();
     let cap = if default_cap {
         ResponseCap::Product
     } else {
         ResponseCap::Given
     };
-    hellas_client::fetch::fetch_job(policy, contract, request, product, cap, price, assurance)
+    async move |policy: Option<&InvocationPolicy>, price: u64, _: Option<&str>| {
+        let policy = policy
+            .context("local execution runs Compute jobs; Fetch needs --provider or --access")?;
+        hellas_client::fetch::fetch_job(
+            policy,
+            &contract,
+            request.clone(),
+            product,
+            cap,
+            price,
+            assurance,
+        )
         .map_err(|error| match error {
             FetchSelectError::Ambiguous(choices) => anyhow::anyhow!(
                 "several Fetch products match this request; choose {}",
@@ -1148,6 +1499,7 @@ fn quoted_fetch_job(
             ),
             error => error.into(),
         })
+    }
 }
 impl FetchArgs {
     /// The named HTTPS contract; checked before any provider is contacted.

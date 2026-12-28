@@ -1,28 +1,31 @@
-//! Native work execution and caller-owned attempt tracking.
+//! The one engine behind [`crate::node::Target`]: proposal, collection,
+//! payment and the durable attempt that tracks them.
 use crate::gateway_work::WorkRequest;
 use crate::job::{Job, JobInput};
-use crate::paid_client::{PaidWorkOptions, PaidWorkResult, PaidWorkSession};
-use crate::transact::{PaidAttemptPath, Purchase, PurchaseTarget};
+use crate::node::operations::{Catalog, Change, Completion, Operation, Row, fixed};
+use crate::paid_client::{OpenFunding, PaidWorkResult, PaidWorkSession};
+use crate::transact::{Purchase, PurchaseError, PurchaseTarget};
 use commonware_runtime::Clock as _;
 use hellas_auth::{Digest, ProducerSigningKey, authority::ResourceId};
-use hellas_channel::model::grant::ChannelId;
+use hellas_authority::work_store::grant::GrantChannelState;
+use hellas_channel::model::grant::{
+    ChannelId, GrantJobAuthorizationV1, grant_channel_id, grant_work_id,
+};
 use hellas_channel::model::work::PrivateRecord;
 use hellas_channel::work::PaidProgress;
+use hellas_channel::work_store::StorageOutcome;
+use hellas_client::grant::Journaled;
 use hellas_kernel::NetworkId;
+use hellas_rpc::protocol::content::encode_reference;
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::borrow::BorrowMut;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
-mod executor;
-pub use executor::Executor;
-pub mod local;
-
-/// Format tag of a persisted grant attempt record.
-const GRANT_ATTEMPT_FORMAT: &str = "hellas.grant-attempt.v1";
-/// Format tag of a persisted completion receipt.
-const WORK_COMPLETION_FORMAT: &str = "hellas.work-completion.v1";
+#[cfg(any(test, feature = "integration-tests"))]
+pub mod engine;
+pub(crate) mod local;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExecutionTerms {
@@ -44,6 +47,10 @@ pub enum ExecutionError {
     RecoveryRequired,
     #[error("paid output is unavailable; recover the original attempt or explicitly buy again")]
     ResultUnavailable,
+    #[error(
+        "retained paid result lacks the required Apple assurance or pins. No new purchase was made."
+    )]
+    InsufficientEvidence,
     #[error(
         "the original attempt is unresolved (work {:?}, terminal {:?}, payment {:?}, result available: {}); no new work was proposed",
         .0.work, .0.terminal, .0.payment, .0.result_available
@@ -68,7 +75,7 @@ pub enum ExecutionError {
     #[error(transparent)]
     Transaction(#[from] crate::transact::TransactError),
     #[error(transparent)]
-    Grant(#[from] crate::grant_client::GrantClientError),
+    Grant(#[from] hellas_client::grant::GrantClientError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -76,8 +83,28 @@ pub enum ExecutionError {
 }
 
 impl ExecutionError {
+    /// An open or recovery step can lose its writer before a proposal is
+    /// visible in memory. Preserve that outcome through each protocol wrapper.
+    pub(crate) fn storage_outcome(&self) -> Option<StorageOutcome> {
+        use hellas_client::grant::GrantClientError as Grant;
+        match self {
+            Self::Grant(Grant::Store(error)) => error.storage_outcome(),
+            Self::Grant(Grant::Attempt(_))
+            | Self::Purchase(PurchaseError::Commit(_))
+            | Self::Transaction(crate::transact::TransactError::Purchase(PurchaseError::Commit(
+                _,
+            )))
+            | Self::Stopped(RequestStopped::WriteInterrupted) => Some(StorageOutcome::Uncertain),
+            Self::Paid(error)
+            | Self::Transaction(crate::transact::TransactError::Client(error)) => {
+                error.storage_outcome()
+            }
+            _ => None,
+        }
+    }
+
     pub fn unsupported_method(&self) -> bool {
-        use crate::grant_client::GrantClientError;
+        use hellas_client::grant::GrantClientError;
         use std::error::Error;
 
         // Transparent grant errors forward WireStatus::source(), skipping the status itself.
@@ -95,364 +122,252 @@ impl ExecutionError {
 
 pub(crate) type Result<T> = std::result::Result<T, ExecutionError>;
 
-/// Prepare an admitted grant input using the current signed provider policy.
-pub(crate) fn prepare_grant_input(
-    input: &JobInput,
-    policy: &hellas_authority::model::grant::records::GrantPolicy,
-    offer: &hellas_authority::model::grant::records::SignedOffer,
-    signer: &ProducerSigningKey,
-    assurance: hellas_rpc::Assurance,
-) -> Result<hellas_rpc::protocol::invocation::PreparedInvocation> {
-    input.admits(&policy.invocation_policy, false)?;
-    let runner = hellas_auth::PublicKey::Secp256k1(
-        hellas_authority::model::grant::records::grant_producer(&offer.offer().provider)
-            .map_err(crate::grant_client::GrantClientError::from)?
-            .to_bytes(),
-    );
-    Ok(input.prepare_for(
-        &input.manifest()?,
-        signer,
-        rand::random(),
-        runner,
-        &policy.invocation_policy,
-        false,
-        assurance,
-    )?)
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GrantRecord {
-    format: String,
-    input: [u8; 32],
-    resource: ResourceId,
-    target: Option<GrantTarget>,
-    channel: Option<ChannelId>,
-    authorization: Option<Vec<u8>>,
-    work: Option<[u8; 32]>,
-    #[serde(default)]
-    rejected: bool,
-}
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-struct GrantTarget {
-    network: String,
-    provider: hellas_client::ProviderAddress,
-}
-
 pub(crate) struct GrantAttempt {
-    path: PathBuf,
-    _lock: std::fs::File,
-    record: GrantRecord,
-}
-impl Drop for GrantAttempt {
-    fn drop(&mut self) {
-        let _ = self._lock.unlock();
-    }
+    operation: Operation,
 }
 impl GrantAttempt {
-    fn persist(&self) -> Result<()> {
-        hellas_private::write_atomically(
-            &self.path,
-            ".writing",
-            &serde_json::to_vec(&self.record)?,
-        )?;
-        Ok(())
-    }
-    fn bind_channel(&mut self, channel: ChannelId) -> Result<()> {
-        if self.record.target.is_none() {
+    /// A retained proposal must bind every part of this grant attempt.
+    fn checked_resource(&self) -> Result<ResourceId> {
+        let row = self.operation.row();
+        let resource = ResourceId(Digest::from_bytes(fixed(row.resource.as_ref())?));
+        if row.bound != 0 {
+            row.provider()?;
+        }
+        let Some(encoded) = &row.authorization else {
+            if row.work.is_some() || row.disposition.is_some() {
+                return Err(ExecutionError::Identity);
+            }
+            return Ok(resource);
+        };
+        let authorization =
+            GrantJobAuthorizationV1::decode(encoded).map_err(|_| ExecutionError::Identity)?;
+        let network = NetworkId::new(&row.network).ok_or(ExecutionError::Identity)?;
+        if row.bound == 0
+            || row.channel.as_deref() != Some(authorization.channel_id.0.as_bytes())
+            || resource != authorization.resource_id
+            || row.grant_id.as_deref() != Some(&authorization.grant_id.0)
+            || row.generation.as_deref() != Some(&authorization.generation.to_be_bytes())
+            || row.work_id() != Some(grant_work_id(network, &authorization))
+        {
             return Err(ExecutionError::Identity);
         }
-        match self.record.channel {
-            Some(existing) if existing != channel => Err(ExecutionError::Identity),
-            Some(_) => Ok(()),
-            None => {
-                self.record.channel = Some(channel);
-                self.persist()
-            }
-        }
+        Ok(resource)
     }
-    pub(crate) fn bind_proposal(
+
+    /// Check the entire grant identity before reading output or using a live channel.
+    fn check(
+        &self,
+        directory: &hellas_private::StoreLocation,
+        target: ExecutionTarget,
+        mut channel: GrantChannelState,
+    ) -> Result<GrantChannelState> {
+        let row = self.operation.row();
+        if self.operation.directory() != directory
+            || row.network != target.network.as_str()
+            || row.provider()? != target.provider
+            || row.owner != channel.client.principal.as_bytes()
+            || row.holder.as_deref() != Some(channel.client.node.as_bytes())
+            || row.grant_id.as_deref() != Some(&channel.grant.0)
+        {
+            return Err(ExecutionError::Identity);
+        }
+        self.checked_resource()?;
+        if let Some(bound) = &row.channel {
+            // Standing may have advanced a stale offer at the original open.
+            let generation = u64::from_be_bytes(fixed(row.generation.as_ref())?);
+            let id = grant_channel_id(
+                target.network,
+                target.provider.enrollment,
+                channel.grant,
+                channel.client,
+                generation,
+            );
+            if generation < channel.generation || bound.as_slice() != id.0.as_bytes() {
+                return Err(ExecutionError::Identity);
+            }
+            channel.id = id;
+            channel.generation = generation;
+        } else if row.generation.is_some() {
+            return Err(ExecutionError::Identity);
+        }
+        Ok(channel)
+    }
+
+    async fn bind_channel(&mut self, session: &hellas_client::grant::GrantSession) -> Result<()> {
+        let channel = session.store().channel();
+        let target = ExecutionTarget {
+            network: session.network(),
+            provider: session.provider()?,
+        };
+        let checked = self.check(session.journal_root(), target, channel.clone())?;
+        if self.operation.row().bound == 0 || checked.id != channel.id {
+            return Err(ExecutionError::Identity);
+        }
+        if self.operation.row().channel.is_none() {
+            let mut row = self.operation.row().clone();
+            row.channel = Some(channel.id.0.as_bytes().into());
+            row.generation = Some(channel.generation.to_be_bytes().into());
+            self.operation.commit(row, Change::None).await?;
+        }
+        Ok(())
+    }
+
+    /// Only a provider refusal of this particular work permits a replacement.
+    async fn proposal(
         &mut self,
-        authorization: &hellas_channel::model::grant::GrantJobAuthorizationV1,
+        refused: Option<Digest>,
+        authorization: &GrantJobAuthorizationV1,
         work: Digest,
     ) -> Result<()> {
-        if self.record.channel != Some(authorization.channel_id)
-            || self.record.resource != authorization.resource_id
-            || self.record.work.is_some()
-        {
+        let mut row = self.operation.row().clone();
+        if refused.is_none() && row.work.is_some() {
             return Err(ExecutionError::RecoveryRequired);
         }
-        self.record.authorization = Some(authorization.encode());
-        self.record.work = Some(*work.as_bytes());
-        self.persist()
-    }
-    /// Bind the one resend of a proposal the provider refused as stale.
-    pub(crate) fn rebind_proposal(
-        &mut self,
-        refused: Digest,
-        authorization: &hellas_channel::model::grant::GrantJobAuthorizationV1,
-        work: Digest,
-    ) -> Result<()> {
-        if self.record.work != Some(*refused.as_bytes())
-            || !self.record.rejected
-            || self.record.channel != Some(authorization.channel_id)
-            || self.record.resource != authorization.resource_id
+        if row.work_id() != refused
+            || (row.disposition == Some(0)) != refused.is_some()
+            || row.channel.as_deref() != Some(authorization.channel_id.0.as_bytes())
+            || row.resource.as_deref() != Some(authorization.resource_id.0.as_bytes())
+            || row.grant_id.as_deref() != Some(&authorization.grant_id.0)
+            || row.generation.as_deref() != Some(&authorization.generation.to_be_bytes())
         {
             return Err(ExecutionError::Identity);
         }
-        self.record.authorization = Some(authorization.encode());
-        self.record.work = Some(*work.as_bytes());
-        self.record.rejected = false;
-        self.persist()
+        row.authorization = Some(authorization.encode());
+        row.work = Some(work.as_bytes().into());
+        row.disposition = None;
+        Ok(self.operation.commit(row, Change::None).await?)
     }
-    pub(crate) fn mark_rejected(&mut self, work: Digest) -> Result<()> {
-        if self.record.work != Some(*work.as_bytes()) {
+
+    /// Record that `work` was refused, or accepted and then cancelled.
+    async fn conclude(&mut self, work: Digest, disposition: i64) -> Result<()> {
+        if self.operation.row().work_id() != Some(work) {
             return Err(ExecutionError::Identity);
         }
-        if !self.record.rejected {
-            self.record.rejected = true;
-            self.persist()?;
+        if self.operation.row().disposition.is_none() {
+            let mut row = self.operation.row().clone();
+            row.disposition = Some(disposition);
+            self.operation.commit(row, Change::None).await?;
         }
         Ok(())
     }
 }
-impl crate::grant_client::ProposalJournal for GrantAttempt {
-    fn bind_proposal(
-        &mut self,
-        authorization: &hellas_channel::model::grant::GrantJobAuthorizationV1,
+impl hellas_client::grant::ProposalJournal for GrantAttempt {
+    fn bind_proposal<'a>(
+        &'a mut self,
+        authorization: &'a GrantJobAuthorizationV1,
         work: Digest,
-    ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        Ok(GrantAttempt::bind_proposal(self, authorization, work)?)
+    ) -> Journaled<'a> {
+        Box::pin(async move { Ok(self.proposal(None, authorization, work).await?) })
     }
-    fn rebind_proposal(
-        &mut self,
+    fn rebind_proposal<'a>(
+        &'a mut self,
         refused: Digest,
-        authorization: &hellas_channel::model::grant::GrantJobAuthorizationV1,
+        authorization: &'a GrantJobAuthorizationV1,
         work: Digest,
-    ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        Ok(GrantAttempt::rebind_proposal(
-            self,
-            refused,
-            authorization,
-            work,
-        )?)
+    ) -> Journaled<'a> {
+        Box::pin(async move { Ok(self.proposal(Some(refused), authorization, work).await?) })
     }
-    fn mark_rejected(
-        &mut self,
-        work: Digest,
-    ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        Ok(GrantAttempt::mark_rejected(self, work)?)
+    fn mark_rejected(&mut self, work: Digest) -> Journaled<'_> {
+        Box::pin(async move { Ok(self.conclude(work, REFUSED).await?) })
     }
 }
+
+/// How a grant's work ended without a result.
+const REFUSED: i64 = 0;
+const CANCELLED: i64 = 1;
 
 enum AttemptRecord {
     Paid(Purchase),
     Grant(GrantAttempt),
 }
-/// Exclusive handle to a caller-chosen private attempt. Paid attempts use the
-/// same file and lock as Purchase; grant attempts contain identifiers only.
+/// The one live handle to an operation, holding identifiers and verified results.
 pub struct ExecutionAttempt {
-    path: PathBuf,
     input: Digest,
     terms: ExecutionTerms,
     record: AttemptRecord,
     newly_bound: bool,
+    /// Whether to collect the proposal already recorded, not just report it.
+    resume: bool,
+    apple_enrollment: Option<Box<RetainedEnrollment>>,
+    /// The result given to this attempt's caller, which alone it may report.
+    handed: std::sync::OnceLock<Completion>,
 }
 impl ExecutionAttempt {
-    pub fn open(path: &Path, input: &JobInput, terms: ExecutionTerms) -> Result<Self> {
-        if matches!(terms, ExecutionTerms::Paid { .. }) {
-            return Err(ExecutionError::Identity);
-        }
-        Self::open_inner(path, None, input, terms, true)
-    }
-
-    /// Open only an existing attempt, failing closed if its record was lost.
-    pub fn open_existing(path: &Path, input: &JobInput, terms: ExecutionTerms) -> Result<Self> {
-        if matches!(terms, ExecutionTerms::Paid { .. }) {
-            return Err(ExecutionError::Identity);
-        }
-        Self::open_inner(path, None, input, terms, false)
-    }
-
-    pub fn open_paid(path: &PaidAttemptPath, input: &JobInput, price: u64) -> Result<Self> {
-        Self::open_inner(
-            path.as_path(),
-            Some(path),
-            input,
+    /// Own the purchase `row` describes on `chain`, reserving it if `create`.
+    pub(crate) async fn purchase(
+        chain: &hellas_chain::chain_dir::ChainDir,
+        row: &Row,
+        create: bool,
+    ) -> Result<Self> {
+        let purchase = Purchase::open(chain, row, create).await?;
+        let price = row.paid_price()?;
+        Self::new(
+            row,
             ExecutionTerms::Paid { price },
-            true,
+            AttemptRecord::Paid(purchase),
         )
     }
 
-    pub fn open_existing_paid(
-        path: &PaidAttemptPath,
-        input: &JobInput,
-        price: u64,
-    ) -> Result<Self> {
-        let job = Job::from_input(price, input.clone())?;
-        Self::reopen_paid(path, job.digest(), input.tracking_digest(), price)
-    }
-
-    /// Reopen an existing paid attempt after its input has been purged.
-    /// Persist `Job::digest()`, `JobInput::tracking_digest()` and the price
-    /// before deleting the input. A missing or mismatched purchase is refused.
-    /// Reconcile through `ExecutionSession::recover` on a retained session;
-    /// reopening neither creates an attempt nor proposes work.
-    pub fn reopen_paid(
-        path: &PaidAttemptPath,
-        job: Digest,
-        input: Digest,
-        price: u64,
-    ) -> Result<Self> {
-        Self::check_path(path.as_path())?;
-        Ok(Self {
-            path: path.as_path().to_owned(),
-            input,
-            terms: ExecutionTerms::Paid { price },
-            record: AttemptRecord::Paid(Purchase::open_existing_tracked(path, job, price)?),
-            newly_bound: false,
-        })
-    }
-
-    fn check_path(path: &Path) -> Result<()> {
-        // Keep caller records out of the reserved completion namespace so one
-        // attempt cannot overwrite another attempt's payload or receipt.
-        if path.components().any(|component| {
-            matches!(component,
-            std::path::Component::Normal(name) if name == ".hellas-execution")
-        }) {
-            return Err(ExecutionError::Identity);
-        }
-        Ok(())
-    }
-
-    fn open_inner(
-        path: &Path,
-        paid_path: Option<&PaidAttemptPath>,
-        input: &JobInput,
-        terms: ExecutionTerms,
+    /// Own the grant attempt `row` describes beside its `channels`.
+    pub(crate) async fn grant(
+        channels: &hellas_private::StoreLocation,
+        row: &Row,
         create: bool,
     ) -> Result<Self> {
-        Self::check_path(path)?;
-        let digest = input.tracking_digest();
-        let record = match terms {
-            ExecutionTerms::Paid { price } => {
-                let job = Job::from_input(price, input.clone())?;
-                let paid_path = paid_path.ok_or(ExecutionError::Identity)?;
-                AttemptRecord::Paid(Purchase::open_tracked(paid_path, &job)?)
-            }
-            ExecutionTerms::Grant { resource } => {
-                let parent = path.parent().ok_or(ExecutionError::Identity)?;
-                hellas_private::create_dir_all_durable(parent)?;
-                let lock = hellas_private::open_lock_beside(path)?;
-                lock.try_lock()
-                    .map_err(|_| crate::transact::PurchaseError::Busy)?;
-                let (record, created) = match hellas_private::read_bounded_regular_file(path, 4096)
-                {
-                    Ok(bytes) => (serde_json::from_slice::<GrantRecord>(&bytes)?, false),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound && create => (
-                        GrantRecord {
-                            format: GRANT_ATTEMPT_FORMAT.into(),
-                            input: *digest.as_bytes(),
-                            resource,
-                            target: None,
-                            channel: None,
-                            authorization: None,
-                            work: None,
-                            rejected: false,
-                        },
-                        true,
-                    ),
-                    Err(error) => return Err(error.into()),
-                };
-                if record.format != GRANT_ATTEMPT_FORMAT
-                    || record.input != *digest.as_bytes()
-                    || record.resource != resource
-                    || record.authorization.is_some() != record.work.is_some()
-                    || (record.rejected && record.work.is_none())
-                {
-                    return Err(ExecutionError::Identity);
-                }
-                if let Some(encoded) = &record.authorization {
-                    let authorization =
-                        hellas_channel::model::grant::GrantJobAuthorizationV1::decode(encoded)
-                            .map_err(|_| ExecutionError::Identity)?;
-                    let target = record.target.as_ref().ok_or(ExecutionError::Identity)?;
-                    let network =
-                        NetworkId::new(&target.network).ok_or(ExecutionError::Identity)?;
-                    if record.channel != Some(authorization.channel_id)
-                        || record.resource != authorization.resource_id
-                        || record.work
-                            != Some(
-                                *hellas_channel::model::grant::grant_work_id(
-                                    network,
-                                    &authorization,
-                                )
-                                .as_bytes(),
-                            )
-                    {
-                        return Err(ExecutionError::Identity);
-                    }
-                }
-                let attempt = GrantAttempt {
-                    path: path.to_owned(),
-                    _lock: lock,
-                    record,
-                };
-                if created {
-                    attempt.persist()?;
-                }
-                AttemptRecord::Grant(attempt)
-            }
+        let catalog = Catalog::grants(channels, create)
+            .await?
+            .ok_or(PurchaseError::Identity)?;
+        if create {
+            catalog.reserve(row).await?;
+        }
+        let attempt = GrantAttempt {
+            operation: catalog.own(row).await?,
         };
+        let resource = attempt.checked_resource()?;
+        let record = AttemptRecord::Grant(attempt);
+        Self::new(row, ExecutionTerms::Grant { resource }, record)
+    }
+
+    fn new(row: &Row, terms: ExecutionTerms, record: AttemptRecord) -> Result<Self> {
         Ok(Self {
-            path: path.to_owned(),
-            input: digest,
+            input: Digest::from_bytes(fixed(Some(&row.input))?),
             terms,
             record,
             newly_bound: false,
+            resume: false,
+            apple_enrollment: None,
+            handed: Default::default(),
         })
     }
 
-    pub fn bind_target(&mut self, target: ExecutionTarget) -> Result<()> {
-        let created = match &mut self.record {
-            AttemptRecord::Paid(purchase) => purchase.bind_target(PurchaseTarget {
-                network: target.network.as_str().into(),
-                provider: target.provider,
-            })?,
-            AttemptRecord::Grant(attempt) => {
-                let target = GrantTarget {
-                    network: target.network.as_str().into(),
-                    provider: target.provider,
-                };
-                match &attempt.record.target {
-                    Some(existing) if existing == &target => false,
-                    Some(_) => return Err(ExecutionError::Identity),
-                    None => {
-                        attempt.record.target = Some(target);
-                        attempt.persist()?;
-                        true
-                    }
-                }
-            }
-        };
-        self.newly_bound |= created;
+    pub async fn bind_target(&mut self, target: ExecutionTarget) -> Result<()> {
+        self.newly_bound |= self
+            .operation_mut()
+            .bind_target(target.network.as_str(), target.provider)
+            .await?;
         Ok(())
     }
 
-    fn matches(&self, input: &JobInput, terms: ExecutionTerms) -> Result<()> {
+    pub(crate) fn has_proposal(&self) -> bool {
+        match &self.record {
+            AttemptRecord::Paid(purchase) => purchase.has_proposal_intent(),
+            AttemptRecord::Grant(attempt) => attempt.operation.row().work.is_some(),
+        }
+    }
+
+    /// Let the next run collect the proposal this attempt already made. Returns
+    /// whether it made one.
+    pub(crate) fn resume_proposal(&mut self) -> bool {
+        self.resume = self.has_proposal();
+        self.resume
+    }
+
+    pub(crate) fn matches(&self, input: &JobInput, terms: ExecutionTerms) -> Result<()> {
         if self.input != input.tracking_digest() || self.terms != terms {
             return Err(ExecutionError::Identity);
         }
         Ok(())
     }
-}
-
-/// An already-open session; this enum owns no endpoint or listener.
-pub enum ExecutionSession<'a> {
-    Paid(&'a mut PaidWorkSession),
-    Grant(&'a mut crate::grant_client::GrantSession),
 }
 
 /// One verified completion, whatever funded it.
@@ -471,7 +386,7 @@ pub struct Completed {
 
 pub enum ExecutionResult {
     Paid(Box<PaidWorkResult>),
-    Grant(Box<crate::grant_client::GrantWorkResult>),
+    Grant(Box<hellas_client::grant::GrantWorkResult>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -480,8 +395,6 @@ pub struct PaidReceipt {
     pub price: u64,
     pub channel_id: Digest,
     pub setup_id: hellas_channel::model::bundle::SetupId,
-    /// Provider payout once the caller settled the channel.
-    pub settled: Option<u64>,
 }
 
 pub use hellas_client::work::VerifiedExecution;
@@ -499,6 +412,8 @@ pub enum RequestStopped {
     Disconnected,
     #[error("request deadline elapsed, including queue wait")]
     Deadline,
+    #[error("write interrupted, reconcile the same operation before retrying")]
+    WriteInterrupted,
 }
 
 /// Where an attempt stopped, which decides whether a pool may try another
@@ -506,12 +421,31 @@ pub enum RequestStopped {
 #[derive(Debug, thiserror::Error)]
 pub enum AttemptError {
     #[error(transparent)]
-    Stopped(#[from] RequestStopped),
+    Stopped(RequestStopped),
     #[error(transparent)]
     PreProposal(Box<ExecutionError>),
     #[error(transparent)]
     Committed(Box<ExecutionError>),
 }
+impl From<RequestStopped> for AttemptError {
+    fn from(stopped: RequestStopped) -> Self {
+        match stopped {
+            RequestStopped::WriteInterrupted => Self::Committed(Box::new(stopped.into())),
+            _ => Self::Stopped(stopped),
+        }
+    }
+}
+
+impl AttemptError {
+    /// A recorded provider binding survives open failures and reconnections.
+    pub(crate) fn after_binding(self, bound: bool) -> Self {
+        match self {
+            Self::PreProposal(error) if bound => Self::Committed(error),
+            other => other,
+        }
+    }
+}
+
 impl From<AttemptError> for ExecutionError {
     fn from(error: AttemptError) -> Self {
         match error {
@@ -529,22 +463,12 @@ pub fn stop_on(signal: impl std::future::Future<Output = ()> + Send + 'static) -
     signal.boxed().shared()
 }
 
-/// Hands a verified completion to its consumer before it is reported.
+/// Hands a verified completion to its consumer.
 pub type Delivery<'a> = Box<
     dyn FnOnce(&Completed) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>
         + Send
         + 'a,
 >;
-
-#[derive(Default)]
-pub struct Controls<'a> {
-    /// Local wait limit on the session clock across queueing, execution, delivery and report.
-    /// Expiry does not send a cancellation or shorten the signed job deadline.
-    pub deadline: Option<SystemTime>,
-    pub stop: Option<Stop>,
-    pub observers: ExecutionObservers,
-    pub deliver: Option<Delivery<'a>>,
-}
 
 /// `operation` until `deadline`, waited on `context`.
 pub async fn within<T>(
@@ -555,11 +479,43 @@ pub async fn within<T>(
     let Some(deadline) = deadline else {
         return Ok(operation.await);
     };
-    tokio::select! {
-        biased;
-        output = operation => Ok(output),
-        () = context.sleep_until(deadline) => Err(RequestStopped::Deadline),
+    // Keep large execution futures out of the nested deadline monitor.
+    watch_stop(
+        RequestStopped::Deadline,
+        Box::pin(async move {
+            tokio::select! {
+                biased;
+                output = operation => Some(output),
+                () = context.sleep_until(deadline) => None,
+            }
+        }),
+    )
+    .await
+}
+
+// Drop the losing future inside the observer, including when an outer
+// cancellation drops an inner deadline monitor with a commit in flight.
+async fn watch_stop<T>(
+    reason: RequestStopped,
+    wait: impl std::future::Future<Output = Option<T>>,
+) -> std::result::Result<T, RequestStopped> {
+    let (output, interrupted) = hellas_channel::work_store::facts::watch_writes(wait).await;
+    output.ok_or(if interrupted {
+        RequestStopped::WriteInterrupted
+    } else {
+        reason
+    })
+}
+
+/// Refuse work whose caller wait deadline has already elapsed.
+pub(crate) fn check_deadline(
+    context: &commonware_runtime::tokio::Context,
+    deadline: Option<SystemTime>,
+) -> std::result::Result<(), RequestStopped> {
+    if deadline.is_some_and(|at| context.current() >= at) {
+        return Err(RequestStopped::Deadline);
     }
+    Ok(())
 }
 
 /// Run `operation` until `deadline`, abandoning it on `stop` unless
@@ -572,9 +528,7 @@ pub(crate) async fn before_proposal<T>(
     proposed: Option<&AtomicBool>,
     operation: impl std::future::Future<Output = T>,
 ) -> std::result::Result<T, RequestStopped> {
-    if deadline.is_some_and(|deadline| context.current() >= deadline) {
-        return Err(RequestStopped::Deadline);
-    }
+    check_deadline(context, deadline)?;
     // Boxed: the operation is a whole open or run, which must not be copied
     // through both frames.
     let operation = Box::pin(within(context, deadline, operation));
@@ -588,148 +542,92 @@ pub(crate) async fn unless_stopped<T>(
     proposed: Option<&AtomicBool>,
     operation: impl std::future::Future<Output = T>,
 ) -> std::result::Result<T, RequestStopped> {
-    tokio::pin!(operation);
-    tokio::select! {
-        biased;
-        () = stop.clone() => {
-            if !proposed.is_some_and(|proposed| proposed.load(Ordering::Acquire)) {
-                return Err(RequestStopped::Disconnected);
+    watch_stop(
+        RequestStopped::Disconnected,
+        Box::pin(async move {
+            tokio::pin!(operation);
+            tokio::select! {
+                biased;
+                () = stop.clone() => {
+                    if !proposed.is_some_and(|proposed| proposed.load(Ordering::Acquire)) {
+                        return None;
+                    }
+                    Some(operation.await)
+                }
+                result = &mut operation => Some(result),
             }
-            Ok(operation.await)
-        }
-        result = &mut operation => Ok(result),
-    }
-}
-
-/// What a paid session is opened for. Only a job may fund a new channel.
-pub enum PaidOpen<'a> {
-    Retained,
-    Job(&'a Job, Option<&'a crate::paid_client::PaidQuote>),
-    /// A tracked job: its target binds at the funding boundary, after quote
-    /// and preflight. A bound attempt reopens its retained channel only.
-    Attempt(&'a Job, &'a mut ExecutionAttempt),
-}
-
-/// The one paid channel opener, for commands and gateway pools alike. Any
-/// error is before this request's proposal.
-pub async fn open_paid_session(
-    options: PaidWorkOptions,
-    endpoint: iroh::Endpoint,
-    settlement_key: hellas_kernel::Secp256k1Signer,
-    owner: std::sync::Arc<crate::client_owner::ClientOwner>,
-    funding: crate::paid_client::SessionFundingOptions,
-    open: PaidOpen<'_>,
-    deadline: Option<SystemTime>,
-) -> Result<PaidWorkSession> {
-    if deadline.is_some_and(|at| options.context.current() >= at) {
-        return Err(RequestStopped::Deadline.into());
-    }
-    let PaidOpen::Attempt(job, attempt) = open else {
-        let (job, quote, allow_funding) = match open {
-            PaidOpen::Job(job, quote) => (Some(job), quote.cloned(), true),
-            _ => (None, None, false),
-        };
-        return Ok(PaidWorkSession::open_inner(
-            options,
-            endpoint,
-            settlement_key,
-            owner,
-            crate::paid_client::OpenIntent {
-                job: job.map(|job| Box::new(job.clone())),
-                allow_funding,
-                quote,
-                channels: None,
-                before_open: None,
-            },
-            funding,
-            deadline,
-        )
-        .await?);
-    };
-    attempt.matches(
-        job.input(),
-        ExecutionTerms::Paid {
-            price: options.expected_price,
-        },
-    )?;
-    let target = PurchaseTarget {
-        network: options.config.network().as_str().into(),
-        provider: options.provider,
-    };
-    let AttemptRecord::Paid(purchase) = &mut attempt.record else {
-        return Err(ExecutionError::Identity);
-    };
-    purchase
-        .ensure_state_key(&options.config.chain.state_key())
-        .map_err(|_| ExecutionError::Identity)?;
-    if purchase.has_target() && !purchase.matches_target(&target) {
-        return Err(ExecutionError::Identity);
-    }
-    let fresh = !purchase.has_target() || attempt.newly_bound;
-    let newly_bound = &mut attempt.newly_bound;
-    let mut session = PaidWorkSession::open_inner(
-        options,
-        endpoint,
-        settlement_key,
-        owner,
-        crate::paid_client::OpenIntent {
-            job: fresh.then(|| Box::new(job.clone())),
-            allow_funding: fresh,
-            quote: None,
-            channels: None,
-            before_open: Some(Box::new(|| {
-                purchase.bind_target(target)?;
-                *newly_bound = false;
-                Ok(())
-            })),
-        },
-        funding,
-        deadline,
+        }),
     )
-    .await?;
-    let descriptor = session.descriptor();
-    let AttemptRecord::Paid(purchase) = &mut attempt.record else {
-        session.shutdown().await;
-        return Err(ExecutionError::Identity);
-    };
-    if let Err(error) = purchase.ensure_channel(descriptor.channel().id(), session.setup_id()) {
-        session.shutdown().await;
-        return Err(error.into());
-    }
-    Ok(session)
+    .await
 }
 
 impl ExecutionAttempt {
-    /// Bind the selected grant provider before opening its non-spending session.
-    pub async fn open_grant_session(
-        &mut self,
-        options: crate::grant_client::GrantSessionOptions,
-        transport: crate::grant_client::GrantTransport,
-    ) -> Result<crate::grant_client::GrantSession> {
-        if !matches!(self.terms, ExecutionTerms::Grant { .. }) {
+    pub(crate) fn paid_purchase_mut(&mut self) -> Result<&mut Purchase> {
+        match &mut self.record {
+            AttemptRecord::Paid(purchase) => Ok(purchase),
+            AttemptRecord::Grant(_) => Err(ExecutionError::Identity),
+        }
+    }
+
+    /// Validate this purchase's home, owner, provider and terms before opening.
+    /// A bound purchase may reopen only its own channel or signed wallet split.
+    pub(crate) fn prepare_paid_open(
+        &self,
+        job: &Job,
+        max_price: u64,
+        chain: &hellas_chain::chain_dir::ChainDir,
+        owner: hellas_auth::authority::PrincipalId,
+        provider: hellas_client::ProviderAddress,
+    ) -> Result<OpenFunding> {
+        let AttemptRecord::Paid(purchase) = &self.record else {
+            return Err(ExecutionError::Identity);
+        };
+        if job.price() > max_price {
             return Err(ExecutionError::Identity);
         }
-        let offer = options.target.offer();
-        let provider = hellas_client::ProviderAddress::of(&offer.provider)
-            .map_err(crate::grant_client::GrantClientError::from)?;
-        self.bind_target(ExecutionTarget {
-            network: offer.network,
-            provider,
-        })?;
-        let mut session = crate::grant_client::GrantSession::open(options, transport).await?;
-        let result = match &mut self.record {
-            AttemptRecord::Grant(attempt) => attempt.bind_channel(session.store().channel().id),
-            _ => Err(ExecutionError::Identity),
-        };
-        if let Err(error) = result {
-            let _ = session.shutdown().await;
-            return Err(error);
-        }
-        Ok(session)
+        purchase
+            .ensure_scope(chain, owner.as_bytes(), provider)
+            .and_then(|()| purchase.ensure_job(job))
+            .map_err(|_| ExecutionError::Identity)?;
+        Ok(if purchase.bound_channel().is_some() {
+            OpenFunding::Retained
+        } else if let Some(id) = purchase.funding()? {
+            OpenFunding::Replay(id)
+        } else if !purchase.has_target() || self.newly_bound {
+            OpenFunding::Fresh
+        } else {
+            OpenFunding::Retained
+        })
     }
-}
 
-impl ExecutionAttempt {
+    /// Whether an earlier open durably bound this purchase to a provider.
+    pub(crate) fn is_paid_bound(&self) -> bool {
+        matches!(&self.record, AttemptRecord::Paid(purchase) if purchase.has_target() && !self.newly_bound)
+    }
+
+    pub(crate) async fn bind_paid_target_for_funding(
+        &mut self,
+        target: PurchaseTarget,
+        funding: Option<[u8; 16]>,
+    ) -> std::result::Result<(), crate::transact::PurchaseError> {
+        let AttemptRecord::Paid(purchase) = &mut self.record else {
+            return Err(crate::transact::PurchaseError::Identity);
+        };
+        purchase.bind_funding(target, funding).await?;
+        self.newly_bound = false;
+        Ok(())
+    }
+
+    pub(crate) fn ensure_paid_channel(
+        &mut self,
+        channel_id: Digest,
+        setup_id: hellas_channel::model::bundle::SetupId,
+    ) -> Result<()> {
+        self.paid_purchase_mut()?
+            .ensure_channel(channel_id, setup_id)?;
+        Ok(())
+    }
+
     /// This paid attempt's purchase, checked against the open session.
     fn paid_on(&mut self, session: &PaidWorkSession) -> Result<&mut Purchase> {
         let AttemptRecord::Paid(purchase) = &mut self.record else {
@@ -738,163 +636,77 @@ impl ExecutionAttempt {
         purchase
             .ensure_chain(session)
             .map_err(|_| ExecutionError::Identity)?;
-        let target = session.execution_target();
-        if !purchase.matches_target(&PurchaseTarget {
-            network: target.network.as_str().into(),
-            provider: target.provider,
-        }) {
-            return Err(ExecutionError::Identity);
-        }
         self.newly_bound = false;
         let descriptor = session.descriptor();
         purchase.ensure_channel(descriptor.channel().id(), session.setup_id())?;
+        self.apple_enrollment = session
+            .apple_enrollment()
+            .cloned()
+            .map(RetainedEnrollment)
+            .map(Box::new);
         Ok(purchase)
     }
 
     /// This grant attempt's record, checked against the open session.
-    fn grant_on(
+    async fn grant_on(
         &mut self,
-        session: &crate::grant_client::GrantSession,
+        session: &hellas_client::grant::GrantSession,
     ) -> Result<&mut GrantAttempt> {
         let AttemptRecord::Grant(tracker) = &mut self.record else {
             return Err(ExecutionError::Identity);
         };
-        if tracker.record.target.as_ref()
-            != Some(&GrantTarget {
-                network: session.network().as_str().into(),
-                provider: session.provider()?,
-            })
-        {
-            return Err(ExecutionError::Identity);
-        }
         self.newly_bound = false;
-        tracker.bind_channel(session.store().channel().id)?;
+        tracker.bind_channel(session).await?;
         Ok(tracker)
     }
 }
 
 type Attempted<T> = std::result::Result<T, AttemptError>;
-fn pre<E: Into<ExecutionError>>(error: E) -> AttemptError {
-    AttemptError::PreProposal(Box::new(error.into()))
-}
-fn committed<E: Into<ExecutionError>>(error: E) -> AttemptError {
-    AttemptError::Committed(Box::new(error.into()))
+pub(crate) fn pre<E: Into<ExecutionError>>(error: E) -> AttemptError {
+    match error.into() {
+        ExecutionError::Stopped(stopped) => stopped.into(),
+        other if other.storage_outcome() == Some(StorageOutcome::Uncertain) => committed(other),
+        other => AttemptError::PreProposal(Box::new(other)),
+    }
 }
 
-impl ExecutionSession<'_> {
-    /// The one request lifecycle, on a session the caller opened and closes.
-    /// It prepares the input, proposes and collects it, retains a tracked
-    /// result, hands it to `controls.deliver` and only then reports it.
-    /// After proposal, a stop requests cancellation of grant work. Paid
-    /// collection and settlement continue until `controls.deadline`.
-    ///
-    /// Boxed rather than an `async fn`: every command and gateway awaits it
-    /// inside its own future, and its state must not be composed inline there.
-    pub fn run(
-        &mut self,
-        request: &WorkRequest,
-        terms: ExecutionTerms,
-        signer: &ProducerSigningKey,
-        controls: Controls<'_>,
+pub(crate) fn committed<E: Into<ExecutionError>>(error: E) -> AttemptError {
+    match error.into() {
+        ExecutionError::Stopped(stopped) => stopped.into(),
+        other => AttemptError::Committed(Box::new(other)),
+    }
+}
+
+impl Completed {
+    /// Commit evidence once, before attempting handoff. Paid and grant work
+    /// determine whether the result finished under their own rules.
+    async fn retain(
+        self,
         attempt: Option<&mut ExecutionAttempt>,
-    ) -> impl std::future::Future<Output = Attempted<Completed>> {
-        Box::pin(self.run_inner(request, terms, signer, controls, attempt))
+        finished: bool,
+    ) -> Attempted<Self> {
+        if let Some(attempt) = attempt {
+            attempt
+                .complete(
+                    self.work_id,
+                    &self.output,
+                    &self.transcript,
+                    finished,
+                    self.provider_key,
+                )
+                .await
+                .map_err(committed)?;
+        }
+        Ok(self)
     }
 
-    async fn run_inner(
-        &mut self,
-        request: &WorkRequest,
-        terms: ExecutionTerms,
-        signer: &ProducerSigningKey,
-        controls: Controls<'_>,
-        mut attempt: Option<&mut ExecutionAttempt>,
-    ) -> Attempted<Completed> {
-        let Controls {
-            deadline,
-            stop,
-            observers,
-            deliver,
-        } = controls;
-        let stop = stop.unwrap_or_else(|| stop_on(std::future::pending()));
-        if let Some(attempt) = attempt.as_deref() {
-            let WorkRequest::Job(input, _) = request else {
-                return Err(pre(ExecutionError::Identity));
-            };
-            attempt.matches(input, terms).map_err(pre)?;
+    /// Offer the result to a sink that takes it now. Only its consumer knows
+    /// when that is a delivery, so this never reports one.
+    pub(crate) fn deliver(self, delivery: Option<Delivery<'_>>) -> Attempted<Self> {
+        if let Some(deliver) = delivery {
+            deliver(&self).map_err(|error| committed(ExecutionError::Delivery(error)))?;
         }
-        let proposed = Arc::new(AtomicBool::new(false));
-        let completed = match (self, terms) {
-            (Self::Paid(session), ExecutionTerms::Paid { price }) => {
-                let context = session.context().clone();
-                run_paid(
-                    SessionSource::Direct(session),
-                    request,
-                    price,
-                    signer,
-                    (&context, deadline, &stop, observers, &proposed),
-                    attempt.as_deref_mut(),
-                )
-                .await?
-            }
-            (Self::Grant(session), ExecutionTerms::Grant { resource }) => {
-                let context = session.context().clone();
-                run_grant(
-                    SessionSource::Direct(session),
-                    request,
-                    resource,
-                    (&context, deadline, &stop, observers, &proposed),
-                    attempt.as_deref_mut(),
-                )
-                .await?
-            }
-            _ => return Err(pre(ExecutionError::Identity)),
-        };
-        if let Some(deliver) = deliver {
-            deliver(&completed).map_err(|error| committed(ExecutionError::Delivery(error)))?;
-            if let Some(attempt) = attempt {
-                attempt.reported().map_err(committed)?;
-            }
-        }
-        Ok(completed)
-    }
-}
-
-/// A command borrows its session; a gateway releases the proposal lock while
-/// collecting output, then takes it again for the accounting transition.
-pub(crate) enum SessionSource<'a, S> {
-    Direct(&'a mut S),
-    Shared(
-        &'a tokio::sync::Mutex<Option<S>>,
-        Option<&'a tokio::sync::Mutex<()>>,
-    ),
-}
-enum SessionBorrow<'a, S> {
-    Direct(&'a mut S),
-    Shared {
-        session: tokio::sync::MutexGuard<'a, Option<S>>,
-        _exchange: Option<tokio::sync::MutexGuard<'a, ()>>,
-    },
-}
-impl<S> SessionSource<'_, S> {
-    async fn borrow(&mut self) -> SessionBorrow<'_, S> {
-        match self {
-            Self::Direct(session) => SessionBorrow::Direct(session),
-            Self::Shared(session, exchanges) => SessionBorrow::Shared {
-                session: session.lock().await,
-                _exchange: match exchanges {
-                    Some(lock) => Some(lock.lock().await),
-                    None => None,
-                },
-            },
-        }
-    }
-}
-impl<S> SessionBorrow<'_, S> {
-    fn get(&mut self) -> Result<&mut S> {
-        match self {
-            Self::Direct(session) => Ok(session),
-            Self::Shared { session, .. } => session.as_mut().ok_or(ExecutionError::Identity),
-        }
+        Ok(self)
     }
 }
 
@@ -908,17 +720,37 @@ type RunControls<'a> = (
     &'a Arc<AtomicBool>,
 );
 
-pub(crate) async fn run_paid(
-    mut source: SessionSource<'_, PaidWorkSession>,
+type ProposeControls<'a> = (
+    &'a commonware_runtime::tokio::Context,
+    Option<SystemTime>,
+    &'a Stop,
+    &'a Arc<AtomicBool>,
+);
+
+async fn lock_shared<'a, S>(
+    session: &'a tokio::sync::Mutex<Option<S>>,
+    exchanges: Option<&'a tokio::sync::Mutex<()>>,
+) -> (
+    tokio::sync::MutexGuard<'a, Option<S>>,
+    Option<tokio::sync::MutexGuard<'a, ()>>,
+) {
+    let guard = session.lock().await;
+    let exchange = match exchanges {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
+    (guard, exchange)
+}
+
+async fn propose_paid(
+    session: &mut PaidWorkSession,
+    recover: bool,
     request: &WorkRequest,
     price: u64,
     signer: &ProducerSigningKey,
-    (context, deadline, stop, observers, proposed): RunControls<'_>,
-    mut attempt: Option<&mut ExecutionAttempt>,
-) -> Attempted<Completed> {
-    let recover = matches!(source, SessionSource::Direct(_));
-    let mut held = before_proposal(context, deadline, stop, None, source.borrow()).await?;
-    let session = held.get().map_err(pre)?;
+    (context, deadline, stop, proposed): ProposeControls<'_>,
+    attempt: Option<&mut ExecutionAttempt>,
+) -> Attempted<crate::paid_client::PaidDelivery> {
     let input = request
         .admitted(
             session.descriptor().invocation_policy(),
@@ -927,11 +759,23 @@ pub(crate) async fn run_paid(
         )
         .map_err(pre);
     let tracked = attempt.is_some();
-    let mut purchase = match attempt.as_deref_mut() {
+    let purchase = match attempt {
         Some(attempt) => {
+            let resume = attempt.resume;
             let purchase = attempt.paid_on(session).map_err(pre)?;
             if purchase.has_proposal_intent() {
-                return Err(committed(ExecutionError::RecoveryRequired));
+                let unresolved = || committed(ExecutionError::RecoveryRequired);
+                if !resume || purchase.payment_pending() || purchase.outcome().is_some() {
+                    return Err(unresolved());
+                }
+                let job = Job::from_input(price, input?)
+                    .map_err(pre)?
+                    .with_source_hints(request.source_hints());
+                let resumed = session.resume_job(&job, signer, proposed, purchase);
+                return within(context, deadline, resumed)
+                    .await?
+                    .map_err(committed)?
+                    .ok_or_else(unresolved);
             }
             Some(purchase)
         }
@@ -945,17 +789,11 @@ pub(crate) async fn run_paid(
     // never proposes this request, so its failure leaves fallback open. A
     // tracked attempt recovers only itself.
     if recover && !tracked && session.needs_recovery() {
-        before_proposal(
-            context,
-            deadline,
-            stop,
-            None,
-            session.run(None, &crate::paid_client::empty_content(), true, None),
-        )
-        .await?
-        .map_err(pre)?;
+        before_proposal(context, deadline, stop, None, session.recover_retained())
+            .await?
+            .map_err(pre)?;
     }
-    // The proposal nonce is journaled before its signature is released.
+    // The proposal nonce is committed before its signature is released.
     let floor = session
         .with_state(|state| state.proposal_nonce_high_water(state.side()))
         .await
@@ -965,80 +803,152 @@ pub(crate) async fn run_paid(
         deadline,
         stop,
         Some(proposed),
-        session.propose_job(&job, signer, proposed, purchase.as_deref_mut()),
+        session.propose_job(&job, signer, proposed, purchase),
     )
     .await?;
-    let result = match result {
-        Ok(result) => result,
+    match result {
+        Ok(delivery) => Ok(delivery),
         Err(error) => {
-            let uncertain = matches!(
-                &error,
-                crate::transact::TransactError::Client(
-                    crate::paid_client::PaidClientError::Propose(
-                        hellas_channel::work::ProposeError::Store(
-                            hellas_channel::work_store::WorkStoreError::Journal(_)
-                        )
-                    )
-                )
-            );
             let after = session
                 .with_state(|state| state.proposal_nonce_high_water(state.side()))
                 .await
                 .ok();
-            return Err(
-                if !proposed.load(Ordering::Acquire) && !uncertain && after == Some(floor) {
+            Err(
+                if !proposed.load(Ordering::Acquire) && after == Some(floor) {
                     pre(error)
                 } else {
                     committed(error)
                 },
-            );
+            )
         }
-    };
-    drop(held);
-    let collected = within(
+    }
+}
+
+async fn collect_paid(
+    delivery: crate::paid_client::PaidDelivery,
+    (context, deadline, observers): (
+        &commonware_runtime::tokio::Context,
+        Option<SystemTime>,
+        ExecutionObservers,
+    ),
+    attempt: Option<&mut ExecutionAttempt>,
+) -> Attempted<PaidWorkResult> {
+    let mut attempt = attempt;
+    let purchase = attempt
+        .as_deref_mut()
+        .map(ExecutionAttempt::paid_purchase_mut)
+        .transpose()
+        .map_err(committed)?;
+    let result = within(
         context,
         deadline,
-        result.collect(
+        delivery.collect(
             observers.progress.as_ref(),
             observers.accepted.as_ref(),
             observers.verified.as_ref(),
-            purchase.as_deref_mut(),
+            purchase,
         ),
     )
     .await?
     .map_err(committed)?;
-    let mut held = within(context, deadline, source.borrow()).await?;
-    let session = held.get().map_err(committed)?;
-    let result = within(context, deadline, session.pay(collected))
-        .await?
-        .map_err(committed)?;
-    if let Some(purchase) = purchase
-        && result.payable
-    {
-        purchase.paid(result.work_id).map_err(committed)?;
-    }
-    drop(held);
-    let finished = result.payable;
-    let completed = paid_completed(result);
+    // The channel can certify payment before the reply arrives. Commit the
+    // verified result and the pending action before either driver can pay.
     if let Some(attempt) = attempt {
         attempt
             .complete(
-                completed.work_id,
-                &completed.output,
-                completed.transcript.clone(),
-                finished,
-                completed.paid.map(|paid| PaidDelivery {
-                    channel_id: paid.channel_id,
-                    setup_id: paid.setup_id.to_bytes(),
-                    provider_key: completed.provider_key,
-                }),
+                result.work_id,
+                &result.output,
+                &result.transcript,
+                result.payable,
+                result.provider_key,
             )
+            .await
             .map_err(committed)?;
     }
-    Ok(completed)
+    Ok(result)
 }
 
-pub(crate) fn paid_completed(result: crate::paid_client::PaidWorkResult) -> Completed {
+async fn pay_paid(
+    session: &mut PaidWorkSession,
+    collected: PaidWorkResult,
+    (context, deadline): (&commonware_runtime::tokio::Context, Option<SystemTime>),
+    attempt: Option<&mut ExecutionAttempt>,
+) -> Attempted<Completed> {
+    let result = within(context, deadline, session.pay(collected))
+        .await?
+        .map_err(committed)?;
+    if result.payable
+        && let Some(attempt) = attempt
+    {
+        let purchase = attempt.paid_purchase_mut().map_err(committed)?;
+        purchase.paid(result.work_id).await.map_err(committed)?;
+    }
+    Ok(paid_completed(result))
+}
+
+/// Shared paid execution across scoped and resident targets: takes a short
+/// exclusive critical section (`session` + optional `exchanges`) for proposal
+/// and payment accounting, releasing both locks during stream collection.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared paid execution takes session locks, generation setup check, controls and attempt"
+)]
+pub(crate) async fn run_paid_shared<S: BorrowMut<PaidWorkSession>>(
+    session: &tokio::sync::Mutex<Option<S>>,
+    exchanges: Option<&tokio::sync::Mutex<()>>,
+    expected_setup: Option<hellas_channel::model::bundle::SetupId>,
+    recover: bool,
+    request: &WorkRequest,
+    price: u64,
+    signer: &ProducerSigningKey,
+    (context, deadline, stop, observers, proposed): RunControls<'_>,
+    mut attempt: Option<&mut ExecutionAttempt>,
+) -> Attempted<Completed> {
+    let delivery = {
+        let (mut guard, _exchange) = before_proposal(
+            context,
+            deadline,
+            stop,
+            None,
+            lock_shared(session, exchanges),
+        )
+        .await?;
+        let paid_session = guard
+            .as_mut()
+            .map(BorrowMut::borrow_mut)
+            .ok_or_else(|| pre(ExecutionError::Identity))?;
+        if expected_setup.is_some_and(|setup| paid_session.setup_id() != setup) {
+            return Err(pre(ExecutionError::RecoveryRequired));
+        }
+        propose_paid(
+            paid_session,
+            recover,
+            request,
+            price,
+            signer,
+            (context, deadline, stop, proposed),
+            attempt.as_deref_mut(),
+        )
+        .await?
+    };
+    let collected = collect_paid(
+        delivery,
+        (context, deadline, observers),
+        attempt.as_deref_mut(),
+    )
+    .await?;
+    let (mut guard, _exchange) = within(context, deadline, lock_shared(session, exchanges)).await?;
+    let paid_session = guard
+        .as_mut()
+        .map(BorrowMut::borrow_mut)
+        .ok_or_else(|| committed(ExecutionError::Identity))?;
+    if expected_setup.is_some_and(|setup| paid_session.setup_id() != setup) {
+        return Err(committed(ExecutionError::RecoveryRequired));
+    }
+    pay_paid(paid_session, collected, (context, deadline), attempt).await
+}
+
+fn paid_completed(result: crate::paid_client::PaidWorkResult) -> Completed {
     Completed {
         work_id: result.work_id,
         output: result.output.clone(),
@@ -1048,33 +958,34 @@ pub(crate) fn paid_completed(result: crate::paid_client::PaidWorkResult) -> Comp
             price: if result.payable { result.job_price } else { 0 },
             channel_id: result.channel_id,
             setup_id: result.setup_id,
-            settled: None,
         }),
         live: Some(ExecutionResult::Paid(Box::new(result))),
     }
 }
 
-/// After acceptance, a stop requests cancellation. On confirmation, retire
-/// the accepted job from the grant client journal. Otherwise keep collecting
-/// within the existing deadlines.
-pub(crate) async fn run_grant(
-    mut source: SessionSource<'_, crate::grant_client::GrantSession>,
+async fn propose_grant(
+    session: &mut hellas_client::grant::GrantSession,
     request: &WorkRequest,
     resource: ResourceId,
-    (context, deadline, stop, observers, proposed): RunControls<'_>,
-    mut attempt: Option<&mut ExecutionAttempt>,
-) -> Attempted<Completed> {
-    let mut held = before_proposal(context, deadline, stop, None, source.borrow()).await?;
-    let session = held.get().map_err(pre)?;
-    let tracker = match attempt.as_deref_mut() {
+    (context, deadline, stop, proposed): ProposeControls<'_>,
+    attempt: Option<&mut ExecutionAttempt>,
+) -> Attempted<hellas_client::grant::GrantDelivery> {
+    let tracker = match attempt {
         Some(attempt) => {
-            let tracker = attempt.grant_on(session).map_err(pre)?;
-            if tracker.record.work.is_some() {
+            let tracker = attempt.grant_on(session).await.map_err(pre)?;
+            if tracker.operation.row().work.is_some() {
                 return Err(committed(ExecutionError::RecoveryRequired));
             }
             Some(tracker)
         }
         None => None,
+    };
+    let failure = |error, session: &hellas_client::grant::GrantSession| {
+        if proposed.load(Ordering::Acquire) || session.store().book().pending_proposal().is_some() {
+            committed(error)
+        } else {
+            pre(error)
+        }
     };
     let assurance = session.assurance();
     before_proposal(context, deadline, stop, None, async {
@@ -1082,7 +993,7 @@ pub(crate) async fn run_grant(
         session.refresh().await
     })
     .await?
-    .map_err(pre)?;
+    .map_err(|error| failure(error, session))?;
     // Re-admit the original request under the refreshed resource terms.
     let policy = session
         .offer()
@@ -1095,14 +1006,17 @@ pub(crate) async fn run_grant(
     let input = request
         .admitted(&policy.invocation_policy, assurance, false)
         .map_err(pre)?;
-    let prepared = prepare_grant_input(
+    let prepared = hellas_client::grant::prepare_grant_input(
         &input,
         policy,
         session.offer(),
         session.execution_signer(),
         assurance,
     )
-    .map_err(pre)?;
+    .map_err(|error| match error {
+        hellas_client::grant::GrantPrepareError::Job(error) => pre(error),
+        hellas_client::grant::GrantPrepareError::Grant(error) => pre(error),
+    })?;
     let content = input.content();
     let result = before_proposal(
         context,
@@ -1115,36 +1029,33 @@ pub(crate) async fn run_grant(
             &content,
             &request.source_hints(),
             Some(proposed),
-            tracker.map(|tracker| tracker as &mut dyn crate::grant_client::ProposalJournal),
+            tracker.map(|tracker| tracker as &mut dyn hellas_client::grant::ProposalJournal),
         ),
     )
     .await?;
-    let result = result.map_err(|error| {
-        if !proposed.load(Ordering::Acquire) && session.store().book().pending_proposal().is_none()
-        {
-            pre(error)
-        } else {
-            committed(error)
-        }
-    })?;
-    drop(held);
-    let work = result.work_id();
-    let collected = within(
-        context,
-        deadline,
-        result.collect_with_cancel(
-            observers.progress,
-            observers.accepted,
-            observers.verified,
-            Some(stop),
-        ),
-    )
-    .await?;
-    let mut held = within(context, deadline, source.borrow()).await?;
-    let session = held.get().map_err(committed)?;
+    result.map_err(|error| failure(error, session))
+}
+
+async fn finish_grant(
+    session: &mut hellas_client::grant::GrantSession,
+    work: Digest,
+    collected: std::result::Result<
+        hellas_client::grant::GrantCollected,
+        hellas_client::grant::GrantClientError,
+    >,
+    (context, deadline): (&commonware_runtime::tokio::Context, Option<SystemTime>),
+    attempt: Option<&mut ExecutionAttempt>,
+) -> Attempted<hellas_client::grant::GrantWorkResult> {
     let collected = match collected {
         Ok(collected) => collected,
-        Err(crate::grant_client::GrantClientError::Cancelled) => {
+        Err(hellas_client::grant::GrantClientError::Cancelled) => {
+            // The channel forgets the work next, so its operation must know first.
+            if let Some(attempt) = attempt {
+                let AttemptRecord::Grant(grant) = &mut attempt.record else {
+                    return Err(committed(ExecutionError::Identity));
+                };
+                grant.conclude(work, CANCELLED).await.map_err(committed)?;
+            }
             within(context, deadline, session.cancelled(work))
                 .await?
                 .map_err(committed)?;
@@ -1152,30 +1063,69 @@ pub(crate) async fn run_grant(
         }
         Err(error) => return Err(committed(error)),
     };
-    let result = within(context, deadline, session.complete(collected))
+    within(context, deadline, session.complete(collected))
         .await?
-        .map_err(committed)?;
-    drop(held);
-    let finished =
-        result.result.outcome == hellas_channel::model::work::WorkResultOutcome::Finished;
-    let completed = grant_completed(result)?;
-    if let Some(attempt) = attempt {
-        attempt
-            .complete(
-                completed.work_id,
-                &completed.output,
-                completed.transcript.clone(),
-                finished,
-                None,
-            )
-            .map_err(committed)?;
-    }
-    Ok(completed)
+        .map_err(committed)
 }
 
-pub(crate) fn grant_completed(
-    result: crate::grant_client::GrantWorkResult,
+/// After acceptance, a stop requests cancellation. On confirmation, retire
+/// the accepted job from the grant client journal. Otherwise keep collecting
+/// within the existing deadlines.
+pub(crate) async fn run_grant_shared<S: BorrowMut<hellas_client::grant::GrantSession>>(
+    session: &tokio::sync::Mutex<Option<S>>,
+    request: &WorkRequest,
+    resource: ResourceId,
+    (context, deadline, stop, observers, proposed): RunControls<'_>,
+    mut attempt: Option<&mut ExecutionAttempt>,
 ) -> Attempted<Completed> {
+    let delivery = {
+        let mut guard = before_proposal(context, deadline, stop, None, session.lock()).await?;
+        let grant_session = guard
+            .as_mut()
+            .map(BorrowMut::borrow_mut)
+            .ok_or_else(|| pre(ExecutionError::Identity))?;
+        propose_grant(
+            grant_session,
+            request,
+            resource,
+            (context, deadline, stop, proposed),
+            attempt.as_deref_mut(),
+        )
+        .await?
+    };
+    let work = delivery.work_id();
+    let collected = within(
+        context,
+        deadline,
+        delivery.collect_with_cancel(
+            observers.progress,
+            observers.accepted,
+            observers.verified,
+            Some(stop),
+        ),
+    )
+    .await?;
+    let result = {
+        let mut guard = within(context, deadline, session.lock()).await?;
+        let grant_session = guard
+            .as_mut()
+            .map(BorrowMut::borrow_mut)
+            .ok_or_else(|| committed(ExecutionError::Identity))?;
+        finish_grant(
+            grant_session,
+            work,
+            collected,
+            (context, deadline),
+            attempt.as_deref_mut(),
+        )
+        .await?
+    };
+    let finished =
+        result.result.outcome == hellas_channel::model::work::WorkResultOutcome::Finished;
+    grant_completed(result)?.retain(attempt, finished).await
+}
+
+fn grant_completed(result: hellas_client::grant::GrantWorkResult) -> Attempted<Completed> {
     Ok(Completed {
         work_id: result.work_id,
         transcript: hellas_channel::model::work::encode_transcript(&result.events)
@@ -1189,247 +1139,236 @@ pub(crate) fn grant_completed(
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CompletionReceipt {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    paid: Option<PaidDelivery>,
-    format: String,
-    input: [u8; 32],
-    terms: ExecutionTerms,
-    work: [u8; 32],
-    output: hellas_rpc::ContentId,
-    transcript: hellas_rpc::ContentRef,
-    finished: bool,
-    retained: bool,
-    reported: bool,
-}
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RetainedResult {
+pub(crate) struct RetainedResult {
     output: hellas_rpc::protocol::invocation::output::InvocationOutput,
     transcript: serde_bytes::ByteBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    apple_enrollment: Option<Box<RetainedEnrollment>>,
 }
-/// Verified bytes retained for repeated caller delivery without execution.
-pub struct RetainedExecutionResult {
-    pub output: hellas_rpc::protocol::invocation::output::InvocationOutput,
-    pub transcript: Vec<u8>,
-}
-#[derive(Clone, Serialize, Deserialize)]
-struct PaidDelivery {
-    channel_id: Digest,
-    setup_id: [u8; 32],
-    provider_key: hellas_auth::PublicKey,
-}
-
-const MAX_RESULT_RECEIPT_BYTES: usize =
-    2 * hellas_rpc::protocol::invocation::MAX_INVOCATION_BYTES + 4096;
-
-impl ExecutionAttempt {
-    /// Paid sidecars follow the selected store's policy. Grant attempts live at
-    /// a caller-chosen path with no store policy and keep the durable write.
-    fn sidecar_durability(&self) -> hellas_private::Durability {
-        match &self.record {
-            AttemptRecord::Paid(purchase) => purchase.durability(),
-            AttemptRecord::Grant(_) => hellas_private::Durability::Power,
-        }
-    }
-    fn sidecar(&self, suffix: &str) -> Result<PathBuf> {
-        let name = self.path.file_name().ok_or(ExecutionError::Identity)?;
-        let digest = Digest::hash(name.as_encoded_bytes());
-        let directory = self
-            .path
-            .parent()
-            .ok_or(ExecutionError::Identity)?
-            .join(".hellas-execution");
-        Ok(directory.join(format!("{}{suffix}", hex::encode(digest.as_bytes()))))
-    }
-    fn read_receipt(&self) -> Result<Option<CompletionReceipt>> {
-        let path = self.sidecar(".receipt")?;
-        let bytes = match hellas_private::read_bounded_regular_file(&path, 4096) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        let receipt: CompletionReceipt = serde_json::from_slice(&bytes)?;
-        if receipt.format != WORK_COMPLETION_FORMAT
-            || receipt.input != *self.input.as_bytes()
-            || receipt.terms != self.terms
+impl RetainedResult {
+    /// Decode retained bytes only when they are the ones `completion` names.
+    pub(crate) fn decode(bytes: &[u8], completion: &Completion) -> Result<Self> {
+        let artifact: Self =
+            hellas_rpc::protocol::value::decode_canonical_bounded(bytes, MAX_RESULT_RECEIPT_BYTES)
+                .map_err(|_| ExecutionError::Identity)?;
+        let output = artifact
+            .output
+            .content_id()
+            .map_err(|_| ExecutionError::Identity)?;
+        let transcript = hellas_rpc::ContentRef::for_bytes(&artifact.transcript);
+        if completion.output != output.as_bytes()
+            || completion.transcript != encode_reference(transcript)
         {
             return Err(ExecutionError::Identity);
         }
-        let work = match &self.record {
-            AttemptRecord::Paid(purchase) => purchase.work_id().map(|id| *id.as_bytes()),
-            AttemptRecord::Grant(attempt) => attempt.record.work,
-        };
-        if work != Some(receipt.work) {
-            return Err(ExecutionError::Identity);
-        }
-        Ok(Some(receipt))
+        Ok(artifact)
     }
-    fn complete(
+}
+#[derive(Serialize, Deserialize)]
+struct RetainedEnrollment(
+    #[serde(with = "hellas_channel::model::grant::records::provider_bytes")]
+    hellas_rpc::ProviderEnrollmentBundle,
+);
+pub(crate) const MAX_RESULT_RECEIPT_BYTES: usize = 2
+    * hellas_rpc::protocol::invocation::MAX_INVOCATION_BYTES
+    + hellas_channel::model::grant::records::MAX_ENROLLMENT_BYTES
+    + 4096;
+
+impl ExecutionAttempt {
+    fn operation(&self) -> &Operation {
+        match &self.record {
+            AttemptRecord::Paid(purchase) => &purchase.operation,
+            AttemptRecord::Grant(attempt) => &attempt.operation,
+        }
+    }
+    fn operation_mut(&mut self) -> &mut Operation {
+        match &mut self.record {
+            AttemptRecord::Paid(purchase) => &mut purchase.operation,
+            AttemptRecord::Grant(attempt) => &mut attempt.operation,
+        }
+    }
+
+    async fn complete(
         &mut self,
         work: Digest,
         output: &hellas_rpc::protocol::invocation::output::InvocationOutput,
-        transcript: Vec<u8>,
+        transcript: &[u8],
         finished: bool,
-        paid: Option<PaidDelivery>,
+        provider_key: hellas_auth::PublicKey,
     ) -> Result<()> {
-        if self.read_receipt()?.is_some() {
+        if self.operation().completion().await?.is_some() {
             return Err(ExecutionError::RecoveryRequired);
         }
         if transcript.len() > hellas_rpc::protocol::invocation::MAX_INVOCATION_BYTES {
             return Err(ExecutionError::Identity);
         }
-        let output_id = output.content_id().map_err(|_| ExecutionError::Identity)?;
-        let transcript_ref = hellas_rpc::ContentRef::for_bytes(&transcript);
-        let artifact = RetainedResult {
-            output: output.clone(),
-            transcript: transcript.into(),
+        let completion = Completion {
+            output: output
+                .content_id()
+                .map_err(|_| ExecutionError::Identity)?
+                .as_bytes()
+                .into(),
+            transcript: encode_reference(hellas_rpc::ContentRef::for_bytes(transcript)),
+            provider_key: provider_key.to_string(),
+            finished: finished.into(),
+            reported: 0,
+            available: self.operation().row().retain != 0,
         };
-        let bytes =
-            hellas_rpc::protocol::value::encode_bounded(&artifact, MAX_RESULT_RECEIPT_BYTES)
-                .map_err(|_| ExecutionError::Identity)?;
-        let durability = self.sidecar_durability();
-        let path = self.sidecar(".result")?;
-        durability.create_dir_all(path.parent().ok_or(ExecutionError::Identity)?)?;
-        durability.write_atomically(&path, ".writing", &bytes)?;
-        let receipt = CompletionReceipt {
-            paid,
-            format: WORK_COMPLETION_FORMAT.into(),
-            input: *self.input.as_bytes(),
-            terms: self.terms,
-            work: *work.as_bytes(),
-            output: output_id,
-            transcript: transcript_ref,
-            finished,
-            retained: true,
-            reported: false,
+        let bytes = if completion.available {
+            let artifact = RetainedResult {
+                output: output.clone(),
+                transcript: transcript.to_vec().into(),
+                apple_enrollment: self.apple_enrollment.take(),
+            };
+            Some(
+                hellas_rpc::protocol::value::encode_bounded(&artifact, MAX_RESULT_RECEIPT_BYTES)
+                    .map_err(|_| ExecutionError::Identity)?,
+            )
+        } else {
+            None
         };
-        let path = self.sidecar(".receipt")?;
-        durability.write_atomically(&path, ".writing", &serde_json::to_vec(&receipt)?)?;
-        Ok(())
-    }
-    /// Read retained bytes locally; missing bytes are distinct from execution status.
-    pub fn retained_result(&self) -> Result<Option<RetainedExecutionResult>> {
-        let Some(receipt) = self.read_receipt()? else {
-            return Ok(None);
-        };
-        if !receipt.retained {
-            return Ok(None);
-        }
-        let bytes = match hellas_private::read_bounded_regular_file(
-            &self.sidecar(".result")?,
-            MAX_RESULT_RECEIPT_BYTES,
-        ) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        let artifact: RetainedResult =
-            hellas_rpc::protocol::value::decode_canonical_bounded(&bytes, MAX_RESULT_RECEIPT_BYTES)
-                .map_err(|_| ExecutionError::Identity)?;
-        if artifact
-            .output
-            .content_id()
-            .map_err(|_| ExecutionError::Identity)?
-            != receipt.output
-            || hellas_rpc::ContentRef::for_bytes(&artifact.transcript) != receipt.transcript
-        {
-            return Err(ExecutionError::Identity);
-        }
-        Ok(Some(RetainedExecutionResult {
-            output: artifact.output,
-            transcript: artifact.transcript.into_vec(),
-        }))
-    }
-    /// Load paid delivery without opening a channel or proposing work again.
-    pub fn retained_paid_result(&self) -> Result<Option<Completed>> {
-        let Some(retained) = self.retained_result()? else {
-            let facts = self.inspect()?;
-            if facts.payment == Payment::Paid || facts.reported || self.read_receipt()?.is_some() {
-                return Err(ExecutionError::ResultUnavailable);
+        match &mut self.record {
+            AttemptRecord::Paid(purchase) => {
+                purchase
+                    .complete(work, &completion, bytes.as_deref())
+                    .await?;
             }
-            return Ok(None);
-        };
-        let receipt = self.read_receipt()?.ok_or(ExecutionError::Identity)?;
-        let ExecutionTerms::Paid { price } = receipt.terms else {
-            return Err(ExecutionError::Identity);
-        };
-        let paid = receipt.paid.ok_or(ExecutionError::Identity)?;
-        let AttemptRecord::Paid(purchase) = &self.record else {
-            return Err(ExecutionError::Identity);
-        };
-        let setup_id = hellas_channel::model::bundle::SetupId::from_bytes(paid.setup_id);
-        if purchase.bound_channel() != Some((paid.channel_id, setup_id)) {
-            return Err(ExecutionError::Identity);
+            AttemptRecord::Grant(attempt) if attempt.operation.row().work_id() == Some(work) => {
+                attempt
+                    .operation
+                    .change(Change::Complete(&completion, bytes.as_deref()))
+                    .await?;
+            }
+            AttemptRecord::Grant(_) => return Err(ExecutionError::Identity),
         }
-        Ok(Some(Completed {
-            output: retained.output,
-            transcript: retained.transcript,
-            work_id: Digest::from_bytes(receipt.work),
-            provider_key: paid.provider_key,
-            paid: Some(PaidReceipt {
-                // An unfinished result was retired unpaid.
-                price: if receipt.finished { price } else { 0 },
-                channel_id: paid.channel_id,
-                setup_id,
-                settled: None,
-            }),
-            live: None,
-        }))
+        let _ = self.handed.set(completion);
+        Ok(())
     }
 
-    /// Delete this attempt's retained output and transcript, including interrupted
-    /// writes. Keep its identifiers, payment outcome and delivery acknowledgement.
-    /// Safe to repeat after a crash; this never permits another execution.
-    pub fn purge_result(&mut self) -> Result<()> {
-        let durability = self.sidecar_durability();
-        if let Some(mut receipt) = self.read_receipt()?
-            && receipt.retained
-        {
-            receipt.retained = false;
-            durability.write_atomically(
-                &self.sidecar(".receipt")?,
-                ".writing",
-                &serde_json::to_vec(&receipt)?,
-            )?;
+    async fn retained(&self, completion: &Completion) -> Result<Option<RetainedResult>> {
+        if !completion.available {
+            return Ok(None);
         }
-        let path = self.sidecar(".result")?;
-        let directory = path.parent().ok_or(ExecutionError::Identity)?;
-        let name = path.file_name().ok_or(ExecutionError::Identity)?;
-        let prefix = format!(".{}.", name.to_string_lossy());
-        let entries = match std::fs::read_dir(directory) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error.into()),
+        self.operation()
+            .result()
+            .await?
+            .map(|bytes| RetainedResult::decode(&bytes, completion))
+            .transpose()
+    }
+
+    /// The retained result, without opening a channel or proposing work again.
+    /// A caller that supplies a signer must match the saved one.
+    pub async fn replay(
+        &self,
+        provider_key: Option<hellas_auth::PublicKey>,
+    ) -> Result<Option<(Completed, Option<hellas_rpc::ProviderEnrollmentBundle>)>> {
+        let row = self.operation().row();
+        if row.payment_pending != 0 {
+            return Ok(None);
+        }
+        let facts = self.inspect().await?;
+        let Some(completion) = self.operation().completion().await? else {
+            return match facts.payment {
+                Payment::Paid => Err(ExecutionError::ResultUnavailable),
+                _ => Ok(None),
+            };
         };
-        for entry in entries {
-            let entry = entry?;
-            let entry_name = entry.file_name();
-            let interrupted = entry_name
-                .to_str()
-                .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".writing"));
-            if entry_name == name || interrupted {
-                std::fs::remove_file(entry.path())?;
-            }
+        let held = completion
+            .provider_key
+            .parse()
+            .map_err(|_| ExecutionError::Identity)?;
+        if provider_key.is_some_and(|expected| held != expected) {
+            return Err(ExecutionError::Identity);
         }
-        durability.sync_directory(directory)?;
-        Ok(())
+        let retained = self
+            .retained(&completion)
+            .await?
+            .ok_or(ExecutionError::ResultUnavailable)?;
+        let paid = match (&self.record, self.terms) {
+            (AttemptRecord::Paid(purchase), ExecutionTerms::Paid { price }) => {
+                let (channel_id, setup_id) =
+                    purchase.bound_channel().ok_or(ExecutionError::Identity)?;
+                Some(PaidReceipt {
+                    price: if facts.payment == Payment::Paid {
+                        price
+                    } else {
+                        0
+                    },
+                    channel_id,
+                    setup_id,
+                })
+            }
+            _ => None,
+        };
+        let completed = Completed {
+            output: retained.output,
+            transcript: retained.transcript.into_vec(),
+            work_id: facts.work.ok_or(ExecutionError::Identity)?,
+            provider_key: held,
+            paid,
+            live: None,
+        };
+        let _ = self.handed.set(completion);
+        Ok(Some((completed, retained.apple_enrollment.map(|e| e.0))))
+    }
+
+    /// Delete this attempt's retained output and transcript from the catalog
+    /// and its log. Keep its identifiers, payment outcome and delivery
+    /// acknowledgement. Safe to repeat; this never permits another execution.
+    pub async fn purge_result(&mut self) -> Result<()> {
+        Ok(self.operation_mut().change(Change::Purge).await?)
     }
 
     /// Record delivery only after the caller has committed its own result.
-    pub fn reported(&mut self) -> Result<()> {
-        let mut receipt = self
-            .read_receipt()?
-            .ok_or(ExecutionError::RecoveryRequired)?;
-        if !receipt.reported {
-            receipt.reported = true;
-            self.sidecar_durability().write_atomically(
-                &self.sidecar(".receipt")?,
-                ".writing",
-                &serde_json::to_vec(&receipt)?,
-            )?;
+    /// Repeating it is harmless, but a result that replaced it is refused.
+    pub async fn reported(&mut self) -> Result<()> {
+        let row = self.operation().row();
+        if row.payment_pending != 0 {
+            return Err(ExecutionError::RecoveryRequired);
         }
-        Ok(())
+        let handed = match self.handed.get() {
+            Some(handed) => handed.clone(),
+            None => {
+                (self.operation().completion().await?).ok_or(ExecutionError::RecoveryRequired)?
+            }
+        };
+        Ok(self.operation().report(&handed).await?)
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn seed_retained_paid_for_test(
+        &mut self,
+        target: ExecutionTarget,
+        channel_id: Digest,
+        setup_id: hellas_channel::model::bundle::SetupId,
+        work: Digest,
+        enrollment: Option<hellas_rpc::ProviderEnrollmentBundle>,
+    ) -> Result<()> {
+        use hellas_rpc::protocol::invocation::output::{InvocationOutput, Outcome};
+        self.bind_target(target).await?;
+        let purchase = self.paid_purchase_mut()?;
+        purchase
+            .begin(channel_id, setup_id, 1, Digest::hash(b"req"))
+            .await?;
+        purchase.paid(work).await?;
+        let provider_key = match &enrollment {
+            Some(bundle) => bundle.genesis.statement.producer_public_key,
+            None => ProducerSigningKey::from_secret_bytes([0x66; 32])
+                .unwrap()
+                .public_key(),
+        };
+        self.apple_enrollment = enrollment.map(RetainedEnrollment).map(Box::new);
+        self.complete(
+            work,
+            &InvocationOutput {
+                outcome: Outcome::Succeeded,
+                artifacts: vec![],
+                metadata: hellas_rpc::JsonBytes(vec![]),
+            },
+            b"tr",
+            true,
+            provider_key,
+        )
+        .await
     }
 }
 
@@ -1444,6 +1383,8 @@ pub enum Terminal {
     Unknown,
     Verified,
     Rejected,
+    /// Accepted grant work that its provider confirmed it stopped.
+    Cancelled,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Payment {
@@ -1464,211 +1405,203 @@ pub struct ExecutionFacts {
     pub result_available: bool,
     pub reported: bool,
 }
-impl ExecutionAttempt {
-    pub(crate) fn expired_before_acceptance(&self) -> bool {
-        matches!(&self.record, AttemptRecord::Paid(purchase) if purchase.never_accepted())
+impl ExecutionFacts {
+    /// What `row` and its completion prove, without a session or a writer.
+    pub(crate) fn of(row: &Row, completion: Option<&Completion>) -> Self {
+        let finished = completion.map(|held| held.finished != 0);
+        let purchase = row.job.is_some();
+        Self {
+            target_bound: row.bound != 0,
+            channel_bound: row.channel.is_some(),
+            work: row.work_id(),
+            acceptance: match row.disposition {
+                Some(0) => Acceptance::Rejected,
+                Some(_) => Acceptance::Accepted,
+                _ if finished.is_some() || (purchase && row.work.is_some()) => Acceptance::Accepted,
+                _ => Acceptance::Unknown,
+            },
+            terminal: match (finished, row.disposition) {
+                (Some(true), _) | (None, Some(2)) => Terminal::Verified,
+                (None, Some(CANCELLED)) if !purchase => Terminal::Cancelled,
+                (Some(false), _) | (None, Some(_)) => Terminal::Rejected,
+                (None, None) => Terminal::Unknown,
+            },
+            payment: match row.disposition {
+                _ if !purchase => Payment::NotApplicable,
+                Some(2) => Payment::Paid,
+                Some(_) => Payment::Unpaid,
+                None => Payment::Pending,
+            },
+            result_available: completion.is_some_and(|held| held.available),
+            reported: completion.is_some_and(|held| held.reported != 0),
+        }
     }
 
-    /// Bounded local inspection; does not open a session or modify markers.
-    pub fn inspect(&self) -> Result<ExecutionFacts> {
-        let receipt = self.read_receipt()?;
-        let (target_bound, channel_bound, work, acceptance, terminal, payment) = match &self.record
-        {
-            AttemptRecord::Paid(purchase) => {
-                let outcome = purchase.outcome();
-                (
-                    purchase.has_target(),
-                    purchase.has_proposal_intent(),
-                    purchase.work_id(),
-                    if purchase.never_accepted() {
-                        Acceptance::Rejected
-                    } else if purchase.work_id().is_some() {
-                        Acceptance::Accepted
-                    } else {
-                        Acceptance::Unknown
-                    },
-                    match outcome {
-                        Some((_, true)) => Terminal::Verified,
-                        Some((_, false)) => Terminal::Rejected,
-                        None => Terminal::Unknown,
-                    },
-                    match outcome {
-                        Some((_, true)) => Payment::Paid,
-                        Some((_, false)) => Payment::Unpaid,
-                        None => Payment::Pending,
-                    },
-                )
+    /// Add what a grant journal alone knows of the accepted work.
+    fn observe(
+        &mut self,
+        phase: hellas_channel::work_store::JobPhase,
+        outcome: Option<hellas_channel::model::work::WorkResultOutcome>,
+    ) {
+        if phase != hellas_channel::work_store::JobPhase::HalfSigned {
+            self.acceptance = Acceptance::Accepted;
+        }
+        match outcome {
+            Some(hellas_channel::model::work::WorkResultOutcome::Finished) => {
+                self.terminal = Terminal::Verified;
             }
-            AttemptRecord::Grant(attempt) => (
-                attempt.record.target.is_some(),
-                attempt.record.channel.is_some(),
-                attempt.record.work.map(Digest::from_bytes),
-                if attempt.record.rejected {
-                    Acceptance::Rejected
-                } else if receipt.is_some() {
-                    Acceptance::Accepted
-                } else {
-                    Acceptance::Unknown
-                },
-                if attempt.record.rejected {
-                    Terminal::Rejected
-                } else if let Some(receipt) = &receipt {
-                    if receipt.finished {
-                        Terminal::Verified
-                    } else {
-                        Terminal::Rejected
-                    }
-                } else {
-                    Terminal::Unknown
-                },
-                Payment::NotApplicable,
-            ),
-        };
-        Ok(ExecutionFacts {
-            target_bound,
-            channel_bound,
-            work,
-            acceptance,
-            terminal,
-            payment,
-            result_available: self.retained_result()?.is_some(),
-            reported: receipt.as_ref().is_some_and(|receipt| receipt.reported),
-        })
+            Some(_) => self.terminal = Terminal::Rejected,
+            None => {}
+        }
     }
 }
 
-impl<'a> ExecutionSession<'a> {
+impl ExecutionAttempt {
+    /// Bounded local inspection; does not open a session or modify markers.
+    pub async fn inspect(&self) -> Result<ExecutionFacts> {
+        let operation = self.operation();
+        let completion = operation.completion().await?;
+        Ok(ExecutionFacts::of(operation.row(), completion.as_ref()))
+    }
+
+    /// Record what a settled channel handed over for this purchase.
+    pub(crate) async fn take_handoff(&mut self) -> Result<ExecutionFacts> {
+        self.paid_purchase_mut()?.take_handoff().await?;
+        self.inspect().await
+    }
+
     /// Reconcile only the bound work. This never allocates a nonce or proposes
     /// another execution, though a previously verified paid result may be paid.
-    pub async fn recover(&mut self, attempt: &mut ExecutionAttempt) -> Result<ExecutionFacts> {
-        match self {
-            Self::Paid(session) => {
-                let purchase = attempt.paid_on(session)?;
-                let accepted = session
-                    .with_state(|state| purchase.reconcile(state))
-                    .await??;
-                if purchase.outcome().is_none()
-                    && let Some(work) = accepted
-                    && session.recover_verified_payment(work).await?
-                {
-                    purchase.paid(work)?;
-                }
-                return attempt.inspect();
+    pub async fn recover_paid(&mut self, session: &mut PaidWorkSession) -> Result<ExecutionFacts> {
+        let purchase = self.paid_on(session)?;
+        purchase.take_handoff().await?;
+        let finding = session
+            .with_state(|state| purchase.reconcile(state))
+            .await??;
+        let accepted = purchase.note(finding).await?;
+        if purchase.payment_pending()
+            && let Some(work) = accepted
+            && session
+                .recover_verified_payment(work, purchase.outcome().is_some())
+                .await?
+        {
+            purchase.paid(work).await?;
+        }
+        self.inspect().await
+    }
+
+    /// Reconcile only the bound work, asking its provider if it must.
+    pub async fn recover_grant(
+        &mut self,
+        session: &mut hellas_client::grant::GrantSession,
+    ) -> Result<ExecutionFacts> {
+        let tracker = self.grant_on(session).await?;
+        let Some(work) = tracker.operation.row().work_id() else {
+            return self.inspect().await;
+        };
+        // Finish what a crash left between recording an outcome and retiring it.
+        match tracker.operation.row().disposition {
+            Some(CANCELLED) => {
+                session.cancelled(work).await?;
+                return self.inspect().await;
             }
-            Self::Grant(session) => {
-                let tracker = attempt.grant_on(session)?;
-                if let Some(work) = tracker.record.work.map(Digest::from_bytes) {
-                    if tracker.record.rejected {
-                        session.resolve_recorded_refusal(work).await?;
-                        return attempt.inspect();
-                    }
-                    match session.store().book().pending_proposal() {
-                        Some(pending) if pending != work => return Err(ExecutionError::Identity),
-                        Some(_) => {
-                            session.recover_tracked(Some(tracker)).await?;
-                        }
-                        None => {
-                            if session.store().book().job_by_id(work).is_some_and(|job| {
-                                job.phase() == hellas_channel::work_store::JobPhase::HalfSigned
-                            }) {
-                                tracker.record.rejected = true;
-                                tracker.persist()?;
-                            }
-                        }
-                    }
-                    let observed =
-                        session.store().book().job_by_id(work).map(|job| {
-                            (job.phase(), job.result().map(|(result, _)| result.outcome))
-                        });
-                    let mut facts = attempt.inspect()?;
-                    if let Some((phase, terminal)) = observed {
-                        if phase != hellas_channel::work_store::JobPhase::HalfSigned {
-                            facts.acceptance = Acceptance::Accepted;
-                        }
-                        if let Some(outcome) = terminal {
-                            facts.terminal = if outcome
-                                == hellas_channel::model::work::WorkResultOutcome::Finished
-                            {
-                                Terminal::Verified
-                            } else {
-                                Terminal::Rejected
-                            };
-                        }
-                    }
-                    return Ok(facts);
+            Some(_) => {
+                session.resolve_recorded_refusal(work).await?;
+                return self.inspect().await;
+            }
+            None => {}
+        }
+        match session.store().book().pending_proposal() {
+            Some(pending) if pending != work => return Err(ExecutionError::Identity),
+            Some(_) => {
+                session.recover_tracked(Some(tracker)).await?;
+            }
+            None => {
+                if session.store().book().job_by_id(work).is_some_and(|job| {
+                    job.phase() == hellas_channel::work_store::JobPhase::HalfSigned
+                }) {
+                    tracker.conclude(work, REFUSED).await?;
                 }
             }
         }
-        attempt.inspect()
+        let mut facts = self.inspect().await?;
+        if let Some(job) = session.store().book().job_by_id(work) {
+            facts.observe(job.phase(), job.result().map(|(result, _)| result.outcome));
+        }
+        Ok(facts)
     }
-}
 
-impl ExecutionAttempt {
-    /// Resolve this paid attempt by closing its original retained channel when
-    /// needed. No input, provider connection, proposal or funding is required.
-    /// Shut down any session owning that channel first. Cancellation preserves
-    /// acceptance and close records; reopening by identifiers can finish it.
-    pub async fn settle_paid(
-        &mut self,
-        options: &PaidWorkOptions,
-        owner: hellas_auth::authority::PrincipalId,
-        signer: &hellas_kernel::Secp256k1Signer,
-    ) -> Result<ExecutionFacts> {
-        let AttemptRecord::Paid(purchase) = &mut self.record else {
+    /// Check this attempt against the grant, device and home a caller names,
+    /// before reading its result or using a live channel.
+    pub(crate) fn check_grant(
+        &self,
+        options: &hellas_client::grant::GrantSessionOptions,
+    ) -> Result<(ExecutionTarget, GrantChannelState)> {
+        let AttemptRecord::Grant(grant) = &self.record else {
             return Err(ExecutionError::Identity);
         };
-        purchase.ensure_state_key(&options.config.chain.state_key())?;
-        if !purchase.matches_target(&PurchaseTarget {
-            network: options.config.network().as_str().into(),
-            provider: options.provider,
-        }) {
-            return Err(ExecutionError::Identity);
-        }
-        crate::paid_client::settle_attempt(options, purchase, owner, signer).await?;
-        self.inspect()
+        let offer = options.target.offer();
+        let key = crate::node::grant::GrantChannelKey::from_options(options)
+            .ok_or(ExecutionError::Identity)?;
+        let target = ExecutionTarget {
+            network: offer.network,
+            provider: hellas_client::ProviderAddress::of(&offer.provider)
+                .map_err(hellas_client::grant::GrantClientError::from)?,
+        };
+        let channel = GrantChannelState {
+            id: offer.channel(key.client),
+            grant: offer.grant.id,
+            generation: offer.generation,
+            client: key.client,
+        };
+        let channel = grant.check(&options.journal_root, target, channel)?;
+        Ok((target, channel))
+    }
+
+    /// Check a grant's whole binding against the device replaying it, when no
+    /// resolved access says what else it must match.
+    pub(crate) fn check_device(&self, device: hellas_auth::PublicKey) -> Result<()> {
+        use hellas_auth::authority::{GrantId, NodeKey, PrincipalId};
+        let AttemptRecord::Grant(grant) = &self.record else {
+            return Ok(());
+        };
+        let row = grant.operation.row();
+        let owner = hellas_auth::PublicKey::P256(fixed(Some(&row.owner))?);
+        let client = hellas_authority::model::grant::ChannelClient {
+            principal: PrincipalId::from_public_key(owner).map_err(|_| ExecutionError::Identity)?,
+            node: NodeKey::from_public_key(device).map_err(|_| ExecutionError::Identity)?,
+        };
+        let target = ExecutionTarget {
+            network: NetworkId::new(&row.network).ok_or(ExecutionError::Identity)?,
+            provider: row.provider()?,
+        };
+        let channel = GrantChannelState {
+            id: ChannelId(Digest::from_bytes([0; 32])),
+            grant: GrantId(fixed(row.grant_id.as_ref())?),
+            generation: 0,
+            client,
+        };
+        grant.check(grant.operation.directory(), target, channel)?;
+        Ok(())
     }
 
     /// Inspect the canonical grant journal without opening a network session or
     /// changing its clock. The caller supplies its existing session options.
+    /// Also says whether that journal still holds work already concluded here.
     pub async fn inspect_grant(
         &self,
-        options: &crate::grant_client::GrantSessionOptions,
-    ) -> Result<ExecutionFacts> {
-        let mut facts = self.inspect()?;
-        let AttemptRecord::Grant(tracker) = &self.record else {
-            return Err(ExecutionError::Identity);
+        options: &hellas_client::grant::GrantSessionOptions,
+    ) -> Result<(ExecutionFacts, bool)> {
+        let (_, state) = self.check_grant(options)?;
+        let mut facts = self.inspect().await?;
+        let Some(work) = facts.work else {
+            return Ok((facts, false));
         };
-        let Some(work) = tracker.record.work.map(Digest::from_bytes) else {
-            return Ok(facts);
-        };
+        let concluded = self.operation().row().disposition;
         let offer = options.target.offer();
-        let provider = hellas_client::ProviderAddress::of(&offer.provider)
-            .map_err(crate::grant_client::GrantClientError::from)?;
-        let target = GrantTarget {
-            network: offer.network.as_str().into(),
-            provider,
-        };
-        if tracker.record.target.as_ref() != Some(&target) {
-            return Err(ExecutionError::Identity);
-        }
-        let client = hellas_channel::model::grant::ChannelClient {
-            principal: options.principal,
-            node: hellas_auth::authority::NodeKey::from_public_key(options.signer.public_key())
-                .map_err(|_| ExecutionError::Identity)?,
-        };
-        let channel = offer.channel(client);
-        if tracker.record.channel != Some(channel) {
-            return Err(ExecutionError::Identity);
-        }
-        let state = hellas_authority::work_store::grant::GrantChannelState {
-            id: channel,
-            grant: offer.grant.id,
-            generation: offer.generation,
-            client,
-        };
         let directory = options
             .journal_root
-            .child(hex::encode(channel.0.as_bytes()));
+            .child(hex::encode(state.id.0.as_bytes()));
         let observed = hellas_authority::work_store::grant::GrantClientStore::inspect_work(
             &directory,
             offer.network,
@@ -1677,24 +1610,72 @@ impl ExecutionAttempt {
             work,
         )
         .await
-        .map_err(crate::grant_client::GrantClientError::from)?;
+        .map_err(hellas_client::grant::GrantClientError::from)?;
+        let mut unfinished = false;
         if let Some(observed) = observed {
-            if observed.phase != hellas_channel::work_store::JobPhase::HalfSigned {
-                facts.acceptance = Acceptance::Accepted;
-            } else if !observed.pending {
+            unfinished = concluded.is_some()
+                && (observed.pending
+                    || observed.phase == hellas_channel::work_store::JobPhase::Accepted);
+            if observed.phase == hellas_channel::work_store::JobPhase::HalfSigned
+                && !observed.pending
+            {
                 facts.acceptance = Acceptance::Rejected;
                 facts.terminal = Terminal::Rejected;
             }
-            if let Some(result) = observed.result {
-                facts.terminal = if result.result.outcome
-                    == hellas_channel::model::work::WorkResultOutcome::Finished
-                {
-                    Terminal::Verified
-                } else {
-                    Terminal::Rejected
-                };
-            }
+            facts.observe(
+                observed.phase,
+                observed.result.map(|held| held.result.outcome),
+            );
         }
-        Ok(facts)
+        Ok((facts, unfinished))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn storage_uncertainty_stops_paid_and_grant_routing_before_a_proposal_is_visible() {
+    use crate::paid_client::PaidClientError;
+    use crate::transact::TransactError;
+    use hellas_channel::work::ProposeError;
+    use hellas_channel::work_handshake::SetupExchangeError;
+    use hellas_channel::work_store::{StorageError, WorkStoreError};
+    use hellas_client::grant::GrantClientError;
+
+    let grant = |cause: StorageError| GrantClientError::Store(cause.into());
+    let paid = |cause| {
+        TransactError::Client(PaidClientError::Propose(ProposeError::Store(
+            WorkStoreError::Storage(cause),
+        )))
+    };
+    for error in [
+        ExecutionError::from(grant(StorageError::Io(std::io::Error::other(
+            "first fault",
+        )))),
+        paid(StorageError::Poisoned).into(),
+        RequestStopped::WriteInterrupted.into(),
+        PaidClientError::Setup(SetupExchangeError::Store(StorageError::Poisoned.into())).into(),
+    ] {
+        let cause = error.to_string();
+        let AttemptError::Committed(error) = pre(error) else {
+            panic!("unknown commit allowed another provider");
+        };
+        assert_eq!(error.to_string(), cause);
+    }
+    for error in [
+        StorageError::Capacity,
+        StorageError::Locked {
+            path: "busy".into(),
+        },
+    ] {
+        let refused = pre(paid(error));
+        assert!(matches!(refused, AttemptError::PreProposal(_)));
+        assert!(matches!(
+            refused.after_binding(true),
+            AttemptError::Committed(_)
+        ));
+    }
+    assert!(matches!(
+        pre(grant(StorageError::Capacity)),
+        AttemptError::PreProposal(_)
+    ));
 }

@@ -1,5 +1,5 @@
 //! HTTP route declarations and execution on the selected backend.
-use crate::{WorkExecutionBackend, WorkFetchRequest, WorkGatewayError, WorkOutputStream};
+use crate::{WorkFetchRequest, WorkGatewayError, WorkOutputStream};
 use hellas_client::model::{ModelKind, ModelPackage, ModelRequest, ModelSpec};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
@@ -132,7 +132,6 @@ impl Route {
 }
 
 pub(crate) struct RouteExecution {
-    pub work: Arc<dyn WorkExecutionBackend>,
     pub packages: BTreeMap<String, Arc<ModelPackage>>,
 }
 
@@ -154,24 +153,28 @@ impl RouteExecution {
         request: impl Fn(Option<u64>) -> ModelRequest<'r>,
     ) -> Result<(Arc<ModelPackage>, WorkOutputStream<crate::ComputeEvent>), WorkGatewayError> {
         let request = &request;
-        execute(selection, |id, job| async move {
-            let backends = self.work.backends();
-            let evaluator = crate::BackendInfo::evaluator_for(&backends, &id)
-                .ok_or(WorkGatewayError::Unsupported)?;
-            let package = self
-                .packages
-                .get(evaluator)
-                .ok_or(WorkGatewayError::Unsupported)?;
-            let steps = if needs_step_bound {
-                self.work.max_steps(&id, &job).await?
-            } else {
-                None
-            };
-            let prepared = package
-                .render_job(&request(steps))
-                .await
-                .map_err(|error| WorkGatewayError::Rejected(error.into()))?;
-            Ok((package.clone(), self.work.run(&id, job, prepared)?))
+        let work = selection.work.clone();
+        execute(selection, |id, job| {
+            let work = work.clone();
+            async move {
+                let backends = work.backends();
+                let evaluator = crate::BackendInfo::evaluator_for(&backends, &id)
+                    .ok_or(WorkGatewayError::Unsupported)?;
+                let package = self
+                    .packages
+                    .get(evaluator)
+                    .ok_or(WorkGatewayError::Unsupported)?;
+                let steps = if needs_step_bound {
+                    work.max_steps(&id, &job).await?
+                } else {
+                    None
+                };
+                let prepared = package
+                    .render_job(&request(steps))
+                    .await
+                    .map_err(|error| WorkGatewayError::Rejected(error.into()))?;
+                Ok((package.clone(), work.run(&id, job, prepared)?))
+            }
         })
         .await
     }
@@ -181,9 +184,11 @@ impl RouteExecution {
         selection: &mut crate::routing::Selection,
         mut request: impl FnMut(&str) -> Result<WorkFetchRequest, WorkGatewayError>,
     ) -> Result<crate::WorkFetchStream, WorkGatewayError> {
+        let work = selection.work.clone();
         execute(selection, |id, job| {
             let prepared = request(&id);
-            async move { Ok(((), self.work.fetch(&id, job, prepared?)?)) }
+            let work = work.clone();
+            async move { Ok(((), work.fetch(&id, job, prepared?)?)) }
         })
         .await
         .map(|(_, stream)| stream)
@@ -202,28 +207,71 @@ where
     let mut last = WorkGatewayError::Busy(crate::WorkGatewayBusy);
     let mut payment_required = None;
     while let Some(id) = selection.next() {
-        let started = async {
-            let (target, mut stream) = attempt(id.clone(), selection.job.clone()).await?;
-            let first = stream.next().await.ok_or_else(|| {
-                WorkGatewayError::Execution("execution ended before acceptance".into())
-            })??;
-            Ok((
-                target,
-                Box::pin(futures::stream::iter([Ok(first)]).chain(stream)) as WorkOutputStream<E>,
-            ))
+        if selection.job.is_cancelled() {
+            selection.job.stopped();
+            return Err(WorkGatewayError::Busy(crate::WorkGatewayBusy));
         }
-        .await;
+        let job = selection.job.clone();
+        let attempted = tokio::select! {
+            biased;
+            () = job.cancelled() => {
+                job.stopped();
+                return Err(WorkGatewayError::Busy(crate::WorkGatewayBusy));
+            }
+            attempted = attempt(id.clone(), selection.job.clone()) => attempted,
+        };
+        let started = match attempted {
+            Ok((target, mut stream)) => {
+                let first = loop {
+                    if job.is_cancelled()
+                        && !job.proposal().load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        job.stopped();
+                        return Err(WorkGatewayError::Busy(crate::WorkGatewayBusy));
+                    }
+                    let proposed = job.proposal().load(std::sync::atomic::Ordering::Acquire);
+                    tokio::select! {
+                        biased;
+                        () = job.cancelled(), if !proposed => {
+                            if !job.proposal().load(std::sync::atomic::Ordering::Acquire) {
+                                job.stopped();
+                                return Err(WorkGatewayError::Busy(crate::WorkGatewayBusy));
+                            }
+                        }
+                        item = stream.next() => break item,
+                    }
+                };
+                match first {
+                    Some(Ok(first)) => Ok((
+                        target,
+                        Box::pin(futures::stream::iter([Ok(first)]).chain(stream))
+                            as WorkOutputStream<E>,
+                    )),
+                    Some(Err(error)) => Err(error),
+                    None => Err(WorkGatewayError::Execution(
+                        "execution ended before acceptance".into(),
+                    )),
+                }
+            }
+            Err(error) => Err(error),
+        };
         match started {
             Ok(stream) => {
                 selection.accept(&id);
                 return Ok(stream);
             }
-            Err(WorkGatewayError::PreProposal(error)) => match *error {
-                WorkGatewayError::PaymentRequired(reason) => {
-                    payment_required.get_or_insert((id, reason));
+            Err(WorkGatewayError::PreProposal(error)) => {
+                if selection.job.is_cancelled() {
+                    selection.job.stopped();
+                    return Err(*error);
                 }
-                error => last = error,
-            },
+                match *error {
+                    WorkGatewayError::PaymentRequired(reason) => {
+                        payment_required.get_or_insert((id, reason));
+                    }
+                    error => last = error,
+                }
+            }
             Err(error) => return Err(error),
         }
     }

@@ -121,7 +121,7 @@ services.hellas = {
 `settings` becomes TOML passed to `serve --config`. The first start approves
 ownership with the provisioned software passkey without a pairing prompt.
 Subsequent starts reconcile the complete routing document, retaining identity,
-credentials, payment journals, budgets and outstanding duties. Identical
+credentials, paid channel records, budgets and outstanding duties. Identical
 configuration does not advance its revision. Removed routes and listeners are
 removed. Execution bounds apply on restart; live control edits cannot change
 them. Several model routes share the same serialized local GPU executor.
@@ -130,7 +130,7 @@ Put paid offer terms in `settings.paid_policy`, using the policy fields from
 [the paid-work guide](paid-gateway.md). The owner authenticates each startup;
 unchanged paid terms retain their revision and salt. Removing `paid_policy`
 disables new automatic offers while preserving funded channels and recovery.
-Configuration and paid terms have separate journal commits; interrupted startup
+Configuration and paid terms have separate transactions; interrupted startup
 converges on retry. Startup never requests faucet coins or delegates a deposit.
 Fund the owner and delegate a deposit scope to the node's settlement key explicitly as
 described in that guide.
@@ -149,7 +149,7 @@ implicitly. Declarative startup's retained local control profile lives at
 `HOME/provider/startup-profile/profile.json`. With no paired node, operator
 commands use it and `HOME/provider/control.sock` by default. The next
 declarative restart restores the declared document. Preserve the whole home
-across restarts; losing the authority journal after initialization fails closed.
+across restarts; losing the authority database after initialization fails closed.
 The root owner scope and canonical credential use the standard one-year
 validity. Renew or explicitly rebind them with the service stopped:
 
@@ -168,7 +168,7 @@ profile and the next declarative startup use the same credential. No startup
 implicitly renews or recovers authority. If the process dies or credential
 publication fails after recovery commits, inspect the current revision and run
 this explicit operation again at that revision; a stale revision is refused.
-Never remove journals or startup metadata to work around expiry.
+Never remove databases or startup metadata to work around expiry.
 
 For the default NixOS DynamicUser deployment, run inspection/rebind as the
 service's owning identity, not as a bare root CLI. A manually started maintenance
@@ -198,7 +198,7 @@ Read the reported authority revision, then select the rebind command above.
 Start the maintenance unit explicitly with `systemctl start
 hellas-owner-maintenance`; inspect its output and restart `hellas` explicitly
 after success. Adapt the home, account and writable-path bindings for a custom
-deployment. Do not change journal ownership to bypass private-file checks.
+deployment. Do not change database ownership to bypass private-file checks.
 
 Home Manager accepts externally provisioned `serve.configFile` and requires
 `serve.passkey` for declarative startup. Both must be readable by the login user;
@@ -253,19 +253,22 @@ its tests and fails at the end, so one build reports every failure.
 
 ## Node home format
 
-This release reads grant journals in format 8 and paid channel journals in
-format 7, under `hellas.node.identity.v2`. A network reset alone does not
-require deleting journals.
+The node stores paid setup and channel facts in `paid.sqlite`. The provider
+owns `provider/authority/authority.sqlite`, and each grant client owns its
+own `grant-client.sqlite`. Keep the adjacent `.lock` files with these
+databases. They record initialization so that a missing database cannot
+silently reset a grant client's nonce or an authority's state.
 
-If Hellas reports an incompatible journal format, use the earlier release
-to settle or close paid channels and finish outstanding grant work before
-stopping the node. Keep a backup of the old home.
+Each buyer wallet has a `wallet.sqlite` under the selected chain's
+`client/owners/<principal>-<delegate>/` directory. Keep it with the channel
+books. It holds approved inputs, signed splits and the setup and settlement
+index. The buyer's separate `operations.sqlite` catalog lives under the chain's
+`client/` directory for paid work and beside the grant client's channel books
+for granted work. Keep it with the wallet and channel data to preserve purchase
+identity, delivery status and retained results. A network reset alone does not
+require removing any data.
 
-- For a legacy content or journal database, move the old home aside and start
-  with a fresh home.
-- For a retired channel journal format, move aside the store named in the error.
-- For `provider/authority`, bootstrap a fresh home and reissue policies and
-  grants. An initialized home refuses to start without its authority journal.
+Keep a backup of the stopped home, including any SQLite WAL files.
 
 ## Docker
 
@@ -310,7 +313,7 @@ pressure recreates the owner.
 ## Recording and replaying jobs
 
 The daemon core connects gateway routes to `hellas_sdk::ExecutorGateway`, which
-runs each request as one job through the same `Executor` as job commands. Text
+runs each request as one job on the same `Node` targets as job commands. Text
 and Fetch events are serializable, so an application can record and replay jobs
 by wrapping its work source.
 

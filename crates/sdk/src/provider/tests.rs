@@ -1,7 +1,6 @@
 use crate::NodeIdentity;
 use crate::daemon::testing::Daemon;
 use hellas_private::StoreLocation;
-use iroh::{Endpoint, endpoint::presets};
 mod handshakes;
 pub(crate) mod host;
 pub(crate) mod node;
@@ -48,12 +47,7 @@ async fn paid_provider_advertises_work_services_and_serves_no_chain_sync() {
             1,
             "software root must not stay online"
         );
-        let client = Endpoint::builder(presets::Minimal)
-            .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
-            .unwrap()
-            .bind()
-            .await
-            .unwrap();
+        let client = crate::test_support::loopback(iroh::SecretKey::generate(), vec![]).await;
         let addr = iroh::EndpointAddr::new(provider.node_id()).with_addrs(
             provider
                 .bound_sockets()

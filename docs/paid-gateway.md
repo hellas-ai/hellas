@@ -468,7 +468,28 @@ host's content and authority stores. Wrapped children belong to the CLI.
 Tracking and recovery behavior is described in
 [Tracked native execution](jobs.md#tracked-native-execution).
 
-## Retained settlement and journal upgrades
+## Funding recovery and retained settlement
+
+One approval funds a channel that can serve many jobs. The wallet reserves
+the selected coins before requesting approval and saves the original signed
+reshape before submission. After an interruption, reopen the same home on the
+same chain with the original principal and settlement key. Applications using
+`FundingApproval` must reuse the same reservation ID and amount on retry.
+Before the first signature, the wallet checks the entire delegation against
+the current limits, including both deposit and award. Lowering a limit can
+therefore prevent signing a previously approved plan even if the quoted deposit
+still fits. An already signed transaction can still finalize. A retry preserves
+its bytes. An expired offer can reuse that reservation only after a certified
+read shows no channel edge and confirms the buyer's coins are still live.
+A verified close releases the coin claims. It never replenishes the
+application's funding allowance.
+
+The SDK's `retained_wallet_channels` accepts a provider address or `None` for
+all providers on the selected chain. An offer waiting to enter the setup
+journal does not hide other funded channels. Use `finalized_channel_settlement`
+to check a channel's payout. Once a verified close is on disk, repeating
+`settle_channel` returns the stored receipt even after validators prune its
+history.
 
 `hellas transact --settle` and the SDK's `settle_channel` close an existing
 funded channel after the entire provider has stopped, including its background

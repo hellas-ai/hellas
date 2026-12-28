@@ -3,20 +3,24 @@ use hellas_private::StoreLocation;
 
 #[tokio::test]
 async fn revoked_queued_grant_never_dispatches_and_wrong_application_never_reserves() {
-    for target in [AccessTarget::Credential, AccessTarget::Grant] {
+    for target in [
+        Some(AccessTarget::Credential),
+        Some(AccessTarget::Grant),
+        None,
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let (store, secret) = setup_with_credential(dir.path()).await;
         let backend = Backend {
             queued: Some(Arc::new(Notify::new())),
             ..Backend::default()
         };
-        let (service, work_service, _credential) =
+        let (service, work_service, credential) =
             service(dir.path(), store, backend.clone(), &secret).await;
         let wrong = service.for_caller(
             crate::test_support::session(&service.node(), &secret).await,
             common_node::EXECUTION_AUTHORIZATION,
         );
-        let (request, _) = request(&service, 1).await;
+        let (request, auth) = request(&service, 1).await;
         assert_eq!(
             refusal(
                 crate::test_support::accept_grant(
@@ -36,21 +40,20 @@ async fn revoked_queued_grant_never_dispatches_and_wrong_application_never_reser
             )
             .await,
         );
-        revoke_access(&service, &secret, &_credential, target).await;
+        if let Some(target) = target {
+            revoke_access(&service, &secret, &credential, target).await;
+        } else {
+            service
+                .administer(async |store, now| store.bump_generation(auth.grant_id, now).await)
+                .await
+                .unwrap();
+        }
         backend.queued.as_ref().unwrap().notify_one();
         service.drain().await.unwrap();
         assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
         assert_eq!(backend.slots.available_permits(), 1);
         let state = snapshot(&service).await;
-        assert_eq!(
-            state
-                .ledger()
-                .node(BudgetNode::Machine.key())
-                .unwrap()
-                .counter(Meter::Requests, Window::Total)
-                .used,
-            0
-        );
+        assert_eq!(state.used(BudgetNode::Machine, Meter::Requests), 0);
     }
 }
 
@@ -65,16 +68,7 @@ async fn committed_revocation_cancels_execution_but_retains_physical_ownership_a
         };
         let (service, work, credential) =
             service(dir.path(), store, backend.clone(), &secret).await;
-        let (request, authorization) = request(&service, 1).await;
-        let id = accepted_id(
-            crate::test_support::accept_grant(
-                &work,
-                &request,
-                &hellas_channel::test_support::principal(1).1,
-            )
-            .await,
-        );
-        backend.started.notified().await;
+        let (authorization, id) = start_job(&service, &work, &backend).await;
         let reserved = snapshot(&service)
             .await
             .admission(authorization.channel_id, id)
@@ -141,12 +135,7 @@ async fn committed_revocation_cancels_execution_but_retains_physical_ownership_a
         backend.cancelled.notified().await;
         assert_eq!(backend.slots.available_permits(), 0);
         let state = snapshot(&service).await;
-        assert_eq!(
-            state
-                .ledger()
-                .reserved(BudgetNode::Machine.key(), Meter::Requests),
-            1
-        );
+        assert_eq!(state.reserved(BudgetNode::Machine, Meter::Requests), 1);
         assert_eq!(
             state
                 .channel(authorization.channel_id)
@@ -163,21 +152,9 @@ async fn committed_revocation_cancels_execution_but_retains_physical_ownership_a
         drain.await.unwrap();
         assert_eq!(backend.slots.available_permits(), 1);
         let state = snapshot(&service).await;
+        assert_eq!(state.reserved(BudgetNode::Machine, Meter::Requests), 0);
         assert_eq!(
-            state
-                .ledger()
-                .reserved(BudgetNode::Machine.key(), Meter::Requests),
-            0
-        );
-        assert_eq!(
-            state
-                .channel(authorization.channel_id)
-                .unwrap()
-                .job_book()
-                .terminal_by_id(id)
-                .unwrap()
-                .outcome
-                .outcome,
+            state.terminal(authorization.channel_id, id).outcome,
             GrantOutcome::Failed
         );
         // Cancelled work may have had its input processed: it is charged its
@@ -188,16 +165,37 @@ async fn committed_revocation_cancels_execution_but_retains_physical_ownership_a
         charged.set(Meter::CachedInputTokens, 0);
         charged.set(Meter::CacheWriteTokens, 0);
         for meter in Meter::ALL {
-            assert_eq!(
-                state
-                    .ledger()
-                    .node(budget().key())
-                    .unwrap()
-                    .counter(meter, Window::Total)
-                    .used,
-                charged.get(meter)
-            );
+            assert_eq!(state.used(budget(), meter), charged.get(meter));
         }
+    }
+}
+
+#[tokio::test]
+async fn grant_drain_reports_the_original_administration_failure() {
+    use hellas_channel::work_store::StorageError;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, secret) = setup_with_credential(dir.path()).await;
+    let (service, _, credential) = service(dir.path(), store, Backend::default(), &secret).await;
+    let node = service.node();
+    let admin = crate::test_support::session(&node, &secret).await;
+    node.writer().await.unwrap().refuse_writes().await;
+    let failed = node
+        .revoke_credential(&admin, GrantId([0; 16]), credential.id(), Revision(1))
+        .await;
+    let Err(NodeStoreError::Completion(first)) = failed else {
+        panic!("lost the administration error");
+    };
+    assert!(matches!(
+        *first,
+        NodeStoreError::Storage(StorageError::Sqlx(_))
+    ));
+    for result in [
+        service.drain().await,
+        service.administer(async |_, _| Ok(())).await,
+    ] {
+        assert!(
+            matches!(result, Err(NodeStoreError::Completion(error)) if Arc::ptr_eq(&first, &error))
+        );
     }
 }
 
@@ -215,9 +213,7 @@ fn interrupted_authority_append_cancels_execution_and_recovery_keeps_the_charge(
                 ..Backend::default()
             };
             let (service, work, credential) = service(dir.path(), store, backend.clone(), &secret).await;
-            let (request, a) = request(&service, 1).await;
-            let id = accepted_id(crate::test_support::accept_grant(&work, &request, &hellas_channel::test_support::principal(1).1).await);
-            backend.started.notified().await;
+            let (a, id) = start_job(&service, &work, &backend).await;
             let cache = cache::cached(&service, id);
             let node = service.node();
             let delivery = service
@@ -245,7 +241,7 @@ fn interrupted_authority_append_cancels_execution_and_recovery_keeps_the_charge(
             backend.cancelled.notified().await;
             assert_eq!(backend.slots.available_permits(), 0);
             backend.finish.release();
-            assert_err!(service.drain().await, NodeStoreError::Completion(source) if matches!(source.as_ref(), NodeStoreError::Journal(hellas_channel::work_store::journal::JournalError::Poisoned)));
+            assert_err!(service.drain().await, NodeStoreError::Completion(source) if matches!(source.as_ref(), NodeStoreError::Storage(hellas_channel::work_store::StorageError::Poisoned)));
             assert_eq!(backend.slots.available_permits(), 1);
             node.store.lock().await.unwrap().resume_statements(release).await;
             drop(work);
@@ -259,27 +255,11 @@ fn interrupted_authority_append_cancels_execution_and_recovery_keeps_the_charge(
             .await
             .unwrap();
             assert_eq!(
-                reopened
-                    .state()
-                    .channel(a.channel_id)
-                    .unwrap()
-                    .job_book()
-                    .terminal_by_id(id)
-                    .unwrap()
-                    .outcome
+                reopened.state().terminal(a.channel_id, id)
                     .outcome,
                 GrantOutcome::Indeterminate
             );
-            assert_eq!(
-                reopened
-                    .state()
-                    .ledger()
-                    .node(budget().key())
-                    .unwrap()
-                    .counter(Meter::Requests, Window::Total)
-                    .used,
-                1
-            );
+            assert_eq!(reopened.state().used(budget(), Meter::Requests), 1);
         });
 }
 
@@ -342,20 +322,7 @@ async fn auth_revocation_stops_open_result_delivery_without_dropping_running_acc
         backend.finish.release();
         service.drain().await.unwrap();
         let state = snapshot(&service).await;
-        assert_eq!(
-            state
-                .ledger()
-                .reserved(BudgetNode::Machine.key(), Meter::Requests),
-            0
-        );
-        assert_eq!(
-            state
-                .ledger()
-                .node(budget().key())
-                .unwrap()
-                .counter(Meter::Requests, Window::Total)
-                .used,
-            1
-        );
+        assert_eq!(state.reserved(BudgetNode::Machine, Meter::Requests), 0);
+        assert_eq!(state.used(budget(), Meter::Requests), 1);
     }
 }

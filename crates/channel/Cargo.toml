@@ -1,6 +1,6 @@
 [package]
 name = "hellas-channel"
-description = "Durable channel orchestration, funding and journals"
+description = "Durable channel orchestration, funding and transactional facts"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -17,21 +17,17 @@ test-support = [
 
 [dependencies]
 async-stream.workspace = true
-async-trait = "0.1"
 base64.workspace = true
 bytes.workspace = true
 commonware-runtime.workspace = true
 futures.workspace = true
-getrandom = "0.4"
 hellas-admission.workspace = true
 hellas-auth.workspace = true
 hellas-fetch = { workspace = true, features = ["usage"] }
 hellas-kernel = { workspace = true, features = ["secp256k1", "webauthn"] }
 hellas-private.workspace = true
 hellas-rpc = { workspace = true, features = ["fetch", "work"] }
-hellas-storage = { workspace = true, features = ["sqlite"] }
 hellas-store.workspace = true
-hellas-webauthn.workspace = true
 hellas-wire.workspace = true
 hellas-xet.workspace = true
 hex.workspace = true
@@ -45,12 +41,8 @@ tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
 tracing.workspace = true
-url = "2"
 
 [dev-dependencies]
-bytes.workspace = true
 flate2 = "1"
 hellas-channel = { workspace = true, features = ["test-support"] }
-hellas-storage = { workspace = true, features = ["test-support"] }
 hellas-wire = { workspace = true, features = ["mux"] }
-proptest = "1.11"

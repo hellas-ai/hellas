@@ -92,31 +92,58 @@ pub(crate) async fn run(
     context: &commonware_runtime::tokio::Context,
     deadline: Option<std::time::SystemTime>,
     stop: &Stop,
+    proposed: Option<&std::sync::atomic::AtomicBool>,
     observers: ExecutionObservers,
-) -> Result<Completed> {
+) -> std::result::Result<Completed, super::AttemptError> {
+    use super::{AttemptError, RequestStopped, check_deadline};
+    use futures::FutureExt as _;
+    use std::sync::atomic::Ordering;
+    let pre = |error: ExecutionError| AttemptError::PreProposal(Box::new(error));
+    let committed = |error: ExecutionError| AttemptError::Committed(Box::new(error));
+    check_deadline(context, deadline)?;
+    if stop.clone().now_or_never().is_some() {
+        return Err(AttemptError::Stopped(RequestStopped::Disconnected));
+    }
     let key = signer.public_key();
     // The caller's own disk store retains what it runs.
-    let prepared = input.prepare(
-        &input.manifest()?,
-        signer,
-        rand::random(),
-        key,
-        policy,
-        true,
-    )?;
-    let facts = policy.admit(&prepared, &key).map_err(JobError::from)?;
+    let prepared = input
+        .prepare(
+            &input.manifest().map_err(|error| pre(error.into()))?,
+            signer,
+            rand::random(),
+            key,
+            policy,
+            true,
+        )
+        .map_err(|error| pre(error.into()))?;
+    let facts = policy
+        .admit(&prepared, &key)
+        .map_err(|error| pre(JobError::from(error).into()))?;
     let work_id = prepared
         .request
         .commitment()
-        .map_err(JobError::from)?
+        .map_err(|error| pre(JobError::from(error).into()))?
         .digest();
     let permit = backend
         .try_admit(
             &hellas_channel::work::admission::BackendKey::of(&prepared)
-                .map_err(|error| ExecutionError::LocalAdmission(error.to_string()))?,
+                .map_err(|error| pre(ExecutionError::LocalAdmission(error.to_string())))?,
             key,
         )
-        .map_err(|error| ExecutionError::LocalAdmission(error.to_string()))?;
+        .map_err(|error| pre(ExecutionError::LocalAdmission(error.to_string())))?;
+    // Recheck deadline and stop after admission so an expired or cancelled request
+    // drops its permit cleanly without setting `proposed` or firing `accepted`.
+    if let Err(stopped) = check_deadline(context, deadline) {
+        drop(permit);
+        return Err(AttemptError::Stopped(stopped));
+    }
+    if stop.clone().now_or_never().is_some() {
+        drop(permit);
+        return Err(AttemptError::Stopped(RequestStopped::Disconnected));
+    }
+    if let Some(proposed) = proposed {
+        proposed.store(true, Ordering::Release);
+    }
     if let Some(accepted) = &observers.accepted {
         accepted(hellas_rpc::provenance::ExecutionProvenance {
             commitment_id: *work_id.as_bytes(),
@@ -141,10 +168,10 @@ pub(crate) async fn run(
         ),
     )
     .await?
-    .map_err(|fault| ExecutionError::Local(fault.to_string()))?;
+    .map_err(|fault| committed(ExecutionError::Local(fault.to_string())))?;
     let verified = prepared
         .verify_admitted_output(policy, facts, &key, &events)
-        .map_err(JobError::from)?;
+        .map_err(|error| committed(JobError::from(error).into()))?;
     if let Some(observe) = observers.verified {
         observe(policy, facts, &verified.output);
     }
@@ -166,7 +193,7 @@ pub async fn spawn(
     bounds: &crate::daemon_config::Execution,
     context: commonware_runtime::tokio::Context,
 ) -> std::result::Result<hellas_executor::ExecutorHandle, hellas_executor::ExecutorError> {
-    let mut config = hellas_executor::ExecutorSpawnConfig::new(signer, Default::default());
+    let mut config = hellas_executor::ExecutorSpawnConfig::new(signer, None);
     if let Some(value) = bounds.queue_capacity {
         config.queue_capacity = value;
     }

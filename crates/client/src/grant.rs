@@ -11,7 +11,10 @@ pub mod handshake;
 pub mod link;
 pub mod profile;
 
-pub use access::{AccessClient, AccessOptions, GrantFetch, data_root, select_policy};
+pub use access::{
+    AccessClient, AccessOptions, GrantFetch, GrantPrepareError, SelectedAccess, data_root,
+    prepare_grant_input, select_access_bundle, select_access_file, select_policy,
+};
 pub use profile::ClientProfile;
 
 /// Lets tests stand in for a provider's acceptance.
@@ -222,24 +225,26 @@ type Result<T> = std::result::Result<T, GrantClientError>;
 /// Sessions without one propose untracked.
 pub trait ProposalJournal: Send {
     /// Record the proposal of `work` under `authorization` before it is sent.
-    fn bind_proposal(
-        &mut self,
-        authorization: &GrantJobAuthorizationV1,
+    fn bind_proposal<'a>(
+        &'a mut self,
+        authorization: &'a GrantJobAuthorizationV1,
         work: Digest,
-    ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
+    ) -> Journaled<'a>;
     /// Replace the proposal `refused` as stale with its one resend.
-    fn rebind_proposal(
-        &mut self,
+    fn rebind_proposal<'a>(
+        &'a mut self,
         refused: Digest,
-        authorization: &GrantJobAuthorizationV1,
+        authorization: &'a GrantJobAuthorizationV1,
         work: Digest,
-    ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
+    ) -> Journaled<'a>;
     /// Record that the provider durably refused `work`.
-    fn mark_rejected(
-        &mut self,
-        work: Digest,
-    ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
+    fn mark_rejected(&mut self, work: Digest) -> Journaled<'_>;
 }
+/// One durable write to a [`ProposalJournal`].
+pub type Journaled<'a> = futures::future::BoxFuture<
+    'a,
+    std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>,
+>;
 #[derive(Clone)]
 pub struct GrantTarget {
     pub network: NetworkId,
@@ -935,6 +940,9 @@ impl GrantSession {
     pub fn offer(&self) -> &SignedOffer {
         &self.offer
     }
+    pub fn journal_root(&self) -> &StoreLocation {
+        &self.options.journal_root
+    }
     pub fn context(&self) -> &Arc<commonware_runtime::tokio::Context> {
         &self.options.context
     }
@@ -1146,6 +1154,7 @@ impl GrantSession {
                     if let Some(tracker) = tracker {
                         tracker
                             .mark_rejected(id)
+                            .await
                             .map_err(|error| GrantClientError::Attempt(error.to_string()))?;
                     }
                     self.store.refused(id, self.now()).await?;
@@ -1503,6 +1512,7 @@ impl GrantSession {
                 None => tracker.bind_proposal(a, id),
                 Some(refused) => tracker.rebind_proposal(refused, a, id),
             }
+            .await
             .map_err(|error| GrantClientError::Attempt(error.to_string()))?;
         }
         let signature = self
@@ -1628,6 +1638,11 @@ async fn disconnect_preserves_verified_delivery_and_waits_for_confirmation_on_er
         .unwrap();
 }
 
+fn decode_grant_frame(bytes: &[u8]) -> Result<Vec<OutputEventEnvelope>> {
+    const MAX_TRANSCRIPT_FRAME_BYTES: usize = 4 << 20;
+    decode_transcript(bytes, MAX_TRANSCRIPT_FRAME_BYTES).map_err(GrantClientError::from)
+}
+
 impl GrantDelivery {
     pub fn work_id(&self) -> Digest {
         self.id
@@ -1697,12 +1712,7 @@ impl GrantDelivery {
                 }
                 match event.outcome {
                     Some(work_stream_event::Outcome::Prefix(bytes)) => {
-                        for event in decode_transcript(
-                            &bytes,
-                            hellas_channel::work_store::journal::MAX_RECORD_BYTES,
-                        )
-                        .map_err(GrantClientError::from)?
-                        {
+                        for event in decode_grant_frame(&bytes)? {
                             seen += 1;
                             captured_bytes = captured_bytes.saturating_add(
                                 hellas_rpc::canonical_dag_cbor(&event)?.len() as u64,
@@ -1734,11 +1744,7 @@ impl GrantDelivery {
                         }
                     }
                     Some(work_stream_event::Outcome::Terminal(terminal)) => {
-                        let tail = decode_transcript(
-                            &terminal.terminal_transcript,
-                            hellas_channel::work_store::journal::MAX_RECORD_BYTES,
-                        )
-                        .map_err(GrantClientError::from)?;
+                        let tail = decode_grant_frame(&terminal.terminal_transcript)?;
                         if tail.len() != 1 {
                             return Err(GrantProtocolError::TerminalCount.into());
                         }
@@ -1881,4 +1887,44 @@ pub fn refusal_error(
             })
             .transpose()?,
     })
+}
+
+#[cfg(test)]
+#[test]
+fn grant_prefix_and_terminal_allow_exactly_four_mib() {
+    use hellas_channel::model::work::{PaidWorkError, encode_transcript};
+    use hellas_rpc::{
+        Assurance, CanonicalizationId, InputCommitment, Operation, OutputTranscriptBuilder,
+        scheme_id,
+    };
+
+    let key = ProducerSigningKey::from_secret_bytes([1; 32]).unwrap();
+    let encode = |kind, length| {
+        let mut builder = OutputTranscriptBuilder::new(
+            scheme_id(Operation::Fetch, Assurance::ProducerSigned),
+            InputCommitment::from_digest(Digest::hash(b"input")),
+            &key,
+            CanonicalizationId::from_bytes(b"test"),
+        );
+        builder.push(kind, vec![0; length]).unwrap();
+        encode_transcript(&builder.finish().unwrap().0).unwrap()
+    };
+    let limit = 4 << 20;
+    for kind in ["prefix", "terminal"] {
+        // Zero bytes encode as one CBOR integer each. Keep the same array header width.
+        let overhead = encode(kind, 1 << 16).len() - (1 << 16);
+        for length in [limit - 1, limit, limit + 1] {
+            let bytes = encode(kind, length - overhead);
+            assert_eq!(bytes.len(), length);
+            let frame = decode_grant_frame(&bytes);
+            if length > limit {
+                assert!(matches!(
+                    frame,
+                    Err(GrantClientError::Work(PaidWorkError::OverEnvelope { .. }))
+                ));
+            } else {
+                assert_eq!(frame.unwrap()[0].payload().len(), length - overhead);
+            }
+        }
+    }
 }

@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT (page_count - freelist_count) * page_size AS \"bytes!: i64\"\nFROM pragma_page_count\nCROSS JOIN pragma_freelist_count\nCROSS JOIN pragma_page_size;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "bytes!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ca72bbb476f94e851373ae55740920dbc647cd57c35043a90e4b6fd02bb2dc9a"
+}

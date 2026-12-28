@@ -112,17 +112,8 @@ async fn portable_grant_rpc_streams_before_terminal_reserves_once_and_survives_r
     assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
     service
         .administer(async |store, _| {
-            assert_eq!(
-                store
-                    .state()
-                    .ledger()
-                    .node(budget().key())
-                    .unwrap()
-                    .counter(Meter::Requests, Window::Total)
-                    .used,
-                1
-            );
-            store.rotate().await
+            assert_eq!(used(store, budget(), Meter::Requests), 1);
+            store.assert_persisted().await
         })
         .await
         .unwrap();

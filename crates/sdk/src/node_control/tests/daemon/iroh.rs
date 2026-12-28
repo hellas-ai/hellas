@@ -199,7 +199,7 @@ async fn both_listeners_keep_admitted_backends_when_fetch_configuration_changes(
         )
         .unwrap();
         let secret = &host.application.credential;
-        let bundle = crate::access_bundle::AccessBundle {
+        let bundle = hellas_client::grant::access_bundle::AccessBundle {
             offers: vec![offer],
             authority: host.application.authority,
             authorization: host.application.authorization,
@@ -417,9 +417,14 @@ async fn one_step_port_change_retains_the_live_paid_setup() {
             hellas_kernel::NetworkId::new("test-network").unwrap(),
         );
         assert!(
-            !hellas_channel::work_store::journal::Journal::stems(&opts.chain.provider_journals())
-                .unwrap()
-                .is_empty()
+            !hellas_channel::work_store::discover_setups(
+                &opts.chain.provider_journals(),
+                opts.chain.network()
+            )
+            .await
+            .unwrap()
+            .setups
+            .is_empty()
         );
         let enrollment = hellas_channel::test_support::enrollment(
             &hellas_auth::ProducerSigningKey::from_secret_bytes([55; 32]).unwrap(),

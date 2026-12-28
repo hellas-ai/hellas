@@ -49,6 +49,7 @@ impl SessionKey<'_> {
 pub struct NodeCoordinator {
     pub(crate) store: Arc<EndpointLock<NodeStore>>,
     configuration_gate: Arc<tokio::sync::RwLock<()>>,
+    pub(crate) administration_failure: Arc<std::sync::OnceLock<Arc<NodeStoreError>>>,
     pub(crate) context: Arc<commonware_runtime::tokio::Context>,
 }
 
@@ -58,6 +59,7 @@ impl NodeCoordinator {
         Self {
             store: Arc::new(EndpointLock::new(store)),
             configuration_gate: Arc::new(tokio::sync::RwLock::new(())),
+            administration_failure: Arc::default(),
             context: Arc::new(context),
         }
     }
@@ -80,7 +82,7 @@ impl NodeCoordinator {
     }
 
     /// Composition identity: two services must retain the same writer, not
-    /// independently open the same authority journal.
+    /// independently open the same authority store.
     pub fn shares_writer(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.store, &other.store)
     }
@@ -168,7 +170,18 @@ impl NodeCoordinator {
         let result = async {
             let (mut store, now) = self.lock().await?;
             decision.observe(store.state().authority(), Some(caller), now);
-            operation(&mut store, now).await
+            operation(&mut store, now).await.map_err(|error| {
+                // Record the cause under the writer, before a grant task can
+                // observe just the poisoned connection during completion.
+                if error.storage_outcome()
+                    == Some(hellas_channel::work_store::StorageOutcome::Uncertain)
+                {
+                    let cause = self.administration_failure.get_or_init(|| Arc::new(error));
+                    NodeStoreError::Completion(cause.clone())
+                } else {
+                    error
+                }
+            })
         }
         .await;
         decision.finish(result)

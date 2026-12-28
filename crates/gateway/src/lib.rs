@@ -220,9 +220,6 @@ pub trait WorkExecutionBackend: Send + Sync {
     ) -> futures::future::BoxFuture<'a, Result<Option<u64>, WorkGatewayError>> {
         Box::pin(async { Ok(None) })
     }
-
-    /// Finish accepted work and its funding obligations during graceful shutdown.
-    fn drain(&self) -> futures::future::BoxFuture<'_, Result<(), WorkShutdownError>>;
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);

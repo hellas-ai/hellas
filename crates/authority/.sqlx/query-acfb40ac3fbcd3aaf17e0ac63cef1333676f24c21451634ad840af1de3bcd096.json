@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT page_count * page_size AS \"bytes!: i64\"\nFROM pragma_page_count CROSS JOIN pragma_page_size;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "bytes!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "acfb40ac3fbcd3aaf17e0ac63cef1333676f24c21451634ad840af1de3bcd096"
+}

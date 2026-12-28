@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT count(*) AS \"broken!\" FROM (\n    SELECT 1 FROM reservation AS r\n    WHERE\n        (SELECT count(*) FROM coin_claim AS c WHERE c.reservation_id = r.id)\n        != CASE\n            WHEN\n                r.state IN ('Pending', 'Offered')\n                THEN 1 + length(r.inputs) / 32\n            ELSE 0\n        END\n        OR EXISTS (\n            SELECT 1 FROM coin_claim AS c\n            WHERE\n                c.reservation_id = r.id AND c.coin NOT IN (\n                    r.coin, substr(r.inputs, 1, 32), substr(r.inputs, 33, 32),\n                    substr(r.inputs, 65, 32), substr(r.inputs, 97, 32),\n                    substr(r.inputs, 129, 32), substr(r.inputs, 161, 32),\n                    substr(r.inputs, 193, 32), substr(r.inputs, 225, 32)\n                )\n        )\n    LIMIT 1\n) AS defects;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "broken!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "7fcc228b03220272413b717967cf1f3fc4cc9953c23a81d3261cde87c61b2b87"
+}

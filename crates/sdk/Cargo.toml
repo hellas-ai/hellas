@@ -15,23 +15,22 @@ default = ["gateway"]
 # host. They are one graph, so this needs every other host part.
 gateway = [
     "chain",
-    "executor",
-    "providers",
     "dep:arc-swap",
     "dep:axum",
     "dep:hellas-adaptors",
+    "dep:hellas-executor",
     "dep:hellas-gateway",
+    "dep:hellas-providers",
+    "dep:sqlx",
     "dep:tower",
     "dep:url",
 ]
 # The chain client: chain directory, work watching and settlement.
 chain = ["dep:hellas-chain"]
-# Fetch routes and the native executor.
-executor = ["dep:hellas-executor"]
-# Configured HTTP providers.
-providers = ["dep:hellas-providers"]
 # Opt in to tests that start local nodes or exercise complete host processes.
-integration-tests = ["gateway"]
+integration-tests = ["gateway", "hellas-channel/test-support"]
+# Fixtures other crates' tests need.
+test-support = []
 # Local Catena Compute through the executor's native runtime.
 compute = ["gateway", "hellas-executor/compute"]
 
@@ -43,7 +42,6 @@ axum = { workspace = true, optional = true }
 base64 = { workspace = true }
 commonware-runtime.workspace = true
 futures = { workspace = true }
-futures-core = { workspace = true }
 hellas-adaptors = { workspace = true, optional = true }
 hellas-admission.workspace = true
 hellas-attestation = { workspace = true, features = ["apple-app-attest"] }
@@ -98,6 +96,11 @@ rustls = { version = "0.23", default-features = false, features = [
 serde = { workspace = true }
 serde_bytes = { workspace = true }
 serde_json = { workspace = true }
+sqlx = { workspace = true, features = [
+    "macros",
+    "migrate",
+    "sqlx-toml",
+], optional = true }
 subtle = "2"
 tempfile = { workspace = true }
 thiserror.workspace = true
@@ -111,6 +114,9 @@ tower = { version = "0.5", features = ["util"], optional = true }
 tracing = { workspace = true }
 url = { version = "2", optional = true }
 zeroize = { version = "1.9" }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 async-trait = "0.1"
@@ -136,7 +142,6 @@ rustls = { version = "0.23", default-features = false, features = [
     "std",
     "tls12",
 ] }
-sqlx.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = [
     "aws-lc-rs",
@@ -166,3 +171,11 @@ required-features = ["gateway"]
 [[test]]
 name = "content_rpc"
 required-features = ["gateway"]
+
+[[test]]
+name = "node_api"
+required-features = ["integration-tests"]
+
+[[test]]
+name = "node_parity"
+required-features = ["integration-tests"]

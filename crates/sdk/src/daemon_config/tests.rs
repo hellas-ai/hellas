@@ -724,11 +724,6 @@ async fn compressed_requests_on_a_configured_upstream_are_signed_decoded() {
         > {
             Err(hellas_gateway::WorkGatewayError::Unsupported)
         }
-        fn drain(
-            &self,
-        ) -> futures::future::BoxFuture<'_, Result<(), hellas_gateway::WorkShutdownError>> {
-            Box::pin(async { Ok(()) })
-        }
     }
     let mut document = Document::default();
     document

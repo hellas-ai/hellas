@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO operation (\n    id,\n    revision,\n    owner,\n    network,\n    provider,\n    selector,\n    input,\n    retain,\n    job,\n    price,\n    seed,\n    resource,\n    grant_id,\n    holder,\n    generation,\n    bound,\n    funding,\n    channel,\n    setup,\n    nonce,\n    request,\n    authorization,\n    work,\n    disposition,\n    payment_pending\n)\nVALUES (\n    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?\n)\nON CONFLICT DO NOTHING;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 25
+    },
+    "nullable": []
+  },
+  "hash": "d7608b61d8b2106068d8ff676360e3c6b9f450c2017b9bb9b2b4fc241d7813b4"
+}

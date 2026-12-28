@@ -127,17 +127,32 @@ let
       trap 'rm -rf "$scratch"' EXIT
       export CARGO_TARGET_DIR
       CARGO_TARGET_DIR="$(realpath -m "''${CARGO_TARGET_DIR:-target}")"
-      unset SQLX_OFFLINE STORE_DATABASE_URL
-      for owner in store channel; do
+      unset SQLX_OFFLINE STORE_DATABASE_URL CHANNEL_DATABASE_URL AUTHORITY_DATABASE_URL
+      for owner in store channel authority sdk; do
         (
           cd "crates/$owner"
           export DATABASE_URL="sqlite:$scratch/$owner.sqlite"
-          # Store is also built as a dependency of channel, against its own cache.
-          if [[ $owner == store ]]; then
-            export STORE_DATABASE_URL="$DATABASE_URL"
-          fi
+          # Each dependency uses its own offline query cache.
+          case "$owner" in
+            store) export STORE_DATABASE_URL="$DATABASE_URL" ;;
+            channel) export CHANNEL_DATABASE_URL="$DATABASE_URL" ;;
+            authority) export AUTHORITY_DATABASE_URL="$DATABASE_URL" ;;
+          esac
           sqlx database create
-          sqlx migrate run
+          if [[ $owner == authority || $owner == sdk ]]; then
+            # SQLx prepares each crate against both schemas. Runtime stores stay separate.
+            schema="$scratch/schema-$owner"
+            mkdir "$schema"
+            cp migrations/*.sql "$schema/"
+            if [[ $owner == authority ]]; then
+              cp client_migrations/*.sql "$schema/"
+            else
+              cp wallet_migrations/*.sql "$schema/"
+            fi
+            sqlx migrate run --source "$schema"
+          else
+            sqlx migrate run
+          fi
           cargo sqlx prepare --check -- --all-targets
         )
       done

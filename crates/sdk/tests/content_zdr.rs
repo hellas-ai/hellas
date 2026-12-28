@@ -11,18 +11,14 @@ use hellas_channel::{
         Admitted, BackendFault, ClientChannel as _, JobProposal, RunOutcome, WorkBackend,
         WorkService, fetch_result_stream, propose_work,
     },
-    work_close::CloseChannel as _,
-    work_store::{
-        ChannelStore,
-        journal::test_support::{table_names, truncate_wal},
-    },
+    work_store::ChannelStore,
 };
+use hellas_client::grant::{GrantSession, GrantTransport};
 use hellas_kernel::Secp256k1Verifier;
 use hellas_rpc::{
     Assurance, Retention,
     protocol::invocation::{Admission, InvocationPolicy, PreparedInvocation},
 };
-use hellas_sdk::grant_client::{GrantSession, GrantTransport};
 use hellas_store::content::{
     ContentStore as _, Cursor, DiskStore, IndexMode, LocalStore, MemoryStore, Reservations, Scope,
 };
@@ -97,7 +93,16 @@ async fn scan(root: &Path, canaries: &[Vec<u8>]) -> Result<(), PathBuf> {
         let mut db = sqlx::SqliteConnection::connect_with(&options)
             .await
             .unwrap();
-        for table in table_names(&mut db).await {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test scanner covers every SQLite schema"
+        )]
+        let tables =
+            sqlx::query_scalar::<_, String>("SELECT name FROM sqlite_schema WHERE type='table'")
+                .fetch_all(&mut db)
+                .await
+                .unwrap();
+        for table in tables {
             let quoted = table.replace('"', "\"\"");
             // The fixture DB supplies an identifier; double quotes were escaped above.
             #[expect(
@@ -148,7 +153,14 @@ async fn checkpoint(root: &Path) {
         let mut db = sqlx::SqliteConnection::connect_with(&options)
             .await
             .unwrap();
-        truncate_wal(&mut db).await.unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "checkpoint every fixture database"
+        )]
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&mut db)
+            .await
+            .unwrap();
         db.close().await.unwrap();
     }
 }
@@ -359,14 +371,7 @@ struct PaidBackend {
     calls: Arc<AtomicUsize>,
 }
 impl WorkBackend for PaidBackend {
-    fn try_admit(
-        &self,
-        backend: &hellas_channel::work::admission::BackendKey,
-        _caller: hellas_auth::PublicKey,
-    ) -> Result<hellas_channel::work::admission::WorkPermit, BackendFault> {
-        let domain = backend.domain();
-        Err(hellas_channel::work::admission::AdmissionError::Unsupported(domain).into())
-    }
+    hellas_channel::refuse_work_admission!();
     async fn execute(
         &self,
         _: Admitted,
@@ -400,7 +405,7 @@ async fn child(root: &Path, funding: &str, phase: &str, seed: &str) -> ! {
                 loop {
                     std::thread::park();
                 }
-            }) as hellas_sdk::transact::Accepted
+            }) as hellas_sdk::client::work::Accepted
         });
         let result = session
             .run(
@@ -434,7 +439,8 @@ async fn child(root: &Path, funding: &str, phase: &str, seed: &str) -> ! {
             )
             .await
             .unwrap();
-            client.rotate().await.unwrap();
+            client.close().await;
+            checkpoint(root).await;
             scan(root, &canaries).await.unwrap();
         }
         ready(root, Some(fixture.root.path()));
@@ -535,25 +541,9 @@ async fn child(root: &Path, funding: &str, phase: &str, seed: &str) -> ! {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         scan(root, &canaries).await.unwrap();
         if phase == "checkpoint" {
-            client
-                .client()
-                .await
-                .unwrap()
-                .store()
-                .await
-                .unwrap()
-                .rotate()
-                .await
-                .unwrap();
-            service
-                .drive()
-                .unwrap()
-                .store()
-                .await
-                .unwrap()
-                .rotate()
-                .await
-                .unwrap();
+            // Force SQLite to copy the committed pages out of the WAL, then
+            // examine the main files as well as all remaining sidecars.
+            checkpoint(root).await;
             scan(root, &canaries).await.unwrap();
         }
         ready(root, None);

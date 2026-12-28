@@ -13,31 +13,78 @@ pub(super) struct Source {
     certified_tip_reads: tokio::sync::watch::Sender<u64>,
     pub attempts: Arc<AtomicUsize>,
     pub close_submitted: Arc<tokio::sync::Notify>,
+    pub lose_funding_reply: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    pub archive_pruned: Arc<AtomicBool>,
     archive_replay: Arc<AtomicU64>,
     applied_replay: Arc<AtomicU64>,
     pub forged: Arc<AtomicBool>,
-    pub connections: Arc<AtomicUsize>,
     /// Latency injected into source selection only.
     pub delay: std::time::Duration,
     observation_gate: Arc<std::sync::Mutex<Option<ObservationGate>>>,
 }
 
+async fn sealed_chain(
+    runtime: commonware_runtime::tokio::Context,
+    name: &str,
+    owners: Vec<GenesisOwner>,
+) -> Devnet {
+    let mut net = Devnet::start(
+        runtime,
+        DevnetConfig {
+            name,
+            owners,
+            full_nodes: 0,
+        },
+    )
+    .await;
+    net.seal().await;
+    net
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceRead {
+    Latest,
+    Archive,
+    Applied,
+}
+
 impl Source {
     async fn finalized(
         &self,
+        kind: SourceRead,
         query: FinalizedBlockQuery,
     ) -> Result<Option<FinalizedBlock>, QueryError> {
         if self.tips_unavailable.load(Ordering::SeqCst) {
             self.tip_refusals.add_permits(1);
             return Err(QueryError::Remote("injected RPC Unavailable".into()));
         }
-        let height = self.archive_replay.load(Ordering::SeqCst);
-        let query = if height > 0 && query == FinalizedBlockQuery::Latest {
+        let latest = query == FinalizedBlockQuery::Latest;
+        if !latest && kind == SourceRead::Archive && self.archive_pruned.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let applied = kind == SourceRead::Applied;
+        let height = if applied {
+            &self.applied_replay
+        } else {
+            &self.archive_replay
+        }
+        .load(Ordering::SeqCst);
+        let query = if latest && height > 0 {
             FinalizedBlockQuery::Height(height)
         } else {
             query
         };
-        let mut block = self.local.get_finalized_block(query).await?;
+        let mut block = if applied {
+            self.local.get_applied_finalized_block(query).await?
+        } else {
+            self.local.get_finalized_block(query).await?
+        };
+        if latest
+            && kind != SourceRead::Latest
+            && let Some(block) = &block
+        {
+            let _ = self.certified_tip_reads.send(block.snapshot.height);
+        }
         if self.forged.load(Ordering::SeqCst)
             && let Some(block) = &mut block
         {
@@ -87,7 +134,16 @@ impl hellas_chain::LightClient for Source {
     ) -> Result<hellas_chain::SubmitTxOutcome, QueryError> {
         let start = matches!(&tx, Transaction::Kernel(hellas_kernel::Tx::Move { action })
             if matches!(action.action, hellas_kernel::ChannelAction::Start { .. }));
+        let funding = matches!(&tx, Transaction::Kernel(hellas_kernel::Tx::Owner(_)));
         let outcome = self.local.submit_tx(tx).await?;
+        if funding && outcome == hellas_chain::SubmitTxOutcome::Enqueued {
+            let lost = self.lose_funding_reply.lock().unwrap().take();
+            if let Some(enqueued) = lost {
+                enqueued.send(()).unwrap();
+                // The test disconnects the transport before a reply can leave.
+                return std::future::pending().await;
+            }
+        }
         if start && outcome == hellas_chain::SubmitTxOutcome::Enqueued {
             self.close_submitted.notify_one();
         }
@@ -102,7 +158,7 @@ impl hellas_chain::LightClient for Source {
     }
     async fn get_latest_block(&self) -> Result<Option<LatestBlock>, QueryError> {
         Ok(self
-            .finalized(FinalizedBlockQuery::Latest)
+            .finalized(SourceRead::Latest, FinalizedBlockQuery::Latest)
             .await?
             .map(|block| block.snapshot))
     }
@@ -110,41 +166,13 @@ impl hellas_chain::LightClient for Source {
         &self,
         query: FinalizedBlockQuery,
     ) -> Result<Option<FinalizedBlock>, QueryError> {
-        let block = self.finalized(query).await?;
-        if query == FinalizedBlockQuery::Latest
-            && let Some(block) = &block
-        {
-            let _ = self.certified_tip_reads.send(block.snapshot.height);
-        }
-        Ok(block)
+        self.finalized(SourceRead::Archive, query).await
     }
     async fn get_applied_finalized_block(
         &self,
         query: FinalizedBlockQuery,
     ) -> Result<Option<FinalizedBlock>, QueryError> {
-        if self.tips_unavailable.load(Ordering::SeqCst) {
-            self.tip_refusals.add_permits(1);
-            return Err(QueryError::Remote("injected RPC Unavailable".into()));
-        }
-        let latest = query == FinalizedBlockQuery::Latest;
-        let height = self.applied_replay.load(Ordering::SeqCst);
-        let query = if height > 0 && latest {
-            FinalizedBlockQuery::Height(height)
-        } else {
-            query
-        };
-        let mut block = self.local.get_applied_finalized_block(query).await?;
-        if self.forged.load(Ordering::SeqCst)
-            && let Some(block) = &mut block
-        {
-            block.snapshot.finalization[0] ^= 1;
-        }
-        // A certified tip is read from applied state, so a buyer judging its
-        // terms reads here.
-        if latest && let Some(block) = &block {
-            let _ = self.certified_tip_reads.send(block.snapshot.height);
-        }
-        Ok(block)
+        self.finalized(SourceRead::Applied, query).await
     }
     async fn get_object_proofs(
         &self,
@@ -227,6 +255,22 @@ pub(super) struct Relays {
     serving: tokio::sync::watch::Sender<usize>,
 }
 impl Relays {
+    pub(super) fn block_tips(&self, blocked: bool) {
+        self.source
+            .tips_unavailable
+            .store(blocked, Ordering::SeqCst);
+    }
+    pub(super) fn block_proofs(&self, blocked: bool) {
+        self.source.unavailable.store(blocked, Ordering::SeqCst);
+    }
+    pub(super) fn proof_attempts(&self) -> usize {
+        self.source.attempts.load(Ordering::SeqCst)
+    }
+    fn replay(&self, height: u64) {
+        self.source.archive_replay.store(height, Ordering::SeqCst);
+        self.source.applied_replay.store(height, Ordering::SeqCst);
+    }
+
     pub async fn start(devnet: &Devnet) -> Self {
         Self::start_at(devnet, 0, std::time::Duration::ZERO).await
     }
@@ -237,16 +281,17 @@ impl Relays {
     pub async fn start_at(devnet: &Devnet, replay: u64, delay: std::time::Duration) -> Self {
         let source = Source {
             local: devnet.validator_light_client(0),
-            unavailable: Arc::new(AtomicBool::new(false)),
-            tips_unavailable: Arc::new(AtomicBool::new(false)),
+            unavailable: Default::default(),
+            tips_unavailable: Default::default(),
             tip_refusals: Arc::new(tokio::sync::Semaphore::new(0)),
             certified_tip_reads: tokio::sync::watch::channel(0).0,
-            attempts: Arc::new(AtomicUsize::new(0)),
+            attempts: Default::default(),
             close_submitted: Default::default(),
-            archive_replay: Arc::new(AtomicU64::new(0)),
+            lose_funding_reply: Default::default(),
+            archive_pruned: Default::default(),
+            archive_replay: Default::default(),
             applied_replay: Arc::new(AtomicU64::new(replay)),
-            forged: Arc::new(AtomicBool::new(false)),
-            connections: Arc::new(AtomicUsize::new(0)),
+            forged: Default::default(),
             delay,
             observation_gate: Default::default(),
         };
@@ -264,7 +309,6 @@ impl Relays {
                 devnet.validator_activity(0),
                 hellas_channel::test_support::context(),
             );
-            let source = source.clone();
             let disconnect = disconnect.clone();
             let (closing, accepted_count, serving) =
                 (closing.clone(), accepted.clone(), serving.clone());
@@ -278,7 +322,6 @@ impl Relays {
                         }
                         accepted = listener.accept() => {
                             let (stream, _) = accepted.unwrap();
-                            source.connections.fetch_add(1, Ordering::SeqCst);
                             accepted_count.send_modify(|count| *count += 1);
                             let service = service.clone();
                             let mut disconnect = disconnect.subscribe();
@@ -359,16 +402,7 @@ impl Drop for Relays {
 /// the floor.
 pub(super) async fn stale_source_selection(runtime: commonware_runtime::tokio::Context) {
     let root = tempfile::tempdir().unwrap();
-    let mut devnet = Devnet::start(
-        runtime,
-        DevnetConfig {
-            name: "sdk_source_floor",
-            owners: vec![CLIENT_OWNER],
-            full_nodes: 0,
-        },
-    )
-    .await;
-    devnet.seal().await;
+    let mut devnet = sealed_chain(runtime, "sdk_source_floor", vec![CLIENT_OWNER]).await;
     devnet.seal().await;
     let mut relays = Relays::start(&devnet).await;
     let mut config = work_config(&devnet, root.path().join("journal"));
@@ -418,24 +452,12 @@ pub(super) async fn stale_source_selection(runtime: commonware_runtime::tokio::C
 fn finalized_waits_share_a_replacement_at_the_last_verified_height() {
     run(|runtime| async move {
         let root = tempfile::tempdir().unwrap();
-        let mut devnet = Devnet::start(
-            runtime,
-            DevnetConfig {
-                name: "sdk_subscription",
-                owners: vec![],
-                full_nodes: 0,
-            },
-        )
-        .await;
-        devnet.seal().await;
+        let mut devnet = sealed_chain(runtime, "sdk_subscription", vec![]).await;
         let mut first = Relays::start(&devnet).await;
         let mut behind = Relays::start(&devnet).await;
         let mut current = Relays::start(&devnet).await;
-        behind.source.tips_unavailable.store(true, Ordering::SeqCst);
-        current
-            .source
-            .tips_unavailable
-            .store(true, Ordering::SeqCst);
+        behind.block_tips(true);
+        current.block_tips(true);
         // One route accepts TCP but never completes the WebSocket handshake.
         let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut config = work_config(&devnet, root.path().join("journal"));
@@ -459,22 +481,9 @@ fn finalized_waits_share_a_replacement_at_the_last_verified_height() {
         other.next().await.unwrap();
         let floor = reader.get_latest_block().await.unwrap().unwrap().height;
         assert!(floor > old_height);
-        behind
-            .source
-            .archive_replay
-            .store(old_height, Ordering::SeqCst);
-        behind
-            .source
-            .applied_replay
-            .store(old_height, Ordering::SeqCst);
-        behind
-            .source
-            .tips_unavailable
-            .store(false, Ordering::SeqCst);
-        current
-            .source
-            .tips_unavailable
-            .store(false, Ordering::SeqCst);
+        behind.replay(old_height);
+        behind.block_tips(false);
+        current.block_tips(false);
         first.shutdown().await;
 
         let resumed = blocks
@@ -494,7 +503,7 @@ fn finalized_waits_share_a_replacement_at_the_last_verified_height() {
 
         current.shutdown().await;
         behind.source.tip_refusals.forget_permits(usize::MAX);
-        behind.source.tips_unavailable.store(true, Ordering::SeqCst);
+        behind.block_tips(true);
         let last = blocks.next();
         tokio::pin!(last);
         tokio::select! {
@@ -503,23 +512,19 @@ fn finalized_waits_share_a_replacement_at_the_last_verified_height() {
         }
         let clock = hellas_channel::test_support::context();
         let stopped =
-            hellas_sdk::execution::within(&clock, Some(std::time::UNIX_EPOCH), &mut last).await;
+            hellas_sdk::engine::within(&clock, Some(std::time::UNIX_EPOCH), &mut last).await;
         assert!(matches!(
             stopped,
-            Err(hellas_sdk::execution::RequestStopped::Deadline)
+            Err(hellas_sdk::engine::RequestStopped::Deadline)
         ));
         assert!(client.needs_finalized_source());
 
         // A clone with no routes of its own waits for the same handoff.
         let mut passive = reader.clone().with_validators(&[]).watch_finalized();
-        behind.source.archive_replay.store(0, Ordering::SeqCst);
-        behind.source.applied_replay.store(0, Ordering::SeqCst);
-        behind
-            .source
-            .tips_unavailable
-            .store(false, Ordering::SeqCst);
+        behind.replay(0);
+        behind.block_tips(false);
         devnet.seal().await;
-        hellas_sdk::execution::within(
+        hellas_sdk::engine::within(
             &clock,
             Some(clock.current() + Duration::from_secs(30)),
             async { tokio::try_join!(passive.next(), last) },
@@ -550,16 +555,7 @@ fn finalized_waits_share_a_replacement_at_the_last_verified_height() {
 fn a_read_refused_by_a_closing_source_moves_with_its_subscription() {
     run(|runtime| async move {
         let root = tempfile::tempdir().unwrap();
-        let mut devnet = Devnet::start(
-            runtime,
-            DevnetConfig {
-                name: "sdk_refused_read",
-                owners: vec![],
-                full_nodes: 0,
-            },
-        )
-        .await;
-        devnet.seal().await;
+        let devnet = sealed_chain(runtime, "sdk_refused_read", vec![]).await;
         let mut closing = Relays::start(&devnet).await;
         let mut current = Relays::start(&devnet).await;
         let mut config = work_config(&devnet, root.path().join("journal"));
@@ -623,13 +619,11 @@ fn a_paid_open_at_height_two_succeeds_when_blocks_arrive() {
         assert_eq!(case.devnet.height(), 2);
         case.options.acceptance.min_response_wait = Duration::from_millis(1);
         let mut reads = case.relays.source.certified_tip_reads.subscribe();
-        let open = PaidWorkSession::open(
-            case.options,
-            case.endpoint.clone(),
-            client_settlement(),
+        let open = open_session(
+            &case.options,
+            &case.endpoint,
             case.owner,
             SessionOpenMode::Any,
-            SessionFundingOptions::default(),
         );
         tokio::pin!(open);
         tokio::select! {
@@ -667,20 +661,10 @@ pub(super) async fn paid_startup_uses_the_retained_floor(
 ) {
     let mut case = paid_fixture(runtime).await;
     // Retain a complete channel journal through the real opening path.
-    let mut session = sealing_while(
-        &mut case.devnet,
-        Duration::from_millis(100),
-        PaidWorkSession::open(
-            case.options.clone(),
-            case.endpoint.clone(),
-            client_settlement(),
-            case.owner.clone(),
-            SessionOpenMode::Any,
-            SessionFundingOptions::default(),
-        ),
-    )
-    .await
-    .unwrap();
+    let open = open_case(&case, SessionOpenMode::Any);
+    let mut session = sealing_while(&mut case.devnet, Duration::from_millis(100), open)
+        .await
+        .unwrap();
     let setup_id = session.setup_id();
     // The setup journal stops at the height that completed the handshake;
     // the channel journal continues to observe. Seal well past that setup
@@ -728,20 +712,15 @@ pub(super) async fn paid_startup_uses_the_retained_floor(
         )
         .unwrap();
     options.timeout = Some(Duration::from_secs(30));
-    let mut session = sealing_while(
-        &mut case.devnet,
-        Duration::from_millis(100),
-        PaidWorkSession::open(
-            options,
-            case.endpoint.clone(),
-            client_settlement(),
-            case.owner.clone(),
-            SessionOpenMode::Retained,
-            SessionFundingOptions::default(),
-        ),
-    )
-    .await
-    .expect("startup selects a source that serves the retained journal");
+    let open = open_session(
+        &options,
+        &case.endpoint,
+        case.owner.clone(),
+        SessionOpenMode::Retained,
+    );
+    let mut session = sealing_while(&mut case.devnet, Duration::from_millis(100), open)
+        .await
+        .expect("startup selects a source that serves the retained journal");
     assert_eq!(session.setup_id(), setup_id);
     session.shutdown().await;
     drop(session);
@@ -758,16 +737,7 @@ pub(super) async fn proofs(runtime: commonware_runtime::tokio::Context) {
     use hellas_chain::{FinalizedBlockView, domain::ObjectKey};
     let root = tempfile::tempdir().unwrap();
     let foreign_runtime = commonware_runtime::Supervisor::child(&runtime, "foreign");
-    let mut devnet = Devnet::start(
-        runtime,
-        DevnetConfig {
-            name: "requester_proofs",
-            owners: vec![CLIENT_OWNER],
-            full_nodes: 0,
-        },
-    )
-    .await;
-    devnet.seal().await;
+    let mut devnet = sealed_chain(runtime, "requester_proofs", vec![CLIENT_OWNER]).await;
     let mut relays = Relays::start(&devnet).await;
     let mut config = work_config(&devnet, root.path().join("journal"));
     config.chain = config.chain.with_validators(relays.urls.clone()).unwrap();
@@ -781,7 +751,7 @@ pub(super) async fn proofs(runtime: commonware_runtime::tokio::Context) {
     let first = client.get_objects(keys.clone()).await.unwrap().unwrap();
     assert!(first.coin(genesis).unwrap().is_some());
     assert!(first.coin(missing).unwrap().is_none());
-    let proof_reads_before_split = relays.source.attempts.load(Ordering::SeqCst);
+    let proof_reads_before_split = relays.proof_attempts();
     let plan = hellas_sdk::coin_owner::OwnerReshape::split(
         &client,
         devnet.network(),
@@ -792,7 +762,7 @@ pub(super) async fn proofs(runtime: commonware_runtime::tokio::Context) {
     .await
     .unwrap();
     assert!(
-        relays.source.attempts.load(Ordering::SeqCst) > proof_reads_before_split,
+        relays.proof_attempts() > proof_reads_before_split,
         "funding must query authenticated owner and object proofs"
     );
     assert_eq!(
@@ -855,16 +825,7 @@ pub(super) async fn proofs(runtime: commonware_runtime::tokio::Context) {
         client.get_objects(vec![ObjectKey::Coin(missing); 33]).await,
         Err(QueryError::InvalidTransaction(_))
     ));
-    let mut foreign = Devnet::start(
-        foreign_runtime,
-        DevnetConfig {
-            name: "foreign_committee",
-            owners: vec![CLIENT_OWNER],
-            full_nodes: 0,
-        },
-    )
-    .await;
-    foreign.seal().await;
+    let foreign = sealed_chain(foreign_runtime, "foreign_committee", vec![CLIENT_OWNER]).await;
     assert_ne!(
         foreign.consensus_info().threshold_identity,
         devnet.consensus_info().threshold_identity
@@ -931,27 +892,21 @@ pub(super) async fn proofs(runtime: commonware_runtime::tokio::Context) {
         .unwrap();
     // Retrying is observed through the refusals below, so this deadline only
     // guards a hang; expiry is asserted separately with a 100 ms deadline.
-    relays.source.tips_unavailable.store(true, Ordering::SeqCst);
+    relays.block_tips(true);
     let connecting = connect_within(&config, HANG_GUARD, 0);
     tokio::pin!(connecting);
     tokio::select! {
         result = &mut connecting => panic!("source selection ended before retrying unavailable tips: {}", result.err().map_or_else(|| "unexpected success".into(), |error| error.to_string())),
         permits = relays.source.tip_refusals.acquire_many(2) => permits.unwrap().forget(),
     }
-    relays
-        .source
-        .tips_unavailable
-        .store(false, Ordering::SeqCst);
+    relays.block_tips(false);
     connecting.await.unwrap();
-    relays.source.tips_unavailable.store(true, Ordering::SeqCst);
+    relays.block_tips(true);
     assert!(matches!(
         connect_within(&config, Duration::from_millis(100), 0).await,
         Err(QueryError::ReadUnavailableTimeout { .. })
     ));
-    relays
-        .source
-        .tips_unavailable
-        .store(false, Ordering::SeqCst);
+    relays.block_tips(false);
     let split = hellas_sdk::coin_owner::OwnerReshape::prepare(
         &client,
         devnet.network(),
@@ -997,100 +952,61 @@ pub(super) async fn proofs(runtime: commonware_runtime::tokio::Context) {
 pub(super) async fn opening_cancellation_releases_the_mounted_client_journal(
     runtime: commonware_runtime::tokio::Context,
 ) {
-    use hellas_channel::work_store::{ChannelStore, WorkStoreError, journal::JournalError};
+    use hellas_channel::work_store::{ChannelStore, StorageError, WorkStoreError};
     let mut case = paid_fixture(runtime).await;
-    let mut session = sealing_while(
-        &mut case.devnet,
-        Duration::from_millis(100),
-        PaidWorkSession::open(
-            case.options.clone(),
-            case.endpoint.clone(),
-            client_settlement(),
-            case.owner.clone(),
-            SessionOpenMode::Any,
-            SessionFundingOptions::default(),
-        ),
-    )
-    .await
-    .unwrap();
+    let open = open_case(&case, SessionOpenMode::Any);
+    let mut session = sealing_while(&mut case.devnet, Duration::from_millis(100), open)
+        .await
+        .unwrap();
     let descriptor = session.descriptor().clone();
     // Reopening against a replayed tip must anchor nothing new, so every
     // retained journal has to stop at that tip: halt the chain for this part.
     case.devnet.stop_certifying().await;
     let height = case.devnet.height();
-    async {
-        while session.with_state(|state| state.cursor().0).await.unwrap() < height {
-            hellas_channel::test_support::context()
-                .sleep(hellas_channel::work::OBSERVATION_SETUP_POLL)
-                .await;
-        }
+    while session.with_state(|state| state.cursor().0).await.unwrap() < height {
+        hellas_channel::test_support::context()
+            .sleep(hellas_channel::work::OBSERVATION_SETUP_POLL)
+            .await;
     }
-    .await;
-    let expected = session
-        .with_state(|state| state.checkpoint())
-        .await
-        .unwrap();
+    let expected = session.with_state(Clone::clone).await.unwrap();
     session.shutdown().await;
     drop(session);
-    case.relays
-        .source
-        .archive_replay
-        .store(height, Ordering::SeqCst);
-    case.relays
-        .source
-        .applied_replay
-        .store(height, Ordering::SeqCst);
+    case.relays.replay(height);
     {
-        let options = case.options.clone();
         let gate = ObservationGate {
-            reads: Arc::new(AtomicUsize::new(0)),
-            first_blocked: Arc::new(AtomicUsize::new(0)),
+            reads: Default::default(),
+            first_blocked: Default::default(),
             entered: Arc::new(tokio::sync::Semaphore::new(0)),
             release: Arc::new(tokio::sync::Semaphore::new(0)),
         };
         *case.relays.source.observation_gate.lock().unwrap() = Some(gate.clone());
-        let mut opening = Box::pin(PaidWorkSession::open(
-            options,
-            case.endpoint.clone(),
-            client_settlement(),
-            case.owner.clone(),
-            SessionOpenMode::Retained,
-            SessionFundingOptions::default(),
-        ));
-        async {
-            tokio::select! {
-                result = &mut opening => panic!("opening ended before initial observation: {:?}; applied reads {}, first blocked {}", result.err(), gate.reads.load(Ordering::SeqCst), gate.first_blocked.load(Ordering::SeqCst)),
-                permit = gate.entered.acquire() => permit.unwrap().forget(),
-            }
-        }.await;
+        let mut opening = Box::pin(open_case(&case, SessionOpenMode::Retained));
+        tokio::select! {
+            result = &mut opening => panic!("opening ended before initial observation: {:?}; applied reads {}, first blocked {}", result.err(), gate.reads.load(Ordering::SeqCst), gate.first_blocked.load(Ordering::SeqCst)),
+            permit = gate.entered.acquire() => permit.unwrap().forget(),
+        }
         assert_eq!(
             gate.first_blocked.load(Ordering::SeqCst),
             3,
             "the read after the mount is the channel's initial observation"
         );
-        assert!(matches!(
+        let recover = async || {
             ChannelStore::recover(
                 &case.options.journal_root(),
                 descriptor.channel().clone(),
                 hellas_kernel::Side::A,
                 case.options.content.clone(),
-                &hellas_kernel::Secp256k1Verifier::new()
+                &hellas_kernel::Secp256k1Verifier::new(),
             )
-            .await,
-            Err(WorkStoreError::Journal(JournalError::Locked { .. }))
+            .await
+        };
+        assert!(matches!(
+            recover().await,
+            Err(WorkStoreError::Storage(StorageError::Locked { .. }))
         ));
         drop(opening);
-        let mut recovered = ChannelStore::recover(
-            &case.options.journal_root(),
-            descriptor.channel().clone(),
-            hellas_kernel::Side::A,
-            case.options.content.clone(),
-            &hellas_kernel::Secp256k1Verifier::new(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(recovered.state().checkpoint(), expected);
+        let mut recovered = recover().await.unwrap().unwrap();
+        assert_eq!(recovered.state(), &expected);
         assert_eq!(
             gate.release.available_permits(),
             0,
@@ -1100,19 +1016,9 @@ pub(super) async fn opening_cancellation_releases_the_mounted_client_journal(
         drop(recovered);
         *case.relays.source.observation_gate.lock().unwrap() = None;
         gate.release.close();
-        case.relays.source.archive_replay.store(0, Ordering::SeqCst);
-        case.relays.source.applied_replay.store(0, Ordering::SeqCst);
+        case.relays.replay(0);
         case.devnet.keep_certifying();
-        let mut reopened = PaidWorkSession::open(
-            case.options.clone(),
-            case.endpoint.clone(),
-            client_settlement(),
-            case.owner.clone(),
-            SessionOpenMode::Retained,
-            SessionFundingOptions::default(),
-        )
-        .await
-        .unwrap();
+        let mut reopened = open_case(&case, SessionOpenMode::Retained).await.unwrap();
         assert_eq!(
             reopened.descriptor().channel().id(),
             descriptor.channel().id()
@@ -1120,9 +1026,5 @@ pub(super) async fn opening_cancellation_releases_the_mounted_client_journal(
         reopened.shutdown().await;
         drop(reopened);
     }
-    case.endpoint.close().await;
-    case.provider.shutdown().await.unwrap();
-    case.provider_content.close().await;
-    case.relays.shutdown().await;
-    case.devnet.shutdown().await;
+    case.shutdown().await;
 }

@@ -9,8 +9,9 @@ use hellas_authority::{
     authenticator::Authenticator,
     work_store::grant::{NodeStore, NodeStoreError, PreparedBootstrap, StartupLock},
 };
+use hellas_client::grant::profile;
 use hellas_private::StoreLocation;
-use hellas_sdk::node_control::{RemoteControlAdmission, bootstrap, profile};
+use hellas_sdk::node_control::{RemoteControlAdmission, bootstrap};
 use serde::{Deserialize, Serialize};
 
 const CREDENTIAL: &str = "provider/startup-profile/credential";
@@ -49,10 +50,14 @@ pub async fn prepare(
     )
     .await?;
     let invitation = bootstrap::Invitation::create(&endpoint, now)?;
-    eprintln!(
-        "Waiting for the owner. Copy this invite from the authenticated console and run `hellas pair INVITE`:"
+    crate::stdio::note(
+        "Waiting for the owner. Copy this invite from the authenticated console and run `hellas pair INVITE`:".into()
     );
-    println!("{}", invitation.encode()?);
+    tokio::select! {
+        biased;
+        () = context.sleep_until(invitation.expires.into()) => anyhow::bail!("pairing invitation expired"),
+        result = crate::stdio::show(crate::stdio::line(invitation.encode()?)) => result?,
+    }
     let store = hellas_wire::iroh::close_on_error(
         &endpoint,
         bootstrap::accept(
@@ -255,7 +260,7 @@ pub(super) async fn rebind_local(
     expected: Revision,
     now: UnixMillis,
 ) -> Result<()> {
-    let _ownership = StartupLock::acquire(&home.child("provider/authority"))?;
+    let ownership = StartupLock::acquire(&home.child("provider/authority"))?;
     let Some(Startup::Initialized { authority }) = Startup::load(home)? else {
         anyhow::bail!("rebind-local requires initialized local startup metadata");
     };
@@ -279,11 +284,9 @@ pub(super) async fn rebind_local(
     .await?;
     profile::replace_credential(&home.join(CREDENTIAL), &secret)
         .with_context(|| format!("recovery committed at revision {}; credential replacement failed; inspect and explicitly recover again", record.revision.0))?;
-    println!(
-        "{}",
-        serde_json::json!({"revision": record.revision.0, "authority": authority, "credential_id": secret.id()})
-    );
-    Ok(())
+    drop(ownership);
+    let reply = serde_json::json!({"revision": record.revision.0, "authority": authority, "credential_id": secret.id()});
+    crate::stdio::show(crate::stdio::line(reply.to_string())).await
 }
 
 #[cfg(test)]

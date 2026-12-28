@@ -1,7 +1,47 @@
 use super::*;
 
+fn describes_bundle(
+    bundle: &ChannelSetup,
+    close_descriptor: &WorkChannelDescriptor,
+) -> Result<(), SetupStateError> {
+    if close_descriptor.channel().network() != bundle.network()
+        || close_descriptor.channel().edge() != bundle.edge()
+        || close_descriptor.channel().payment_terms() != bundle.terms()
+    {
+        return Err(SetupStateError::DescriptorMismatch);
+    }
+    Ok(())
+}
+
 impl SetupState {
-    pub(super) fn new(network: NetworkId, setup_id: SetupId, side: Side) -> Self {
+    /// At most three extending revisions, a descriptor and an offer. The
+    /// fixed-size outcome and origin fields cannot grow with chain history.
+    pub(in crate::work_store) fn check_capacity(&self, new_work: bool) -> Result<(), usize> {
+        if !new_work {
+            return Ok(());
+        }
+        let offer = self
+            .offer
+            .as_ref()
+            .map(|(_, o)| o.encode())
+            .transpose()
+            .map_err(|_| usize::MAX)?;
+        let descriptor = self
+            .close_descriptor
+            .as_ref()
+            .map(WorkChannelDescriptor::encode)
+            .transpose()
+            .map_err(|_| usize::MAX)?;
+        let bytes = 3 * self.bundle_bytes.len()
+            + offer.map_or(0, |b| b.len())
+            + descriptor.map_or(0, |b| b.len());
+        if bytes > 4 << 20 {
+            return Err(bytes);
+        }
+        Ok(())
+    }
+
+    pub(in crate::work_store) fn new(network: NetworkId, setup_id: SetupId, side: Side) -> Self {
         Self {
             offer: None,
             network,
@@ -18,30 +58,11 @@ impl SetupState {
         }
     }
 
-    /// Reopens a checkpoint under its journal identity, checking the retained
-    /// signed bundle and the cursor/outcome invariants.
-    pub(super) fn from_checkpoint<V: SigVerifier>(
-        bytes: &[u8],
-        network: NetworkId,
-        setup_id: SetupId,
-        side: Side,
-        verifier: &V,
-    ) -> Result<Self, SetupStateError> {
-        let state = Self::decode_checkpoint(bytes)?;
-        if state.network != network {
-            return Err(SetupStateError::WrongChannel { field: "network" });
+    pub(super) fn verify<V: SigVerifier>(&self, verifier: &V) -> Result<(), SetupStateError> {
+        if let Some(bundle) = self.bundle() {
+            bundle.check(verifier)?;
         }
-        if state.setup_id != setup_id {
-            return Err(SetupStateError::WrongChannel { field: "setup id" });
-        }
-        if state.side != side {
-            return Err(SetupStateError::WrongRole {
-                step: "replaying a checkpoint",
-            });
-        }
-        check_bundle_signatures(state.bundle_bytes(), verifier)?;
-        state.revalidate()?;
-        Ok(state)
+        self.revalidate()
     }
 
     /// Checks signed-handshake structure and the compact finalized outcomes.
@@ -62,11 +83,10 @@ impl SetupState {
             if bundle.setup_id() != self.setup_id {
                 return Err(SetupStateError::WrongChannel { field: "setup id" });
             }
-            let executable = matches!(
-                (self.side, bundle.revision()),
-                (Side::A, 2 | 3) | (Side::B, 3)
-            );
-            match (&self.close_descriptor, executable) {
+            match (
+                &self.close_descriptor,
+                bundle.revision() >= self.armed_revision(),
+            ) {
                 (Some(descriptor), true) => describes_bundle(bundle, descriptor)?,
                 (None, false) => {}
                 _ => return Err(SetupStateError::DescriptorMismatch),
@@ -78,7 +98,8 @@ impl SetupState {
         if (self.observed_height.is_none() && (self.open_finalized))
             || (self.origin.is_some() != (self.end == Some(SetupEnd::Complete)))
             || (self.origin.is_some() && !self.open_finalized)
-            || (self.side == Side::A && self.open_submission_pending)
+            || (self.open_submission_pending
+                && (self.side != Side::B || self.revision() != Some(3) || self.end.is_some()))
         {
             return Err(SetupStateError::Malformed);
         }
@@ -107,13 +128,6 @@ impl SetupState {
     }
 
     /// Returns the retained revision itself.
-    ///
-    /// Beside [`Self::bundle_bytes`] rather than instead of it, and the
-    /// two are for different things. An endpoint that is *re-exporting*
-    /// what it already exported wants the bytes, verbatim. An endpoint
-    /// that is about to add its own signature wants the value, because
-    /// re-decoding bytes this journal has already decoded and checked
-    /// would be a second parse whose failure would have no meaning.
     #[must_use]
     pub const fn bundle(&self) -> Option<&ChannelSetup> {
         self.bundle.as_ref()
@@ -124,12 +138,6 @@ impl SetupState {
     }
 
     /// Returns the exact bytes of the retained revision.
-    ///
-    /// The bytes that were handed in, kept verbatim rather than
-    /// re-encoded from the decoded value: a recovered endpoint
-    /// re-exports the artifact it exported before, and "the encoding of
-    /// what those bytes decode to" would be that artifact only as long
-    /// as the codec is a fixed point. This does not need it to be.
     #[must_use]
     pub fn bundle_bytes(&self) -> Option<&[u8]> {
         self.bundle.as_ref().map(|_| self.bundle_bytes.as_slice())
@@ -142,7 +150,7 @@ impl SetupState {
         self.close_descriptor.as_ref()
     }
 
-    /// Returns the setup journal's route identity.
+    /// Returns the setup route identity.
     #[must_use]
     pub const fn setup_id(&self) -> SetupId {
         self.setup_id
@@ -152,13 +160,13 @@ impl SetupState {
         self.bundle.as_ref().map(ChannelSetup::edge)
     }
 
-    /// Whether the journal has recorded an Open submission that is still unresolved.
+    /// Whether this endpoint has recorded an Open submission that is still unresolved.
     #[must_use]
     pub const fn open_submission_pending(&self) -> bool {
         self.open_submission_pending
     }
 
-    /// Returns the highest certified height this journal has recorded a
+    /// Returns the highest certified height this endpoint has recorded a
     /// read at. A read below it is a read of a state already passed.
     #[must_use]
     pub const fn observed_height(&self) -> Option<u64> {
@@ -243,7 +251,10 @@ impl SetupState {
     }
 
     /// Applies one record, or says why it may not be applied.
-    pub(super) fn apply(&mut self, record: &SetupRecord) -> Result<Applied, SetupStateError> {
+    pub(in crate::work_store) fn apply(
+        &mut self,
+        record: &SetupRecord,
+    ) -> Result<Applied, SetupStateError> {
         if let Some(end) = self.end {
             // Completion is idempotent, so a retried completion is not
             // an error — but only the *same* completion is a retry. One
@@ -277,6 +288,12 @@ impl SetupState {
             }
             return Err(SetupStateError::Ended(end));
         }
+        if self.bundle.is_none() && !record.is_new_work() {
+            return Err(SetupStateError::WrongStage {
+                step: "recording an observation or outcome before the proposal",
+                revision: None,
+            });
+        }
         match record {
             SetupRecord::Offer { peer, offer } => {
                 offer.check().map_err(|_| SetupStateError::Malformed)?;
@@ -287,15 +304,15 @@ impl SetupState {
                         Err(SetupStateError::Malformed)
                     };
                 }
-                self.apply_bundle(&offer.offer().proposal.encode())?;
+                self.apply_bundle(&offer.offer().proposal.encode(), None)?;
                 self.offer = Some((*peer, offer.as_ref().clone()));
                 Ok(Applied::Changed)
             }
-            SetupRecord::Bundle { bundle } => self.apply_bundle(bundle),
+            SetupRecord::Bundle { bundle } => self.apply_bundle(bundle, None),
             SetupRecord::ArmedBundle {
                 bundle,
                 close_descriptor,
-            } => self.apply_armed_bundle(bundle, close_descriptor),
+            } => self.apply_bundle(bundle, Some(close_descriptor)),
             SetupRecord::Observed(observed) => self.apply_observation(observed),
             SetupRecord::OpenSubmissionStarted => {
                 self.require_provider("Open submission")?;
@@ -352,9 +369,29 @@ impl SetupState {
         }
     }
 
-    fn apply_bundle(&mut self, bytes: &[u8]) -> Result<Applied, SetupStateError> {
+    const fn armed_revision(&self) -> u8 {
+        match self.side {
+            Side::A => 2,
+            Side::B => 3,
+        }
+    }
+
+    fn apply_bundle(
+        &mut self,
+        bytes: &[u8],
+        descriptor: Option<&WorkChannelDescriptor>,
+    ) -> Result<Applied, SetupStateError> {
         let bundle = ChannelSetup::decode(bytes)?;
-        if self.bundle.as_ref() == Some(&bundle) {
+        if descriptor.is_some() && bundle.revision() != self.armed_revision() {
+            return Err(SetupStateError::WrongStage {
+                step: "arming an executable setup bundle",
+                revision: self.revision(),
+            });
+        }
+        if self.bundle_bytes == bytes {
+            if descriptor.is_some() && descriptor != self.close_descriptor() {
+                return Err(SetupStateError::DescriptorMismatch);
+            }
             return Ok(Applied::Redundant);
         }
         if bundle.network() != self.network {
@@ -364,80 +401,37 @@ impl SetupState {
             return Err(SetupStateError::WrongChannel { field: "setup id" });
         }
         if let Some(held) = &self.bundle {
-            if bundle.revision() < held.revision() {
+            if descriptor.is_none() && bundle.revision() < held.revision() {
                 held.check_extends(&bundle)?;
                 return Ok(Applied::Redundant);
             }
+            if bundle.revision() == held.revision() {
+                return Err(SetupBundleError::Conflict.into());
+            }
             bundle.check_extends(held)?;
+        } else if bundle.revision() != 1 {
+            return Err(SetupStateError::WrongStage {
+                step: "importing a revision that skips the proposal",
+                revision: None,
+            });
         }
-        if matches!((self.side, bundle.revision()), (Side::A, 2) | (Side::B, 3)) {
+        self.check_offered_bundle(&bundle)?;
+        // A3 carries forward A2's already armed descriptor.
+        if let Some(descriptor) = descriptor {
+            describes_bundle(&bundle, descriptor)?;
+            self.close_descriptor = Some(descriptor.clone());
+        } else if self.close_descriptor.is_none() && bundle.revision() >= self.armed_revision() {
             return Err(SetupStateError::WrongStage {
                 step: "recording an executable revision without its close descriptor",
                 revision: self.revision(),
             });
-        }
-        self.apply_decoded_bundle(bytes, bundle)
-    }
-
-    fn apply_armed_bundle(
-        &mut self,
-        bytes: &[u8],
-        close_descriptor: &WorkChannelDescriptor,
-    ) -> Result<Applied, SetupStateError> {
-        let bundle = ChannelSetup::decode(bytes)?;
-        let expected_revision = match self.side {
-            Side::A => 2,
-            Side::B => 3,
-        };
-        if bundle.revision() != expected_revision {
-            return Err(SetupStateError::WrongStage {
-                step: "arming an executable setup bundle",
-                revision: self.revision(),
-            });
-        }
-        if self.bundle.as_ref() == Some(&bundle) {
-            if self.close_descriptor.as_ref() == Some(close_descriptor) {
-                return Ok(Applied::Redundant);
-            }
-            return Err(SetupStateError::DescriptorMismatch);
-        }
-        describes_bundle(&bundle, close_descriptor)?;
-        let applied = self.apply_decoded_bundle(bytes, bundle)?;
-        debug_assert_eq!(applied, Applied::Changed);
-        self.close_descriptor = Some(close_descriptor.clone());
-        Ok(Applied::Changed)
-    }
-
-    fn apply_decoded_bundle(
-        &mut self,
-        bytes: &[u8],
-        bundle: ChannelSetup,
-    ) -> Result<Applied, SetupStateError> {
-        self.check_offered_bundle(&bundle)?;
-        if bundle.network() != self.network {
-            return Err(SetupStateError::WrongChannel { field: "network" });
-        }
-        if bundle.setup_id() != self.setup_id {
-            return Err(SetupStateError::WrongChannel { field: "setup id" });
-        }
-        match &self.bundle {
-            None => {
-                if bundle.revision() != 1 {
-                    return Err(SetupStateError::WrongStage {
-                        step: "importing a revision that skips the proposal",
-                        revision: None,
-                    });
-                }
-            }
-            Some(held) if held == &bundle => return Ok(Applied::Redundant),
-            Some(held) => bundle.check_extends(held)?,
         }
         self.bundle = Some(bundle);
         self.bundle_bytes = bytes.to_vec();
         Ok(Applied::Changed)
     }
 
-    /// What a certified read teaches this journal, or `None` when it
+    /// What a certified read teaches this endpoint, or `None` when it
     /// teaches nothing: an edge seen live for the first time, or a
     /// submitted Open past the horizon it could still land by.
     #[must_use]
@@ -494,4 +488,15 @@ impl SetupState {
             })
         }
     }
+}
+
+#[test]
+fn setup_capacity_preserves_discharge_after_admission_closes() {
+    use crate::test_support::channel as fx;
+    let mut state = SetupState::new(fx::network(), fx::setup_offer().edge().into(), Side::B);
+    state.bundle_bytes.resize((4 << 20) / 3, 0);
+    state.check_capacity(true).unwrap();
+    state.bundle_bytes.push(0);
+    assert_eq!(state.check_capacity(true), Err((4 << 20) + 2));
+    state.check_capacity(false).unwrap();
 }

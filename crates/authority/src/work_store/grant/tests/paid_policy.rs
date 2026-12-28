@@ -68,7 +68,7 @@ fn only_owner_configuration_may_omit_block_windows() {
 }
 
 #[tokio::test]
-async fn paid_policy_requires_owner_passkey_and_current_revision_and_survives_checkpoint() {
+async fn paid_policy_requires_owner_passkey_and_current_revision_and_survives_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let (store, secret) = setup_with_credential(dir.path()).await;
     let service = crate::grant_service::GrantService::new(
@@ -199,11 +199,6 @@ async fn paid_policy_requires_owner_passkey_and_current_revision_and_survives_ch
     assert!(current.enabled);
     assert_eq!(current.revision, Revision(4));
 
-    let held = node.writer().await.unwrap();
-    let restored =
-        crate::work_store::grant::State::restore(held.state().snapshot().unwrap()).unwrap();
-    assert_eq!(restored.paid_policy(), Some(&current));
-    drop(held);
     drop(admin);
     drop(service);
     drop(node);

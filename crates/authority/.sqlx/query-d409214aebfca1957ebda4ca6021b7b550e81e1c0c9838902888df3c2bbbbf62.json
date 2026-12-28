@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO provider_channel (\n    channel_id,\n    grant_id,\n    identity,\n    nonce\n) VALUES (\n    ?, ?, ?, ?\n)\nON CONFLICT (channel_id) DO UPDATE SET\n    nonce = excluded.nonce\nWHERE grant_id = excluded.grant_id\nAND identity = excluded.identity\nAND nonce <= excluded.nonce;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "d409214aebfca1957ebda4ca6021b7b550e81e1c0c9838902888df3c2bbbbf62"
+}

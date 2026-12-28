@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM provider_history\nWHERE grant_id = ? AND revision = ?;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "81fd7ee41ddbcd9e2eda7d765aa2388c87ec15ba37b6619ef2edd6db4a6957be"
+}

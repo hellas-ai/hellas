@@ -73,9 +73,6 @@ async fn exhausted_quota_prevents_routing() {
         fn backends(&self) -> Vec<crate::BackendInfo> {
             vec![]
         }
-        fn drain(&self) -> futures::future::BoxFuture<'_, Result<(), WorkShutdownError>> {
-            Box::pin(async { Ok(()) })
-        }
     }
     let limit = Arc::new(RequestLimit::default());
     limit.configure(std::num::NonZeroU64::new(1));

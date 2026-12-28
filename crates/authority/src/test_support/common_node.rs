@@ -353,15 +353,7 @@ pub fn allowance(
 }
 
 impl hellas_channel::work::WorkBackend for NoBackend {
-    fn try_admit(
-        &self,
-        backend: &hellas_channel::work::admission::BackendKey,
-        _caller: hellas_auth::PublicKey,
-    ) -> Result<hellas_channel::work::admission::WorkPermit, hellas_channel::work::BackendFault>
-    {
-        let domain = backend.domain();
-        Err(hellas_channel::work::admission::AdmissionError::Unsupported(domain).into())
-    }
+    hellas_channel::refuse_work_admission!();
     async fn execute(
         &self,
         input: hellas_channel::work::Admitted,

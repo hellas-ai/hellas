@@ -106,16 +106,15 @@ async fn queries_project_current_windows_without_persisting_time_or_usage() {
     let service = service(store, root.path()).await;
     let admin = common_node::WorkAdmin::new(service.clone(), &secret, vec![policy()]).await;
     let before = snapshot(&service).await;
-    let journal_files = || {
-        let mut files: Vec<_> =
-            hellas_channel::test_support::all_files(&root.path().join("journals"))
-                .into_iter()
-                .map(|path| (std::fs::read(&path).unwrap(), path))
-                .collect();
+    let store_files = || {
+        let mut files: Vec<_> = hellas_channel::test_support::all_files(root.path())
+            .into_iter()
+            .map(|path| (std::fs::read(&path).unwrap(), path))
+            .collect();
         files.sort();
         files
     };
-    let journal = journal_files();
+    let persisted = store_files();
     for command in [
         WorkControlCommand::List,
         WorkControlCommand::Catalogue,
@@ -149,7 +148,7 @@ async fn queries_project_current_windows_without_persisting_time_or_usage() {
     };
     assert!(offers[0].offer().valid_until >= UnixMillis(observed.0 + 300_000));
     assert_eq!(snapshot(&service).await, before);
-    assert_eq!(journal_files(), journal);
+    assert_eq!(store_files(), persisted);
 }
 
 #[tokio::test]
@@ -275,7 +274,7 @@ async fn checked_work_mutations_persist_the_verified_caller() {
     assert_eq!(record.authorization, ROOT);
     assert!(!before.grant(ALLOWANCE).unwrap().enabled);
     service
-        .administer(async |store, _| store.rotate().await)
+        .administer(async |store, _| store.assert_persisted().await)
         .await
         .unwrap();
     service.drain().await.unwrap();

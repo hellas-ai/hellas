@@ -25,25 +25,22 @@ pub async fn transcribe(
         wav::MAX_WAV_BYTES,
     )?)?;
     let package = args.placement.open(context, None).await?;
-    let rendered = package
-        .render_job(&ModelRequest::Transcription {
-            samples: &samples,
-            language: args.language.as_deref(),
-            max_new_tokens: args.max_tokens,
-        })
-        .await?;
+    let request = ModelRequest::Transcription {
+        samples: &samples,
+        language: args.language.as_deref(),
+        max_new_tokens: args.max_tokens,
+    };
     args.placement
         .run(
             context,
             &package,
-            rendered,
+            request,
             |_| args.output.clone(),
             |response| {
                 let ModelResponse::Transcription(transcription) = response else {
                     bail!("expected transcription");
                 };
-                println!("{}", transcription.text);
-                Ok(())
+                Ok(line(transcription.text))
             },
         )
         .await

@@ -22,16 +22,7 @@ async fn fixture_with(
     }
     Node::bootstrap(path)
         .with_capacity(Capacity::new(64))
-        .with_grant(
-            ids::FRIEND_GRANT,
-            Rights::new(authority(), FRIEND)
-                .allow(
-                    crate::grant_service::WORK_EXECUTE,
-                    crate::grant_service::allowance_resource(authority(), ids::ALLOWANCE),
-                )
-                .valid_until(UnixMillis(u64::MAX))
-                .build(),
-        )
+        .with_grant(ids::FRIEND_GRANT, friend_execution())
         .with_allowance(allowance)
         .build()
         .await
@@ -111,7 +102,7 @@ async fn unverified_jobs_charge_quota_without_reducing_concurrency() {
     for nonce in 1..=3 {
         settle(&mut node, nonce, Usage::Unknown, true).await;
     }
-    node.store.rotate().await.unwrap();
+    node.store.assert_persisted().await.unwrap();
     let mut node = node.reopen().await;
     assert_spent(&node, 24);
     for nonce in 4..=7 {
@@ -175,7 +166,7 @@ async fn only_explicit_repair_clears_persisted_quarantine() {
     node.now = UnixMillis(86_400_000);
     node.store.tick(node.now).await.unwrap();
     assert!(quarantined(&node));
-    node.store.rotate().await.unwrap();
+    node.store.assert_persisted().await.unwrap();
     let mut node = node.reopen().await;
     assert_eq!(
         node.store.state().resource(changed.resource),
@@ -248,8 +239,7 @@ async fn accepted_policy_history_survives_current_policy_changes() {
     assert_eq!(
         node.store
             .state()
-            .ledger()
-            .reserved(BudgetNode::Machine.key(), Meter::Requests),
+            .reserved(BudgetNode::Machine, Meter::Requests),
         1
     );
     assert_eq!(
@@ -266,7 +256,7 @@ async fn accepted_policy_history_survives_current_policy_changes() {
     )
     .await;
     assert_eq!(node.used(BudgetNode::Machine, Meter::Requests), 1);
-    node.store.rotate().await.unwrap();
+    node.store.assert_persisted().await.unwrap();
     let node = node.reopen().await;
     assert_eq!(
         node.store

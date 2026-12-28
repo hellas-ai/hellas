@@ -101,24 +101,28 @@ fn admin() -> GrantSpec {
     )
 }
 async fn bootstrap(path: &Path) -> (NodeStore, CredentialSecret) {
-    let location = StoreLocation::for_test(path);
-    NodeStore::bootstrap(
-        &location,
-        network(),
-        ids::ROOT_GRANT,
-        crate::test_support::common_node::approval_for(
-            auth::Ownership::Bootstrap {
-                root: ids::ROOT_GRANT,
-                target: None,
-            },
-            admin(),
-            admin(),
-        ),
-        None,
+    try_bootstrap(
+        &StoreLocation::for_test(path),
+        admin(),
+        admin(),
         UnixMillis(1),
     )
     .await
     .unwrap()
+}
+async fn try_bootstrap(
+    location: &StoreLocation,
+    administrator: GrantSpec,
+    scope: GrantSpec,
+    now: UnixMillis,
+) -> Result<(NodeStore, CredentialSecret), NodeStoreError> {
+    let root = ids::ROOT_GRANT;
+    let approval = crate::test_support::common_node::approval_for(
+        auth::Ownership::Bootstrap { root, target: None },
+        administrator,
+        scope,
+    );
+    NodeStore::bootstrap(location, network(), root, approval, None, now).await
 }
 fn grant_change(
     authority: &mut AuthorityState,
@@ -185,22 +189,7 @@ async fn bootstrap_refuses_a_foreign_credential_subject_atomically() {
     scope.subject = OPERATOR.principal();
     let location = StoreLocation::for_test(directory.path());
     assert_err!(
-        NodeStore::bootstrap(
-            &location,
-            network(),
-            ids::ROOT_GRANT,
-            crate::test_support::common_node::approval_for(
-                auth::Ownership::Bootstrap {
-                    root: ids::ROOT_GRANT,
-                    target: None
-                },
-                admin(),
-                scope
-            ),
-            None,
-            UnixMillis(1)
-        )
-        .await,
+        try_bootstrap(&location, admin(), scope, UnixMillis(1)).await,
         NodeStoreError::Authority(auth::AuthorityError::Invalid)
     );
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
@@ -242,42 +231,13 @@ async fn an_existing_authority_cannot_be_bootstrapped_again() {
     drop(bootstrap(directory.path()).await);
     let location = StoreLocation::for_test(directory.path());
     assert_err!(
-        NodeStore::bootstrap(
-            &location,
-            network(),
-            ids::ROOT_GRANT,
-            crate::test_support::common_node::approval_for(
-                auth::Ownership::Bootstrap {
-                    root: ids::ROOT_GRANT,
-                    target: None
-                },
-                admin(),
-                admin()
-            ),
-            None,
-            UnixMillis(2)
-        )
-        .await,
+        try_bootstrap(&location, admin(), admin(), UnixMillis(2)).await,
         NodeStoreError::AlreadyInitialized
     );
 }
 
-async fn configured_node(path: &Path) -> NodeStore {
-    let (mut store, secret) = bootstrap(path).await;
-    let grant = grant_change(
-        &mut store.state().authority().clone(),
-        &secret,
-        UnixMillis(2),
-    );
-    store
-        .commit_changes(UnixMillis(2), vec![grant, machine()], true)
-        .await
-        .unwrap();
-    store
-}
-
 #[tokio::test]
-async fn a_refused_composite_frame_is_atomic_on_disk() {
+async fn a_refused_batch_is_atomic_on_disk() {
     let directory = tempfile::tempdir().unwrap();
     let (mut store, secret) = bootstrap(directory.path()).await;
     let before = store.state().clone();
@@ -304,52 +264,16 @@ async fn a_refused_composite_frame_is_atomic_on_disk() {
 }
 
 #[tokio::test]
-async fn an_initialization_frame_cannot_reset_existing_state() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut store = configured_node(directory.path()).await;
-    let before = store.state().clone();
-    let reset = Change::Initialize {
-        authority: AuthorityState::bootstrap(
-            ids::ROOT_GRANT,
-            None,
-            admin(),
-            Credential::prepare(admin(), ROOT.holder(), 1).unwrap().0,
-            &hellas_auth::test_support::approve(
-                ROOT,
-                auth::Ownership::Bootstrap {
-                    root: ids::ROOT_GRANT,
-                    target: None,
-                },
-                &admin(),
-                &admin(),
-                ROOT.holder(),
-            ),
-            UnixMillis(2),
-        )
-        .unwrap()
-        .snapshot(),
-        provider: None,
-    };
-    assert_err!(
-        store.commit(UnixMillis(2), reset, true).await,
-        NodeStoreError::Malformed
-    );
-    assert_eq!(store.state(), &before);
-}
-
-#[tokio::test]
-async fn the_identity_lock_excludes_another_writer_across_rotation() {
+async fn the_identity_lock_excludes_another_writer_across_commits() {
     let directory = tempfile::tempdir().unwrap();
     let (mut store, _secret) = bootstrap(directory.path()).await;
-    for _ in 0..2 {
+    for now in [2, 3] {
         let location = StoreLocation::for_test(directory.path());
         assert_err!(
             NodeStore::open(&location, network(), None, UnixMillis(1)).await,
-            NodeStoreError::Journal(
-                hellas_channel::work_store::journal::JournalError::Locked { .. }
-            )
+            NodeStoreError::Storage(StorageError::Locked { .. })
         );
-        store.rotate().await.unwrap();
+        store.tick(UnixMillis(now)).await.unwrap();
     }
     drop(store);
     let location = StoreLocation::for_test(directory.path());
@@ -383,7 +307,7 @@ async fn inherited_identity_descriptors_cannot_outlive_the_writer() {
 #[derive(Clone, Copy, Debug)]
 enum Damage {
     MissingMarker,
-    MissingJournal,
+    MissingDatabase,
     CorruptMarker,
 }
 
@@ -391,16 +315,16 @@ enum Damage {
 async fn damaged_initialization_never_opens_as_empty() {
     for damage in [
         Damage::MissingMarker,
-        Damage::MissingJournal,
+        Damage::MissingDatabase,
         Damage::CorruptMarker,
     ] {
         let directory = tempfile::tempdir().unwrap();
         drop(bootstrap(directory.path()).await);
         let location = StoreLocation::for_test(directory.path());
-        let journal = hellas_channel::work_store::journal::Journal::path(&location, "grants");
+        let database = Database::path(&location, Owner::Provider);
         match damage {
             Damage::MissingMarker => std::fs::remove_file(directory.path().join(MARKER)).unwrap(),
-            Damage::MissingJournal => std::fs::remove_file(&journal).unwrap(),
+            Damage::MissingDatabase => std::fs::remove_file(&database).unwrap(),
             Damage::CorruptMarker => {
                 std::fs::write(directory.path().join(MARKER), b"broken").unwrap()
             }
@@ -408,35 +332,18 @@ async fn damaged_initialization_never_opens_as_empty() {
         let result = NodeStore::open(&location, network(), None, UnixMillis(2)).await;
         match damage {
             Damage::MissingMarker => assert_err!(result, NodeStoreError::Uninitialized),
-            Damage::MissingJournal => assert_err!(
+            Damage::MissingDatabase => assert_err!(
                 result,
-                NodeStoreError::Journal(
-                    hellas_channel::work_store::journal::JournalError::Missing { .. }
-                )
+                NodeStoreError::Storage(StorageError::Missing { .. })
             ),
             Damage::CorruptMarker => assert_err!(result, NodeStoreError::Malformed),
         }
         assert_err!(
-            NodeStore::bootstrap(
-                &location,
-                network(),
-                ids::ROOT_GRANT,
-                crate::test_support::common_node::approval_for(
-                    auth::Ownership::Bootstrap {
-                        root: ids::ROOT_GRANT,
-                        target: None
-                    },
-                    admin(),
-                    admin()
-                ),
-                None,
-                UnixMillis(2)
-            )
-            .await,
+            try_bootstrap(&location, admin(), admin(), UnixMillis(2)).await,
             NodeStoreError::AlreadyInitialized
         );
-        if matches!(damage, Damage::MissingJournal) {
-            assert!(!journal.exists());
+        if matches!(damage, Damage::MissingDatabase) {
+            assert!(!database.exists());
         }
     }
 }
@@ -466,7 +373,7 @@ async fn offline_recovery_requires_initialized_exclusive_state_and_expected_revi
     let (store, _secret) = bootstrap(directory.path()).await;
     assert_err!(
         recover(Revision(1)).await,
-        NodeStoreError::Journal(hellas_channel::work_store::journal::JournalError::Locked { .. })
+        NodeStoreError::Storage(StorageError::Locked { .. })
     );
     let before = store.state().clone();
     drop(store);
@@ -509,23 +416,9 @@ async fn service_and_mixed_administration_are_revoked_while_execution_and_accoun
         .operations
         .insert(OperationId::new("host.reboot").unwrap());
     let location = StoreLocation::for_test(directory.path());
-    let (mut store, secret) = NodeStore::bootstrap(
-        &location,
-        network(),
-        ids::ROOT_GRANT,
-        crate::test_support::common_node::approval_for(
-            auth::Ownership::Bootstrap {
-                root: ids::ROOT_GRANT,
-                target: None,
-            },
-            initial.clone(),
-            initial,
-        ),
-        None,
-        UnixMillis(1),
-    )
-    .await
-    .unwrap();
+    let (mut store, secret) = try_bootstrap(&location, initial.clone(), initial, UnixMillis(1))
+        .await
+        .unwrap();
     let mut mixed = admin();
     mixed.subject = FRIEND.principal();
     mixed.issuance = None;
@@ -555,8 +448,6 @@ async fn service_and_mixed_administration_are_revoked_while_execution_and_accoun
     drop(store);
     let mut replacement = admin();
     replacement.subject = AGENT.principal();
-    let delayed_close =
-        hellas_channel::work_store::journal::test_support::DelayDropClose::new(&location);
     let (receipt, _) = NodeStore::recover_offline(
         &location,
         network(),
@@ -575,7 +466,6 @@ async fn service_and_mixed_administration_are_revoked_while_execution_and_accoun
     let mut store = NodeStore::open_initialized(&location, network())
         .await
         .unwrap();
-    drop(delayed_close);
     assert_eq!(store.state().ledger(), before.ledger());
     assert_eq!(
         store.state().authority().grant(ids::OPERATOR_GRANT),
@@ -590,7 +480,7 @@ async fn service_and_mixed_administration_are_revoked_while_execution_and_accoun
             .revoked()
     );
     assert_eq!(receipt.revoked, [ids::ROOT_GRANT, ids::FRIEND_GRANT].into());
-    store.rotate().await.unwrap();
+    store.assert_persisted().await.unwrap();
     let after = store.state().clone();
     drop(store);
     let store = NodeStore::open_initialized(&location, network())
@@ -601,26 +491,10 @@ async fn service_and_mixed_administration_are_revoked_while_execution_and_accoun
 }
 
 #[tokio::test]
-async fn offline_recovery_changes_the_authority_once_and_journals_no_secret() {
+async fn offline_recovery_changes_the_authority_once_and_persists_no_secret() {
     let directory = tempfile::tempdir().unwrap();
     let location = StoreLocation::for_test(directory.path());
-    let (mut store, original) = NodeStore::bootstrap(
-        &location,
-        network(),
-        ids::ROOT_GRANT,
-        crate::test_support::common_node::approval_for(
-            auth::Ownership::Bootstrap {
-                root: ids::ROOT_GRANT,
-                target: None,
-            },
-            admin(),
-            admin(),
-        ),
-        None,
-        UnixMillis(1),
-    )
-    .await
-    .unwrap();
+    let (mut store, original) = bootstrap(directory.path()).await;
     store
         .commit_changes(
             UnixMillis(2),
@@ -669,7 +543,7 @@ async fn offline_recovery_changes_the_authority_once_and_journals_no_secret() {
         Ok(())
     );
     // Scanned while held, so the WAL is still beside the database.
-    for path in hellas_channel::test_support::all_files(&directory.path().join("journals")) {
+    for path in hellas_channel::test_support::all_files(directory.path()) {
         let bytes = std::fs::read(path).unwrap();
         for secret in [&original, &replacement_secret] {
             assert!(
@@ -705,15 +579,14 @@ async fn offline_inspection_holds_identity_lock_and_preserves_journal_bytes() {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            for path in [
-                snapshot.path().to_path_buf(),
-                snapshot.path().join("journals"),
-            ] {
-                assert_eq!(
-                    std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
-                    0o700
-                );
-            }
+            assert_eq!(
+                std::fs::metadata(snapshot.path())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
             for path in hellas_channel::test_support::all_files(snapshot.path()) {
                 assert_eq!(
                     std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
@@ -790,7 +663,7 @@ fn inspection_files(directory: &Path) -> std::collections::BTreeMap<std::path::P
 async fn offline_inspection_reads_a_crash_left_wal_without_creating_source_sidecars() {
     let live = tempfile::tempdir().unwrap();
     let (mut store, secret) = bootstrap(live.path()).await;
-    let database = live.path().join("journals/grants.sqlite");
+    let database = live.path().join("authority.sqlite");
     let before_commit = std::fs::read(&database).unwrap();
     let caller =
         crate::test_support::passkey_caller(store.state().authority(), &secret, UnixMillis(2));
@@ -819,9 +692,9 @@ async fn offline_inspection_reads_a_crash_left_wal_without_creating_source_sidec
         std::fs::copy(live.path().join(relative), target).unwrap();
     }
     hellas_private::restrict_directory(crashed.path()).unwrap();
-    let wal = crashed.path().join("journals/grants.sqlite-wal");
+    let wal = crashed.path().join("authority.sqlite-wal");
     assert!(std::fs::metadata(&wal).unwrap().len() > 32);
-    let shm = crashed.path().join("journals/grants.sqlite-shm");
+    let shm = crashed.path().join("authority.sqlite-shm");
     if shm.exists() {
         std::fs::remove_file(&shm).unwrap();
     }
@@ -830,7 +703,7 @@ async fn offline_inspection_reads_a_crash_left_wal_without_creating_source_sidec
         let location = StoreLocation::for_test(crashed.path());
         let (_lock, _) = read_marker(&location, network()).unwrap();
         let snapshot = inspection_snapshot(&location).unwrap();
-        let copied_wal = snapshot.path().join("journals/grants.sqlite-wal");
+        let copied_wal = snapshot.path().join("authority.sqlite-wal");
         let file = std::fs::File::open(&copied_wal).unwrap();
         assert!(hellas_private::is_private(&file).unwrap());
         #[cfg(unix)]
@@ -883,7 +756,7 @@ async fn offline_inspection_removes_only_stale_snapshot_directories() {
         std::os::unix::fs::symlink(&unrelated, directory.path().join(".inspection-link")).unwrap();
         std::os::unix::fs::symlink(&unrelated, stale.join("nested-link")).unwrap();
     }
-    // Cleanup is also excluded while a writer owns the journal.
+    // Cleanup is also excluded while a writer owns the database.
     let location = StoreLocation::for_test(directory.path());
     assert!(
         NodeStore::inspect_offline(&location, network(), &query)
@@ -965,7 +838,7 @@ async fn abandoned_staging_store_does_not_initialize_the_destination() {
     let parent = tempfile::tempdir().unwrap();
     let destination = parent.path().join("node");
     // A crash before the atomic directory publication leaves the completed
-    // journal in its staging directory, with no visible destination authority.
+    // database in its staging directory, with no visible destination authority.
     let staging = parent.path().join(".bootstrap-interrupted");
     drop(bootstrap(&staging).await);
     let location = StoreLocation::for_test(&destination);
@@ -1061,24 +934,8 @@ fn cleanup_accepts_a_stage_published_after_its_marker_was_opened() {
 async fn concurrent_bootstrap_commits_only_one_complete_store() {
     let parent = tempfile::tempdir().unwrap();
     let path = parent.path().join("node");
-    let initialize = || async {
-        let location = StoreLocation::for_test(&path);
-        NodeStore::bootstrap(
-            &location,
-            network(),
-            ids::ROOT_GRANT,
-            crate::test_support::common_node::approval(
-                auth::Ownership::Bootstrap {
-                    root: ids::ROOT_GRANT,
-                    target: None,
-                },
-                admin(),
-            ),
-            None,
-            UnixMillis(1),
-        )
-        .await
-    };
+    let location = StoreLocation::for_test(&path);
+    let initialize = || try_bootstrap(&location, admin(), admin(), UnixMillis(1));
     let (first, second) = tokio::join!(initialize(), initialize());
     assert_ne!(first.is_ok(), second.is_ok());
     let error = match (first, second) {
@@ -1089,7 +946,6 @@ async fn concurrent_bootstrap_commits_only_one_complete_store() {
         _ => panic!("one initialization must commit"),
     };
     assert!(matches!(error, NodeStoreError::AlreadyInitialized));
-    let location = StoreLocation::for_test(&path);
     let reopened = NodeStore::open(&location, network(), None, UnixMillis(2))
         .await
         .unwrap();
@@ -1097,79 +953,21 @@ async fn concurrent_bootstrap_commits_only_one_complete_store() {
 }
 
 #[tokio::test]
-async fn previous_home_format_is_rejected_before_journal_replay_or_rotation() {
-    for rotated in [false, true] {
-        let root = tempfile::tempdir().unwrap();
-        let (mut store, _) = bootstrap(root.path()).await;
-        if rotated {
-            store.rotate().await.unwrap();
-        }
-        store.close().await;
-        let location = StoreLocation::for_test(root.path());
-        let marker_path = root.path().join(MARKER);
-        let mut marker: Marker = decode(&std::fs::read(&marker_path).unwrap()).unwrap();
-        marker.namespace = "hellas.node.identity.v1".into();
-        let previous = encode(&marker).unwrap();
-        hellas_private::write_atomically(&marker_path, ".previous-format", &previous).unwrap();
-        let error = NodeStore::open(&location, network(), None, UnixMillis(2))
-            .await
-            .err()
-            .unwrap();
-        let message = error.to_string();
-        assert!(
-            message.contains("incompatible node home format"),
-            "{message}"
-        );
-        assert!(
-            message.contains("found hellas.node.identity.v1"),
-            "{message}"
-        );
-        assert!(
-            message.contains("reads hellas.node.identity.v2"),
-            "{message}"
-        );
-        let remove = format!("remove the store directory {}", root.path().display());
-        assert!(message.contains(&remove), "{message}");
-        assert_eq!(std::fs::read(marker_path).unwrap(), previous);
-    }
-}
-
-/// A grant journal written by the previous release, with only frames or
-/// with a checkpoint, names the store to remove instead of failing to
-/// decode either.
-#[tokio::test]
-async fn a_previous_format_grant_journal_names_the_store_to_reset() {
-    use hellas_channel::work_store::journal::{Journal, JournalError, JournalKind};
-    for rotated in [false, true] {
-        let root = tempfile::tempdir().unwrap();
-        let (mut store, _) = bootstrap(root.path()).await;
-        if rotated {
-            store.rotate().await.unwrap();
-        }
-        store.close().await;
-        let location = StoreLocation::for_test(root.path());
-        let path = Journal::path(&location, "grants");
-        hellas_channel::work_store::journal::test_support::set_kind(&path, 4).await;
-        let error = NodeStore::open(&location, network(), None, UnixMillis(2))
-            .await
-            .err()
-            .unwrap();
-        let NodeStoreError::Journal(
-            error @ JournalError::Retired {
-                kind: JournalKind::Grant,
-                found: 4,
-                expected: 8,
-                ..
-            },
-        ) = error
-        else {
-            panic!("a previous-format grant journal was not refused by format: {error:?}");
-        };
-        let message = error.to_string();
-        assert!(message.contains(&path.display().to_string()), "{message}");
-        let remove = format!("remove the store directory {}", root.path().display());
-        assert!(message.contains(&remove), "{message}");
-    }
+async fn identity_marker_must_belong_to_the_authority_namespace() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut store, _) = bootstrap(root.path()).await;
+    store.close().await;
+    let location = StoreLocation::for_test(root.path());
+    let marker_path = root.path().join(MARKER);
+    let mut marker: Marker = decode(&std::fs::read(&marker_path).unwrap()).unwrap();
+    marker.namespace = "other".into();
+    let bytes = encode(&marker).unwrap();
+    hellas_private::write_atomically(&marker_path, ".marker", &bytes).unwrap();
+    assert_err!(
+        NodeStore::open(&location, network(), None, UnixMillis(2)).await,
+        NodeStoreError::Malformed
+    );
+    assert_eq!(std::fs::read(marker_path).unwrap(), bytes);
 }
 
 #[cfg(unix)]

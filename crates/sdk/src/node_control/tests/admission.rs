@@ -14,18 +14,9 @@ async fn handshake_hook_rejects_unlisted_endpoints_before_control_admission() {
         .bind()
         .await
         .unwrap();
-    let target = EndpointAddr::from_parts(
-        server.id(),
-        server.bound_sockets().into_iter().map(TransportAddr::Ip),
-    );
+    let target = bound_addr(&server);
     for seed in [63, 62] {
-        let client = Endpoint::builder(presets::Minimal)
-            .secret_key(SecretKey::from_bytes(&[seed; 32]))
-            .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
-            .unwrap()
-            .bind()
-            .await
-            .unwrap();
+        let client = loopback(SecretKey::from_bytes(&[seed; 32]), vec![]).await;
         let (client_connection, accepted) = tokio::join!(
             client.connect(target.clone(), HostControl::ALPN.as_bytes()),
             async { server.accept().await.unwrap().accept().unwrap().await }
@@ -66,33 +57,9 @@ async fn pending_peer_cannot_take_session_capacity_or_block_a_second_owner_key()
         .with_remote_admission(RemoteControlAdmission::credential_gated());
     let (client, server, pending, accepted) = pair().await;
     let first = serve(&service, accepted);
-    let (pending2, accepted2) = tokio::join!(
-        client.connect(server.addr(), HostControl::ALPN.as_bytes()),
-        async {
-            server
-                .accept()
-                .await
-                .unwrap()
-                .accept()
-                .unwrap()
-                .await
-                .unwrap()
-        }
-    );
+    let (pending2, accepted2) = dial(&client, &server).await;
     let second = serve(&service, accepted2);
-    let (excess, accepted3) = tokio::join!(
-        client.connect(server.addr(), HostControl::ALPN.as_bytes()),
-        async {
-            server
-                .accept()
-                .await
-                .unwrap()
-                .accept()
-                .unwrap()
-                .await
-                .unwrap()
-        }
-    );
+    let (excess, accepted3) = dial(&client, &server).await;
     // Await admission deterministically before testing the third connection.
     async {
         while service.remote_capacity.handshakes.available_permits() != MAX_CONNECTIONS - 2 {
@@ -107,23 +74,11 @@ async fn pending_peer_cannot_take_session_capacity_or_block_a_second_owner_key()
         MAX_CONNECTIONS
     );
     let other = Endpoint::builder(presets::Minimal).bind().await.unwrap();
-    let (owner, accepted) = tokio::join!(
-        other.connect(server.addr(), HostControl::ALPN.as_bytes()),
-        async {
-            server
-                .accept()
-                .await
-                .unwrap()
-                .accept()
-                .unwrap()
-                .await
-                .unwrap()
-        }
-    );
+    let (owner, accepted) = dial(&other, &server).await;
     let owner_task = serve(&service, accepted);
     let (owner, _) = connect_iroh(
         &context(),
-        owner.unwrap(),
+        owner,
         authority(),
         &f.secret,
         hellas_authority::node::SessionKey::Passkey(&ROOT.passkey()),

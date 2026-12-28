@@ -1,7 +1,7 @@
 use hellas_private::StoreLocation;
 mod protocol;
 use super::*;
-use hellas_channel::work_store::journal::JournalError;
+use hellas_channel::work_store::StorageError;
 
 use crate::test_support as common;
 use hellas_channel::test_support::assert_err;
@@ -143,7 +143,7 @@ async fn failed_writer_waits_for_physical_completion_before_returning_the_error(
             // An administrative write can fail while another execution
             // still owns capacity. Its typed failure must survive drain.
             let failure = service.administer::<()>(async |_, _| {
-                Err(JournalError::Io(std::io::Error::other("fsync fixture failure")).into())
+                Err(StorageError::Io(std::io::Error::other("fsync fixture failure")).into())
             });
             assert_err!(failure.await, NodeStoreError::Completion(_));
         }
@@ -159,7 +159,7 @@ async fn failed_writer_waits_for_physical_completion_before_returning_the_error(
         } else {
             assert!(matches!(
                 source.as_ref(),
-                NodeStoreError::Journal(JournalError::Io(_))
+                NodeStoreError::Storage(StorageError::Io(_))
             ));
         }
         assert_eq!(backend.slots.available_permits(), 1);

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO duty (setup, provider, address, reservation_id, pending)\nVALUES (?, ?, ?, ?, ?);\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "4f133ad3c3d4b4201408bcf6e1f2f83d180b1031a5cd5a11f8ba9c8c8c94ad4b"
+}

@@ -101,9 +101,12 @@ impl From<&NodeStoreError> for WorkRefused {
     fn from(error: &NodeStoreError) -> Self {
         use GrantRefusalCode as C;
         let code = match error {
+            NodeStoreError::Storage(hellas_channel::work_store::StorageError::Capacity) => {
+                C::StateCapacity
+            }
             NodeStoreError::Io(_)
             | NodeStoreError::Uninitialized
-            | NodeStoreError::Journal(_)
+            | NodeStoreError::Storage(_)
             | NodeStoreError::ClockJump
             | NodeStoreError::WriterPoisoned
             | NodeStoreError::Completion(_)

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE duty SET channel = ? WHERE setup = ?;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "7634264be27d9c14904debeb4ff6d04f68912bbe8710550bad264782c8fd206c"
+}

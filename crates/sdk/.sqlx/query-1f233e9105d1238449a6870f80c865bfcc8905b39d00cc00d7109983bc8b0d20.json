@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT count(*) AS \"objects!\" FROM sqlite_schema;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "objects!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "1f233e9105d1238449a6870f80c865bfcc8905b39d00cc00d7109983bc8b0d20"
+}

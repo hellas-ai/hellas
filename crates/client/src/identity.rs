@@ -3,6 +3,7 @@ use anyhow::{Context, bail};
 use hellas_attestation::AssertionCounterStore;
 use hellas_auth::signature::verify_digest_signature;
 use hellas_auth::{Digest, ProducerSigningKey, PublicKey};
+use hellas_private::Durability;
 use hellas_rpc::{
     DagCborDecoder, PlatformCredential, ProviderGenesisStatement, RootKind, RootProof,
     SignedProviderGenesis,
@@ -88,7 +89,16 @@ fn create_root(_installation_nonce: [u8; 32]) -> anyhow::Result<PlatformRoot> {
 }
 
 fn create(path: &Path) -> anyhow::Result<LocalIdentity> {
-    let node_key = ProducerSigningKey::generate();
+    create_with(path, ProducerSigningKey::generate())
+}
+
+/// Create an identity whose node key a fixture chose.
+#[cfg(any(test, feature = "test-support"))]
+pub fn create_for_test(path: &Path, node_key: ProducerSigningKey) -> LocalIdentity {
+    create_with(path, node_key).expect("fixture identity")
+}
+
+fn create_with(path: &Path, node_key: ProducerSigningKey) -> anyhow::Result<LocalIdentity> {
     let transport_key = SecretKey::generate();
     let installation_nonce = rand::random();
     let root = Arc::new(create_root(installation_nonce)?);
@@ -280,8 +290,9 @@ fn persist(path: &Path, stored: &StoredIdentity) -> anyhow::Result<bool> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    hellas_private::create_dir_all_durable(dir)
-        .with_context(|| format!("failed to create identity directory {}", dir.display()))?;
+    Durability::Power
+        .create_dir_all(dir)
+        .with_context(|| format!("failed to open identity directory {}", dir.display()))?;
     let mut temp = hellas_private::private_tempfile(dir, ".identity-", ".tmp")
         .with_context(|| format!("failed to create temporary identity in {}", dir.display()))?;
     hellas_private::require_secret_file(temp.as_file(), path)?;
@@ -309,7 +320,7 @@ use hellas_kernel::SoftPasskey;
 pub fn principal(home: &Path) -> anyhow::Result<SoftPasskey> {
     let path = home.join(PRINCIPAL_KEY);
     if !path.try_exists()? {
-        hellas_private::create_dir_all_durable(home)?;
+        Durability::Power.create_dir_all(home)?;
         let secret = loop {
             let secret = rand::random::<[u8; 32]>();
             if SoftPasskey::from_secret_scalar(secret).is_ok() {
@@ -326,6 +337,11 @@ pub fn principal(home: &Path) -> anyhow::Result<SoftPasskey> {
         }
     }
     load_principal(&path)
+}
+
+/// Read the home principal without ever creating a replacement key.
+pub fn existing_principal(home: &Path) -> anyhow::Result<SoftPasskey> {
+    load_principal(&home.join(PRINCIPAL_KEY))
 }
 
 pub fn load_principal(path: &Path) -> anyhow::Result<SoftPasskey> {

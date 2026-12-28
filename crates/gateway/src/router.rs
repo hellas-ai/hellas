@@ -1,10 +1,11 @@
 //! One exact route table for all HTTP presentations.
 use crate::{
-    GatewayResult, Presentation, Route, WorkExecutionBackend, path_error, route::RouteExecution,
-    routing::Routing,
+    BackendInfo, GatewayResult, Presentation, Route, WorkExecutionBackend, path_error,
+    route::RouteExecution, routing::Routing,
 };
 use axum::{
-    Json, Router, body::Body, extract::Request, http::StatusCode, response::Response, routing::get,
+    Extension, Json, Router, body::Body, extract::Request, http::StatusCode, response::Response,
+    routing::get,
 };
 use hellas_client::model::{ModelPackage, ModelSpec};
 use std::{
@@ -14,6 +15,16 @@ use std::{
 
 pub type Models = BTreeMap<ModelSpec, Result<BTreeMap<String, Arc<ModelPackage>>, String>>;
 use tower::ServiceExt;
+
+/// Live execution handle bound to each incoming HTTP request alongside its
+/// snapshot's router so reloads never split route selection from execution.
+#[derive(Clone)]
+pub struct ActiveWork(pub Arc<dyn WorkExecutionBackend>);
+
+/// Bind a standalone [`WorkExecutionBackend`] handle onto a router built by [`with_models`].
+pub fn bind_work(router: Router, work: Arc<dyn WorkExecutionBackend>) -> Router {
+    router.layer(Extension(ActiveWork(work)))
+}
 
 pub async fn router(
     routes: Vec<Route>,
@@ -49,23 +60,25 @@ pub async fn router(
                 .map_err(|error| crate::GatewayError::Presentation(error.into()))?),
         );
     }
-    let (router, errors) = with_models(routes, work, jobs, memory, &models).await?;
+    let (router, errors) = with_models(routes, &backends, jobs, memory, &models).await?;
     if let Some(error) = errors.into_values().next() {
         return Err(crate::GatewayError::Presentation(error.into()));
     }
-    Ok(router)
+    Ok(bind_work(router, work))
 }
 
-/// Assemble presentations from prepared packages. Failed packages retain their
-/// route keys and answer 503 while the operator repairs the live document.
+/// Assemble presentations from prepared packages and validated backend metadata.
+/// Failed packages retain their route keys and answer 503 while the operator
+/// repairs the live document. Callers attach the live [`ActiveWork`] per request
+/// (from one daemon snapshot) or bind one via [`bind_work`].
 pub async fn with_models(
     routes: Vec<Route>,
-    work: Arc<dyn WorkExecutionBackend>,
+    backends: &[BackendInfo],
     jobs: Arc<crate::jobs::Jobs>,
     memory: Arc<crate::RoutingState>,
     models: &Models,
 ) -> GatewayResult<(Router, BTreeMap<String, String>)> {
-    let routing = Routing::new(routes, work.clone(), memory)?;
+    let routing = Routing::new(routes, backends, memory)?;
     let model_ids: BTreeSet<_> = routing
         .routes
         .iter()
@@ -99,10 +112,7 @@ pub async fn with_models(
                     .clone(),
                 _ => BTreeMap::new(),
             };
-            let execution = Arc::new(RouteExecution {
-                work: work.clone(),
-                packages,
-            });
+            let execution = Arc::new(RouteExecution { packages });
             Ok(match &route.presentation {
                 Presentation::Model {
                     model,
@@ -210,6 +220,13 @@ async fn dispatch(
     jobs: Arc<crate::jobs::Jobs>,
     request: Request,
 ) -> Response {
+    let Some(ActiveWork(work)) = request.extensions().get::<ActiveWork>().cloned() else {
+        return path_error(
+            request.uri().path(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "gateway work backend is not bound",
+        );
+    };
     let job = match jobs.admit(&crate::jobs::Request {
         origin: request
             .extensions()
@@ -270,6 +287,7 @@ async fn dispatch(
             .copied(),
         connection,
         job,
+        work,
     ) {
         Ok(selected) => selected,
         Err(failure) => {

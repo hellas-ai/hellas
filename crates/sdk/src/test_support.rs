@@ -95,11 +95,11 @@ pub(crate) async fn application_profile(
     administrator: &hellas_auth::authority::CredentialSecret,
     subject: hellas_auth::authority::PrincipalId,
     allowance: hellas_auth::authority::GrantId,
-) -> std::sync::Arc<crate::node_control::profile::ClientProfile> {
+) -> std::sync::Arc<hellas_client::grant::profile::ClientProfile> {
     let credential =
         crate::test_node::execution_credential(node, administrator, subject, allowance).await;
     let caller = hellas_authority::test_support::session(node, administrator).await;
-    std::sync::Arc::new(crate::node_control::profile::ClientProfile {
+    std::sync::Arc::new(hellas_client::grant::profile::ClientProfile {
         authority: caller.authority(),
         authorization: crate::test_node::EXECUTION_AUTHORIZATION,
         credential,
@@ -134,13 +134,22 @@ impl PaidFixture {
     }
 
     pub fn with_funding(network: NetworkId, coins: [u8; 2]) -> Self {
+        Self::with_client_owner(network, coins, None)
+    }
+
+    pub fn with_client_owner(network: NetworkId, coins: [u8; 2], owner: Option<Key>) -> Self {
         let root = tempfile::tempdir().unwrap();
         let channel_policy = PaidChannelPolicy::one_way(40, 40);
         let mut terms = hellas_channel::test_support::channel::payment_terms();
-        terms.parties = Parties::new(
-            PartyKeys::sole(signer(1).party_key()),
-            PartyKeys::sole(signer(2).party_key()),
-        );
+        let client_party = match owner {
+            Some(owner) => PartyKeys::new(
+                owner,
+                signer(1).party_key(),
+                hellas_kernel::CoinDelegation::Plain(signer(1).party_key()),
+            ),
+            None => PartyKeys::sole(signer(1).party_key()),
+        };
+        terms.parties = Parties::new(client_party, PartyKeys::sole(signer(2).party_key()));
         terms.horizon = BlockHeight::new(HORIZON);
         terms.timing.admission = 49;
         terms.timing.evidence = terms.timing.admission
@@ -166,14 +175,7 @@ impl PaidFixture {
         };
         let descriptor = policy.admit(proposal.edge(), terms).unwrap();
         let value = terms.side.iter().map(|s| s.cap + s.deposit).sum();
-        let payment = edge(
-            value,
-            0,
-            signer(1).party_key(),
-            signer(2).party_key(),
-            payment_terms_hash(terms),
-            0b1100,
-        );
+        let payment = edge(value, 0, &terms.parties, payment_terms_hash(terms), 0b1100);
         let config = WorkConfig {
             chain: chain_dir(root.path(), network),
         };
@@ -196,7 +198,7 @@ impl PaidFixture {
         let root = self.root.path().join(name);
         let location = StoreLocation::for_test(&root);
         let content = hellas_channel::test_support::channel::content_store(&root).await;
-        let store = ChannelStore::open(
+        let store = ChannelStore::open_fixture(
             &location,
             self.descriptor.channel().clone(),
             if role == Role::Client {
@@ -216,6 +218,75 @@ impl PaidFixture {
         .unwrap();
         content.finish_recovery().await.unwrap();
         store
+    }
+
+    pub async fn write_completed_client_setup(
+        &self,
+        root: &StoreLocation,
+        provider_node: iroh::EndpointId,
+    ) -> SetupOrigin {
+        use hellas_channel::model::offer::{PaidOffer, SignedPaidOffer};
+        use hellas_channel::work_store::{SetupRecord, SetupStore};
+        use hellas_kernel::{Auth, Authority, PartyAuth};
+
+        let verifier = Secp256k1Verifier::new();
+        let mut store = SetupStore::open(
+            root,
+            self.config.network(),
+            self.proposal.setup_id(),
+            Side::A,
+            &verifier,
+        )
+        .await
+        .unwrap();
+        let one = self.proposal.clone();
+        let sig_a = signer(1).sign(one.consent(Side::A, Authority::Signer));
+        let two = one
+            .sign(Side::A, PartyAuth::signer(Auth::native(sig_a)))
+            .unwrap();
+        let sig_b = signer(2).sign(two.consent(Side::B, Authority::Signer));
+        let three = two
+            .clone()
+            .sign(Side::B, PartyAuth::signer(Auth::native(sig_b)))
+            .unwrap();
+        let signed = SignedPaidOffer::sign(
+            PaidOffer {
+                provider: enrollment(provider_node).0,
+                proposal: self.proposal.clone(),
+                policy: self.policy.clone(),
+                addresses: vec![],
+            },
+            &signer(2),
+        )
+        .unwrap();
+        let payload = hellas_channel::test_support::channel::payload_at(1);
+        let edge = self.descriptor.channel().edge();
+        for record in [
+            SetupRecord::Offer {
+                peer: *provider_node.as_bytes(),
+                offer: Box::new(signed),
+            },
+            SetupRecord::ArmedBundle {
+                bundle: two.encode(),
+                close_descriptor: Box::new(self.descriptor.clone()),
+            },
+            SetupRecord::Bundle {
+                bundle: three.encode(),
+            },
+            SetupRecord::Complete {
+                edge,
+                origin_height: 1,
+                origin_payload: payload,
+            },
+        ] {
+            store.commit(record, &verifier).await.unwrap();
+        }
+        store.close().await;
+        SetupOrigin {
+            edge,
+            height: 1,
+            payload,
+        }
     }
 
     /// One fresh certified read of the fixture channel at `height`.
@@ -300,14 +371,7 @@ impl PaidFixture {
     }
 }
 
-fn edge(
-    value: u64,
-    reserve: u64,
-    party_a: Key,
-    party_b: Key,
-    terms: TermsHash,
-    allowed: u8,
-) -> Edge {
+fn edge(value: u64, reserve: u64, parties: &Parties, terms: TermsHash, allowed: u8) -> Edge {
     // Canonical kernel edges, including their close permissions.
     let mut bytes = vec![1, 5];
     bytes.extend_from_slice(&value.to_be_bytes());
@@ -317,11 +381,18 @@ fn edge(
     bytes.extend_from_slice(&[1, 1]);
     bytes.extend_from_slice(&HORIZON.to_be_bytes());
     bytes.extend_from_slice(&[1, 3]);
-    // Each party: owner, signer, and an absent payout delegate.
-    for party in [party_a, party_b] {
-        bytes.extend_from_slice(&party.to_bytes());
-        bytes.extend_from_slice(&party.to_bytes());
-        bytes.push(0);
+    for side in [Side::A, Side::B] {
+        let party = parties.get(side);
+        bytes.extend_from_slice(&party.owner().to_bytes());
+        bytes.extend_from_slice(&party.signer().to_bytes());
+        match party.payout_delegation() {
+            hellas_kernel::CoinDelegation::None => bytes.push(0),
+            hellas_kernel::CoinDelegation::Plain(key) => {
+                bytes.push(1);
+                bytes.extend_from_slice(&key.to_bytes());
+            }
+            hellas_kernel::CoinDelegation::Scoped(..) => unreachable!(),
+        }
     }
     bytes.extend_from_slice(terms.as_bytes());
     bytes.push(allowed);
@@ -465,7 +536,7 @@ pub async fn upload_frames(
 
 /// A one-backend daemon fixture; production callers supply the document's map.
 pub fn gateway(
-    backend: crate::Backend,
+    target: crate::node::Target,
     evaluator: Option<String>,
     signer: std::sync::Arc<hellas_auth::ProducerSigningKey>,
 ) -> std::sync::Arc<crate::ExecutorGateway> {
@@ -473,7 +544,7 @@ pub fn gateway(
         [(
             "test".into(),
             crate::BackendEntry {
-                backend,
+                target: Ok(target),
                 evaluator,
                 max_in_flight: std::num::NonZeroUsize::new(32).unwrap(),
             },
@@ -528,4 +599,22 @@ impl hellas_attestation::AssertionCounterStore for SoftwareOnly {
     fn advance(&self, _: &[u8; 33], _: u32) -> Result<(), hellas_attestation::AttestationError> {
         unreachable!("software provider issued an App Attest assertion")
     }
+}
+
+/// A real endpoint on an ephemeral loopback port, serving `alpns`.
+pub(crate) async fn loopback(key: iroh::SecretKey, alpns: Vec<Vec<u8>>) -> iroh::Endpoint {
+    iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .secret_key(key)
+        .alpns(alpns)
+        .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+        .unwrap()
+        .bind()
+        .await
+        .unwrap()
+}
+
+/// The sockets `endpoint` really bound, without discovery.
+pub(crate) fn bound_addr(endpoint: &iroh::Endpoint) -> iroh::EndpointAddr {
+    let sockets = endpoint.bound_sockets().into_iter();
+    iroh::EndpointAddr::from_parts(endpoint.id(), sockets.map(iroh::TransportAddr::Ip))
 }

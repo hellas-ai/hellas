@@ -65,6 +65,18 @@ fn accepted_id(response: AcceptWorkResponse) -> Digest {
     };
     Digest::from_bytes(accepted.work_id.try_into().unwrap())
 }
+/// Accept the first signed request and wait until the backend takes it.
+async fn start_job(
+    service: &GrantService,
+    work: &super::GrantWork,
+    backend: &Backend,
+) -> (GrantJobAuthorizationV1, Digest) {
+    let (request, authorization) = request(service, 1).await;
+    let id = accepted_id(accept_grant(work, &request, &principal(1).1).await);
+    backend.started.notified().await;
+    (authorization, id)
+}
+
 fn refusal(response: AcceptWorkResponse) -> GrantRefusalCode {
     let refused = match response.outcome {
         Some(accept_work_response::Outcome::Refused(refused)) => refused,

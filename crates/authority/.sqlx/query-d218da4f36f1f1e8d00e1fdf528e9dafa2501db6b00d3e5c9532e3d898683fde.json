@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n    node,\n    spec,\n    usage\nFROM provider_budget;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "node",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_budget",
+            "name": "node"
+          }
+        }
+      },
+      {
+        "name": "spec",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_budget",
+            "name": "spec"
+          }
+        }
+      },
+      {
+        "name": "usage",
+        "ordinal": 2,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_budget",
+            "name": "usage"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "d218da4f36f1f1e8d00e1fdf528e9dafa2501db6b00d3e5c9532e3d898683fde"
+}

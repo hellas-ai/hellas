@@ -9,11 +9,9 @@ use hellas_channel::test_support::{
     backend::{Backend, Completion, Reply},
     network, principal,
 };
+use hellas_client::grant::profile::ClientProfile;
+use hellas_client::grant::{GrantSessionOptions, UnpinnedOffer};
 use hellas_rpc::{Assurance, Retention, protocol::invocation::PreparedInvocation};
-use hellas_sdk::{
-    grant_client::{GrantSessionOptions, UnpinnedOffer},
-    node_control::profile::ClientProfile,
-};
 
 use std::{
     sync::{Arc, atomic::AtomicUsize},

@@ -36,26 +36,11 @@ async fn a_vendor_server_error_is_free_and_does_not_fault_the_route() {
     backend.finish.release();
     service.drain().await.unwrap();
     let state = snapshot(&service).await;
-    assert_eq!(
-        state
-            .ledger()
-            .node(BudgetNode::Machine.key())
-            .unwrap()
-            .counter(Meter::OutputTokens, Window::Total)
-            .used,
-        0
-    );
+    assert_eq!(state.used(BudgetNode::Machine, Meter::OutputTokens), 0);
     let health = state.resource_health(resource).unwrap();
     assert!(!health.quarantined);
     assert_eq!(
-        state
-            .channel(a.channel_id)
-            .unwrap()
-            .job_book()
-            .terminal_by_id(work)
-            .unwrap()
-            .outcome
-            .outcome,
+        state.terminal(a.channel_id, work).outcome,
         GrantOutcome::Finished
     );
     assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
@@ -68,16 +53,7 @@ async fn late_settlement_fails_the_job_but_keeps_verified_usage_without_faulting
     let dir = tempfile::tempdir().unwrap();
     let node = Node::bootstrap(dir.path())
         .with_allowance(Allowance::chat(ids::ALLOWANCE, FRIEND))
-        .with_grant(
-            ids::FRIEND_GRANT,
-            Rights::new(authority(), FRIEND)
-                .allow(
-                    crate::grant_service::WORK_EXECUTE,
-                    crate::grant_service::allowance_resource(authority(), ids::ALLOWANCE),
-                )
-                .valid_until(UnixMillis(u64::MAX))
-                .build(),
-        )
+        .with_grant(ids::FRIEND_GRANT, friend_execution())
         .build()
         .await;
     let backend = Backend {
@@ -112,31 +88,13 @@ async fn late_settlement_fails_the_job_but_keeps_verified_usage_without_faulting
         .unwrap();
     assert_eq!(exchange.row, 11);
     assert_eq!(exchange.observed.unwrap().output, 2);
-    assert_eq!(
-        state
-            .ledger()
-            .reserved(BudgetNode::Machine.key(), Meter::Requests),
-        0
-    );
-    assert_eq!(
-        state
-            .ledger()
-            .node(BudgetNode::Machine.key())
-            .unwrap()
-            .counter(Meter::OutputTokens, Window::Total)
-            .used,
-        2
-    );
+    assert_eq!(state.reserved(BudgetNode::Machine, Meter::Requests), 0);
+    assert_eq!(state.used(BudgetNode::Machine, Meter::OutputTokens), 2);
     let health = state.resource_health(resource).unwrap();
     assert!(!health.quarantined);
     assert_eq!(
         state
-            .channel(request.authorization.channel_id)
-            .unwrap()
-            .job_book()
-            .terminal_by_id(request.work())
-            .unwrap()
-            .outcome
+            .terminal(request.authorization.channel_id, request.work())
             .outcome,
         GrantOutcome::Failed
     );
@@ -157,16 +115,7 @@ async fn metered_https_health_requests_do_not_quarantine_generation() {
     let resource = allowance.definition.policies[0].resource;
     let node = Node::bootstrap(dir.path())
         .with_allowance(allowance)
-        .with_grant(
-            ids::FRIEND_GRANT,
-            Rights::new(authority(), FRIEND)
-                .allow(
-                    crate::grant_service::WORK_EXECUTE,
-                    crate::grant_service::allowance_resource(authority(), ids::ALLOWANCE),
-                )
-                .valid_until(UnixMillis(u64::MAX))
-                .build(),
-        )
+        .with_grant(ids::FRIEND_GRANT, friend_execution())
         .build()
         .await;
     #[derive(Clone)]

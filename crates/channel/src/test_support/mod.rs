@@ -5,11 +5,33 @@ use hellas_auth::{Digest, ProducerSigningKey, PublicKey};
 use hellas_kernel::NetworkId;
 use hellas_rpc::*;
 
+/// Child process tests stop the client at an exact signed exchange boundary.
+pub static PAID_STEP: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+pub(crate) fn paid_step(name: &str) {
+    if let Some(observe) = PAID_STEP.get() {
+        observe(name);
+    }
+}
+
 /// Bound for a hung wait, not a performance requirement. CI runs many suites at
 /// once on shared machines, where a step can take ten times its quiet duration;
 /// the properties under test never depend on how fast that is, only on the
 /// awaited event happening at all. A guard costs time only on a real hang.
 pub const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Signal the parent after a durable funding step, keeping every lock held
+/// until the parent kills this buyer process.
+pub fn funding_step(step: &str) {
+    if std::env::var("HELLAS_TEST_FUNDING_STOP").as_deref() == Ok(step) {
+        let path =
+            std::env::var_os("HELLAS_TEST_FUNDING_READY").expect("funding child readiness path");
+        std::fs::write(path, step).expect("signal funding child readiness");
+        loop {
+            std::thread::park();
+        }
+    }
+}
 
 /// A context of the real commonware tokio runtime, for tests of services that
 /// hold one. It does not simulate time. The runtime starts once per test
@@ -318,8 +340,27 @@ pub fn upload_failure(
 }
 pub mod backend;
 pub mod channel;
+pub mod crash;
 pub mod transport;
 pub use hellas_auth::{
     assert_err,
     test_support::{Actor, Rights, actors},
 };
+
+/// Damage a private paid fixture without the live writer's integrity checks.
+/// Never creates a replacement database when a test uses the wrong root.
+pub async fn alter_paid_facts(root: &std::path::Path, sql: &'static str) {
+    use sqlx::Connection as _;
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(root.join(crate::work_store::facts::DATABASE))
+        .foreign_keys(false);
+    let mut db = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "fixture corruption explicitly breaks the production schema"
+    )]
+    sqlx::raw_sql(sql).execute(&mut db).await.unwrap();
+    db.close().await.unwrap();
+}

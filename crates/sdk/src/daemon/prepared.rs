@@ -1,19 +1,15 @@
 //! A validated candidate owns sockets and models; storage opens only at activation.
 use super::*;
-use hellas_gateway::{
-    BackendInfo, ComputeEvent, WorkFetchRequest, WorkGatewayError, WorkOutputStream,
-    WorkShutdownError,
-};
-use std::sync::OnceLock;
+use hellas_gateway::BackendInfo;
 
 pub(super) struct Prepared {
     pub revision: Revision,
     pub document: Document,
     pub models: hellas_gateway::router::Models,
     pub index: BTreeMap<String, runtime::ModelIndex>,
-    pub entries: BTreeMap<String, runtime::PreparedBackend>,
+    pub entries: BTreeMap<String, BackendEntry>,
     pub reuse: BTreeSet<String>,
-    pub work: Arc<PreparedWork>,
+    pub info: Vec<BackendInfo>,
     pub routers: BTreeMap<String, Router>,
     pub listeners: BTreeMap<String, Arc<BoundListener>>,
 }
@@ -30,8 +26,7 @@ impl Prepared {
         }
         let old = core.snapshot.load_full();
         for (id, entry) in &self.entries {
-            if let runtime::PreparedBackend::Ready(entry) = entry
-                && let crate::BackendState::Unavailable(error) = &entry.backend.state
+            if let Err(error) = &entry.target
                 && !(old.document.backends.get(id) == self.document.backends.get(id)
                     && old
                         .work
@@ -41,7 +36,7 @@ impl Prepared {
                 return Err(format!("backend {id}: {error}").into());
             }
         }
-        let configuration = self.document.configuration(&self.work.info, &self.models)?;
+        let configuration = self.document.configuration(&self.info, &self.models)?;
         let allowed: BTreeSet<_> = self
             .document
             .listeners
@@ -58,17 +53,14 @@ impl Prepared {
             .entries
             .iter()
             .filter(|(id, _)| allowed.contains(id))
-            .filter_map(|(_, entry)| match entry {
-                runtime::PreparedBackend::Ready(entry) => {
-                    Some((&entry.backend, entry.evaluator.as_deref()))
-                }
-                runtime::PreparedBackend::Paid { .. } => None,
+            .filter_map(|(_, entry)| {
+                Some((entry.target.as_ref().ok()?, entry.evaluator.as_deref()))
             })
             .collect();
-        for info in &self.work.info {
+        for info in &self.info {
             if self.reuse.contains(&info.id) && allowed.contains(&info.id) {
                 executable.push((
-                    old.work.backend(&info.id).expect("reused backend"),
+                    old.work.target(&info.id).expect("reused backend"),
                     info.evaluator.as_deref(),
                 ));
             }
@@ -89,7 +81,7 @@ impl Prepared {
                 let error = configuration_error(error, &prepared.document.redacted().1).to_string();
                 prepared.entries.insert(
                     id.clone(),
-                    runtime::PreparedBackend::unavailable(&prepared.document.backends[&id], error),
+                    BackendEntry::unavailable(&prepared.document.backends[&id], error),
                 );
                 prepared.reuse.remove(&id);
             }
@@ -103,15 +95,7 @@ impl Prepared {
                 Err(error) => {
                     let error =
                         configuration_error(error, &prepared.document.redacted().1).to_string();
-                    let runtime::PreparedBackend::Ready(entry) =
-                        runtime::PreparedBackend::unavailable(
-                            &prepared.document.backends[&id],
-                            error,
-                        )
-                    else {
-                        unreachable!()
-                    };
-                    *entry
+                    BackendEntry::unavailable(&prepared.document.backends[&id], error)
                 }
             };
             entries.insert(id, entry);
@@ -127,17 +111,14 @@ impl Prepared {
             }
         }
         let old = core.snapshot.load_full();
-        let work = ExecutorGateway::prepare_identified(
+        let work = ExecutorGateway::prepare(
             entries,
             core.runtime.options.signer.clone(),
             core.jobs.clone(),
             Some(&old.work),
             &prepared.reuse,
-            &prepared.work.info,
-        );
-        assert!(
-            prepared.work.active.set(work.clone()).is_ok(),
-            "candidate activates once"
+            &prepared.info,
+            Some(core.runtime.grant_channels()),
         );
         Arc::new(Snapshot {
             revision: prepared.revision,
@@ -146,57 +127,5 @@ impl Prepared {
             routers: prepared.routers,
             listeners: prepared.listeners,
         })
-    }
-}
-
-/// Model loading needs resolved backend metadata. Requests become reachable only
-/// after activation installs the executor and the core publishes its snapshot.
-pub(super) struct PreparedWork {
-    pub info: Vec<BackendInfo>,
-    active: OnceLock<Arc<ExecutorGateway>>,
-}
-impl PreparedWork {
-    pub fn new(info: Vec<BackendInfo>) -> Arc<Self> {
-        Arc::new(Self {
-            info,
-            active: OnceLock::new(),
-        })
-    }
-    fn active(&self) -> &ExecutorGateway {
-        self.active.get().expect("published candidate is active")
-    }
-}
-impl WorkExecutionBackend for PreparedWork {
-    fn backends(&self) -> Vec<BackendInfo> {
-        self.active
-            .get()
-            .map_or_else(|| self.info.clone(), |work| work.backends())
-    }
-    fn max_steps<'a>(
-        &'a self,
-        backend: &'a str,
-        request_job: &'a hellas_gateway::jobs::Job,
-    ) -> futures::future::BoxFuture<'a, std::result::Result<Option<u64>, WorkGatewayError>> {
-        self.active().max_steps(backend, request_job)
-    }
-    fn fetch(
-        &self,
-        backend: &str,
-        job: Arc<hellas_gateway::jobs::Job>,
-        request: WorkFetchRequest,
-    ) -> std::result::Result<WorkOutputStream<hellas_rpc::output::OutputEvent>, WorkGatewayError>
-    {
-        self.active().fetch(backend, job, request)
-    }
-    fn run(
-        &self,
-        backend: &str,
-        job: Arc<hellas_gateway::jobs::Job>,
-        input: hellas_client::model::ComputeJob,
-    ) -> std::result::Result<WorkOutputStream<ComputeEvent>, WorkGatewayError> {
-        self.active().run(backend, job, input)
-    }
-    fn drain(&self) -> futures::future::BoxFuture<'_, std::result::Result<(), WorkShutdownError>> {
-        self.active().drain()
     }
 }

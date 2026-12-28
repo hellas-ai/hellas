@@ -134,6 +134,11 @@ impl Access {
         if Some(binding.client) != ChannelClient::of(self.caller(store, now)?).ok() {
             return Err(AuthorityError::Denied.into());
         }
+        // A reset retires the old channel for execution and delivery. Its
+        // admission and accounting facts remain available for settlement.
+        if store.state().generation(binding.grant) != Some(binding.generation) {
+            return Err(GrantError::Generation.into());
+        }
         Ok(expires)
     }
     pub(crate) fn authorize(

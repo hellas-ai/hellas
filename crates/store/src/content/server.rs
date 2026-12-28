@@ -112,7 +112,9 @@ fn status(error: Error) -> WireStatus {
         Error::Invalid(message) => (WireCode::InvalidArgument, message),
         Error::Database(_) => (WireCode::InvalidArgument, "content database"),
         Error::StoredPin(_) => (WireCode::InvalidArgument, "stored pin"),
-        Error::Legacy | Error::Migration(_) => (WireCode::Internal, "content database failed"),
+        Error::Incompatible | Error::Migration(_) => {
+            (WireCode::Internal, "content database failed")
+        }
         Error::Io(_) => (WireCode::Internal, "content IO failed"),
         Error::Remote(code) => (code, "remote content operation failed"),
     };

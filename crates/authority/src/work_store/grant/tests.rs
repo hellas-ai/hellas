@@ -20,6 +20,7 @@ use crate::test_support::*;
 mod budgets;
 mod catalogue;
 mod configuration;
+mod crash;
 mod input_tokens;
 mod paid_policy;
 mod pricing;
@@ -33,14 +34,32 @@ enum PolicyCopy {
 }
 impl PolicyCopy {
     const ALL: [Self; 3] = [Self::Catalogue, Self::Current, Self::History];
-    fn get_mut(self, snapshot: &mut serde_json::Value) -> &mut serde_json::Value {
-        let pointer = match self {
-            Self::Catalogue => "/catalogue/0",
-            Self::Current => "/grants/0/policies/0",
-            Self::History => "/history/0/policies/0",
-        };
-        snapshot.pointer_mut(pointer).unwrap()
+    fn get_mut(self, state: &mut super::State) -> &mut GrantPolicy {
+        match self {
+            Self::Catalogue => state.catalogue.values_mut().next().unwrap(),
+            Self::Current => &mut state.grants.values_mut().next().unwrap().policies[0],
+            Self::History => &mut state.history.values_mut().next().unwrap().policies[0],
+        }
     }
+}
+
+/// Exercise the cold reader on deliberately inconsistent current rows.
+async fn reopen_facts(state: &super::State) -> Result<super::State, NodeStoreError> {
+    use super::{
+        database::ProviderDb,
+        db::{Database, Owner},
+    };
+    let root = tempfile::tempdir().unwrap();
+    let directory = StoreLocation::for_test(root.path());
+    let mut db = ProviderDb {
+        inner: Database::open(&directory, Owner::Provider, true)
+            .await
+            .unwrap(),
+        revision: 0,
+    };
+    db.commit(None, state, true).await.unwrap();
+    db.inner.close().await;
+    ProviderDb::inspect(&directory, state.network(), state.authority().authority()).await
 }
 
 fn standing_query(store: &NodeStore) -> crate::model::grant::standing::StandingLocator {
@@ -59,7 +78,7 @@ async fn standing(store: &mut NodeStore) -> crate::model::grant::standing::Stand
         .unwrap()
 }
 
-fn work_node(path: &std::path::Path) -> Node {
+pub(super) fn work_node(path: &std::path::Path) -> Node {
     use {crate::test_support::ids, hellas_channel::test_support::actors::FRIEND};
     Node::bootstrap(path)
         .with_grant(
@@ -75,29 +94,33 @@ fn work_node(path: &std::path::Path) -> Node {
         .with_allowance(Allowance::chat(ids::ALLOWANCE, FRIEND))
 }
 
+async fn open_client(
+    path: &std::path::Path,
+    a: &GrantJobAuthorizationV1,
+) -> Result<crate::work_store::grant::GrantClientStore, NodeStoreError> {
+    use crate::work_store::grant::{GrantChannelState, GrantClientStore};
+    GrantClientStore::open(
+        &StoreLocation::for_test(path),
+        network(),
+        hellas_channel::test_support::software_enrollment(2, [2; 32]),
+        GrantChannelState {
+            id: a.channel_id,
+            grant: a.grant_id,
+            generation: a.generation,
+            client: hellas_channel::test_support::channel_client(principal(1).0),
+        },
+        UnixMillis(1_000),
+    )
+    .await
+}
+
 #[tokio::test]
-async fn client_replays_its_journal_after_a_cancelled_append() {
-    use hellas_authority::work_store::grant::{GrantChannelState, GrantClientStore};
+async fn client_reconciles_an_acceptance_after_a_cancelled_commit() {
     let dir = tempfile::tempdir().unwrap();
     let (mut provider, application) = setup(&dir.path().join("provider")).await;
     let offer = standing(&mut provider).await.offer;
     let (a, sig, input) = proposal(&provider, 1);
-    let channel = GrantChannelState {
-        id: a.channel_id,
-        grant: a.grant_id,
-        generation: 0,
-        client: hellas_channel::test_support::channel_client(principal(1).0),
-    };
-    let location = StoreLocation::for_test(&dir.path().join("client"));
-    let mut client = GrantClientStore::open(
-        &location,
-        network(),
-        hellas_channel::test_support::software_enrollment(2, [2; 32]),
-        channel,
-        UnixMillis(1_000),
-    )
-    .await
-    .unwrap();
+    let mut client = open_client(&dir.path().join("client"), &a).await.unwrap();
     client
         .propose(&offer, a, &input, &principal(1).1, UnixMillis(1_000), None)
         .await
@@ -114,13 +137,13 @@ async fn client_replays_its_journal_after_a_cancelled_append() {
         )
         .await
         .unwrap();
-    // A gateway deadline drops the session future while the append is in flight.
+    // A gateway deadline drops the session future while the commit is in flight.
     let (started, release) = client.pause_next_statement().await;
     {
         let mut cancelled = std::pin::pin!(client.accepted(work, accepted, UnixMillis(1_000)));
         tokio::select! {
             entered = started => entered.unwrap(),
-            result = &mut cancelled => panic!("append completed before cancellation: {result:?}"),
+            result = &mut cancelled => panic!("commit completed before cancellation: {result:?}"),
         }
         assert!(futures::poll!(&mut cancelled).is_pending());
     }
@@ -134,17 +157,17 @@ async fn client_replays_its_journal_after_a_cancelled_append() {
 }
 
 #[tokio::test]
-async fn acceptance_appends_exactly_one_frame() {
+async fn acceptance_commits_exactly_once() {
     use {crate::test_support::ids, hellas_channel::test_support::actors::FRIEND};
     let directory = tempfile::tempdir().unwrap();
     let mut node = work_node(directory.path()).build().await;
     let request = node.proposal(FRIEND, ids::ALLOWANCE, 1);
-    let before = node.store.journal_len();
+    let before = node.store.commit_count();
     let signature = node
         .accept(FRIEND, ids::FRIEND_GRANT, &request)
         .await
         .unwrap();
-    let after = node.store.journal_len();
+    let after = node.store.commit_count();
     assert_eq!(after, before + 1);
     node.now = UnixMillis(1001);
     assert_eq!(
@@ -153,7 +176,7 @@ async fn acceptance_appends_exactly_one_frame() {
             .unwrap(),
         signature
     );
-    assert_eq!(node.store.journal_len(), after);
+    assert_eq!(node.store.commit_count(), after);
 }
 
 #[tokio::test]
@@ -233,24 +256,15 @@ fn ask(work: Digest, leaf: BudgetNode, charge: Charge) -> Ask {
 }
 
 impl super::State {
-    /// This state after only a clock frame at `now`, as a live service ticks it.
+    /// This state after only a clock advance at `now`, as a live service ticks it.
     pub(crate) fn at(&self, now: UnixMillis) -> Self {
         let mut state = self.clone();
-        state
-            .apply(
-                &super::state::Frame {
-                    namespace: super::state::JOURNAL_NAMESPACE.into(),
-                    now,
-                    changes: vec![Change::Clock],
-                },
-                false,
-            )
-            .unwrap();
+        state.apply_changes::<false>(now, &[Change::Clock]).unwrap();
         state
     }
 }
 
-// Raw transitions are test fixtures for journal/accounting invariants, never host APIs.
+// Raw transitions are test fixtures for accounting invariants, never host APIs.
 use super::state::Change;
 impl NodeStore {
     pub(crate) async fn configure_resource(
@@ -306,4 +320,92 @@ impl NodeStore {
     ) -> Result<(), NodeStoreError> {
         self.commit(now, Change::RepairResource(id), true).await
     }
+}
+
+#[tokio::test]
+async fn ownership_recovery_preserves_spent_usage_pending_jobs_and_nonce_history() {
+    use hellas_auth::assert_err;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, app) = setup(dir.path()).await;
+    let (p1, s1, in1) = proposal(&store, 1);
+    accept(&mut store, &app, (p1, s1, &in1), 1000)
+        .await
+        .unwrap();
+    let id1 = grant_work_id(network(), &p1);
+    dispatch(&mut store, &app, (p1.channel_id, id1), 1000)
+        .await
+        .unwrap();
+    let obs = Usage::Observed(Charge([1, 0, 0, 0, 0, 0, 0]));
+    finish(
+        &mut store,
+        (p1.channel_id, id1),
+        GrantOutcome::Failed,
+        obs,
+        false,
+        1000,
+    )
+    .await
+    .unwrap();
+    let (p2, s2, in2) = proposal(&store, 2);
+    accept(&mut store, &app, (p2, s2, &in2), 1000)
+        .await
+        .unwrap();
+    let id2 = grant_work_id(network(), &p2);
+    dispatch(&mut store, &app, (p2.channel_id, id2), 1000)
+        .await
+        .unwrap();
+    let (p3, s3, in3) = proposal(&store, 3);
+    accept(&mut store, &app, (p3, s3, &in3), 1000)
+        .await
+        .unwrap();
+    let admissions = store.state().admissions.clone();
+    let auth = store.state().authority();
+    let expected = auth.revision();
+    let mut repl = auth.grant(auth.root_grant()).unwrap().spec().clone();
+    repl.subject = principal(3).0;
+    let before = store.commit_count();
+    store.close().await;
+
+    let loc = StoreLocation::for_test(dir.path());
+    let own = hellas_auth::authority::Ownership::Recover { expected };
+    let approval = common_node::approval_for(own, repl.clone(), repl);
+    let (receipt, _) =
+        NodeStore::recover_offline(&loc, network(), expected, approval, UnixMillis(1000))
+            .await
+            .unwrap();
+    let mut recovered = NodeStore::open_initialized(&loc, network()).await.unwrap();
+    assert_eq!(recovered.commit_count(), before + 1);
+    assert_eq!(recovered.state().admissions, admissions);
+    assert_eq!(recovered.state().ledger().holds().count(), 2);
+    recovered.close().await;
+    let mut store = reopen(dir.path(), 1001).await.unwrap();
+    assert_eq!(store.state().authority().last_recovery(), Some(&receipt));
+    assert_eq!(store.state().admissions, admissions);
+    let book = store.state().channel(p2.channel_id).unwrap().job_book();
+    assert_eq!(book.proposal_nonce_high_water(()), 3);
+    assert_eq!(
+        book.terminal_by_id(id1).unwrap().outcome.outcome,
+        GrantOutcome::Failed
+    );
+    assert_eq!(
+        book.terminal_by_id(id2).unwrap().outcome.outcome,
+        GrantOutcome::Indeterminate
+    );
+    let id3 = grant_work_id(network(), &p3);
+    assert_eq!(
+        book.terminal_by_id(id3).unwrap().outcome.outcome,
+        GrantOutcome::Released
+    );
+    assert_eq!(used(&store, BudgetNode::Machine, Meter::Requests), 2);
+    assert_eq!(store.state().ledger().holds().count(), 0);
+    let mut replay = p3;
+    replay.delivery_deadline_ms.0 += 1;
+    let rsig = principal(1)
+        .1
+        .sign_digest(grant_work_id(network(), &replay))
+        .unwrap();
+    assert_err!(
+        accept(&mut store, &app, (replay, rsig, &in3), 1001).await,
+        NodeStoreError::Authority(hellas_auth::authority::AuthorityError::Credential)
+    );
 }

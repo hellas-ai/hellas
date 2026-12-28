@@ -1,6 +1,6 @@
 use super::*;
 use crate::{ComputeEvent, WorkEvent};
-use crate::{WorkExecutionBackend, WorkGatewayError, WorkOutputStream, WorkShutdownError};
+use crate::{WorkExecutionBackend, WorkGatewayError, WorkOutputStream};
 use axum::body::Body;
 use hellas_rpc::{
     JsonBytes,
@@ -107,9 +107,6 @@ impl WorkExecutionBackend for Fake {
                 yield Ok(WorkEvent::Output(event));
             }
         }))
-    }
-    fn drain(&self) -> futures::future::BoxFuture<'_, Result<(), WorkShutdownError>> {
-        Box::pin(async { Ok(()) })
     }
 }
 fn options(name: &str) -> crate::Route {

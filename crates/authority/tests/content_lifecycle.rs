@@ -575,7 +575,7 @@ async fn grant_and_paid_openings_share_the_node_ram_reservation_and_close_releas
     probe.node.close().await;
     drop(probe);
     let f = Fixture::with_ram_capacity(capacity).await;
-    let mut store = ChannelStore::open(
+    let mut store = ChannelStore::open_fixture(
         &hellas_private::StoreLocation::for_test(&f.root.path().join("paid")),
         ready.channel().clone(),
         hellas_kernel::Side::B,

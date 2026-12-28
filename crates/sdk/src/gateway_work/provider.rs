@@ -1,6 +1,7 @@
 //! Provider-side exact lookup. An admitted permit owns its selected snapshot entry.
-use super::{Backend, BackendState, ExecutorGateway};
+use super::{BackendRoute, ExecutorGateway};
 use crate::daemon::Core;
+use crate::node::{LocalKind, Target};
 use hellas_auth::PublicKey;
 use hellas_channel::work::{
     Admitted, BackendFault, PaidProgress, WorkBackend,
@@ -8,6 +9,7 @@ use hellas_channel::work::{
 };
 use hellas_gateway::jobs::{Job, Origin, Outcome, Request};
 use hellas_rpc::OutputEventEnvelope;
+use hellas_rpc::protocol::invocation::{Admission, fetch::FetchRoutePolicy};
 use std::sync::{Arc, Weak};
 
 #[derive(Clone)]
@@ -15,38 +17,38 @@ pub(crate) struct IrohBackend {
     pub core: Weak<Core>,
     pub assurance: hellas_rpc::Assurance,
 }
-impl Backend {
+impl BackendRoute {
     fn executor_handle(&self) -> Result<&hellas_executor::ExecutorHandle, BackendFault> {
-        match &self.state {
-            BackendState::Unavailable(error) => Err(BackendFault::caused_by(
-                std::io::Error::other(error.clone()),
-            )),
-            BackendState::Local { execution, .. } => Ok(&execution.backend),
-            BackendState::Fetch { execution, .. } => Ok(execution),
-            BackendState::Grant(_) | BackendState::Paid(_) => Err(BackendFault::caused_by(
-                std::io::Error::other("iroh cannot forward work"),
-            )),
+        let refused = |reason: &str| Err(BackendFault::caused_by(std::io::Error::other(reason)));
+        match &self.target {
+            Err(reason) => refused(reason),
+            Ok(Target::Local(local)) => Ok(match &local.kind {
+                LocalKind::Compute { execution, .. } => &execution.backend,
+                LocalKind::Fetch { execution, .. } => execution,
+            }),
+            Ok(_) => refused("iroh cannot forward work"),
         }
     }
 }
 pub(crate) fn validate_resources(
-    backends: &[(&Backend, Option<&str>)],
+    targets: &[(&Target, Option<&str>)],
     resources: &[hellas_authority::model::grant::records::GrantPolicy],
 ) -> Result<(), &'static str> {
-    use hellas_rpc::protocol::invocation::{Admission, fetch::FetchRoutePolicy};
     for resource in resources {
         let mut compute = None;
         for admission in &resource.invocation_policy.admissions {
-            let available = backends.iter().any(|(inner, _evaluator_name)| match (admission, &inner.state) {
+            let available = targets.iter().any(|(target, _evaluator_name)| {
+                let Target::Local(local) = target else { return false; };
+                match (admission, &local.kind) {
                     #[cfg(feature = "compute")]
-                    (Admission::Compute(rule), BackendState::Local { .. }) => _evaluator_name.is_some_and(|e| resource.backend_evaluator.as_deref().is_none_or(|advertised| advertised == e) &&
+                    (Admission::Compute(rule), LocalKind::Compute { .. }) => _evaluator_name.is_some_and(|e| resource.backend_evaluator.as_deref().is_none_or(|advertised| advertised == e) &&
                         rule.evaluator.as_deref().is_none_or(|wanted| wanted == e)),
-                    (Admission::Fetch { admission }, BackendState::Fetch { policy, .. }) =>
+                    (Admission::Fetch { admission }, LocalKind::Fetch { policy, .. }) =>
                         matches!(admission.route, FetchRoutePolicy::SealedRoute { .. }) && policy.admissions.iter().any(|offered| {
                             matches!(offered, Admission::Fetch { admission: offered } if offered.route == admission.route && offered.contract == admission.contract)
                         }),
                     _ => false,
-                });
+                }});
             if matches!(admission, Admission::Compute(_)) {
                 *compute.get_or_insert(false) |= available;
             } else if !available {
@@ -60,17 +62,37 @@ pub(crate) fn validate_resources(
     Ok(())
 }
 impl ExecutorGateway {
-    fn lookup(&self, allowed: &[String], key: &BackendKey) -> Result<Arc<Backend>, BackendFault> {
-        self.backends.iter().find_map(|(id, inner)| {
-            if !allowed.contains(id) { return None; }
-            let matches = match key {
-                BackendKey::Compute(evaluator) => inner.evaluator.as_ref() == Some(evaluator),
-                BackendKey::Fetch { service, method } => inner.fetch_routes().iter().any(|route| {
-                    matches!(route, hellas_rpc::protocol::invocation::fetch::FetchRoutePolicy::SealedRoute { service: offered_service, method: offered_method } if service == offered_service && method == offered_method)
-                }),
-            };
-            matches.then(|| inner.clone())
-        }).ok_or_else(|| AdmissionError::Unsupported(key.domain()).into())
+    fn lookup(
+        &self,
+        allowed: &[String],
+        key: &BackendKey,
+    ) -> Result<Arc<BackendRoute>, BackendFault> {
+        allowed
+            .iter()
+            .filter_map(|id| self.backends.get(id))
+            .find(|inner| {
+                let Ok(Target::Local(local)) = &inner.target else {
+                    return false;
+                };
+                match (key, &local.kind) {
+                    (BackendKey::Compute(evaluator), LocalKind::Compute { .. }) => {
+                        inner.evaluator.as_ref() == Some(evaluator)
+                    }
+                    (BackendKey::Fetch { service, method }, LocalKind::Fetch { policy, .. }) => {
+                        policy.admissions.iter().any(|rule| {
+                            let Admission::Fetch { admission } = rule else {
+                                return false;
+                            };
+                            matches!(&admission.route, FetchRoutePolicy::SealedRoute {
+                            service: s, method: m
+                        } if s == service && m == method)
+                        })
+                    }
+                    _ => false,
+                }
+            })
+            .cloned()
+            .ok_or_else(|| AdmissionError::Unsupported(key.domain()).into())
     }
 }
 impl IrohBackend {
@@ -79,7 +101,7 @@ impl IrohBackend {
         key: &BackendKey,
         caller: PublicKey,
         recovered: bool,
-    ) -> Result<(Arc<Job>, Arc<Backend>), BackendFault> {
+    ) -> Result<(Arc<Job>, Arc<BackendRoute>), BackendFault> {
         let core = self.core.upgrade().ok_or(AdmissionError::Closed)?;
         let snapshot = core.snapshot.load_full();
         let Some((id, backends)) = snapshot
@@ -166,7 +188,7 @@ impl WorkBackend for IrohBackend {
         (selected.execute)(input, progress).await
     }
 }
-fn reserved(inner: Arc<Backend>, job: Arc<Job>) -> Arc<ReservedExecution> {
+fn reserved(inner: Arc<BackendRoute>, job: Arc<Job>) -> Arc<ReservedExecution> {
     let selected = Arc::new((inner, job));
     Arc::new(ReservedExecution {
         execute: Box::new(move |input, progress| {

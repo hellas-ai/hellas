@@ -1,4 +1,5 @@
 use super::*;
+use crate::node::{PaidTarget, Target, paid::ResidentPaid};
 use crate::test_support::{BODY, PRICE, PaidFixture};
 use hellas_channel::work::{Admitted, BackendFault, WorkBackend, admission::WorkPermit};
 use hellas_channel::work_close::CloseChannel as _;
@@ -6,7 +7,7 @@ use hellas_rpc::output::OutputEvent;
 use hellas_rpc::services::work::Work;
 use tokio::sync::{Mutex, Semaphore, mpsc};
 
-async fn client_content(client: &mut ClientService) -> hellas_store::content::DiskStore {
+pub(super) async fn client_content(client: &mut ClientService) -> hellas_store::content::DiskStore {
     let mut endpoint = client.client().await.unwrap();
     endpoint.store().await.unwrap().content_store()
 }
@@ -55,19 +56,23 @@ impl WorkBackend for Controlled {
     }
 }
 
-pub(super) async fn serve_channel(
-    fixture: &PaidFixture,
-    endpoint: &Endpoint,
-    mount: crate::paid_provider::MountedWork,
-    provider: &hellas_channel::work::WorkService,
-) -> (Endpoint, Arc<ProviderDialer>, tokio::task::JoinHandle<bool>) {
-    let server = Endpoint::builder(presets::Minimal)
+pub(super) async fn work_server() -> Endpoint {
+    Endpoint::builder(presets::Minimal)
         .alpns(vec![Work::ALPN.as_bytes().to_vec()])
         .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .unwrap()
         .bind()
         .await
-        .unwrap();
+        .unwrap()
+}
+
+pub(crate) async fn serve_channel(
+    fixture: &PaidFixture,
+    endpoint: &Endpoint,
+    mount: crate::paid_provider::MountedWork,
+    provider: &hellas_channel::work::WorkService,
+) -> (Endpoint, Arc<ProviderDialer>, tokio::task::JoinHandle<bool>) {
+    let server = work_server().await;
     mount
         .mount(
             hellas_wire::peers::PeerId::from_bytes(*endpoint.id().as_bytes()),
@@ -87,29 +92,31 @@ pub(super) async fn serve_channel(
     let serving = tokio::spawn({
         let server = server.clone();
         async move {
-            let Some(incoming) = server.accept().await else {
-                return false;
-            };
-            let transport = IrohTransport::new(incoming.await.unwrap());
-            let handler = Arc::new(
-                mount
-                    .accept_iroh(
-                        &transport,
-                        crate::test_identity::OpenProof(bundle, producer),
-                    )
-                    .await
-                    .unwrap(),
-            );
-            let mut calls = tokio::task::JoinSet::new();
-            while let Ok(Some(inbound)) = transport.accept().await {
-                let handler = handler.clone();
-                calls.spawn(async move {
-                    let _ = hellas_wire::Dispatcher::<IrohTransport>::dispatch(&*handler, inbound)
-                        .await;
+            let mut accepted = false;
+            let mut conns = tokio::task::JoinSet::new();
+            while let Some(inc) = server.accept().await {
+                accepted = true;
+                let (m, b, p) = (mount.clone(), bundle.clone(), producer.clone());
+                conns.spawn(async move {
+                    let Ok(conn) = inc.await else { return };
+                    let tr = IrohTransport::new(conn);
+                    let proof = crate::test_identity::OpenProof(b, p);
+                    let Ok(h) = m.accept_iroh(&tr, proof).await else {
+                        return;
+                    };
+                    let (h, mut calls) = (Arc::new(h), tokio::task::JoinSet::new());
+                    while let Ok(Some(inb)) = tr.accept().await {
+                        let h = h.clone();
+                        calls.spawn(async move {
+                            let _ =
+                                hellas_wire::Dispatcher::<IrohTransport>::dispatch(&*h, inb).await;
+                        });
+                    }
+                    calls.join_all().await;
                 });
             }
-            calls.join_all().await;
-            true
+            conns.join_all().await;
+            accepted
         }
     });
     let dialer = Arc::new(ProviderDialer::new(
@@ -132,59 +139,52 @@ async fn cancelling_delivery_keeps_paid_work_and_credit_accounting() {
     paid_concurrency(true).await;
 }
 
+fn controlled_backend() -> (
+    crate::paid_provider::MountedWork,
+    mpsc::UnboundedReceiver<usize>,
+    [Arc<Semaphore>; 3],
+) {
+    let (started, starts) = mpsc::unbounded_channel();
+    let gates = std::array::from_fn(|_| Arc::new(Semaphore::new(0)));
+    let mount = crate::paid_provider::MountedWork::with_backend(Controlled {
+        backend: hellas_channel::test_support::backend::Backend {
+            slots: Arc::new(Semaphore::new(2)),
+            finish: hellas_channel::test_support::backend::Completion::Immediate,
+            ..Default::default()
+        },
+        started,
+        sequence: Default::default(),
+        gates: gates.clone(),
+    });
+    (mount, starts, gates)
+}
+
+pub(super) fn fetch_job() -> crate::job::Job {
+    crate::job::Job::fetch(
+        hellas_rpc::fetch::FetchTarget::Generic,
+        PRICE,
+        hellas_rpc::FetchContract::http().unwrap(),
+        "openai".into(),
+        "responses".into(),
+        BODY.to_vec(),
+        Assurance::ProducerSigned,
+    )
+    .unwrap()
+}
+
 async fn paid_concurrency(cancel: bool) {
     async {
         let fixture = PaidFixture::new();
         let (mut client, provider) = fixture.services().await;
-        let (started, mut starts) = mpsc::unbounded_channel();
-        let gates = std::array::from_fn(|_| Arc::new(Semaphore::new(0)));
-        let mount = crate::paid_provider::MountedWork::with_backend(Controlled {
-            backend: hellas_channel::test_support::backend::Backend {
-                slots: Arc::new(Semaphore::new(2)),
-                finish: hellas_channel::test_support::backend::Completion::Immediate,
-                ..Default::default()
-            },
-            started,
-            sequence: Default::default(),
-            gates: gates.clone(),
-        });
+        let (mount, mut starts, gates) = controlled_backend();
         let endpoint = bind_paid_endpoint(SecretKey::from_bytes(&[1; 32]))
             .await
             .unwrap();
         let (server, dialer, serving) = serve_channel(&fixture, &endpoint, mount, &provider).await;
         let content = client_content(&mut client).await;
-        let session = Arc::new(Mutex::new(PaidWorkSession {
-            provider_assurance: Assurance::ProducerSigned,
-            setup_id: fixture.proposal.setup_id(),
-            args: PaidWorkOptions {
-                content,
-                config: fixture.config.clone(),
-                provider: crate::test_support::address(server.id()),
-                provider_addrs: server.bound_sockets(),
-                apple_policy: Default::default(),
-                assurance: Assurance::ProducerSigned,
-                expected_price: PRICE,
-                acceptance: Default::default(),
-                timeout: None,
-                context: std::sync::Arc::new(hellas_channel::test_support::context()),
-            },
-            descriptor: fixture.descriptor.clone(),
-            policy: fixture.policy.clone(),
-            dialer,
-            client,
-            observer: None,
-            needs_recovery: false,
-        }));
-        let job = crate::job::Job::fetch(
-            hellas_rpc::fetch::FetchTarget::Generic,
-            PRICE,
-            hellas_rpc::FetchContract::http().unwrap(),
-            "openai".into(),
-            "responses".into(),
-            BODY.to_vec(),
-            Assurance::ProducerSigned,
-        )
-        .unwrap();
+        let args = work_options(&fixture, server.id(), server.bound_sockets(), content, None);
+        let session = Arc::new(Mutex::new(funded_session(&fixture, args, dialer, client)));
+        let job = fetch_job();
         let key = ProducerSigningKey::from_secret_bytes([1; 32]).unwrap();
         let jobs = crate::test_support::jobs();
         let mut request_jobs = Vec::new();
@@ -418,11 +418,9 @@ async fn gateway_waits_for_settlement_before_replacing_a_paid_channel() {
     use hellas_channel::test_support::channel::contest_at;
     use hellas_gateway::{WorkExecutionBackend as _, WorkGatewayError};
     for (at_horizon, provider_close) in [(false, false), (true, false), (false, true)] {
-        let (fixture, backend, endpoint, validator) = cached_paid_backend().await;
-        let crate::BackendState::Paid(paid) = &backend.state else {
-            unreachable!()
-        };
-        let cached = paid.session.clone();
+        let (fixture, target, endpoint, validator) = cached_paid_backend().await;
+        let paid = target.resident().unwrap().clone();
+        let cached = paid.published_slot().await.unwrap().session.clone();
         let observer = cached.lock().await.as_ref().unwrap().client.observer();
         let edge = fixture.descriptor.channel().edge();
         let height = if provider_close {
@@ -446,7 +444,7 @@ async fn gateway_waits_for_settlement_before_replacing_a_paid_channel() {
         let read = fixture.observed(height, contest.as_ref());
         observer.drive().unwrap().observe(&read).await.unwrap();
         observer.observe_unavailable(height).await.unwrap();
-        let gateway = gateway(backend);
+        let gateway = gateway(target);
         for _ in 0..2 {
             let mut stream = request(&gateway);
             let error = stream.next().await.unwrap().unwrap_err();
@@ -478,12 +476,12 @@ async fn gateway_waits_for_settlement_before_replacing_a_paid_channel() {
     }
 }
 
-fn gateway(backend: crate::Backend) -> Arc<crate::ExecutorGateway> {
+fn gateway(target: PaidTarget) -> Arc<crate::ExecutorGateway> {
     crate::ExecutorGateway::new(
         [(
             "paid".into(),
             crate::BackendEntry {
-                backend,
+                target: Ok(Target::Paid(target)),
                 evaluator: None,
                 max_in_flight: std::num::NonZeroUsize::MIN,
             },
@@ -515,7 +513,7 @@ async fn a_provider_serving_another_channel_cannot_replace_the_funded_edge() {
     use crate::transact::TransactError;
     use hellas_channel::work::{ProposeError, WorkRefusal};
     use hellas_gateway::{WorkExecutionBackend as _, WorkGatewayError};
-    let (fixture, backend, endpoint, _validator) = cached_paid_backend().await;
+    let (fixture, target, endpoint, _validator) = cached_paid_backend().await;
     let other = PaidFixture::with_funding(fixture.config.network(), [21, 22]);
     let (server, dialer, serving) = serve_channel(
         &fixture,
@@ -524,12 +522,10 @@ async fn a_provider_serving_another_channel_cannot_replace_the_funded_edge() {
         &other.provider().await,
     )
     .await;
-    let crate::BackendState::Paid(paid) = &backend.state else {
-        unreachable!()
-    };
-    let cached = paid.session.clone();
+    let paid = target.resident().unwrap().clone();
+    let cached = paid.published_slot().await.unwrap().session.clone();
     cached.lock().await.as_mut().unwrap().dialer = dialer;
-    let gateway = gateway(backend);
+    let gateway = gateway(target);
     for _ in 0..2 {
         let mut stream = request(&gateway);
         let error = stream.next().await.unwrap().unwrap_err();
@@ -560,13 +556,11 @@ async fn a_provider_serving_another_channel_cannot_replace_the_funded_edge() {
 
 #[tokio::test]
 async fn a_channel_observer_stopped_by_its_journal_refuses_work_with_the_reason() {
-    use hellas_channel::model::offer::{PaidOffer, SignedPaidOffer};
     use hellas_gateway::{WorkExecutionBackend as _, WorkGatewayError};
-    let (fixture, backend, endpoint, _validator) = cached_paid_backend().await;
-    let crate::BackendState::Paid(paid) = &backend.state else {
-        unreachable!()
-    };
-    let client = paid.session.lock().await.take().unwrap().client.clone();
+    let (fixture, target, endpoint, _validator) = cached_paid_backend().await;
+    let paid = target.resident().unwrap().clone();
+    let slot = paid.slot.lock().await.take().unwrap();
+    let client = slot.session.lock().await.take().unwrap().client.clone();
     // A panic under the endpoint lock poisons the journal, as a failed write does.
     let poisoned = client.clone();
     tokio::spawn(async move {
@@ -576,28 +570,18 @@ async fn a_channel_observer_stopped_by_its_journal_refuses_work_with_the_reason(
     })
     .await
     .unwrap_err();
-    let signed = SignedPaidOffer::sign(
-        PaidOffer {
-            provider: crate::test_support::enrollment(endpoint.id()).0,
-            proposal: fixture.proposal.clone(),
-            policy: fixture.policy.clone(),
-            addresses: vec![],
-        },
-        &crate::test_support::signer(2),
-    )
-    .unwrap();
     let channel = paid.channels.start(
         &hellas_channel::test_support::context(),
         ChannelState::Funded(client, PaidChannelAdmission::Open, true),
         fixture.descriptor.clone(),
-        signed,
+        signed_offer(&fixture, endpoint.id()),
         &paid.options.config,
         &crate::test_support::signer(1),
         None,
     );
     let refusal = channel.stopped().await.to_string();
     assert!(refusal.contains("no longer observed"), "{refusal}");
-    let gateway = gateway(backend);
+    let gateway = gateway(target);
     let status = &gateway.backends()[0];
     assert!(status.down);
     assert_eq!(status.error.as_deref(), Some(refusal.as_str()));
@@ -618,12 +602,8 @@ async fn a_channel_observer_stopped_by_its_journal_refuses_work_with_the_reason(
     endpoint.close().await;
 }
 
-pub(crate) async fn cached_paid_backend() -> (
-    PaidFixture,
-    crate::Backend,
-    Endpoint,
-    tokio::net::TcpListener,
-) {
+pub(crate) async fn cached_paid_backend()
+-> (PaidFixture, PaidTarget, Endpoint, tokio::net::TcpListener) {
     let fixture = PaidFixture::new();
     let validator = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut config = fixture.config.clone();
@@ -637,16 +617,8 @@ pub(crate) async fn cached_paid_backend() -> (
     let mut client = fixture.client().await;
     let content = client_content(&mut client).await;
     let options = PaidWorkOptions {
-        content,
         config,
-        provider: crate::test_support::address(endpoint.id()),
-        provider_addrs: vec![],
-        apple_policy: Default::default(),
-        assurance: Assurance::ProducerSigned,
-        expected_price: PRICE,
-        acceptance: Default::default(),
-        timeout: None,
-        context: std::sync::Arc::new(hellas_channel::test_support::context()),
+        ..work_options(&fixture, endpoint.id(), vec![], content, None)
     };
     let owner = Arc::new(
         crate::client_owner::ClientOwner::new(
@@ -656,33 +628,314 @@ pub(crate) async fn cached_paid_backend() -> (
         )
         .unwrap(),
     );
-    let backend = crate::Backend::paid(
+    let Target::Paid(target) = Target::resident_from_parts(
         Some(fixture.policy.invocation_policy.clone()),
         options.clone(),
         endpoint.clone(),
         crate::test_support::signer(1),
         owner,
-    );
-    let crate::BackendState::Paid(paid) = &backend.state else {
+    ) else {
         unreachable!()
     };
-    let cached = paid.session.clone();
-    *cached.lock().await = Some(PaidWorkSession {
+    let paid = target.resident().unwrap().clone();
+    let dl = Arc::new(ProviderDialer::new(
+        endpoint.id(),
+        vec![],
+        endpoint.clone(),
+        options.trust(),
+        std::sync::Arc::new(hellas_channel::test_support::context()),
+    ));
+    let session = funded_session(&fixture, options, dl, client);
+    paid.install_session_for_test(session, 0).await;
+    (fixture, target, endpoint, validator)
+}
+
+pub(crate) fn signed_offer(
+    f: &PaidFixture,
+    node: iroh::EndpointId,
+) -> hellas_channel::model::offer::SignedPaidOffer {
+    use hellas_channel::model::offer::{PaidOffer, SignedPaidOffer};
+    let offer = PaidOffer {
+        provider: crate::test_support::enrollment(node).0,
+        proposal: f.proposal.clone(),
+        policy: f.policy.clone(),
+        addresses: vec![],
+    };
+    SignedPaidOffer::sign(offer, &crate::test_support::signer(2)).unwrap()
+}
+
+pub(crate) async fn settle_local(f: &PaidFixture, client: &ClientService) -> u64 {
+    let h = f.descriptor.admission_horizon().get() + 1;
+    let obs = client.observer();
+    let mut r = f.observed(h, None);
+    r.payment = None;
+    obs.observe_absence(f.descriptor.channel().edge(), &r)
+        .await
+        .unwrap();
+    r.settlement = Some(&hellas_channel::model::setup::Settlement::Unverifiable);
+    obs.drive().unwrap().observe(&r).await.unwrap();
+    h
+}
+
+pub(super) fn work_options(
+    f: &PaidFixture,
+    node: iroh::EndpointId,
+    provider_addrs: Vec<SocketAddr>,
+    content: hellas_store::content::DiskStore,
+    timeout: Option<Duration>,
+) -> PaidWorkOptions {
+    PaidWorkOptions {
+        content,
+        config: f.config.clone(),
+        provider: crate::test_support::address(node),
+        provider_addrs,
+        apple_policy: Default::default(),
+        assurance: Assurance::ProducerSigned,
+        expected_price: PRICE,
+        acceptance: Default::default(),
+        timeout,
+        context: Arc::new(hellas_channel::test_support::context()),
+    }
+}
+
+/// An unobserved session that needs no recovery.
+pub(super) fn funded_session(
+    f: &PaidFixture,
+    args: PaidWorkOptions,
+    dialer: Arc<ProviderDialer>,
+    client: ClientService,
+) -> PaidWorkSession {
+    PaidWorkSession {
         provider_assurance: Assurance::ProducerSigned,
-        setup_id: fixture.proposal.setup_id(),
-        dialer: Arc::new(ProviderDialer::new(
-            endpoint.id(),
-            vec![],
-            endpoint.clone(),
-            options.trust(),
-            std::sync::Arc::new(hellas_channel::test_support::context()),
-        )),
-        args: options,
-        descriptor: fixture.descriptor.clone(),
-        policy: fixture.policy.clone(),
+        setup_id: f.proposal.setup_id(),
+        args,
+        descriptor: f.descriptor.clone(),
+        policy: f.policy.clone(),
+        dialer,
         client,
         observer: None,
         needs_recovery: false,
+    }
+}
+
+pub(crate) async fn observed_controlled_paid_backend() -> (
+    PaidFixture,
+    PaidTarget,
+    Arc<ObservedChannel>,
+    Endpoint,
+    Endpoint,
+    tokio::task::JoinHandle<bool>,
+    mpsc::UnboundedReceiver<usize>,
+    [Arc<Semaphore>; 3],
+    hellas_channel::work::WorkService,
+) {
+    let pk = hellas_kernel::SoftPasskey::from_secret_scalar([0x11; 32]).unwrap();
+    let net = hellas_kernel::NetworkId::new("sdk-paid-test").unwrap();
+    let f = PaidFixture::with_client_owner(net, [11, 12], Some(pk.party_key()));
+    let (mut client, provider) = f.services().await;
+    let (mount, starts, gates) = controlled_backend();
+    let key = SecretKey::from_bytes(&[1; 32]);
+    let ep = bind_paid_endpoint(key).await.unwrap();
+    let (srv, dialer, serving) = serve_channel(&f, &ep, mount, &provider).await;
+    let content = client_content(&mut client).await;
+    let opts = work_options(&f, srv.id(), srv.bound_sockets(), content, None);
+    let obs = ObservedChannel::detached_for_test(signed_offer(&f, srv.id()), f.descriptor.clone());
+    let sk = crate::test_support::signer(1);
+    let ow =
+        crate::client_owner::ClientOwner::new(Arc::new(pk), sk.party_key(), &opts.config.chain)
+            .unwrap();
+    let pol = Some(f.policy.invocation_policy.clone());
+    let Target::Paid(target) =
+        Target::resident_from_parts(pol, opts.clone(), ep.clone(), sk, Arc::new(ow))
+    else {
+        unreachable!()
+    };
+    let paid = target.resident().unwrap().clone();
+    let mut session = funded_session(&f, opts, dialer, client);
+    session.observer = Some(obs.clone());
+    paid.install_session_for_test(session, 0).await;
+    (f, target, obs, ep, srv, serving, starts, gates, provider)
+}
+
+pub(crate) async fn rotate_paid_generation_for_test(
+    old: &PaidFixture,
+    paid: &ResidentPaid,
+    ep: &Endpoint,
+) -> SetupId {
+    use PaidChannelAdmission::Settled;
+    let ctx = hellas_channel::test_support::context();
+    let sk = crate::test_support::signer(1);
+    let slot = paid.published_slot().await.unwrap();
+    let old_c = slot.session.lock().await.as_ref().unwrap().client.clone();
+    settle_local(old, &old_c).await;
+    let st = ChannelState::Funded(old_c, Settled, false);
+    let d = old.descriptor.clone();
+    let o = signed_offer(old, ep.id());
+    let ch = &paid.channels;
+    let obs = ch.start(&ctx, st, d, o, &paid.options.config, &sk, None);
+    obs.stopped().await;
+    let next = PaidFixture::with_funding(old.config.network(), [31, 32]);
+    let mut c = next.client().await;
+    let mut opts = paid.options.clone();
+    opts.content = client_content(&mut c).await;
+    let (id, e, t) = (ep.id(), ep.clone(), opts.trust());
+    let dl = Arc::new(ProviderDialer::new(id, vec![], e, t, Arc::new(ctx)));
+    let session = funded_session(&next, opts, dl, c);
+    paid.install_session_for_test(session, ch.generation())
+        .await;
+    next.proposal.setup_id()
+}
+
+#[tokio::test]
+async fn a6_a7_a8_observer_permits_settled_floor_and_standalone_reconnect() {
+    use crate::paid_client::offer::RetainedSetups;
+    use hellas_auth::{PublicKey, authority::PrincipalId};
+    use hellas_chain::proof_verify::ProofVerifier as Pv;
+    use hellas_channel::work_store::ChannelStore;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::{net::TcpListener, sync::Notify};
+    use tokio_tungstenite::accept_async;
+    let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let l9 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (a1, a9) = (l1.local_addr().unwrap(), l9.local_addr().unwrap());
+    let c1 = Arc::new(AtomicUsize::new(0));
+    let c1_bg = c1.clone();
+    let s1 = tokio::spawn(async move {
+        let mut keep = Vec::new();
+        while let Ok((s, _)) = l1.accept().await {
+            if let Ok(w) = accept_async(s).await {
+                c1_bg.fetch_add(1, Ordering::AcqRel);
+                keep.push(w);
+            }
+        }
     });
-    (fixture, backend, endpoint, validator)
+    let got9 = Arc::new(Notify::new());
+    let g9 = got9.clone();
+    let s9 = tokio::spawn(async move {
+        let mut w = accept_async(l9.accept().await.unwrap().0).await.unwrap();
+        if w.next().await.is_some() {
+            g9.notify_one();
+        }
+        std::future::pending::<()>().await;
+    });
+    let f = PaidFixture::new();
+    let ctx = hellas_channel::test_support::context();
+    let sk = crate::test_support::signer(1);
+    let v = Arc::new(Pv::for_profile(&f.config.chain).unwrap());
+    let r0 = RemoteLightClient::connect(format!("ws://{a1}"), v.clone())
+        .await
+        .unwrap();
+    let t0 = ctx.current();
+    assert!(!observers::check_mounted_floor(&ctx, t0 + Duration::from_millis(80), 10, &r0).await);
+    assert!(ctx.current().duration_since(t0).unwrap_or_default() < Duration::from_secs(2));
+
+    let base = c1.load(Ordering::Acquire);
+    let payer = PayerChannels::default();
+    let mut cfg = f.config.clone();
+    let u1 = vec![format!("ws://{a1}")];
+    cfg.chain = cfg.chain.with_validators(u1).unwrap();
+    let go = |ch: &Arc<ProviderChannels>, fi: &PaidFixture, c, n, cf, r| {
+        let st = ChannelState::Funded(c, PaidChannelAdmission::Open, false);
+        let (d, o) = (fi.descriptor.clone(), signed_offer(fi, n));
+        ch.start(&ctx, st, d, o, cf, &sk, r)
+    };
+    for i in 0u8..8 {
+        let fi = PaidFixture::with_funding(f.config.network(), [40 + i, 50 + i]);
+        let n = SecretKey::from_bytes(&[60 + i; 32]).public();
+        let (ch, c) = (payer.provider(&cfg, n), fi.client().await);
+        let _ = go(&ch, &fi, c, n, &cfg, None);
+    }
+    let dl = ctx.current() + Duration::from_secs(3);
+    while c1.load(Ordering::Acquire) < base + 8 {
+        assert!(ctx.current() < dl);
+        ctx.sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(payer.available_permits(), 8);
+    let held = payer.acquire_permits_for_test(7).await;
+    let before = payer.permits_acquired();
+    let n9 = SecretKey::from_bytes(&[99; 32]).public();
+    let r9 = RemoteLightClient::connect(format!("ws://{a9}"), v.clone())
+        .await
+        .unwrap();
+    let (ch9, c9) = (payer.provider(&cfg, n9), f.client().await);
+    let _c9 = go(&ch9, &f, c9, n9, &cfg, Some(r9));
+    tokio::select! { () = got9.notified() => {} () = ctx.sleep(Duration::from_secs(2)) => panic!("9th") }
+    assert!(payer.permits_acquired() > before);
+    drop(held);
+    payer.shutdown().await;
+    s9.abort();
+    s1.abort();
+
+    // A8: closed watch stays pending and a standalone paid target reconnects on disconnect.
+    let (tx, rx) = tokio::sync::watch::channel(f.config.chain.clone());
+    drop(tx);
+    let mut closed = Some(rx);
+    assert!(futures::poll!(Box::pin(super::route_changed(&mut closed)).as_mut()).is_pending());
+    assert!(closed.is_none());
+    let (_, target, ep, lv) = cached_paid_backend().await;
+    let reconn = Arc::new(Notify::new());
+    let rc = reconn.clone();
+    let sv = tokio::spawn(async move {
+        let (mut keep, mut n) = (Vec::new(), 0usize);
+        while let Ok((s, _)) = lv.accept().await {
+            if let Ok(w) = accept_async(s).await {
+                n += 1;
+                if n > 1 {
+                    rc.notify_one();
+                    keep.push(w);
+                }
+            }
+        }
+    });
+    let paid = target.resident().unwrap().clone();
+    let opts = paid.options.clone();
+    let (oc, ot) = (&opts.config, &opts.content);
+    let u = oc.chain.validators()[0].clone();
+    let rs = RemoteLightClient::connect(u, v).await.unwrap();
+    let fs = PaidFixture::with_funding(oc.network(), [71, 72]);
+    let cf = fs.client().await;
+    let _o = go(&paid.channels, &fs, cf, ep.id(), oc, Some(rs));
+    tokio::select! { () = reconn.notified() => {} () = ctx.sleep(Duration::from_secs(3)) => panic!("reconn") }
+    paid.channels.shutdown().await;
+    sv.abort();
+
+    // A7: replacement preserves settled floor on immediate replace and restart.
+    let root = opts.journal_root();
+    root.durability().create_dir_all(&root).unwrap();
+    let pk = hellas_kernel::SoftPasskey::from_secret_scalar([0x11; 32]).unwrap();
+    let sub = PrincipalId::from_public_key(PublicKey::P256(pk.party_key().to_bytes())).unwrap();
+    let f = PaidFixture::with_client_owner(oc.network(), [11, 12], Some(pk.party_key()));
+    let empty = RetainedSetups::lookup(&opts, sub, sk.party_key())
+        .await
+        .unwrap();
+    let orig = f.write_completed_client_setup(&root, ep.id()).await;
+    let signed = signed_offer(&f, ep.id());
+    crate::client_owner::seed_fixture_duty(&oc.chain, sub, sk.party_key(), &signed)
+        .await
+        .unwrap();
+    let (ch, v) = (f.descriptor.channel().clone(), Secp256k1Verifier::new());
+    let j = ChannelStore::open_fixture(&root, ch, Side::A, orig, ot.clone(), &v)
+        .await
+        .unwrap();
+    let ep_r = PaidEndpoint::recover(j, sk.clone()).unwrap();
+    let mut svc = ClientService::new(hellas_channel::test_support::context(), ep_r);
+    let floor = settle_local(&f, &svc).await;
+    svc.close().await.unwrap();
+    let r = RetainedSetups::lookup(&opts, sub, sk.party_key())
+        .await
+        .unwrap();
+    assert_eq!((r.floor(), r.settled_floor()), (None, floor));
+    assert_eq!(super::open_floor(&r, None), (None, floor));
+    let restored = PayerChannels::default();
+    let mut books = Vec::new();
+    super::recover_books(&root, oc.network(), ot, Some(&mut books))
+        .await
+        .unwrap();
+    let rr = restored.restore(&ctx, books, oc, ot, sub, &sk).await;
+    rr.unwrap();
+    let pc = restored.provider(oc, ep.id());
+    assert_eq!((pc.floor(), empty.floor()), (floor, None));
+    assert_eq!(super::open_floor(&empty, Some(&pc)), (None, floor));
+    restored.shutdown().await;
+    ep.close().await;
 }

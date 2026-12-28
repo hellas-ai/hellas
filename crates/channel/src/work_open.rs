@@ -5,9 +5,10 @@ use hellas_kernel::{ChannelRecord, CoinId, Edge, EdgeId, SigVerifier};
 
 use crate::model::setup::ObservedChannel;
 use crate::work_close::{BlockSourceError, TxSink, observe};
+use crate::work_store::decision::{self, SetupAction};
 use crate::work_store::{
-    ChannelStore, ObservedSetup, SetupAbort, SetupDecision, SetupEnd, SetupFault, SetupOrigin,
-    SetupRecord, SetupState, SetupStore, WorkStoreError,
+    ChannelStore, ObservedSetup, SetupAbort, SetupFault, SetupOrigin, SetupState, SetupStore,
+    WorkStoreError,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -217,106 +218,31 @@ where
     // the signed Open executable, and its funding coins would read as
     // absent — as spent — in an answer that never asked about them.
     let mut store = channel.store().await?;
-    match store.state().end() {
-        Some(SetupEnd::Aborted(abort)) => {
-            return Ok(SetupAdvance::bare(SetupProgress::Aborted(abort)));
-        }
-        Some(SetupEnd::Faulted(fault)) => {
-            return Ok(SetupAdvance::bare(SetupProgress::Faulted(fault)));
-        }
-        Some(SetupEnd::Complete) | None => {}
+    store.check_authority()?;
+    let (records, action) = decision::advance_setup(store.state(), read, verifier)?;
+    #[cfg(feature = "test-support")]
+    let newly_completed = !records.is_empty();
+    for record in records {
+        store.commit(record, verifier).await?;
     }
-    let Some(query) = setup_query(store.state()) else {
-        // The handshake has not named an edge to look up yet.
-        return Ok(SetupAdvance::bare(SetupProgress::AwaitingCounterparty));
-    };
-    // A read older than one already recorded is a state already passed:
-    // absence there says nothing about the chain now.
-    if query != read.query
-        || store
-            .state()
-            .observed_height()
-            .is_some_and(|height| read.height < height)
-    {
-        return Ok(SetupAdvance::bare(SetupProgress::AwaitingFinalizedState));
-    }
-    if let Some(origin) = store.state().origin() {
-        // A restart reaches a completed setup here. The origin is on the
-        // disk; what the edge is worth is read now, because it is
-        // the one number every close this mount builds has to distribute.
-        let channel = mount(&store, verifier, origin, read, now).await?;
-        return Ok(SetupAdvance {
-            progress: SetupProgress::Complete(origin),
-            mounted: Some(channel),
-        });
-    }
-    let observed = read.observed();
-    if let Some(observation) = store.state().observe(&observed) {
-        store
-            .commit(SetupRecord::Observed(observation), verifier)
-            .await?;
-    }
-    let decision = store.state().decide(&observed);
-    match decision {
-        SetupDecision::SubmitOpen => {
-            let state = store
-                .commit(SetupRecord::OpenSubmissionStarted, verifier)
-                .await?;
-            let tx = state.open_tx().ok_or(SetupDriveError::NothingRetained)?;
+    match action {
+        SetupAction::Submit(tx) => {
             drop(store);
-            let outcome = sink.submit(tx).await?;
+            let outcome = sink.submit(*tx).await?;
             Ok(SetupAdvance::bare(SetupProgress::Submitted { outcome }))
         }
-        SetupDecision::Complete => {
-            let edge = store.state().edge().ok_or(SetupDriveError::CloseNotArmed)?;
-            let origin = SetupOrigin {
-                edge,
-                height: read.height,
-                payload: read.payload,
-            };
-            // Record the origin before opening the channel. A crash between
-            // these steps restarts through the completed-setup branch.
-            store
-                .commit(
-                    SetupRecord::Complete {
-                        edge,
-                        origin_height: origin.height,
-                        origin_payload: origin.payload,
-                    },
-                    verifier,
-                )
-                .await?;
+        SetupAction::Mount(origin) => {
+            #[cfg(feature = "test-support")]
+            if newly_completed && store.side() == hellas_kernel::Side::A {
+                crate::test_support::funding_step("setup");
+            }
             let channel = mount(&store, verifier, origin, read, now).await?;
             Ok(SetupAdvance {
                 progress: SetupProgress::Complete(origin),
                 mounted: Some(channel),
             })
         }
-        SetupDecision::Abort(abort) => {
-            store
-                .commit(
-                    SetupRecord::Ended {
-                        outcome: SetupEnd::Aborted(abort),
-                    },
-                    verifier,
-                )
-                .await?;
-            Ok(SetupAdvance::bare(SetupProgress::Aborted(abort)))
-        }
-        SetupDecision::Fault(fault) => {
-            store
-                .commit(
-                    SetupRecord::Ended {
-                        outcome: SetupEnd::Faulted(fault),
-                    },
-                    verifier,
-                )
-                .await?;
-            Ok(SetupAdvance::bare(SetupProgress::Faulted(fault)))
-        }
-        SetupDecision::AwaitingCounterparty => {
-            Ok(SetupAdvance::bare(SetupProgress::AwaitingCounterparty))
-        }
+        SetupAction::Progress(progress) => Ok(SetupAdvance::bare(progress)),
     }
 }
 

@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n    work_id,\n    reservation\nFROM provider_hold;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "work_id",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_hold",
+            "name": "work_id"
+          }
+        }
+      },
+      {
+        "name": "reservation",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_hold",
+            "name": "reservation"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "b86cfa52a70c9fa1df68bcd071ab11f545f1347fa4a71ae3aba333e14ac9c5ef"
+}

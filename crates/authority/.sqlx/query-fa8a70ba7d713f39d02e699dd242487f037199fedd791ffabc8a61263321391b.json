@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO provider_hold (\n    work_id,\n    reservation\n) VALUES (\n    ?, ?\n);\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "fa8a70ba7d713f39d02e699dd242487f037199fedd791ffabc8a61263321391b"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE duty SET closed = ? WHERE setup = ?;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "bef91fd6e3700c1dbb7f53e3b4fa7a00d03a2a0713ef93f9b8a12a4098f1476c"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE setup\nSET\n    generation = ?,\n    revision = ?,\n    peer = ?,\n    offer = ?,\n    channel_id = ?,\n    descriptor = ?,\n    open_pending = ?,\n    observed_height = ?,\n    finalized = ?,\n    origin_height = ?,\n    origin_payload = ?,\n    end_code = ?\nWHERE network = ? AND setup_id = ? AND side = ? AND generation = ?;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 16
+    },
+    "nullable": []
+  },
+  "hash": "d44ba8d405b7ef4408cce35904278cc8c39deb9e82c5b8b62d8d14932945e8b6"
+}

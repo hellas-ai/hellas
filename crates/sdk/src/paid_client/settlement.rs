@@ -3,7 +3,7 @@
 use super::*;
 use hellas_auth::{Digest, authority::PrincipalId};
 use hellas_channel::work::ClientChannel;
-use hellas_channel::work_store::ChannelStore;
+use hellas_channel::work_store::{ChannelStore, SetupEnd, SetupState};
 use hellas_kernel::{Key, NetworkId};
 use hellas_private::StoreLocation;
 
@@ -119,9 +119,14 @@ pub(super) async fn settle_close<C>(
 where
     C: ClientChannel + Send,
 {
+    // A verified close outlives the validators' retained history. The caller
+    // can read the receipt and repair wallet discharge entirely from disk.
+    if client.client().await?.state().settlement().is_some() {
+        return Ok(());
+    }
     let mut source_config = config.clone();
     let mut source = None;
-    let mut verified_height = 0;
+    let mut reconnect_height = None;
     let mut health = SourceHealth::default();
     let mut history: Option<hellas_chain::work_view::CloseHistory> = None;
     let mut history_source = None;
@@ -129,21 +134,17 @@ where
         let Some((chain, blocks)) = source.as_mut() else {
             let floor = health
                 .reconnect_floor(client.client().await?.state().cursor().0)
-                .max(verified_height);
+                .max(reconnect_height.unwrap_or_default());
             let deadline = context.current() + OBSERVATION_MAX_AGE;
-            let connected =
-                match crate::client_chain::connect_at(&source_config, context, deadline, floor)
-                    .await
-                {
-                    // Every validator answered for another chain: no rotation helps.
-                    Err(error @ hellas_chain::QueryError::Remote(_)) => return Err(error.into()),
-                    Ok(remote) => Ok((remote.clone(), remote.watch_finalized())),
-                    Err(error) => Err(error),
-                };
-            match connected {
-                Ok((remote, blocks)) => {
+            match crate::client_chain::connect_at(&source_config, context, deadline, floor).await {
+                Ok(remote) => {
+                    let blocks = remote.watch_finalized();
                     source = Some((WorkBlocks::new(remote).with_min_height(floor), blocks));
                 }
+                // Keep the initial connection bounded. Once a close is in
+                // progress, rotate through transient failures until finality.
+                Err(error) if reconnect_height.is_none() => return Err(error.into()),
+                Err(error @ hellas_chain::QueryError::Remote(_)) => return Err(error.into()),
                 Err(error) => {
                     tracing::debug!(%error, "paid settlement is waiting for a chain source");
                     source_config.chain.rotate_validators();
@@ -175,7 +176,7 @@ where
                 | PaidClientError::CloseHistory(_)
                 | PaidClientError::CatchUp(hellas_channel::work_close::CatchUpError::Source(_)),
             ) => {
-                verified_height = chain.client().verified_height();
+                reconnect_height = Some(chain.client().verified_height());
                 source = None;
                 source_config.chain.rotate_validators();
             }
@@ -281,6 +282,7 @@ pub struct FinalizedChannelSettlement {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RetainedSettlementChannel {
     pub setup_id: SetupId,
+    pub channel: Digest,
     pub price: u64,
     pub assurance: hellas_rpc::Assurance,
 }
@@ -295,58 +297,75 @@ pub async fn retained_settlement_channels(
     owner: PrincipalId,
     delegate: Key,
 ) -> Result<Vec<RetainedSettlementChannel>> {
-    let found = hellas_channel::work_store::discover_setups(root, network).await?;
-    if !found.unidentified.is_empty() {
-        return Err(PaidClientError::MissingState("unidentified client journal"));
-    }
     let verifier = Secp256k1Verifier::new();
     let mut channels = Vec::new();
-    for entry in found
-        .setups
-        .into_iter()
-        .filter(|s| s.side == hellas_kernel::Side::A)
-    {
-        let setup = SetupStore::open_existing(
-            root,
-            network,
-            entry.setup_id,
-            hellas_kernel::Side::A,
-            &verifier,
-        )
-        .await?;
+    for id in funding::setup_ids(root, network).await? {
+        let setup =
+            SetupStore::open_existing(root, network, id, hellas_kernel::Side::A, &verifier).await?;
         let setup = setup.into_state().await;
-        let (_, signed) = setup
-            .offer()
-            .ok_or(PaidClientError::MissingState("settlement signed offer"))?;
-        signed.check()?;
-        let actual = hellas_client::ProviderAddress::of(&signed.offer().provider)?;
-        if actual.node != provider.node {
-            continue;
+        if let Some(channel) = retained_channel(&setup, provider, owner, delegate, None)? {
+            channels.push(channel);
         }
-        if actual != provider {
-            return Err(PaidClientError::RetainedEnrollment(provider));
-        }
-        if matches!(
-            setup.end(),
-            Some(hellas_channel::work_store::SetupEnd::Aborted(_))
-        ) {
-            continue;
-        }
-        checked_descriptor(&setup, entry.setup_id, owner, delegate)?;
-        let assurance = signed
-            .offer()
-            .provider
-            .genesis
-            .statement
-            .root_kind
-            .assurance();
-        channels.push(RetainedSettlementChannel {
-            setup_id: entry.setup_id,
-            price: signed.offer().policy.fixed_price,
-            assurance,
-        });
     }
     Ok(channels)
+}
+
+/// Both listing scopes require every previously mounted channel book. A setup
+/// completed before its first mount can still be discovered and closed.
+pub async fn retained_wallet_channels(
+    chain: &hellas_chain::chain_dir::ChainDir,
+    provider: Option<hellas_client::ProviderAddress>,
+    owner: PrincipalId,
+    delegate: Key,
+) -> Result<Vec<(hellas_client::ProviderAddress, RetainedSettlementChannel)>> {
+    let mut channels = Vec::new();
+    for duty in funding::wallet_duties(chain, owner, delegate, provider).await? {
+        let setup = funding::open_duty(chain, &duty).await?.into_state().await;
+        if let Some(channel) =
+            retained_channel(&setup, duty.provider, owner, delegate, Some(&duty))?
+        {
+            channels.push((duty.provider, channel));
+        }
+    }
+    Ok(channels)
+}
+
+fn retained_channel(
+    setup: &SetupState,
+    provider: hellas_client::ProviderAddress,
+    owner: PrincipalId,
+    delegate: Key,
+    duty: Option<&crate::client_owner::Duty>,
+) -> Result<Option<RetainedSettlementChannel>> {
+    let (_, signed) = setup
+        .offer()
+        .ok_or(PaidClientError::MissingState("settlement signed offer"))?;
+    signed.check()?;
+    if hellas_client::ProviderAddress::of(&signed.offer().provider)? != provider {
+        return Err(PaidClientError::RetainedEnrollment(provider));
+    }
+    if matches!(setup.end(), Some(SetupEnd::Aborted(_))) {
+        return Ok(None);
+    }
+    let Some((channel, _)) = client_funding(setup, owner, delegate)? else {
+        // A crash just after claim leaves only the signed offer. Revision
+        // two is the first that can have exported a payment signature.
+        if duty.is_some_and(|d| d.channel.is_none())
+            && setup.revision() == Some(1)
+            && setup.close_descriptor().is_none()
+            && setup.end().is_none()
+        {
+            return Ok(None);
+        }
+        return Err(PaidClientError::MissingState("settlement channel origin"));
+    };
+    let offer = signed.offer();
+    Ok(Some(RetainedSettlementChannel {
+        setup_id: setup.setup_id(),
+        channel,
+        price: offer.policy.fixed_price,
+        assurance: offer.provider.genesis.statement.root_kind.assurance(),
+    }))
 }
 
 /// Whether this retained channel has a certified, journaled close. Spending
@@ -365,6 +384,7 @@ pub fn channel_is_settled(
         let closed = recovery.journal.close().await;
         result?;
         closed?;
+        discharge(args, setup_id, owner, delegate, recovery.journal.state()).await?;
         Ok(recovery.journal.state().is_settled())
     })
 }
@@ -400,6 +420,7 @@ async fn finalized_channel_settlement_inner(
     let closed = recovery.journal.close().await;
     let value = result?;
     closed?;
+    discharge(args, setup_id, owner, delegate, recovery.journal.state()).await?;
     Ok(value)
 }
 
@@ -446,74 +467,35 @@ async fn settle_channel_inner(
     let closed = endpoint.close().await;
     let value = result?;
     closed?;
+    discharge(args, setup_id, owner, signer.party_key(), endpoint.state()).await?;
     Ok(value)
-}
-
-/// Resolve only the attempt's original channel, including a close from an earlier process.
-pub(crate) async fn settle_attempt(
-    args: &PaidWorkOptions,
-    purchase: &mut crate::transact::Purchase,
-    owner: PrincipalId,
-    signer: &Secp256k1Signer,
-) -> Result<()> {
-    let Some((channel, setup_id)) = purchase.bound_channel() else {
-        return Ok(());
-    };
-    let recovery = open_settlement(args, setup_id, owner, signer.party_key()).await?;
-    let mut endpoint = PaidEndpoint::recover(recovery.journal, signer.clone())?;
-    let result: Result<()> = async {
-        if endpoint.state().channel().id() != channel {
-            return Err(PaidClientError::InputMismatch("attempt channel"));
-        }
-        // Persist the signed acceptance before closing can archive its active job.
-        purchase.reconcile(endpoint.state())?;
-        if purchase.outcome().is_none() {
-            settle_close(&mut endpoint, &args.config, &args.context).await?;
-            purchase.reconcile(endpoint.state())?;
-        }
-        Ok(())
-    }
-    .await;
-    let closed = endpoint.close().await;
-    result?;
-    closed?;
-    Ok(())
 }
 
 struct SettlementRecovery {
     journal: ChannelStore,
-    chain: WorkBlocks<RemoteLightClient>,
     setup_id: SetupId,
     funding_value: u64,
 }
 
-fn checked_descriptor(
-    setup: &hellas_channel::work_store::SetupState,
-    setup_id: SetupId,
+async fn discharge(
+    args: &PaidWorkOptions,
+    setup: SetupId,
     owner: PrincipalId,
     delegate: Key,
-) -> Result<&hellas_channel::model::setup::WorkChannelDescriptor> {
-    let descriptor = setup
-        .close_descriptor()
-        .ok_or(PaidClientError::MissingState(
-            "settlement channel descriptor",
-        ))?;
-    let client = descriptor
-        .channel()
-        .payment_terms()
-        .parties
-        .get(hellas_kernel::Side::A);
-    if client.owner().to_bytes() != *owner.as_bytes()
-        || client.signer() != delegate
-        || client.payout_delegation().key() != Some(delegate)
-        || setup.setup_id() != setup_id
-    {
-        return Err(PaidClientError::InputMismatch("settlement client identity"));
+    state: &hellas_channel::work_store::Channel,
+) -> Result<()> {
+    if state.settlement().is_some() {
+        crate::client_owner::close_duty(
+            &args.config.chain,
+            owner,
+            delegate,
+            args.provider,
+            setup,
+            state.cursor().0,
+        )
+        .await?;
     }
-    if setup.origin().is_none() {
-        return Err(PaidClientError::MissingState("settlement channel origin"));
-    }
-    Ok(descriptor)
+    Ok(())
 }
 
 async fn open_settlement(
@@ -523,17 +505,6 @@ async fn open_settlement(
     delegate: Key,
 ) -> Result<SettlementRecovery> {
     args.validate()?;
-    let found =
-        hellas_channel::work_store::discover_setups(&args.journal_root(), args.config.network())
-            .await?;
-    if !found.unidentified.is_empty()
-        || !found
-            .setups
-            .iter()
-            .any(|s| s.side == hellas_kernel::Side::A && s.setup_id == setup_id)
-    {
-        return Err(PaidClientError::MissingState("settlement setup journal"));
-    }
     let verifier = Secp256k1Verifier::new();
     let setup = SetupStore::open_existing(
         &args.journal_root(),
@@ -547,54 +518,33 @@ async fn open_settlement(
     let (_, signed) = setup
         .offer()
         .ok_or(PaidClientError::MissingState("settlement signed offer"))?;
-    signed.check()?;
     args.trust().verify_enrollment(&signed.offer().provider)?;
     if hellas_client::ProviderAddress::of(&signed.offer().provider)? != args.provider {
         return Err(PaidClientError::RetainedEnrollment(args.provider));
     }
-    let descriptor = checked_descriptor(&setup, setup_id, owner, delegate)?;
-    let channel = descriptor.channel().clone();
-    let origin = setup
-        .origin()
+    let (channel_id, funding_value) = client_funding(&setup, owner, delegate)?
         .ok_or(PaidClientError::MissingState("settlement channel origin"))?;
-    let inputs = signed.offer().proposal.funding();
-    let funding_value = channel
-        .payment_terms()
-        .funding_value(
-            hellas_kernel::Side::A,
-            hellas_kernel::BlockHeight::new(origin.height),
-            inputs.get(hellas_kernel::Side::A).len() + inputs.get(hellas_kernel::Side::B).len(),
-            hellas_chain::domain::KERNEL_FEES,
-        )
-        .map_err(|_| PaidClientError::InputMismatch("settlement funding value"))?;
-    let mut journal = ChannelStore::open_existing(
-        &args.journal_root(),
-        channel.clone(),
-        hellas_kernel::Side::A,
-        origin,
-        args.content.clone(),
-        &verifier,
+    let duty =
+        crate::client_owner::duty(&args.config.chain, owner, delegate, args.provider, setup_id)
+            .await?;
+    let mut journal =
+        funding::recover_channel(&args.journal_root(), &duty, &setup, &args.content, None).await?;
+    if let Err(error) = crate::client_owner::mark_funded(
+        &args.config.chain,
+        owner,
+        delegate,
+        args.provider,
+        setup_id,
+        channel_id,
+        funding_value,
     )
-    .await?;
-    let chain = async {
-        let floor = journal.state().cursor().0;
-        let deadline = args.context.current() + OBSERVATION_MAX_AGE;
-        let remote =
-            crate::client_chain::connect_at(&args.config, &args.context, deadline, floor).await?;
-        Ok(WorkBlocks::new(remote).with_min_height(floor))
+    .await
+    {
+        let _ = journal.close().await;
+        return Err(error.into());
     }
-    .await;
-    let chain = match chain {
-        Ok(chain) => chain,
-        Err(error) => {
-            // The read failure is the cause; a close failure is secondary.
-            let _ = journal.close().await;
-            return Err(error);
-        }
-    };
     Ok(SettlementRecovery {
         journal,
-        chain,
         setup_id,
         funding_value,
     })
@@ -610,15 +560,22 @@ async fn observe_settlement(
     recovery: &mut SettlementRecovery,
     deadline: Option<std::time::SystemTime>,
 ) -> Result<()> {
+    if recovery.journal.state().is_settled() {
+        return Ok(());
+    }
     let verifier = Secp256k1Verifier::new();
     let mut config = args.config.clone();
     let mut history = None;
     let mut history_source = None;
     within(&args.context, deadline, "settlement recovery", async {
+        let floor = recovery.journal.state().cursor().0;
+        let connect_by = args.context.current() + OBSERVATION_MAX_AGE;
+        let remote =
+            crate::client_chain::connect_at(&config, &args.context, connect_by, floor).await?;
+        let mut chain = WorkBlocks::new(remote).with_min_height(floor);
         while !recovery.journal.state().is_settled() {
             let step = async {
-                let mut snapshot =
-                    channel_read(&recovery.chain, recovery.journal.state().channel()).await?;
+                let mut snapshot = channel_read(&chain, recovery.journal.state().channel()).await?;
                 if snapshot.edge().is_none() {
                     let consumed = hellas_channel::work_close::observe_absence(
                         &mut recovery.journal,
@@ -631,7 +588,7 @@ async fn observe_settlement(
                         &mut snapshot,
                         &consumed,
                         &mut history,
-                        &recovery.chain,
+                        &chain,
                         &mut history_source,
                         Some(&args.config),
                         &args.context,
@@ -663,12 +620,12 @@ async fn observe_settlement(
                         .state()
                         .cursor()
                         .0
-                        .max(recovery.chain.client().verified_height());
+                        .max(chain.client().verified_height());
                     let deadline = args.context.current() + OBSERVATION_MAX_AGE;
                     let remote =
                         crate::client_chain::connect_at(&config, &args.context, deadline, floor)
                             .await?;
-                    recovery.chain = WorkBlocks::new(remote).with_min_height(floor);
+                    chain = WorkBlocks::new(remote).with_min_height(floor);
                 }
                 Err(error) => return Err(error),
             }

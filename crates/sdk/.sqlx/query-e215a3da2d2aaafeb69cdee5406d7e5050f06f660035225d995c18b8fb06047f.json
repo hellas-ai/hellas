@@ -1,0 +1,110 @@
+{
+  "db_name": "SQLite",
+  "query": "-- With no address the key is a setup, or NULL to list every provider.\nSELECT * FROM duty WHERE ?1 IS NOT NULL AND ?2 IS NULL AND setup = ?1\nUNION ALL\nSELECT * FROM duty\nWHERE ?2 IS NOT NULL AND NOT ?3 AND provider = ?1 AND address = ?2\nUNION ALL\nSELECT * FROM duty\nWHERE\n    provider = ?1 AND address = ?2 AND ?3\n    AND closed IS NULL AND expired IS NULL\nUNION ALL\n-- The empty BLOB starts the ordered range of all non-null BLOB providers.\nSELECT * FROM duty WHERE ?1 IS NULL AND provider >= x''\nORDER BY provider, address, setup;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "setup",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "duty",
+            "name": "setup"
+          }
+        }
+      },
+      {
+        "name": "provider",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "duty",
+            "name": "provider"
+          }
+        }
+      },
+      {
+        "name": "address",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "duty",
+            "name": "address"
+          }
+        }
+      },
+      {
+        "name": "reservation_id",
+        "ordinal": 3,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "duty",
+            "name": "reservation_id"
+          }
+        }
+      },
+      {
+        "name": "pending",
+        "ordinal": 4,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "duty",
+            "name": "pending"
+          }
+        }
+      },
+      {
+        "name": "channel",
+        "ordinal": 5,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "duty",
+            "name": "channel"
+          }
+        }
+      },
+      {
+        "name": "closed",
+        "ordinal": 6,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "duty",
+            "name": "closed"
+          }
+        }
+      },
+      {
+        "name": "expired",
+        "ordinal": 7,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "duty",
+            "name": "expired"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "e215a3da2d2aaafeb69cdee5406d7e5050f06f660035225d995c18b8fb06047f"
+}

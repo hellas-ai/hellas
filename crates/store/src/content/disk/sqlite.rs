@@ -44,7 +44,7 @@ pub(super) async fn open(root: &StoreLocation) -> Result<Database> {
             .fetch_one(&mut *writer)
             .await?;
         if schema.tables > 0 && schema.managed == 0 {
-            return Err(Error::Legacy);
+            return Err(Error::Incompatible);
         }
         // Avoid the generic Acquire bound in run() so the open future stays Send.
         sqlx::migrate!()

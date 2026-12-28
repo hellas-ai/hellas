@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO coin_claim (coin, reservation_id) VALUES (?, ?);\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "b0f9f3f3d69c9f36cf686781dcba1db3913a85c7be2c0b40f132ca7b10d3396d"
+}

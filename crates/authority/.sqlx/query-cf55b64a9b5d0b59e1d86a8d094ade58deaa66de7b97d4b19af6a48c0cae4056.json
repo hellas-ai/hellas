@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO provider_grant (\n    grant_id,\n    generation,\n    definition\n) VALUES (\n    ?, ?, ?\n)\nON CONFLICT (grant_id) DO UPDATE SET\n    generation = excluded.generation,\n    definition = excluded.definition\nWHERE generation <= excluded.generation;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "cf55b64a9b5d0b59e1d86a8d094ade58deaa66de7b97d4b19af6a48c0cae4056"
+}

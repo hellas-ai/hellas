@@ -500,9 +500,20 @@ mod tests {
     use super::*;
     use hellas_private::StoreLocation;
 
+    use crate::test_support::channel as fixture;
+    use hellas_kernel::Side;
+
+    async fn endpoint(root: &std::path::Path, ready: &ReadyChannel, side: Side) -> PaidEndpoint {
+        let signer = match side {
+            Side::A => fixture::client(),
+            Side::B => fixture::provider(),
+        };
+        let store = fixture::store_at(root, ready, side, fixture::CURSOR).await;
+        fixture::endpoint(ready.clone(), store, signer).unwrap()
+    }
+
     #[test]
     fn incremental_spool_size_matches_wire_encoding_at_array_boundaries() {
-        use crate::test_support::channel as fixture;
         let sample = fixture::transcript_for(&fixture::invocation_request(1), &[0, 255, u32::MAX]);
         let mut events = Vec::new();
         let mut size = TranscriptSize::default();
@@ -522,32 +533,19 @@ mod tests {
     #[tokio::test]
     async fn cancelled_paid_acceptance_finishes_journaling_and_ram_transfer_before_upload_cleanup()
     {
-        use crate::test_support::channel as fixture;
         let root = tempfile::tempdir().unwrap();
         let client_root = tempfile::tempdir().unwrap();
         let ready = fixture::ready_of(
             &fixture::descriptor_with(fixture::fetch_policy()),
             fixture::CURSOR,
         );
-        let journal =
-            fixture::store_at(root.path(), &ready, hellas_kernel::Side::B, fixture::CURSOR).await;
+        let journal = fixture::store_at(root.path(), &ready, Side::B, fixture::CURSOR).await;
         let node = journal.content_store();
         let service = WorkService::new(
             crate::test_support::context(),
             fixture::endpoint(ready.clone(), journal, fixture::provider()).unwrap(),
         );
-        let mut client = fixture::endpoint(
-            ready.clone(),
-            fixture::store_at(
-                client_root.path(),
-                &ready,
-                hellas_kernel::Side::A,
-                fixture::CURSOR,
-            )
-            .await,
-            fixture::client(),
-        )
-        .unwrap();
+        let mut client = endpoint(client_root.path(), &ready, Side::A).await;
         let input = fixture::fetch_bundle(1);
         let request = client
             .propose(
@@ -664,14 +662,13 @@ mod tests {
 
     #[tokio::test]
     async fn retained_restart_delivers_and_verifies_when_input_plus_transcript_exceeds_ram() {
-        use crate::test_support::channel as fixture;
         use hellas_rpc::protocol::invocation::{Artifact, InvocationInput, compute, output};
         use hellas_store::content::{DiskStore, IndexMode, Reservations};
 
         async fn reopen(
             root: &std::path::Path,
             ready: &ReadyChannel,
-            role: hellas_kernel::Side,
+            role: Side,
             bytes: u64,
         ) -> ChannelStore {
             let location = StoreLocation::for_test(root);
@@ -685,7 +682,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let store = ChannelStore::open(
+            let store = ChannelStore::open_fixture(
                 &location,
                 ready.channel().clone(),
                 role,
@@ -728,30 +725,8 @@ mod tests {
         )
         .unwrap();
         let input_len = input.canonical_bytes().unwrap().len() as u64;
-        let mut client = fixture::endpoint(
-            ready.clone(),
-            fixture::store_at(
-                client_root.path(),
-                &ready,
-                hellas_kernel::Side::A,
-                fixture::CURSOR,
-            )
-            .await,
-            fixture::client(),
-        )
-        .unwrap();
-        let mut provider = fixture::endpoint(
-            ready.clone(),
-            fixture::store_at(
-                provider_root.path(),
-                &ready,
-                hellas_kernel::Side::B,
-                fixture::CURSOR,
-            )
-            .await,
-            fixture::provider(),
-        )
-        .unwrap();
+        let mut client = endpoint(client_root.path(), &ready, Side::A).await;
+        let mut provider = endpoint(provider_root.path(), &ready, Side::B).await;
         let request = client
             .propose(
                 &JobProposal {
@@ -805,25 +780,13 @@ mod tests {
         drop(provider_node);
         drop(client_node);
 
-        let provider = reopen(
-            provider_root.path(),
-            &ready,
-            hellas_kernel::Side::B,
-            pool_bytes,
-        )
-        .await;
+        let provider = reopen(provider_root.path(), &ready, Side::B, pool_bytes).await;
         let node = provider.content_store();
         let service = WorkService::new(
             crate::test_support::context(),
             fixture::endpoint(ready.clone(), provider, fixture::provider()).unwrap(),
         );
-        let client_store = reopen(
-            client_root.path(),
-            &ready,
-            hellas_kernel::Side::A,
-            pool_bytes,
-        )
-        .await;
+        let client_store = reopen(client_root.path(), &ready, Side::A, pool_bytes).await;
         let client_node = client_store.content_store();
         let mut client = fixture::endpoint(ready.clone(), client_store, fixture::client()).unwrap();
         let (transport, server) = crate::test_support::transport::transport_pair();
@@ -841,24 +804,18 @@ mod tests {
 
         // Ready recovery validates against the caller's original input while
         // a charged transcript snapshot outlives the endpoint's cache changes.
-        let client_store = reopen(
-            client_root.path(),
-            &ready,
-            hellas_kernel::Side::A,
-            pool_bytes,
-        )
-        .await;
+        let client_store = reopen(client_root.path(), &ready, Side::A, pool_bytes).await;
         let client_node = client_store.content_store();
         let mut client = fixture::endpoint(ready.clone(), client_store, fixture::client()).unwrap();
         client.load_retained_transcript(work, &input).await.unwrap();
         let retained = client.state().job_by_id(work).unwrap().transcript.clone();
         assert_eq!(client_node.ram_pool().held(), transcript_len);
-        let records = client.store.len();
+        let records = client.store.revision();
         let roots = client.state().retained_roots().clone();
         let mut wrong = input.clone();
         wrong.request.nonce = [2; 32];
         assert!(client.verified(work, &wrong).await.is_err());
-        assert_eq!(client.store.len(), records);
+        assert_eq!(client.store.revision(), records);
         assert_eq!(client.state().retained_roots(), &roots);
         assert_eq!(
             client.state().job_by_id(work).unwrap().phase(),
@@ -889,7 +846,6 @@ mod tests {
 
     #[tokio::test]
     async fn retained_hydration_preserves_ephemeral_bodies_until_their_terminal() {
-        use crate::test_support::channel as fixture;
         use base64::Engine as _;
         use hellas_fetch::http::HttpResponseEvent;
         use hellas_rpc::output::{AdaptorEvent, OutputEvent};
@@ -898,30 +854,8 @@ mod tests {
         let mut policy = fixture::work_policy();
         policy.admissions.extend(fixture::fetch_policy().admissions);
         let ready = fixture::ready_of(&fixture::descriptor_with(policy.clone()), fixture::CURSOR);
-        let provider = fixture::endpoint(
-            ready.clone(),
-            fixture::store_at(
-                provider_root.path(),
-                &ready,
-                hellas_kernel::Side::B,
-                fixture::CURSOR,
-            )
-            .await,
-            fixture::provider(),
-        )
-        .unwrap();
-        let mut client = fixture::endpoint(
-            ready.clone(),
-            fixture::store_at(
-                client_root.path(),
-                &ready,
-                hellas_kernel::Side::A,
-                fixture::CURSOR,
-            )
-            .await,
-            fixture::client(),
-        )
-        .unwrap();
+        let provider = endpoint(provider_root.path(), &ready, Side::B).await;
+        let mut client = endpoint(client_root.path(), &ready, Side::A).await;
         let mut retained = fixture::bundle(1);
         retained.application_policy = hellas_rpc::JsonBytes(policy.canonical_bytes().unwrap());
         let mut ephemeral = fixture::fetch_bundle(2);
@@ -1014,52 +948,47 @@ mod tests {
         serving.abort();
     }
 
+    async fn seeded_accept(
+        service: &WorkService,
+        client: &mut PaidEndpoint,
+        content: &(
+            hellas_store::content::LocalStore,
+            hellas_store::content::Scope,
+        ),
+        input: &PreparedInvocation,
+    ) -> Digest {
+        let proposal = client
+            .propose(
+                &JobProposal {
+                    prepared_input: input.clone(),
+                },
+                content,
+            )
+            .await
+            .unwrap();
+        fixture::seed_content(
+            &mut service.endpoint().await.unwrap().store,
+            WorkAuthorization::decode_exact(&proposal.authorization).unwrap(),
+            input.canonical_bytes().unwrap().into(),
+        )
+        .await;
+        let response = service.accept(&proposal, None).await.unwrap();
+        client.accepted(&response).await.unwrap()
+    }
+
     #[tokio::test]
     async fn owned_collected_body_stays_verified_and_charged_when_another_job_evicts_its_cache() {
-        use crate::test_support::channel as fixture;
         let root = tempfile::tempdir().unwrap();
         let client_root = tempfile::tempdir().unwrap();
         let ready = fixture::ready();
-        let provider = fixture::endpoint(
-            ready.clone(),
-            fixture::store_at(root.path(), &ready, hellas_kernel::Side::B, fixture::CURSOR).await,
-            fixture::provider(),
-        )
-        .unwrap();
-        let mut client = fixture::endpoint(
-            ready.clone(),
-            fixture::store_at(
-                client_root.path(),
-                &ready,
-                hellas_kernel::Side::A,
-                fixture::CURSOR,
-            )
-            .await,
-            fixture::client(),
-        )
-        .unwrap();
+        let provider = endpoint(root.path(), &ready, Side::B).await;
+        let mut client = endpoint(client_root.path(), &ready, Side::A).await;
         let content = fixture::program_content().await;
         let service = WorkService::new(crate::test_support::context(), provider);
         let mut jobs = Vec::new();
         for nonce in 1..=2 {
             let input = fixture::bundle(nonce);
-            let proposal = client
-                .propose(
-                    &JobProposal {
-                        prepared_input: input.clone(),
-                    },
-                    &content,
-                )
-                .await
-                .unwrap();
-            fixture::seed_content(
-                &mut service.endpoint().await.unwrap().store,
-                WorkAuthorization::decode_exact(&proposal.authorization).unwrap(),
-                input.canonical_bytes().unwrap().into(),
-            )
-            .await;
-            let response = service.accept(&proposal, None).await.unwrap();
-            let work = client.accepted(&response).await.unwrap();
+            let work = seeded_accept(&service, &mut client, &content, &input).await;
             let mut provider = service.endpoint().await.unwrap();
             let now = crate::test_support::current();
             provider.begin_run(work, &ready, now).await.unwrap();
@@ -1111,50 +1040,18 @@ mod tests {
 
     #[tokio::test]
     async fn live_stream_authorization_reloads_its_body_after_another_retained_job_was_loaded() {
-        use crate::test_support::channel as fixture;
         let root = tempfile::tempdir().unwrap();
         let client_root = tempfile::tempdir().unwrap();
         let ready = fixture::ready();
-        let provider = fixture::endpoint(
-            ready.clone(),
-            fixture::store_at(root.path(), &ready, hellas_kernel::Side::B, fixture::CURSOR).await,
-            fixture::provider(),
-        )
-        .unwrap();
-        let mut client = fixture::endpoint(
-            ready.clone(),
-            fixture::store_at(
-                client_root.path(),
-                &ready,
-                hellas_kernel::Side::A,
-                fixture::CURSOR,
-            )
-            .await,
-            fixture::client(),
-        )
-        .unwrap();
+        let provider = endpoint(root.path(), &ready, Side::B).await;
+        let mut client = endpoint(client_root.path(), &ready, Side::A).await;
         let content = fixture::program_content().await;
         let service = WorkService::new(crate::test_support::context(), provider);
         let mut jobs = Vec::new();
         for nonce in 1..=2 {
             let input = fixture::bundle(nonce);
-            let proposal = client
-                .propose(
-                    &JobProposal {
-                        prepared_input: input.clone(),
-                    },
-                    &content,
-                )
-                .await
-                .unwrap();
-            fixture::seed_content(
-                &mut service.endpoint().await.unwrap().store,
-                WorkAuthorization::decode_exact(&proposal.authorization).unwrap(),
-                input.canonical_bytes().unwrap().into(),
-            )
-            .await;
-            let response = service.accept(&proposal, None).await.unwrap();
-            jobs.push(client.accepted(&response).await.unwrap());
+            let work = seeded_accept(&service, &mut client, &content, &input).await;
+            jobs.push(work);
         }
         let mut provider = service.endpoint().await.unwrap();
         let now = crate::test_support::current();
@@ -1202,7 +1099,6 @@ mod tests {
 
     #[tokio::test]
     async fn disconnect_during_plaintext_append_cannot_poison_the_provider_journal() {
-        use crate::test_support::channel as fixture;
         let provider_root = tempfile::tempdir().unwrap();
         let client_root = tempfile::tempdir().unwrap();
         let ready = fixture::descriptor()
@@ -1212,30 +1108,8 @@ mod tests {
                 None,
             ))
             .unwrap();
-        let provider = fixture::endpoint(
-            ready.clone(),
-            fixture::store_at(
-                provider_root.path(),
-                &ready,
-                hellas_kernel::Side::B,
-                fixture::CURSOR,
-            )
-            .await,
-            fixture::provider(),
-        )
-        .unwrap();
-        let mut client = fixture::endpoint(
-            ready.clone(),
-            fixture::store_at(
-                client_root.path(),
-                &ready,
-                hellas_kernel::Side::A,
-                fixture::CURSOR,
-            )
-            .await,
-            fixture::client(),
-        )
-        .unwrap();
+        let provider = endpoint(provider_root.path(), &ready, Side::B).await;
+        let mut client = endpoint(client_root.path(), &ready, Side::A).await;
         let proposal = client
             .propose(
                 &JobProposal {
@@ -1303,13 +1177,8 @@ mod tests {
             .close()
             .await;
         drop(service);
-        let store = fixture::store_at(
-            provider_root.path(),
-            &ready,
-            hellas_kernel::Side::B,
-            fixture::CURSOR + 1,
-        )
-        .await;
+        let store =
+            fixture::store_at(provider_root.path(), &ready, Side::B, fixture::CURSOR + 1).await;
         assert_eq!(
             store.state().job_by_id(work).unwrap().phase(),
             JobPhase::Streaming
@@ -1333,7 +1202,6 @@ mod tests {
     }
 
     async fn paused_stream(pause_at: PauseAt, after: AfterPause) {
-        use crate::test_support::channel as fixture;
         use base64::Engine as _;
         use hellas_fetch::http::HttpResponseEvent;
         use hellas_rpc::output::{AdaptorEvent, OutputEvent};
@@ -1353,14 +1221,14 @@ mod tests {
         let provider_store = fixture::store_for_channel(
             provider_root.path(),
             descriptor.channel(),
-            hellas_kernel::Side::B,
+            Side::B,
             fixture::CURSOR,
         )
         .await;
         let client_store = fixture::store_for_channel(
             client_root.path(),
             descriptor.channel(),
-            hellas_kernel::Side::A,
+            Side::A,
             fixture::CURSOR,
         )
         .await;
@@ -1546,7 +1414,7 @@ mod tests {
             assert!(stream.next().await.is_none());
             assert_eq!(
                 service
-                    .with_state(|state| state.ledger(hellas_kernel::Side::A).credited_cumulative())
+                    .with_state(|state| state.ledger(Side::A).credited_cumulative())
                     .await
                     .unwrap(),
                 0
@@ -1619,10 +1487,7 @@ mod tests {
         );
         service
             .with_state(|state| {
-                assert_eq!(
-                    state.ledger(hellas_kernel::Side::A).credited_cumulative(),
-                    fixture::PRICE
-                );
+                assert_eq!(state.ledger(Side::A).credited_cumulative(), fixture::PRICE);
                 assert_eq!(state.jobs().count(), 0);
                 assert!(matches!(
                     state.terminal_by_id(work).unwrap().outcome,
@@ -1724,10 +1589,7 @@ mod tests {
                         work_stream_event::Outcome::Terminal(end) => &end.terminal_transcript,
                         _ => panic!("unexpected frame"),
                     };
-                    decoded.extend(
-                        decode_transcript(bytes, crate::work_store::journal::MAX_RECORD_BYTES)
-                            .unwrap(),
-                    );
+                    decoded.extend(decode_transcript(bytes, 4 << 20).unwrap());
                 }
                 assert_eq!(decoded, events[position..]);
                 assert!(matches!(

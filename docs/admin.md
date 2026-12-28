@@ -132,7 +132,7 @@ host that initialized before its provider enrolled. The node verifies the canoni
 enrollment offline. It checks the software root signature or the App Attest
 certificate chain at the enrollment's validation time and the root assertion
 against that credential. The consumer applies its Apple policy when it uses
-the provider. The binding is journaled and survives restart and offline recovery.
+the provider. The authority retains this binding through restart and offline recovery.
 Repeating it with the identical enrollment succeeds, so a lost reply can be retried.
 Any other enrollment is refused with `FailedPrecondition` (`provider already bound`),
 and a malformed or unverifiable one with `InvalidArgument`. There is no unbind. The
@@ -184,7 +184,7 @@ requires the read permission and returns the current definition and accounting.
 
 The daemon document declares resource inputs and budgets. Core derives their
 executable policies, and Configure commits the document and authority changes in
-one journal frame. The writer assigns policy revisions when terms change. Resource
+one SQLite transaction. The writer assigns policy revisions when terms change. Resource
 and account IDs are stable; a resource cannot move to another account. Removing a
 resource withdraws it from `Catalogue` and new grants. The authority retains its
 recorded terms for existing allowances and accepted work. Each resource chooses
@@ -331,7 +331,7 @@ resource kind, `openai_responses` or `external_responses` upstream,
 gateway presentation. A document that names them is refused. A Responses share
 is an HTTP resource with an `openai-responses-v1` operation, as
 `backend add-responses` writes (below).
-The HTTP wire rules use the `http_v3` schema (`http-0.0.4`) and a new manifest ID. Reissue contracts and policies that name a previous HTTP manifest or a fixed endpoint; upgraded providers decline fresh paid offers while a persisted `http-0.0.3` (`http_v2`) policy remains installed, while continuing to serve existing live channels. The Fetch input transcript now signs a product event. Buyers must sign fresh requests, and operators must reissue resource policies with materialised response headers. New paid and grant journals record the accepted Fetch selection, and paid authorizations commit to that selection. For incompatible journals, see [Node home format](nix.md#node-home-format).
+The HTTP wire rules use the `http_v3` schema (`http-0.0.4`) and a new manifest ID. Reissue contracts and policies that name a previous HTTP manifest or a fixed endpoint; upgraded providers decline fresh paid offers while a persisted `http-0.0.3` (`http_v2`) policy remains installed, while continuing to serve existing live channels. The Fetch input transcript now signs a product event. Buyers must sign fresh requests, and operators must reissue resource policies with materialised response headers. Paid and grant stores record the accepted Fetch selection, and paid authorizations commit to that selection. For incompatible journals, see [Node home format](nix.md#node-home-format).
 
 `hellas fetch` runs only under the HTTPS contract its caller names with
 `--contract`: `http`, the contract built into the release, or an exact
@@ -384,7 +384,10 @@ atomically. Budget administration and allowance administration are separate righ
 is immutable. Set `enabled` false to pause new acceptance, queued dispatch and new
 delivery requests. Already dispatched work and established delivery retain their Auth
 checks and job deadlines. Auth owns identity, expiry and revocation; Work has no
-separate revocation state. Revisions require the current allowance revision. Generation reset and
+separate revocation state. Revisions require the current allowance revision.
+Resetting a generation ends execution and delivery on its old channels, including
+buffered output. The provider retains outstanding holds and charges for settlement.
+Generation reset and
 resource repair require their own expected versions, so retrying an old request
 cannot silently reset another generation or clear newer faults. Mutations return
 the changed versions; private usage is returned only by authorized inspection.
@@ -410,7 +413,7 @@ device signs its jobs with its node key. Channels are created on first accepted 
 standing and delivery require the same principal and device, including after Auth
 grant revisions. A bearer credential has no channel. Work audience IDs are the same
 validated principals used by Auth. Provider trust still pins the provider enrollment.
-CLI grant attempt and journal state is stored per principal, under
+The CLI stores grant attempts and channel state per principal under
 `p256-<compressed key>` in the grant data directory.
 
 The profile has these fields. Unknown fields are refused.
@@ -453,8 +456,8 @@ request. Filling the remote pool does not prevent local administration.
 The shared node and grant Work services emit `hellas_authority_audit` events through
 the host's tracing sink. Keep that target at INFO to retain allowed private reads and
 authority checks as well as WARN denials, unavailable decisions and cancelled requests.
-Configure log storage/rotation for the retention you need. These events do not append
-to the authority journal; successful mutations retain their atomic journal records.
+Choose a log rotation schedule for the required retention period. The authority
+database stores successful mutations atomically. Audit events go only to the tracing sink.
 Events contain fixed decision codes and IDs, never request content or credential
 secrets. `credential_claimed` is an unverified locator; only `verified=true` supplies
 an actor validated by this node. A revoked credential or wrong session binding cannot
@@ -518,9 +521,9 @@ same grant. A revoked grant stays revoked. A share is refused while a different
 grant in force already gives the recipient one of its allowances, such as an
 embedder sharing `A` and then `A` with `B`: the two would overwrite each other’s
 terms. Share the same resources to change a derived grant, or revoke it first.
-A legacy grant created with a custom grant ID cannot be updated in place even
-for the exact same resource selection: revoke it first, re-run the share to
-migrate to the derived grant ID, and replace the recipient's credential bundle.
+A custom grant ID also blocks a share for the same resources. Revoke the
+custom grant before issuing a share with a derived ID and send the recipient
+the new credential bundle.
 Concurrent edits fail their revision check; inspect and rerun. Each successful
 call issues a new credential for the contact's device, so use a new output path.
 
@@ -552,7 +555,7 @@ resource. The provider address comes from the signed offer. An explicit
 [requester's Apple policy](paid-gateway.md#buy) to verify Apple providers.
 Use `--assurance apple-app-attest` to require a Secure Enclave provider.
 Repeated jobs reuse durable attempts by provider, grant and job; `--attempt
-FILE` selects an explicit record. See [jobs](jobs.md) for recovery and results.
+FILE` keeps the ID of an explicit one, creating the file on first use. See [jobs](jobs.md) for recovery and results.
 The file holds the credential secret: keep it private.
 
 ### Renew a share
@@ -577,11 +580,11 @@ rather than replay its retained result, name a new attempt:
 
 ```sh
 hellas transact --job ./saved-job --access me-renewed.access \
-  --attempt ./renewed-attempt.json --output ./renewed-result
+  --attempt ./renewed-attempt --output ./renewed-result
 ```
 
 The default attempt for an identical provider, grant and job replays its
-retained result. Keep old attempt records until unresolved work has been
+retained result. Keep old attempt files until unresolved work has been
 recovered. When retiring the previous credential, the administrator can use
 `admin revoke-credential` with its old credential ID; the shared grant remains
 the same.
@@ -591,7 +594,7 @@ administration.
 
 ## Explicit offline initialization and recovery
 
-Stop the daemon before initializing or recovering its exclusively locked journal.
+Stop the daemon before initializing or recovering its exclusively locked authority database.
 Prepare `administrator.json` and `application-scope.json` as Auth `GrantSpec`
 values: the authority, the administrator principal as subject, exact
 operation/resource pairs, validity, delegation depth and issuance ceiling. The
@@ -600,17 +603,17 @@ device that will hold the initial credential. The administrator's `--passkey` mu
 be given: it asserts the ownership digest, which commits to the root grant or
 expected revision, both specs and the holder, so nobody can initialize or recover an
 authority administered by someone else's passkey. Initialization requires an empty
-journal and a new output file; ordinary daemon startup never creates authority or
+authority directory and a new output file. Ordinary daemon startup never creates authority or
 issues credentials.
 
 Verify system UTC before starting the node. While running, the node refuses authority
 times more than one minute ahead of startup UTC plus monotonic elapsed time, so a
-forward clock spike cannot become a permanent journal high-water mark. Correct a bad
-clock; after a legitimate large adjustment or long suspend, verify UTC and restart.
+forward clock spike cannot become a permanent clock floor. Correct a bad
+clock. After a large adjustment or long suspend, verify UTC and restart.
 Work inspection and standing queries calculate current windows without writing clock
 ticks. Existing spending and reservations are preserved.
 
-Journal paths are relative to `--home`; an absolute path is also accepted.
+`--journal` accepts a directory relative to `--home` or an absolute path.
 For recovery, set `REVISION` to the authority revision returned by
 `admin inspect-offline` after stopping the daemon. The JSON files and passkey
 below are the independently prepared administrator, credential scope and holder.
@@ -635,13 +638,13 @@ authority and grant values.
 
 For local service startup, independently provision `control.cert.der` and its
 PKCS#8 `control.key.der` under `<home>/provider`. The control socket and TLS files
-use that directory; the grant authority journal is `<home>/provider/authority`.
+use that directory. The authority database is `<home>/provider/authority/authority.sqlite`.
 The daemon validates TLS identity before
 opening the provider and binding listeners. Startup does not generate trust files.
 After explicit initialization, start `hellas serve`. Routing and resource
-configuration live in the authority journal. `Configure` validates the whole
+configuration live in the authority database. `Configure` validates the whole
 candidate, including resource revisions, then commits the document, machine
-budget, accounts and resources in one frame. A rejected update leaves all of
+budget, accounts and resources in one transaction. A rejected update leaves all of
 them unchanged in memory and after restart. Budget edits preserve usage and
 reservations. Configuration never issues allowances or credentials.
 
@@ -729,8 +732,7 @@ against quota (a stream cut before any usage report) is charged one request.
 A job that ends without verified usage (a vendor terminal with missing, repeated,
 malformed or oversized usage, an unreadable result, or a crash after dispatch) may
 still have had all its input processed, so it is charged its output reservation and
-at least its own request size in uncached input tokens. Recovery uses the original
-reservation when an older admission record has no request length.
+at least its own request size in uncached input tokens.
 A metered HTTP request must use the operation's response cap, so it cannot cut usage off.
 
 Provisioning uses the client-side `machines --credential-source FILE
@@ -783,10 +785,10 @@ job commands. Import it with `pair FILE --name CONTACT` for gateway
 `hellas_sdk::daemon::Core` owns one snapshot, backend sessions, listeners and
 admitted jobs. Open it with the host's `NodeCoordinator`, content store,
 identity and optional iroh prover; `restore` reads its document from the
-journal. The local HostControl listener attaches to `core.control()`.
+authority database. The local HostControl listener attaches to `core.control()`.
 
 `Configure(expected_revision, document)` requires `host.configure`. Preparation
-may be cancelled, but journal commit and publication form one daemon-owned
+may be cancelled, but database commit and publication form one daemon-owned
 task that survives the requesting connection. `Watch` requires `host.status`
 and streams the initial document, backend health and jobs followed by changes.
 Secrets are redacted. `CancelJob` requires `host.job.cancel`: it stops an
@@ -891,8 +893,8 @@ before retrying. Invalid authority records and invalid Work limits return
 The Commonware upgrade changes the genesis payload and execution storage format.
 Custom networks need a fresh network ID and genesis. Keep the old data separate.
 
-`hellas --durability crash <command>` (the default) commits journals, including
-payment and authority journals, using SQLite WAL with `synchronous=NORMAL`.
+`hellas --durability crash <command>` (the default) commits channel, wallet,
+operation and grant data using SQLite WAL with `synchronous=NORMAL`.
 Committed work survives a **process crash**. An OS crash or power loss may roll
 back recent commits with **no time bound**. Content publication skips file and
 directory fsync. The setting applies to every command, including serve, gateway,
@@ -902,4 +904,4 @@ barriers in both modes.
 Use `--durability power` (Nix: `services.hellas.serve.durability = "power"`)
 for WAL with `synchronous=FULL`, macOS `fullfsync=ON`, and flushed content
 publication. Identity, key, profile and configuration writes always keep their
-durable writes. A journal already owned by another process is refused immediately.
+durable writes. A competing writer for the same store is refused immediately.

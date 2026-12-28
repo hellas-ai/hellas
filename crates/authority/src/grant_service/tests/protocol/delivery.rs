@@ -66,6 +66,74 @@ async fn revise_and_restore(
 }
 
 #[tokio::test]
+async fn revoked_generation_cannot_emit_a_buffered_event() {
+    use work_stream_event::Outcome;
+    for refusal in [
+        None,
+        Some(GrantRefusalCode::Revoked),
+        Some(GrantRefusalCode::StaleGeneration),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, secret) = setup_with_credential(dir.path()).await;
+        let generation = store
+            .bump_generation(GrantId([1; 16]), UnixMillis(1000))
+            .await
+            .unwrap();
+        let backend = Backend {
+            reply: Reply::text("private second prefix", 2),
+            ..Backend::default()
+        };
+        let (service, work, credential) =
+            service(dir.path(), store, backend.clone(), &secret).await;
+        let (request, auth) = request(&service, 1).await;
+        assert_eq!(auth.generation, generation);
+        let id = accepted_id(accept_grant(&work, &request, &principal(1).1).await);
+        backend.started.notified().await;
+        backend.finish.release();
+        service.drain().await.unwrap();
+
+        let mut stream = work.stream(delivery_request(&auth, id));
+        assert!(matches!(
+            stream.next().await.unwrap().unwrap().outcome,
+            Some(Outcome::Prefix(_))
+        ));
+        let cache = cache::cached(&service, id);
+        assert_eq!(
+            cache.lock().unwrap().events.len(),
+            3,
+            "both prefixes and terminal already buffered"
+        );
+        if let Some(expected) = refusal {
+            if expected == GrantRefusalCode::StaleGeneration {
+                service
+                    .administer(async |store, now| store.bump_generation(auth.grant_id, now).await)
+                    .await
+                    .unwrap();
+            } else {
+                revoke_access(&service, &secret, &credential, AccessTarget::Grant).await;
+            }
+            let Some(Outcome::Refused(refusal)) = stream.next().await.unwrap().unwrap().outcome
+            else {
+                panic!("revoked delivery leaked a buffered event")
+            };
+            assert_eq!(refusal.grant.unwrap().code, expected as i32);
+            cache::discarded(&cache);
+        } else {
+            assert!(matches!(
+                stream.next().await.unwrap().unwrap().outcome,
+                Some(Outcome::Prefix(_))
+            ));
+            assert!(matches!(
+                stream.next().await.unwrap().unwrap().outcome,
+                Some(Outcome::Terminal(_))
+            ));
+        }
+        assert!(stream.next().await.is_none());
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
 async fn committed_loss_cannot_revive_a_native_stream_or_an_unpolled_carrier_binding() {
     for remove_right in [false, true] {
         let dir = tempfile::tempdir().unwrap();
@@ -75,16 +143,7 @@ async fn committed_loss_cannot_revive_a_native_stream_or_an_unpolled_carrier_bin
             ..Backend::default()
         };
         let (service, work, _) = service(dir.path(), store, backend.clone(), &secret).await;
-        let (request, a) = request(&service, 1).await;
-        let id = accepted_id(
-            crate::test_support::accept_grant(
-                &work,
-                &request,
-                &hellas_channel::test_support::principal(1).1,
-            )
-            .await,
-        );
-        backend.started.notified().await;
+        let (a, id) = start_job(&service, &work, &backend).await;
         backend.finish.release();
         service.drain().await.unwrap();
         let request = delivery_request(&a, id);
@@ -304,16 +363,7 @@ async fn delivery_write_rechecks_under_writer_and_releases_it_on_backpressure() 
         let backend = Backend::default();
         let (service, work, credential) =
             service(dir.path(), store, backend.clone(), &secret).await;
-        let (request, a) = request(&service, 1).await;
-        let id = accepted_id(
-            crate::test_support::accept_grant(
-                &work,
-                &request,
-                &hellas_channel::test_support::principal(1).1,
-            )
-            .await,
-        );
-        backend.started.notified().await;
+        let (a, id) = start_job(&service, &work, &backend).await;
         let delivery = service
             .bind_delivery(&work.access, &delivery_request(&a, id))
             .await
@@ -372,16 +422,7 @@ async fn rpc_revocation_blocks_stream_body_and_end_at_the_carrier() {
                 let backend = Backend::default();
                 let (service, work, credential) =
                     service(dir.path(), store, backend.clone(), &secret).await;
-                let (request, a) = request(&service, 1).await;
-                let id = accepted_id(
-                    crate::test_support::accept_grant(
-                        &work,
-                        &request,
-                        &hellas_channel::test_support::principal(1).1,
-                    )
-                    .await,
-                );
-                backend.started.notified().await;
+                let (a, id) = start_job(&service, &work, &backend).await;
                 backend.finish.release();
                 service.drain().await.unwrap();
                 let (service, work) = if recovered {

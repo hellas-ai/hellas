@@ -48,14 +48,13 @@ impl WorkConfig {
 
 /// One optional custom file; no remote identity discovery.
 pub fn load_chain_profile(path: &Path) -> Result<ChainProfile> {
-    let bytes = hellas_private::read_bounded_regular_file(
-        path,
-        hellas_channel::work_store::journal::MAX_RECORD_BYTES,
-    )
-    .map_err(|source| WorkConfigError::Read {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    const MAX_CHAIN_FILE_BYTES: usize = 4 << 20;
+    let bytes = hellas_private::read_bounded_regular_file(path, MAX_CHAIN_FILE_BYTES).map_err(
+        |source| WorkConfigError::Read {
+            path: path.to_path_buf(),
+            source,
+        },
+    )?;
     let file: CustomChainFile =
         serde_json::from_slice(&bytes).map_err(|source| WorkConfigError::Parse {
             path: path.to_path_buf(),
@@ -77,4 +76,31 @@ pub fn coin_list(
             ))
     });
     hellas_kernel::List::new(slots, ids.len())
+}
+
+#[cfg(test)]
+#[test]
+fn chain_file_allows_exactly_four_mib() {
+    use hellas_chain::genesis::Chain;
+    let profile = ChainProfile::known(Chain::Devnet);
+    let mut bytes = serde_json::to_vec(&CustomChainFile {
+        trust: profile.trust().clone(),
+        validators: vec!["ws://127.0.0.1:9080".into()],
+        genesis_json: profile.genesis_json().to_owned(),
+    })
+    .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("chain.json");
+    let limit = 4 << 20;
+    for length in [limit - 1, limit, limit + 1] {
+        bytes.resize(length, b' ');
+        std::fs::write(&path, &bytes).unwrap();
+        let result = load_chain_profile(&path);
+        if length > limit {
+            assert!(matches!(result, Err(WorkConfigError::Read { source, .. })
+                if source.kind() == std::io::ErrorKind::InvalidData));
+        } else {
+            assert_eq!(result.unwrap().known_chain(), Some(Chain::Devnet));
+        }
+    }
 }

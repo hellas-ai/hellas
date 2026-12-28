@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT coin FROM coin_claim;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "coin",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "coin_claim",
+            "name": "coin"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6bb83cad5916531904b620b48b2cc9f26e7b03cd7142a9d7eddb6cd7a678e1fc"
+}

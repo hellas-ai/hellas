@@ -11,6 +11,7 @@ use hellas_authority::model::grant::admin::{
     MAX_ADMIN_BYTES, WorkControlCommand, WorkControlReply,
 };
 use hellas_authority::model::grant::records::{decode_enrollment, grant_transport};
+use hellas_client::grant::profile;
 use hellas_private::StoreLocation;
 use hellas_rpc::{
     pb::host::{BindProviderRequest, GetHostStatusRequest, RevokeCredentialRequest},
@@ -21,7 +22,6 @@ use hellas_sdk::identity::LocalIdentity;
 use hellas_sdk::node_control::{
     self,
     admin::{grant, inspect, issue, work},
-    profile,
 };
 mod share;
 use hellas_wire::{ServiceMarker, StreamTransport};
@@ -524,7 +524,7 @@ async fn offline(
         holder,
         credential_out,
     } = state;
-    let _ownership =
+    let ownership =
         hellas_authority::work_store::grant::StartupLock::acquire(&home.child(&journal))?;
     let administrator: GrantSpec = read(&administrator)?;
     let scope: GrantSpec = read(&credential_scope)?;
@@ -582,16 +582,14 @@ async fn offline(
     };
     profile::save_credential(output, &credential_out, &secret)
         .with_context(|| format!("authority committed at revision {}; credential publication failed; inspect-offline before recovery", revision.0))?;
-    println!(
-        "{}",
-        serde_json::json!({
-            "credential_id": hex::encode(secret.id().0), "credential_file": credential_out,
-            "revision": revision.0,
-            "subject": hex::encode(subject.as_bytes()), "subject_fingerprint": subject.fingerprint(),
-            "authority": hex::encode(authority.0.as_bytes()),
-        })
-    );
-    Ok(())
+    drop(ownership);
+    let reply = serde_json::json!({
+        "credential_id": hex::encode(secret.id().0), "credential_file": credential_out,
+        "revision": revision.0,
+        "subject": hex::encode(subject.as_bytes()), "subject_fingerprint": subject.fingerprint(),
+        "authority": hex::encode(authority.0.as_bytes()),
+    });
+    crate::stdio::show(crate::stdio::line(reply.to_string())).await
 }
 
 fn credential_output(path: &Path) -> Result<tempfile::NamedTempFile> {
@@ -690,8 +688,11 @@ pub async fn pair(
             hellas_auth::PublicKey::P256(passkey.public_key()?.to_compressed()),
         )?;
         let holder = NodeKey::from_public_key(identity.node_key.public_key())?;
-        let bundle =
-            hellas_sdk::access_bundle::AccessBundle::load(Path::new(invite), &principal, &holder)?;
+        let bundle = hellas_client::grant::access_bundle::AccessBundle::load(
+            Path::new(invite),
+            &principal,
+            &holder,
+        )?;
         let directory = super::paired_nodes(home).join(name);
         if directory.join("profile.json").try_exists()? {
             let pin = profile::ClientProfile::remote_node(&directory.join("profile.json"))?;

@@ -16,9 +16,9 @@ use hellas_channel::job::propose as propose_authorization;
 use hellas_channel::model::setup::{ReadyChannel, WorkChannelDescriptor};
 use hellas_channel::model::work::{WorkAuthorization, result_digest, signing_hash, work_id};
 use hellas_channel::test_support::channel::{
-    CURSOR, PRICE, PROMPT_TOKENS, advance, bundle, bundle_bytes, client, commit, deadlines,
-    descriptor, descriptor_with, fixed_price, invocation_request, manifest, origin, provider,
-    provider_producer, work_policy,
+    CURSOR, PRICE, PROMPT_TOKENS, advance, bundle, bundle_bytes, client, commit, commit_acceptance,
+    commit_proposal, deadlines, descriptor, descriptor_with, fixed_price, invocation_request,
+    manifest, origin, provider, provider_producer, work_policy,
 };
 use hellas_channel::test_support::current;
 use hellas_channel::work::{
@@ -117,41 +117,11 @@ fn authorization(nonce: u8) -> WorkAuthorization {
     }
 }
 
-/// Puts one accepted job on the disk, and returns its `work_id`.
-///
-/// The two records the acceptance exchange writes, written directly:
-/// these tests are about what happens *after* both signatures exist, and
-/// the exchange that produces them has its own file.
 async fn accept(store: &mut ChannelStore, nonce: u8) -> Digest {
     let authorization = authorization(nonce);
     let id = work_id(ready().channel(), &authorization);
-    commit(
-        store,
-        ChannelRecord::JobProposed {
-            selection: None,
-            authorization,
-            client_signature: client().sign(hellas_channel::test_support::channel::job_consent(
-                id,
-                hellas_kernel::Side::A,
-            )),
-            prepared_input: bundle_bytes(nonce).into(),
-
-            retained_tree: None,
-        },
-    )
-    .await;
-    commit(
-        store,
-        ChannelRecord::JobAccepted {
-            work_id: id,
-            provider_signature: provider().sign(
-                hellas_channel::test_support::channel::job_consent(id, hellas_kernel::Side::B),
-            ),
-
-            retained_tree: None,
-        },
-    )
-    .await;
+    commit_proposal(store, id, authorization, bundle_bytes(nonce).into()).await;
+    commit_acceptance(store, id).await;
     id
 }
 
@@ -224,15 +194,7 @@ impl CountingBackend {
 }
 
 impl WorkBackend for CountingBackend {
-    fn try_admit(
-        &self,
-        backend: &hellas_channel::work::admission::BackendKey,
-        _caller: hellas_auth::PublicKey,
-    ) -> Result<hellas_channel::work::admission::WorkPermit, hellas_channel::work::BackendFault>
-    {
-        let domain = backend.domain();
-        Err(hellas_channel::work::admission::AdmissionError::Unsupported(domain).into())
-    }
+    hellas_channel::refuse_work_admission!();
 
     async fn execute(
         &self,
@@ -315,14 +277,7 @@ async fn admitted_progress_sees_only_the_signed_output_prefix() {
     use hellas_rpc::protocol::invocation::output::{FailureReason, OutputStream};
     struct EveryEvent(Vec<OutputEventEnvelope>);
     impl WorkBackend for EveryEvent {
-        fn try_admit(
-            &self,
-            backend: &hellas_channel::work::admission::BackendKey,
-            _caller: hellas_auth::PublicKey,
-        ) -> Result<hellas_channel::work::admission::WorkPermit, BackendFault> {
-            let domain = backend.domain();
-            Err(hellas_channel::work::admission::AdmissionError::Unsupported(domain).into())
-        }
+        hellas_channel::refuse_work_admission!();
         async fn execute(
             &self,
             _input: hellas_channel::work::Admitted,
@@ -628,21 +583,7 @@ async fn a_job_that_was_never_co_signed_does_not_run() {
     let mut store = store_at(dir.path(), CURSOR).await;
     let authorization = authorization(1);
     let id = work_id(ready().channel(), &authorization);
-    commit(
-        &mut store,
-        ChannelRecord::JobProposed {
-            selection: None,
-            authorization,
-            client_signature: client().sign(hellas_channel::test_support::channel::job_consent(
-                id,
-                hellas_kernel::Side::A,
-            )),
-            prepared_input: bundle_bytes(1).into(),
-
-            retained_tree: None,
-        },
-    )
-    .await;
+    commit_proposal(&mut store, id, authorization, bundle_bytes(1).into()).await;
     let service = serving(store);
     let backend = CountingBackend::new(Answer::Transcript);
 
@@ -669,18 +610,7 @@ async fn a_job_that_was_never_co_signed_does_not_run() {
         bundle_bytes(1).into(),
     )
     .await;
-    commit(
-        &mut store,
-        ChannelRecord::JobAccepted {
-            work_id: id,
-            provider_signature: provider().sign(
-                hellas_channel::test_support::channel::job_consent(id, hellas_kernel::Side::B),
-            ),
-
-            retained_tree: None,
-        },
-    )
-    .await;
+    commit_acceptance(&mut store, id).await;
     let service = serving(store);
     assert!(
         matches!(

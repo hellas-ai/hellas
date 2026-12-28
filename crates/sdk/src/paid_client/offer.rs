@@ -3,6 +3,7 @@ use crate::client_chain::{BlockRate, CertifiedTip};
 use futures::{Stream, StreamExt as _};
 use hellas_channel::model::acceptance::AcceptanceError;
 use hellas_channel::model::offer::{OfferRefusal, SignedPaidOffer, request_digest};
+use hellas_channel::work_store::SetupEnd;
 use hellas_kernel::{ChannelTerms, Decode as _, Side};
 use hellas_rpc::pb::work::{Quote, RequestOfferRequest, request_offer_response::Outcome};
 use hellas_wire::{Metadata, StreamTransport};
@@ -55,7 +56,7 @@ impl PaidQuote {
         let QuoteFunding::New(delegation) = self.funding else {
             return Err(PaidClientError::InputMismatch("quote of a retained setup"));
         };
-        at_tip(
+        let limit = at_tip(
             tips(chain, &args.context, deadline.at),
             self.observed_height,
             deadline,
@@ -65,6 +66,7 @@ impl PaidQuote {
         Ok(FundableQuote {
             quote: self,
             delegation,
+            limit,
         })
     }
 
@@ -75,7 +77,7 @@ impl PaidQuote {
         owner: hellas_auth::authority::PrincipalId,
         delegation: hellas_kernel::CoinDelegation,
         tip: &CertifiedTip,
-    ) -> Result<()> {
+    ) -> Result<hellas_kernel::CoinDelegation> {
         check_offer(args, &self.policy, &self.terms)?;
         // An old certificate cannot show that the quote is still unexpired.
         if !tip.recent(args.context.current()) {
@@ -115,7 +117,12 @@ impl PaidQuote {
         if client.payout_delegation() != expected_delegation(self.funding_value, delegation) {
             return Err(PaidClientError::InputMismatch("quote delegation"));
         }
-        Ok(())
+        // Recompute the caller's ceiling even for cached quotes. The wallet
+        // checks this before any first signature, independently of the amount
+        // the provider actually plans to use as collateral on this channel.
+        args.acceptance
+            .funding_delegation(signer.party_key(), Some(height))
+            .ok_or(PaidClientError::MissingState("funding authority"))
     }
 }
 
@@ -123,6 +130,7 @@ impl PaidQuote {
 pub(super) struct FundableQuote {
     pub(super) quote: PaidQuote,
     delegation: hellas_kernel::CoinDelegation,
+    limit: hellas_kernel::CoinDelegation,
 }
 
 struct OfferConnection {
@@ -307,7 +315,8 @@ pub(super) async fn check_quote(
     // Like reopening it, they answer to offer integrity, not to the limits.
     let (funding, deadline_offsets) = match fresh {
         Ok(offsets) => (QuoteFunding::New(delegation), offsets),
-        Err(error) => match retained_setup(args, &policy, &terms).await? {
+        Err(error) => match retained_setup(args, &policy, &terms, owner, signer.party_key()).await?
+        {
             Some(id) => (
                 QuoteFunding::Retained(id),
                 terms
@@ -339,13 +348,19 @@ async fn retained_setup(
     args: &PaidWorkOptions,
     policy: &ProviderChannelPolicy,
     terms: &ChannelTerms,
+    owner: hellas_auth::authority::PrincipalId,
+    delegate: hellas_kernel::Key,
 ) -> Result<Option<SetupId>> {
-    let retained = RetainedSetups::discover(args).await?;
+    let retained = RetainedSetups::lookup(args, owner, delegate).await?;
     Ok(retained
         .setups
         .iter()
         .map(|setup| setup.offer.offer())
-        .find(|offer| offer.proposal.terms() == terms && &offer.policy == policy)
+        .find(|offer| {
+            offer.provider.content_id() == args.provider.enrollment
+                && offer.proposal.terms() == terms
+                && &offer.policy == policy
+        })
         .map(|offer| offer.proposal.setup_id()))
 }
 
@@ -453,10 +468,47 @@ pub async fn request_paid_quote(
     owner: hellas_auth::authority::PrincipalId,
     caller_deadline: Option<std::time::SystemTime>,
 ) -> Result<PaidQuote> {
+    let inventory =
+        funding::verify_inventory(&args.config.chain, owner, signer.party_key(), args.provider);
+    request_quote(args, endpoint, signer, owner, caller_deadline, inventory).await
+}
+
+impl ClientOwner {
+    /// Check once under the owner lock, shared with subsequent session opens.
+    pub(crate) async fn request_quote(
+        &self,
+        args: &PaidWorkOptions,
+        endpoint: &Endpoint,
+        signer: &Secp256k1Signer,
+        deadline: Option<std::time::SystemTime>,
+    ) -> Result<PaidQuote> {
+        args.check_owner(self, signer)?;
+        let inventory = funding::check_inventory(self, args.provider);
+        request_quote(
+            args,
+            endpoint,
+            signer,
+            self.principal(),
+            deadline,
+            inventory,
+        )
+        .await
+    }
+}
+
+async fn request_quote(
+    args: &PaidWorkOptions,
+    endpoint: &Endpoint,
+    signer: &Secp256k1Signer,
+    owner: hellas_auth::authority::PrincipalId,
+    caller_deadline: Option<std::time::SystemTime>,
+    inventory: impl Future<Output = Result<()>>,
+) -> Result<PaidQuote> {
     let deadline = args.deadline(caller_deadline, OBSERVATION_MAX_AGE);
     let mut open = Deadline::new(deadline);
     let result = within(&args.context, Some(deadline), "paid quote", async {
         args.validate()?;
+        inventory.await?;
         let chain =
             if args.acceptance.max_deposit > 0 || !args.acceptance.min_response_wait.is_zero() {
                 // Quote preparation reads a recent certified tip, as funding does.
@@ -597,6 +649,16 @@ pub(super) async fn quote(
         .ok_or(PaidClientError::MissingState(
             "a certified height to bound the deposit scope",
         ))?;
+    // The authorized output may have a shorter remaining scope than today's
+    // maximum. Ask for the original delegation and recheck all quoted limits.
+    let delegation = crate::client_owner::pending_delegation(
+        &args.config.chain,
+        owner,
+        signer.party_key(),
+        args.provider.node,
+    )
+    .await?
+    .unwrap_or(delegation);
     let connection = OfferConnection::open(args, endpoint).await?;
     match connection
         .request(args, signer, owner, delegation, None, deadline)
@@ -630,8 +692,12 @@ pub(super) async fn fund_offer(
     signer: &Secp256k1Signer,
     owner: &crate::client_owner::ClientOwner,
     chain: &RemoteLightClient,
-    FundableQuote { quote, delegation }: FundableQuote,
-    controls: crate::client_owner::FundingControls<'_>,
+    FundableQuote {
+        quote,
+        delegation,
+        limit,
+    }: FundableQuote,
+    controls: crate::client_owner::FundingControls<'_, '_>,
     deadline: &mut Deadline,
 ) -> Result<SignedPaidOffer> {
     let principal = owner.principal();
@@ -641,6 +707,7 @@ pub(super) async fn fund_offer(
             args.provider.node,
             quote.funding_value,
             quote.terms.parties.get(Side::A).payout_delegation(),
+            limit,
             controls,
         ))
         .await?)
@@ -694,138 +761,134 @@ pub(super) async fn fund_offer(
     Ok(offer)
 }
 
-/// The certified height one retained setup journal already relies on.
-///
-/// A source below this height cannot answer the journal's own reads, so
-/// source selection has to meet the same floor before it is asked.
-fn journal_floor(store: &SetupStore) -> u64 {
-    store.state().observed_height().unwrap_or(0)
-}
-
 /// One retained client setup addressed to the requested provider, opened
 /// from its own journal.
 struct RetainedSetup {
     store: SetupStore,
     offer: SignedPaidOffer,
+    floor: u64,
 }
 
 /// Open setup journals retained through source selection, so the floor and
 /// selected offer come from the same discovery and journal locks.
 pub(crate) struct RetainedSetups {
     setups: Vec<RetainedSetup>,
-    /// Setups whose channel close is verified in its journal.
-    settled: Vec<hellas_channel::work_store::SetupState>,
+    /// Maximum finalized height of a verified close or expired offer.
+    settled_floor: u64,
     provider: hellas_client::ProviderAddress,
 }
 
 impl RetainedSetups {
-    pub(crate) async fn discover(args: &PaidWorkOptions) -> Result<Self> {
-        let journal_root = args.journal_root();
-        let network = args.config.network();
-        let provider = args.provider;
-        let found = hellas_channel::work_store::discover_setups(&journal_root, network).await?;
-        if !found.unidentified.is_empty() {
-            return Err(PaidClientError::MissingState("unidentified client journal"));
-        }
-        let mut retained = Vec::new();
-        let mut settled = Vec::new();
-        for setup in found
-            .setups
-            .into_iter()
-            .filter(|setup| setup.side == Side::A)
+    pub(super) async fn lookup(
+        args: &PaidWorkOptions,
+        owner: hellas_auth::authority::PrincipalId,
+        delegate: hellas_kernel::Key,
+    ) -> Result<Self> {
+        let mut setups = Vec::new();
+        let chain = &args.config.chain;
+        let (active, floor) =
+            crate::client_owner::active_duties(chain, owner, delegate, args.provider).await?;
+        // A lost wallet cannot make a provider with existing setup books
+        // eligible for fresh funding. Cold recovery checks both inventories.
+        if active.is_empty()
+            && floor.is_none()
+            && !funding::setup_ids(&args.journal_root(), chain.network())
+                .await?
+                .is_empty()
         {
-            let store = SetupStore::open_existing(
-                &journal_root,
-                network,
-                setup.setup_id,
-                Side::A,
-                &Secp256k1Verifier::new(),
-            )
-            .await?;
-            let Some((_, offer)) = store.state().offer() else {
-                return Err(PaidClientError::MissingState("client offer"));
-            };
-            if hellas_authority::model::grant::records::grant_transport(&offer.offer().provider)
-                .map_err(|_| PaidClientError::ProviderIdentityChanged)?
-                != *provider.node.as_bytes()
+            return Err(PaidClientError::InputMismatch(
+                "settlement client identity or wallet setup duty",
+            ));
+        }
+        let mut settled_floor = floor.unwrap_or(0);
+        for duty in active {
+            let store = funding::open_duty(chain, &duty).await?;
+            if matches!(store.state().end(), Some(SetupEnd::Faulted(_)))
+                || (matches!(store.state().end(), Some(SetupEnd::Aborted(_)))
+                    && duty.reservation.is_none())
             {
                 continue;
             }
-            if matches!(
-                store.state().end(),
-                Some(
-                    hellas_channel::work_store::SetupEnd::Aborted(_)
-                        | hellas_channel::work_store::SetupEnd::Faulted(_)
-                )
-            ) {
-                continue;
+            if let Some((_, signed)) = store.state().offer() {
+                check_client_party(&signed.offer().proposal, owner, delegate)?;
             }
-            match funding::retained_settlement(&journal_root, store.state()).await {
-                Ok(Some(hellas_channel::model::setup::Settlement::Verified(_))) => {
-                    settled.push(store.state().clone());
+            let mut floor = store.state().observed_height().unwrap_or(0);
+            match funding::reconcile(chain, &duty, store.state()).await {
+                Ok(funding::Cursor::Settled(cursor)) => {
+                    settled_floor = settled_floor.max(cursor);
                     continue;
                 }
-                Ok(Some(hellas_channel::model::setup::Settlement::Unverifiable)) => continue,
-                // A held channel journal has a live writer, which owns its
-                // settlement: the setup stays retained, and the chain decides
-                // whether its channel is still open.
-                Ok(None) | Err(PaidClientError::JournalBusy { .. }) => {}
+                // A live writer leaves settlement unknown. Keep this setup
+                // until the chain shows whether its channel is still open.
+                Err(PaidClientError::JournalBusy { .. }) => {}
+                Ok(funding::Cursor::Active(cursor)) => floor = floor.max(cursor),
                 Err(error) => return Err(error),
             }
-            let offer = offer.clone();
-            retained.push(RetainedSetup { store, offer });
+            let offer = store
+                .state()
+                .offer()
+                .map(|(_, offer)| offer.clone())
+                .or(duty.pending)
+                .ok_or(PaidClientError::MissingState("client offer"))?;
+            setups.push(RetainedSetup {
+                store,
+                offer,
+                floor,
+            });
         }
         Ok(Self {
-            setups: retained,
-            settled,
-            provider,
+            setups,
+            settled_floor,
+            provider: args.provider,
         })
-    }
-
-    /// Retires the signed funding intents of the settled setups.
-    pub(crate) async fn retire_settled(
-        &self,
-        args: &PaidWorkOptions,
-        owner: &ClientOwner,
-    ) -> Result<()> {
-        let intents = owner.live_funding_intents().await?;
-        for state in &self.settled {
-            if let Some((intent, _)) = funding::association(args, owner, state, &intents)? {
-                owner.retire_funding(intent).await?;
-            }
-        }
-        Ok(())
     }
 
     /// `None` when no setup is retained.
     pub(crate) fn floor(&self) -> Option<u64> {
-        self.setups
-            .iter()
-            .map(|entry| journal_floor(&entry.store))
-            .max()
+        self.setups.iter().map(|entry| entry.floor).max()
+    }
+
+    /// Maximum settled channel cursor or certified expiry for this provider.
+    pub(crate) fn settled_floor(&self) -> u64 {
+        self.settled_floor
     }
 
     pub(crate) async fn select(
         self,
         chain: &WorkBlocks<RemoteLightClient>,
+        owner: &ClientOwner,
+        reconnect_floor: &mut u64,
     ) -> Result<Option<(SetupStore, SignedPaidOffer)>> {
         let provider = self.provider;
         let mut retained = None;
         let mut blocks = chain.client().watch_finalized();
-        for RetainedSetup { store, offer } in self.setups {
-            let chain = chain.clone().with_min_height(journal_floor(&store));
-            if store.state().end() != Some(hellas_channel::work_store::SetupEnd::Complete) {
+        for RetainedSetup {
+            store,
+            offer,
+            floor,
+        } in self.setups
+        {
+            let chain = chain.clone().with_min_height(floor);
+            if store.state().end() != Some(SetupEnd::Complete) {
+                // An offer staged before the first setup write has no bundle
+                // in the book. The signed offer still identifies its coins.
+                let proposal = &offer.offer().proposal;
                 let snapshot = crate::client_chain::read_applied(&mut blocks, || {
                     chain.work_channel_snapshot(WorkChannelQuery {
-                        edge: offer.offer().proposal.edge(),
-                        funding: store.state().funding_coins(),
+                        edge: proposal.edge(),
+                        funding: proposal.funding().get(Side::A).iter().copied().collect(),
                     })
                 })
                 .await?;
-                if snapshot.block().height >= offer.offer().proposal.terms().horizon.get()
+                if snapshot.block().height >= proposal.terms().horizon.get()
                     && snapshot.edge().is_none()
                 {
+                    owner.expire(provider, &offer, &snapshot).await?;
+                    *reconnect_floor = (*reconnect_floor).max(snapshot.block().height);
                     continue;
+                }
+                if let Some(SetupEnd::Aborted(reason)) = store.state().end() {
+                    return Err(PaidClientError::SetupEnded(SetupProgress::Aborted(reason)));
                 }
             }
             if let Some(origin) = store.state().origin() {
@@ -915,8 +978,8 @@ mod retry_tests {
         assert!(source.to_string().contains("chain node is catching up"));
     }
 
-    #[tokio::test]
-    async fn a_funding_refusal_ends_the_unavailable_retry() {
+    /// `refusal` answers the second call, after one unavailable provider.
+    async fn assert_ends_retry(refusal: OfferRefusal, code: OfferRefusalCode) {
         let mut calls = 0;
         let context = hellas_channel::test_support::context();
         let outcome = retry_offer(
@@ -929,11 +992,7 @@ mod retry_tests {
                     Err(WireStatus::new(WireCode::Unavailable, "initializing"))
                 } else {
                     Ok(RequestOfferResponse {
-                        outcome: Some(Outcome::Refused(
-                            OfferRefusal::NeedsFunding { required: 401 }
-                                .to_wire()
-                                .unwrap(),
-                        )),
+                        outcome: Some(Outcome::Refused(refusal.to_wire().unwrap())),
                     })
                 })
             },
@@ -941,40 +1000,25 @@ mod retry_tests {
         .await
         .unwrap();
         assert_eq!(calls, 2);
-        assert!(
-            matches!(outcome, Outcome::Refused(refused) if refused.code == OfferRefusalCode::NeedsFunding as i32)
-        );
+        assert!(matches!(outcome, Outcome::Refused(refused) if refused.code == code as i32));
+    }
+
+    #[tokio::test]
+    async fn a_funding_refusal_ends_the_unavailable_retry() {
+        assert_ends_retry(
+            OfferRefusal::NeedsFunding { required: 401 },
+            OfferRefusalCode::NeedsFunding,
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn retry_returns_a_response_when_the_provider_becomes_available() {
-        let mut calls = 0;
-        let context = hellas_channel::test_support::context();
-        let response = retry_offer(
-            &context,
-            &mut Deadline::new(context.current() + Duration::from_secs(3600)),
-            Duration::ZERO,
-            || {
-                calls += 1;
-                std::future::ready(if calls == 1 {
-                    Err(WireStatus::new(WireCode::Unavailable, "initializing"))
-                } else {
-                    Ok(RequestOfferResponse {
-                        outcome: Some(Outcome::Refused(
-                            OfferRefusal::NoFundingAvailable { required: 0 }
-                                .to_wire()
-                                .unwrap(),
-                        )),
-                    })
-                })
-            },
+        assert_ends_retry(
+            OfferRefusal::NoFundingAvailable { required: 0 },
+            OfferRefusalCode::NoFundingAvailable,
         )
-        .await
-        .unwrap();
-        assert_eq!(calls, 2);
-        assert!(
-            matches!(response, Outcome::Refused(refused) if refused.code == OfferRefusalCode::NoFundingAvailable as i32)
-        );
+        .await;
     }
 
     #[test]

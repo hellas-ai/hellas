@@ -451,3 +451,40 @@ fn repeated_verification_does_not_advance_counter_state() {
     assert_eq!(first, second);
     assert_eq!(second.counter, 2);
 }
+
+#[test]
+fn job_pins_narrow_an_explicit_policy_and_replace_the_default() {
+    let apps = ["TEAM123456.a", "TEAM123456.b"].map(|id| id.parse().unwrap());
+    let builds = [[1; 32].into(), [2; 32].into()];
+    let policy = |a, b| ApplePolicy::from_requirements(a, b).unwrap();
+    let explicit = policy(Some(&apps), Some(&builds[..1]));
+    let default = ApplePolicy::default();
+    let gate = [hellas_attestation::DEFAULT_APP_ID.parse().unwrap()];
+    let pinned = ApplePolicy::from_requirements(Some(&gate), None).unwrap();
+    assert!(!policy(None, None).has_explicit_pins());
+    assert!(pinned.has_explicit_pins());
+    assert!(policy(None, Some(&builds)).has_explicit_pins());
+    assert!(pinned.narrowed(Some(&apps), None).is_err());
+    assert!(ApplePolicy::new(gate.clone().into(), Some(Default::default())).is_err());
+    assert_eq!(pinned, ApplePolicy::new(gate.into(), None).unwrap());
+    assert_eq!(
+        policy(None, Some(&builds))
+            .narrowed(Some(&apps), None)
+            .unwrap(),
+        policy(Some(&apps), Some(&builds))
+    );
+    assert_eq!(
+        default.narrowed(Some(&apps[..1]), None).unwrap(),
+        policy(Some(&apps[..1]), None)
+    );
+    assert_eq!(
+        explicit.narrowed(Some(&apps[1..]), Some(&builds)).unwrap(),
+        policy(Some(&apps[1..]), Some(&builds[..1]))
+    );
+    assert!(explicit.narrowed(None, Some(&builds[1..])).is_err());
+    assert!(
+        policy(Some(&apps[..1]), None)
+            .narrowed(Some(&apps[1..]), None)
+            .is_err()
+    );
+}

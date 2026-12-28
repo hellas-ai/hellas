@@ -3,7 +3,7 @@
 //! Only a document that redacts it, such as the daemon's, carries a literal
 //! secret.
 use super::{HttpCredential, HttpEgressPolicy, HttpFetchProvider};
-use hellas_executor::{FetchProviderError, FetchRouteEntry};
+use hellas_executor::FetchProviderError;
 use hellas_private::Zeroizing;
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc};
@@ -25,16 +25,20 @@ pub struct HttpProviderConfig {
 }
 
 /// The value of one header that signed operations at `origin` replace.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpCredentialConfig {
-    pub origin: String,
     /// Defaults to public WebPKI. Private roots must be explicitly operator-owned.
-    #[serde(default)]
-    pub trust_roots: Option<hellas_fetch::HttpTrustRoots>,
+    #[serde(default = "web_pki")]
+    pub trust_roots: hellas_fetch::HttpTrustRoots,
+    pub origin: String,
     pub header_name: String,
     #[serde(flatten)]
     pub source: HttpSecretConfig,
+}
+
+fn web_pki() -> hellas_fetch::HttpTrustRoots {
+    hellas_fetch::HttpTrustRoots::WebPki
 }
 
 /// The start of the error that refuses a credential field Hellas no longer reads.
@@ -298,32 +302,22 @@ impl HttpSecretConfig {
 }
 
 impl HttpProviderConfig {
-    pub fn into_entry(
+    /// The transport for this egress policy, with its credentials resolved.
+    pub fn into_transport(
         self,
         context: commonware_runtime::tokio::Context,
-    ) -> Result<FetchRouteEntry, FetchProviderError> {
-        Ok(self.into_entries(context)?.swap_remove(0))
-    }
-
-    /// Build entries for every supported HTTP adaptor version (`http-0.0.4`
-    /// and legacy `http-0.0.3`), sharing one connection pool and credentials.
-    pub fn into_entries(
-        self,
-        context: commonware_runtime::tokio::Context,
-    ) -> Result<Vec<FetchRouteEntry>, FetchProviderError> {
+    ) -> Result<HttpFetchProvider, FetchProviderError> {
         let mut credentials = Vec::new();
         for config in self.credentials {
             let header_value = config.source.into_secret()?;
             credentials.push(HttpCredential {
                 origin: config.origin,
-                trust_roots: config
-                    .trust_roots
-                    .unwrap_or(hellas_fetch::HttpTrustRoots::WebPki),
+                trust_roots: config.trust_roots,
                 header_name: config.header_name,
                 header_value,
             });
         }
-        let current = HttpFetchProvider::new(
+        Ok(HttpFetchProvider::new(
             HttpEgressPolicy {
                 allowed_hosts: self.allowed_hosts,
                 plain_http_hosts: self.plain_http_hosts,
@@ -332,20 +326,7 @@ impl HttpProviderConfig {
             credentials,
             context,
         )?
-        .with_silence_timeout_seconds(self.silence_timeout_seconds);
-        [
-            hellas_fetch::HttpAdaptorVersion::V0_0_4,
-            hellas_fetch::HttpAdaptorVersion::V0_0_3,
-        ]
-        .into_iter()
-        .map(|version| {
-            let provider = current.with_adaptor_version(version)?;
-            let factory = super::HttpFetchAdaptorFactory::new_for(version)
-                .map_err(|_| super::fault("invalid HTTP execution contract"))?;
-            FetchRouteEntry::new(std::sync::Arc::new(provider), std::sync::Arc::new(factory))
-                .map_err(|_| super::fault("invalid HTTP Fetch route"))
-        })
-        .collect()
+        .with_silence_timeout_seconds(self.silence_timeout_seconds))
     }
 }
 
@@ -436,6 +417,10 @@ mod tests {
         });
         let config: HttpCredentialConfig = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(config.origin, "https://example.com");
+        assert_eq!(config.trust_roots, hellas_fetch::HttpTrustRoots::WebPki);
+        let mut invalid = value.clone();
+        invalid["trust_roots"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<HttpCredentialConfig>(invalid).is_err());
         assert!(matches!(
             config.source.into_secret().unwrap(),
             HttpSecret::File { .. }

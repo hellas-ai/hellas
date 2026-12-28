@@ -1,7 +1,8 @@
 //! SDK transport worlds built on the shared, checked Work fixture.
-use crate::{grant_client::*, node_control::profile::ClientProfile};
 use hellas_auth::authority::*;
 use hellas_authority::model::grant::records::{GrantDef, GrantPolicy, Offer, SignedOffer};
+use hellas_client::grant::profile::ClientProfile;
+use hellas_client::grant::{GrantSessionOptions, UnpinnedOffer};
 use hellas_private::StoreLocation;
 use hellas_rpc::Assurance;
 use std::sync::Arc;

@@ -300,7 +300,7 @@ async fn model_job_restart_inner(provider_held: bool) {
     )
     .await
     .unwrap();
-    let mut provider_store = ChannelStore::open(
+    let mut provider_store = ChannelStore::open_fixture(
         &location,
         ready.channel().clone(),
         Side::B,
@@ -634,7 +634,7 @@ async fn model_job_restart_inner(provider_held: bool) {
     )
     .await
     .unwrap();
-    let mut provider_store = ChannelStore::open(
+    let mut provider_store = ChannelStore::open_fixture(
         &location,
         ready.channel().clone(),
         Side::B,

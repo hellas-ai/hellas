@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO wallet (singleton, chain_key, network, principal, delegate)\nSELECT\n    1 AS singleton,\n    ? AS chain_key,\n    ? AS network,\n    ? AS principal,\n    ? AS delegate\nWHERE\n    NOT EXISTS (SELECT 1 FROM wallet) AND NOT EXISTS (SELECT 1 FROM reservation)\n    AND NOT EXISTS (SELECT 1 FROM duty);\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "85a03fcbba48d0727f8d05b70d1da1b8e69539c1e960ea9c0b73528a2eb1f653"
+}

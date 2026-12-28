@@ -1,0 +1,170 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n    side,\n    generation,\n    revision,\n    peer,\n    offer,\n    channel_id,\n    descriptor,\n    open_pending,\n    observed_height,\n    finalized,\n    origin_height,\n    origin_payload,\n    end_code\nFROM setup\nWHERE network = ? AND setup_id = ?;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "side",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "setup",
+            "name": "side"
+          }
+        }
+      },
+      {
+        "name": "generation",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "setup",
+            "name": "generation"
+          }
+        }
+      },
+      {
+        "name": "revision",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "setup",
+            "name": "revision"
+          }
+        }
+      },
+      {
+        "name": "peer",
+        "ordinal": 3,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "setup",
+            "name": "peer"
+          }
+        }
+      },
+      {
+        "name": "offer",
+        "ordinal": 4,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "setup",
+            "name": "offer"
+          }
+        }
+      },
+      {
+        "name": "channel_id",
+        "ordinal": 5,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "setup",
+            "name": "channel_id"
+          }
+        }
+      },
+      {
+        "name": "descriptor",
+        "ordinal": 6,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "setup",
+            "name": "descriptor"
+          }
+        }
+      },
+      {
+        "name": "open_pending",
+        "ordinal": 7,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "setup",
+            "name": "open_pending"
+          }
+        }
+      },
+      {
+        "name": "observed_height",
+        "ordinal": 8,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "setup",
+            "name": "observed_height"
+          }
+        }
+      },
+      {
+        "name": "finalized",
+        "ordinal": 9,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "setup",
+            "name": "finalized"
+          }
+        }
+      },
+      {
+        "name": "origin_height",
+        "ordinal": 10,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "setup",
+            "name": "origin_height"
+          }
+        }
+      },
+      {
+        "name": "origin_payload",
+        "ordinal": 11,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "setup",
+            "name": "origin_payload"
+          }
+        }
+      },
+      {
+        "name": "end_code",
+        "ordinal": 12,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "setup",
+            "name": "end_code"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      true,
+      false,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "9483fd0b52f88bda39f75d3a48233f5fab4ab20e02e85e55a9860813318b1e8c"
+}

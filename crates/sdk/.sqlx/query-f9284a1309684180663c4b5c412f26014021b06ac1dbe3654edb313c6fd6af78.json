@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE duty SET reservation_id = NULL\nWHERE\n    reservation_id = ? AND provider = ? AND address = ?\n    AND expired IS NOT NULL;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "f9284a1309684180663c4b5c412f26014021b06ac1dbe3654edb313c6fd6af78"
+}

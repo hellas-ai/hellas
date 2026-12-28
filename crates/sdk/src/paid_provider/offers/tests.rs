@@ -66,7 +66,7 @@ async fn offer_peer_policy_and_funding_are_durable_in_one_record() {
     let (mut store, offered) = planned(&options, &[]).unwrap().journal().await.unwrap();
     offered.check().unwrap();
     assert_eq!(offered.offer().proposal.terms(), options.proposal.terms());
-    assert_eq!(store.len(), 1, "the offer is one durable record");
+    assert_eq!(store.revision(), 1, "the offer is one durable record");
     let (peer, offer) = store.state().offer().unwrap();
     assert_eq!(*peer, options.peer);
     assert_eq!(*offer, offered);
@@ -92,7 +92,7 @@ async fn offer_peer_policy_and_funding_are_durable_in_one_record() {
             .to_bytes(),
         *FRIEND.principal().as_bytes()
     );
-    store.rotate().await.unwrap();
+    store.close().await;
     drop(store);
     let reopened = open_provider_journal(
         &options.journal_root,
@@ -135,7 +135,7 @@ async fn every_unanswered_offer_reserves_its_coins_before_another_offer_is_signe
     assert!(
         matches!(planned(&second, &[held]), Err(ProvisionError::ReservedCoin { coin, .. }) if coin == *first.proposal.funding().get(hellas_kernel::Side::A).iter().next().unwrap())
     );
-    assert_eq!(store.len(), 1);
+    assert_eq!(store.revision(), 1);
 }
 
 #[tokio::test]

@@ -190,6 +190,7 @@ pub fn fixture(directory: &std::path::Path, evaluator: &str) -> Result<super::Mo
     }
     let native = Arc::new(Native::fixture(directory, files));
     Ok(super::ModelPackage::flux_fixture(
+        native.clone(),
         Flux::open(native, super::renderer(evaluator)?)?,
         evaluator,
     ))

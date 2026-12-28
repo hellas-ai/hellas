@@ -9,7 +9,7 @@ use hellas_auth::authority::{
 use hellas_rpc::protocol::invocation::Admission;
 use serde::{Deserialize, Serialize};
 
-/// The exact caller and live grant lineage checked for one journal transition.
+/// The exact caller and live grant lineage checked for one grant transition.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionRecord {
@@ -40,7 +40,7 @@ impl ExecutionRecord {
             lineage,
         })
     }
-    pub(super) fn replay(
+    pub(super) fn check_authorization(
         &self,
         state: &State,
         allowance: GrantId,
@@ -65,9 +65,10 @@ impl ExecutionRecord {
             && self.caller.credential() == other.caller.credential()
             && self.lineage.first().map(|g| g.0) == other.lineage.first().map(|g| g.0)
     }
-    fn validate_history(&self, state: &State) -> Result<(), NodeStoreError> {
+    fn validate_history(&self, state: &State, allowance: GrantId) -> Result<(), NodeStoreError> {
         // Recovery may have replaced authority or revoked every referenced credential.
-        // A checkpoint retains the old evidence without turning it into live authority.
+        // At the original authority revision require the exact authorization.
+        // Later revisions may revoke it without invalidating its historical use.
         if self.caller.authority() != state.authority.authority()
             || self.caller.generation() == 0
             || self.caller.generation() > state.authority.generation()
@@ -85,6 +86,29 @@ impl ExecutionRecord {
             || !hellas_rpc::protocol::value::all_distinct(self.lineage.iter().map(|(id, _)| *id))
         {
             return Err(NodeStoreError::Malformed);
+        }
+        if self.caller.before() == state.authority.revision() {
+            self.check_authorization(state, allowance, self.caller.at())?;
+        } else {
+            // A later mutation can replace or reclaim an ancestor. Any grant
+            // still at its historical revision must match the original path.
+            for (i, (id, revision)) in self.lineage.iter().enumerate() {
+                use hellas_auth::authority::GrantOrigin;
+                let Some(grant) = state
+                    .authority
+                    .grant(*id)
+                    .filter(|g| g.revision() <= self.caller.before())
+                else {
+                    continue;
+                };
+                let parent = match grant.origin() {
+                    GrantOrigin::Delegated { parent } => Some(parent),
+                    GrantOrigin::Node { .. } => None,
+                };
+                if grant.revision() != *revision || self.lineage.get(i + 1).map(|p| p.0) != parent {
+                    return Err(NodeStoreError::Malformed);
+                }
+            }
         }
         Ok(())
     }
@@ -138,7 +162,7 @@ impl AdmissionRecord {
         a: &GrantJobAuthorizationV1,
         dispatched: bool,
     ) -> Result<(), NodeStoreError> {
-        self.accepted.validate_history(state)?;
+        self.accepted.validate_history(state, a.grant_id)?;
         if self.accepted.caller.at() > a.acceptance_deadline_ms
             || reserve_for_selection(state.policy_for(a)?, self.selection, a)? != self.reserved
             || self.dispatched.is_some() != dispatched
@@ -146,7 +170,7 @@ impl AdmissionRecord {
             return Err(NodeStoreError::Malformed);
         }
         if let Some(dispatch) = &self.dispatched {
-            dispatch.validate_history(state)?;
+            dispatch.validate_history(state, a.grant_id)?;
             if !self.accepted.same_application(dispatch)
                 || dispatch.caller.at() < self.accepted.caller.at()
                 || dispatch.caller.at() > a.terminal_deadline_ms

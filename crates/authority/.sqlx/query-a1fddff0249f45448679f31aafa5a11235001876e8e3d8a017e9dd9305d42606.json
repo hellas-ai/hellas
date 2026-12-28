@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO provider_work (\n    work_id,\n    channel_id,\n    nonce,\n    authorization,\n    client_signature,\n    provider_signature,\n    phase,\n    admission,\n    outcome,\n    result\n) VALUES (\n    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?\n)\nON CONFLICT (work_id) DO UPDATE SET\n    phase = excluded.phase,\n    admission = excluded.admission,\n    outcome = excluded.outcome,\n    result = excluded.result\nWHERE channel_id = excluded.channel_id\nAND nonce = excluded.nonce\nAND authorization = excluded.authorization\nAND client_signature = excluded.client_signature\nAND provider_signature = excluded.provider_signature\nAND outcome IS NULL;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 10
+    },
+    "nullable": []
+  },
+  "hash": "a1fddff0249f45448679f31aafa5a11235001876e8e3d8a017e9dd9305d42606"
+}

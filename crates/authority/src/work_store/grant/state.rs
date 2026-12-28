@@ -12,7 +12,7 @@ use crate::model::grant::{
 };
 use hellas_admission::Revision;
 use hellas_admission::{Ask, Book, Discharged, Queue, Reservation};
-use hellas_auth::authority::{AdministrationRecord, AuthoritySnapshot, AuthorityState};
+use hellas_auth::authority::{AdministrationRecord, AuthorityState};
 use hellas_auth::authority::{ResourceId, UnixMillis};
 use hellas_auth::{Digest, PublicKey};
 use hellas_channel::work_store::channel::funding::GrantFunding;
@@ -30,22 +30,20 @@ pub(super) const MAX_RESOURCES: usize = 256;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct State {
     pub(super) network: NetworkId,
-    configuration: Option<crate::model::grant::configuration::ConfigurationDocument>,
+    pub(super) configuration: Option<crate::model::grant::configuration::ConfigurationDocument>,
     pub(super) authority: AuthorityState,
-    last_administration: Option<AdministrationRecord>,
+    pub(super) last_administration: Option<AdministrationRecord>,
     pub(crate) last_work_administration: Option<super::WorkRecord>,
-    paid_policy: Option<hellas_channel::model::paid_policy::StoredPaidPolicy>,
+    pub(super) paid_policy: Option<hellas_channel::model::paid_policy::StoredPaidPolicy>,
     pub(super) provider: Option<ProviderEnrollmentBundle>,
     pub(super) grants: BTreeMap<GrantId, GrantDef>,
-    generations: BTreeMap<GrantId, u64>,
+    pub(super) generations: BTreeMap<GrantId, u64>,
     pub(super) channels: BTreeMap<Digest, Channel<GrantFunding>>,
     pub(super) admissions: BTreeMap<Digest, super::AdmissionRecord>,
     pub(super) ledger: Book,
     pub(super) history: BTreeMap<(GrantId, Revision), GrantDef>,
     pub(super) catalogue: BTreeMap<ResourceId, GrantPolicy>,
     pub(super) resources: BTreeMap<ResourceId, ResourceHealth>,
-    /// Legacy counters retained for format-8 checkpoint compatibility.
-    unverified: BTreeMap<GrantId, (u64, u16)>,
 }
 /// A verified overrun of the signed output cap quarantines a resource for
 /// every recipient; only the owner's repair (`WorkMutation::Repair`) clears
@@ -67,26 +65,8 @@ impl Default for ResourceHealth {
     }
 }
 
-/// Namespace of the authority's journal frames.
-///
-/// It names the frame format, so a journal written under different semantics
-/// is refused at the boundary instead of being reinterpreted. Bump it with
-/// any change to [`Frame`] or [`Change`] that is not readable as written.
-pub(super) const JOURNAL_NAMESPACE: &str = "hellas.node.journal.v9";
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct Frame {
-    pub namespace: String,
-    pub now: UnixMillis,
-    pub changes: Vec<Change>,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) enum Change {
-    Initialize {
-        authority: AuthoritySnapshot,
-        #[serde(with = "super::codec::optional_provider")]
-        provider: Option<ProviderEnrollmentBundle>,
-    },
+#[derive(Clone, Debug)]
+pub(crate) enum Change {
     Configure {
         expected: Revision,
         document: String,
@@ -111,7 +91,6 @@ pub(super) enum Change {
     Clock,
     RepairResource(ResourceId),
     Accepted {
-        #[serde(with = "super::codec::record")]
         authorization: GrantJobAuthorizationV1,
         client_signature: Signature,
         provider_signature: Signature,
@@ -173,7 +152,7 @@ impl State {
     pub fn authority(&self) -> &AuthorityState {
         &self.authority
     }
-    /// Latest authenticated authority mutation; older records follow journal retention.
+    /// Latest authenticated authority mutation.
     pub fn last_administration(&self) -> Option<&AdministrationRecord> {
         self.last_administration.as_ref()
     }
@@ -193,6 +172,9 @@ impl State {
     }
     pub fn channel(&self, id: ChannelId) -> Option<&Channel<GrantFunding>> {
         self.channels.get(&id.0)
+    }
+    pub fn channels(&self) -> impl Iterator<Item = &Channel<GrantFunding>> {
+        self.channels.values()
     }
     pub fn admission(&self, channel: ChannelId, work: Digest) -> Option<&super::AdmissionRecord> {
         let book = self.channel(channel)?.job_book();
@@ -227,6 +209,23 @@ impl State {
             self.generation(grant)?,
         ))
     }
+    pub(super) fn authenticate_proposal(
+        &self,
+        a: &GrantJobAuthorizationV1,
+        client: ChannelClient,
+        client_signature: &Signature,
+    ) -> Result<Digest, NodeStoreError> {
+        let id = grant_work_id(self.network(), a);
+        self.check_channel(a, client)?;
+        hellas_auth::signature::verify_digest_signature(
+            &client.node.public_key(),
+            client_signature,
+            id,
+        )
+        .map_err(|_| GrantError::Signature)?;
+        Ok(id)
+    }
+
     /// Existing channels retain their actor across term and Auth revisions.
     pub(super) fn check_channel(
         &self,
@@ -297,7 +296,6 @@ impl State {
             history: BTreeMap::new(),
             resources: BTreeMap::new(),
             catalogue: BTreeMap::new(),
-            unverified: BTreeMap::new(),
         })
     }
     fn mount(&mut self, grant: GrantId, client: ChannelClient) -> Result<(), NodeStoreError> {
@@ -331,24 +329,24 @@ impl State {
         );
         Ok(())
     }
-    /// `replay` restores recorded reservations without checking limits again.
-    pub(super) fn apply(&mut self, frame: &Frame, replay: bool) -> Result<Applied, NodeStoreError> {
-        if frame.namespace != JOURNAL_NAMESPACE
-            || frame.now < self.now()
-            || frame.changes.is_empty()
-            || frame.changes.len() > 3 * MAX_RESOURCES + 3
-        {
+
+    pub(super) fn apply_changes<const RESTORE: bool>(
+        &mut self,
+        now: UnixMillis,
+        changes: &[Change],
+    ) -> Result<Applied, NodeStoreError> {
+        if now < self.now() || changes.is_empty() || changes.len() > 3 * MAX_RESOURCES + 3 {
             return Err(NodeStoreError::Malformed);
         }
-        self.ledger.advance(frame.now.0);
+        self.ledger.advance(now.0);
         let mut applied = Applied::Redundant;
-        for change in &frame.changes {
-            if self.apply_change(change, frame.now, replay)? == Applied::Changed {
+        for change in changes {
+            if self.apply_change::<RESTORE>(change, now)? == Applied::Changed {
                 applied = Applied::Changed;
             }
         }
-        if !replay
-            && frame.changes.iter().any(|change| {
+        if !RESTORE
+            && changes.iter().any(|change| {
                 matches!(
                     change,
                     Change::Resource(_)
@@ -364,14 +362,12 @@ impl State {
         }
         Ok(applied)
     }
-    fn apply_change(
+    fn apply_change<const RESTORE: bool>(
         &mut self,
         change: &Change,
         now: UnixMillis,
-        replay: bool,
     ) -> Result<Applied, NodeStoreError> {
         match change {
-            Change::Initialize { .. } => return Err(NodeStoreError::Malformed),
             Change::Configure {
                 expected,
                 document,
@@ -454,23 +450,22 @@ impl State {
                         if !matches!(def.node, BudgetNode::Pool(_) | BudgetNode::Subject { .. }) {
                             return Err(NodeStoreError::Malformed);
                         }
-                        self.apply_change(&Change::Budget(def.clone()), now, replay)?;
+                        self.apply_change::<RESTORE>(&Change::Budget(def.clone()), now)?;
                     }
                     super::WorkMutation::Define(def) => {
-                        self.apply_change(&Change::Define(def.as_ref().clone()), now, replay)?;
+                        self.apply_change::<RESTORE>(&Change::Define(def.as_ref().clone()), now)?;
                     }
                     super::WorkMutation::Generation { id, expected } => {
                         if self.generation(*id) != Some(*expected) {
                             return Err(GrantError::Generation.into());
                         }
                         let generation = expected.checked_add(1).ok_or(GrantError::Generation)?;
-                        self.apply_change(
+                        self.apply_change::<RESTORE>(
                             &Change::Generation {
                                 grant: *id,
                                 generation,
                             },
                             now,
-                            replay,
                         )?;
                     }
                     super::WorkMutation::Repair { resource, expected } => {
@@ -480,7 +475,7 @@ impl State {
                         {
                             return Err(hellas_auth::authority::AuthorityError::Revision.into());
                         }
-                        self.apply_change(&Change::RepairResource(*resource), now, replay)?;
+                        self.apply_change::<RESTORE>(&Change::RepairResource(*resource), now)?;
                     }
                 }
                 self.last_work_administration = Some(record.clone());
@@ -636,7 +631,7 @@ impl State {
                     }
                     return Err(NodeStoreError::Malformed);
                 }
-                execution.replay(self, a.grant_id, now)?;
+                execution.check_authorization(self, a.grant_id, now)?;
                 let client = ChannelClient::recorded(execution.caller())?;
                 self.check_terms(a, client, now)?;
                 self.mount(a.grant_id, client)?;
@@ -651,11 +646,11 @@ impl State {
                     .grant(a.grant_id)
                     .ok_or(GrantError::Unauthorized)?
                     .budget;
-                // Structural checks hold on replay too; limits are checked
-                // only when the reservation is first made.
+                // The offline reader restores already-authorized holds.
+                // Every live proposal goes through fresh admission.
                 ledger::path(&self.ledger, budget)?;
                 let ask = Ask::immediate(ledger::hold(id), budget.key(), *charge);
-                if replay {
+                if RESTORE {
                     self.ledger.restore(ask.id, &ask.preferred, now.0)
                 } else {
                     self.ledger
@@ -730,7 +725,7 @@ impl State {
                     .ok_or(GrantError::OutOfScope)?;
                 self.check_resource(job.authorization())?;
                 let deadline = job.authorization().terminal_deadline_ms;
-                execution.replay(self, grant, now)?;
+                execution.check_authorization(self, grant, now)?;
                 self.grants
                     .get(&grant)
                     .ok_or(GrantError::Unauthorized)?
@@ -982,274 +977,125 @@ fn verify(
     .map_err(|_| GrantError::Signature.into())
 }
 
-/// Snapshots retain accounting, health and enabled/disabled paid policy semantics.
-/// Refuse pre-v7 state even when rotation removed every old frame.
-const CHECKPOINT_NAMESPACE: &str = "hellas.node.checkpoint.v10";
-
-#[derive(Serialize, Deserialize)]
-pub(super) struct Snapshot {
-    namespace: String,
-    #[serde(with = "crate::model::grant::records::network")]
-    network: NetworkId,
-    configuration: Option<crate::model::grant::configuration::ConfigurationDocument>,
-    authority: AuthoritySnapshot,
-    last_administration: Option<AdministrationRecord>,
-    last_work_administration: Option<super::WorkRecord>,
-    paid_policy: Option<hellas_channel::model::paid_policy::StoredPaidPolicy>,
-    #[serde(with = "super::codec::optional_provider")]
-    provider: Option<ProviderEnrollmentBundle>,
-    grants: Vec<GrantDef>,
-    generations: Vec<(GrantId, u64)>,
-    ledger: Book,
-    history: Vec<GrantDef>,
-    resources: Vec<(ResourceId, ResourceHealth)>,
-    unverified: Vec<(GrantId, u64, u16)>,
-    catalogue: Vec<GrantPolicy>,
-    channels: Vec<StoredChannel>,
-    #[serde(with = "super::codec::entries")]
-    admissions: BTreeMap<Digest, super::AdmissionRecord>,
-}
-#[derive(Serialize, Deserialize)]
-struct StoredChannel {
-    identity: GrantChannelState,
-    nonce: u64,
-    jobs: Vec<StoredJob>,
-    terminals: Vec<(Digest, u8, GrantTerminal)>,
-}
-#[derive(Serialize, Deserialize)]
-struct StoredJob {
-    #[serde(with = "super::codec::record")]
-    authorization: GrantJobAuthorizationV1,
-    client: Signature,
-    provider: Signature,
-    phase: u8,
-}
 impl State {
-    pub(super) fn snapshot(&self) -> Result<Snapshot, NodeStoreError> {
-        Ok(Snapshot {
-            namespace: CHECKPOINT_NAMESPACE.into(),
-            network: self.network,
-            configuration: self.configuration.clone(),
-            authority: self.authority.snapshot(),
-            last_administration: self.last_administration.clone(),
-            last_work_administration: self.last_work_administration.clone(),
-            paid_policy: self.paid_policy.clone(),
-            provider: self.provider.clone(),
-            grants: self.grants.values().cloned().collect(),
-            generations: self
-                .generations
-                .iter()
-                .map(|(id, generation)| (*id, *generation))
-                .collect(),
-            ledger: self.ledger.clone(),
-            history: self.history.values().cloned().collect(),
-            resources: self.resources.iter().map(|(id, h)| (*id, *h)).collect(),
-            unverified: self
-                .unverified
-                .iter()
-                .map(|(id, (day, count))| (*id, *day, *count))
-                .collect(),
-            catalogue: self.catalogue.values().cloned().collect(),
-            admissions: self.admissions.clone(),
-            channels: self
-                .channels
-                .values()
-                .map(|c| {
-                    Ok(StoredChannel {
-                        identity: c.funding.clone(),
-                        nonce: c.book.proposal_nonce_high_water(()),
-                        jobs: c
-                            .book
-                            .jobs()
-                            .map(|j| {
-                                Ok(StoredJob {
-                                    authorization: *j.authorization(),
-                                    client: j.client_signature(),
-                                    provider: j
-                                        .provider_signature()
-                                        .ok_or(NodeStoreError::Malformed)?,
-                                    phase: j.phase().code(),
-                                })
-                            })
-                            .collect::<Result<_, NodeStoreError>>()?,
-                        terminals: c
-                            .book
-                            .terminals()
-                            .map(|t| (t.work_id, t.phase.code(), t.outcome.clone()))
-                            .collect(),
-                    })
-                })
-                .collect::<Result<_, NodeStoreError>>()?,
-        })
-    }
-    pub(super) fn restore(s: Snapshot) -> Result<Self, NodeStoreError> {
-        if s.namespace != CHECKPOINT_NAMESPACE
-            || s.grants.len() > MAX_ALLOWANCES
-            || s.generations.len() != s.grants.len()
-            || s.channels.len() > MAX_CHANNELS
-            || s.catalogue.len() > MAX_RESOURCES
+    /// Check the durable tree and evidence together, including historical
+    /// policy, generation and signer bindings of jobs that outlived a change.
+    pub(super) fn validate(&self) -> Result<(), NodeStoreError> {
+        let state = self;
+        if state.grants.len() > MAX_ALLOWANCES
+            || !state.generations.keys().eq(state.grants.keys())
+            || state.channels.len() > MAX_CHANNELS
+            || state.catalogue.len() > MAX_RESOURCES
+            || !state.catalogue.keys().eq(state.resources.keys())
+            || state.ledger.high_water() < state.authority.now().0
+            || state.ledger.holds().count() > super::store::MAX_OPEN_JOBS
         {
             return Err(NodeStoreError::Malformed);
         }
-        let mut state =
-            Self::initialized(s.network, AuthorityState::restore(s.authority)?, s.provider)?;
-        if s.last_administration.as_ref().is_some_and(|record| {
+        if state.last_administration.as_ref().is_some_and(|record| {
             record.caller().authority() != state.authority.authority()
                 || record.caller().generation() == 0
                 || record.caller().generation() > state.authority.generation()
                 || record.caller().before().0 == 0
                 || record.caller().before() >= state.authority.revision()
-                || record.caller().at().0 > s.ledger.high_water()
+                || record.caller().at().0 > state.ledger.high_water()
         }) {
             return Err(NodeStoreError::Malformed);
         }
-        if s.configuration.as_ref().is_some_and(|c| c.revision.0 == 0) {
+        if state
+            .configuration
+            .as_ref()
+            .is_some_and(|c| c.revision.0 == 0)
+        {
             return Err(NodeStoreError::Malformed);
         }
-        state.configuration = s.configuration;
-        state.last_administration = s.last_administration;
-        if s.last_work_administration.as_ref().is_some_and(|record| {
-            record.caller.authority() != state.authority.authority()
-                || record.caller.generation() == 0
-                || record.caller.generation() > state.authority.generation()
-                || record.caller.before().0 == 0
-                || record.caller.before() > state.authority.revision()
-                || record.caller.at().0 > s.ledger.high_water()
-        }) {
+        if state
+            .last_work_administration
+            .as_ref()
+            .is_some_and(|record| {
+                record.caller.authority() != state.authority.authority()
+                    || record.caller.generation() == 0
+                    || record.caller.generation() > state.authority.generation()
+                    || record.caller.before().0 == 0
+                    || record.caller.before() > state.authority.revision()
+                    || record.caller.at().0 > state.ledger.high_water()
+            })
+        {
             return Err(NodeStoreError::Malformed);
         }
-        state.last_work_administration = s.last_work_administration;
-        if let Some(policy) = &s.paid_policy {
+        if let Some(policy) = &state.paid_policy {
             if policy.revision.0 == 0 {
                 return Err(NodeStoreError::Malformed);
             }
             policy.policy.check()?;
         }
-        state.paid_policy = s.paid_policy;
-        if s.ledger.high_water() < state.authority.now().0 {
-            return Err(NodeStoreError::Malformed);
-        }
-        state.ledger = s.ledger;
-        state.admissions = s.admissions;
-        for def in s.history {
+        for def in state.history.values() {
             def.validate()?;
-            if state.history.insert((def.id, def.revision), def).is_some() {
-                return Err(NodeStoreError::Malformed);
-            }
         }
-        for (id, health) in s.resources {
-            if state.resources.insert(id, health).is_some() {
-                return Err(NodeStoreError::Malformed);
-            }
-        }
-        for policy in s.catalogue {
+        let mut names = std::collections::BTreeSet::new();
+        for policy in state.catalogue.values() {
             policy.validate()?;
             if state
                 .ledger
                 .node(BudgetNode::Account(policy.account).key())
                 .is_none()
-                || state.catalogue.values().any(|p| p.name == policy.name)
-                || state.catalogue.insert(policy.resource, policy).is_some()
+                || !names.insert(&policy.name)
             {
                 return Err(NodeStoreError::Malformed);
             }
         }
-        if !state.catalogue.keys().eq(state.resources.keys()) {
-            return Err(NodeStoreError::Malformed);
-        }
-        for def in s.grants {
+        for def in state.grants.values() {
             def.validate()?;
-            if state.grants.insert(def.id, def).is_some() {
-                return Err(NodeStoreError::Malformed);
-            }
         }
-        for (grant, generation) in s.generations {
-            if !state.grants.contains_key(&grant)
-                || state.generations.insert(grant, generation).is_some()
-            {
-                return Err(NodeStoreError::Malformed);
-            }
-        }
-        for (id, day, count) in s.unverified {
-            if !state.grants.contains_key(&id)
-                || state.unverified.insert(id, (day, count)).is_some()
-            {
-                return Err(NodeStoreError::Malformed);
-            }
-        }
-        for c in s.channels {
+        for c in state.channels.values() {
             let id = grant_channel_id(
                 state.network,
                 state.provider()?.content_id(),
-                c.identity.grant,
-                c.identity.client,
-                c.identity.generation,
+                c.funding.grant,
+                c.funding.client,
+                c.funding.generation,
             );
-            if id != c.identity.id
+            if id != c.funding.id
                 || state
-                    .generation(c.identity.grant)
-                    .is_none_or(|g| c.identity.generation > g)
+                    .generation(c.funding.grant)
+                    .is_none_or(|g| c.funding.generation > g)
             {
                 return Err(NodeStoreError::Malformed);
             }
-            let mut book = JobBook::default();
-            for j in c.jobs {
-                let work = grant_work_id(state.network, &j.authorization);
-                if j.authorization.channel_id != id
-                    || j.authorization.generation != c.identity.generation
-                    || j.authorization.proposal_nonce > c.nonce
-                    || j.authorization.grant_id != c.identity.grant
+            let verify_job = |work, a: &GrantJobAuthorizationV1, client, provider| {
+                if grant_work_id(state.network, a) != work
+                    || a.channel_id != id
+                    || a.generation != c.funding.generation
+                    || a.proposal_nonce > c.book.proposal_nonce_high_water(())
+                    || a.grant_id != c.funding.grant
                 {
                     return Err(NodeStoreError::Malformed);
                 }
-                verify(state.admitted_signer(work)?, j.client, work)?;
-                verify(grant_producer(state.provider()?)?, j.provider, work)?;
-                let phase = JobPhase::from_code(j.phase)?;
+                verify(state.admitted_signer(work)?, client, work)?;
+                verify(grant_producer(state.provider()?)?, provider, work)
+            };
+            for job in c.book.jobs() {
                 if !matches!(
-                    phase,
+                    job.phase(),
                     JobPhase::Accepted | JobPhase::Running | JobPhase::Streaming
                 ) {
                     return Err(NodeStoreError::Malformed);
                 }
-                if book
-                    .jobs
-                    .insert(
-                        work,
-                        JobState {
-                            selection: None,
-                            authorization: j.authorization,
-                            work_id: work,
-                            prepared_input: bytes::Bytes::new(),
-                            client_signature: j.client,
-                            provider_signature: Some(j.provider),
-                            phase,
-                            result: None,
-                            transcript: bytes::Bytes::new(),
-                        },
-                    )
-                    .is_some()
-                {
-                    return Err(NodeStoreError::Malformed);
-                }
-            }
-            for (work, phase, terminal) in c.terminals {
-                if grant_work_id(state.network, &terminal.authorization) != work
-                    || terminal.authorization.channel_id != id
-                    || terminal.authorization.generation != c.identity.generation
-                    || terminal.authorization.grant_id != c.identity.grant
-                    || terminal.authorization.proposal_nonce > c.nonce
-                {
-                    return Err(NodeStoreError::Malformed);
-                }
-                verify(
-                    state.admitted_signer(work)?,
-                    terminal.client_signature,
-                    work,
+                verify_job(
+                    job.work_id(),
+                    job.authorization(),
+                    job.client_signature(),
+                    job.provider_signature().ok_or(NodeStoreError::Malformed)?,
                 )?;
-                verify(
-                    grant_producer(state.provider()?)?,
-                    terminal.provider_signature,
+            }
+            for t in c.book.terminals() {
+                let work = t.work_id;
+                let terminal = &t.outcome;
+                verify_job(
                     work,
+                    &terminal.authorization,
+                    terminal.client_signature,
+                    terminal.provider_signature,
                 )?;
                 if let Some(r) = &terminal.result {
                     if let Some(selection) = state.admissions.get(&work).and_then(|a| a.selection)
@@ -1269,38 +1115,6 @@ impl State {
                         r.result.digest(state.network, id.0),
                     )?;
                 }
-                if book.jobs.contains_key(&work)
-                    || book
-                        .terminals
-                        .insert(
-                            work,
-                            JobTerminal {
-                                proposal: (),
-                                work_id: work,
-                                phase: JobPhase::from_code(phase)?,
-                                outcome: terminal,
-                            },
-                        )
-                        .is_some()
-                {
-                    return Err(NodeStoreError::Malformed);
-                }
-            }
-            book.proposal_nonces.insert((), c.nonce);
-            if state
-                .channels
-                .insert(
-                    id.0,
-                    Channel {
-                        funding: c.identity,
-                        ledger: (),
-                        side: Role::Provider,
-                        book,
-                    },
-                )
-                .is_some()
-            {
-                return Err(NodeStoreError::Malformed);
             }
         }
         let mut versions = BTreeMap::new();
@@ -1350,7 +1164,7 @@ impl State {
                 let admission = state
                     .admission(c.funding.id, work)
                     .ok_or(NodeStoreError::Malformed)?;
-                admission.validate_history(&state, a, dispatched)?;
+                admission.validate_history(state, a, dispatched)?;
                 if ChannelClient::recorded(admission.accepted().caller())? != c.funding.client {
                     return Err(NodeStoreError::Malformed);
                 }
@@ -1435,6 +1249,6 @@ impl State {
             reservations.extend(channel.book.jobs().map(|j| (j.work_id(), grant.budget)));
         }
         ledger::validate_reservations(&state.ledger, reservations.into_iter())?;
-        Ok(state)
+        Ok(())
     }
 }

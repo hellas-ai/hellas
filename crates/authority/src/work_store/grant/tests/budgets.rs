@@ -7,8 +7,7 @@ fn requests(amount: u64) -> Vec<Limit> {
 }
 
 #[test]
-fn clock_headroom_bounds_checkpoint_growth() {
-    use hellas_rpc::protocol::value::canonical_dag_cbor;
+fn budget_clock_preserves_the_full_unsigned_range() {
     let mut ledger = configured_ledger(vec![], 8);
     for pool in [PoolId([2; 16]), PoolId([3; 16])] {
         for definition in common_node::budgets(pool, principal(1).0, vec![], 8) {
@@ -17,22 +16,17 @@ fn clock_headroom_bounds_checkpoint_growth() {
             }
         }
     }
-    let maximum = canonical_dag_cbor(&ledger).unwrap().len() + ledger::clock_headroom(&ledger);
     for time in [1000, 86_400_000, u64::MAX] {
         ledger.advance(time);
-        assert_eq!(
-            canonical_dag_cbor(&ledger).unwrap().len() + ledger::clock_headroom(&ledger),
-            maximum
-        );
+        assert_eq!(ledger.high_water(), time);
     }
-    assert_eq!(ledger::clock_headroom(&ledger), 0);
     let last = ledger.clone();
     ledger.advance(0);
     assert_eq!(ledger, last);
 }
 
 #[tokio::test]
-async fn checkpoint_budget_limits_cover_all_retained_policies() {
+async fn persisted_budget_limits_cover_all_retained_policies() {
     for running_paused in [false, true] {
         let directory = tempfile::tempdir().unwrap();
         let (mut store, application) = setup(directory.path()).await;
@@ -54,19 +48,13 @@ async fn checkpoint_budget_limits_cover_all_retained_policies() {
             grant.enabled = false;
             store.define(grant, UnixMillis(1000)).await.unwrap();
         }
-        let mut checkpoint = serde_json::to_value(store.state().snapshot().unwrap()).unwrap();
-        let ledger = &mut checkpoint["ledger"];
-        let pool = serde_json::to_value(BudgetNode::Pool(common_node::POOL).key()).unwrap();
-        let node = ledger["nodes"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|n| n[0] == pool)
-            .unwrap();
-        node[1]["spec"]["limits"].as_array_mut().unwrap().push(
-            serde_json::to_value(Limit::new(Meter::DeviceMillis, Window::Total, 1000)).unwrap(),
-        );
-        let result = super::super::State::restore(serde_json::from_value(checkpoint).unwrap());
+        let mut state = store.into_state().await;
+        let pool = BudgetNode::Pool(common_node::POOL).key();
+        let mut spec = state.ledger.node(pool).unwrap().spec().clone();
+        spec.limits
+            .push(Limit::new(Meter::DeviceMillis, Window::Total, 1000));
+        state.ledger.configure(pool, Some(spec)).unwrap();
+        let result = reopen_facts(&state).await;
         if running_paused {
             assert_err!(result, NodeStoreError::Grant(GrantError::Limits));
         } else {

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "-- Only the exact result that was handed over, however often it is repeated.\nUPDATE completion SET reported = 1\nFROM operation AS held\nWHERE\n    held.owner = completion.owner\n    AND held.network = completion.network\n    AND held.id = completion.operation\n    AND completion.owner = ?\n    AND completion.network = ?\n    AND completion.operation = ?\n    AND completion.output = ?\n    AND completion.transcript = ?\n    AND held.revision = ?\n    AND held.work = ?;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 7
+    },
+    "nullable": []
+  },
+  "hash": "c3c6319493d97e99d3c9fb84868d45b49968cc079b7438becf984a9055d38e48"
+}
