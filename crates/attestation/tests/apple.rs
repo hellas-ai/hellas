@@ -8,8 +8,9 @@ use std::collections::BTreeMap;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use hellas_attestation::{
-    AnchorTime, AppleCredential, ApplePolicy, AttestationError, RegisteredAppleCredential,
-    apple_app_attest_root_ca, apple_app_id_hash, apple_credential_identity,
+    AnchorTime, AppleAppId, AppleCredential, ApplePolicy, AttestationError,
+    RegisteredAppleCredential, apple_app_attest_root_ca, apple_app_id_hash,
+    apple_credential_identity,
 };
 use hellas_rpc::ContentId;
 use p256::ecdsa::signature::Signer;
@@ -450,4 +451,45 @@ fn repeated_verification_does_not_advance_counter_state() {
 
     assert_eq!(first, second);
     assert_eq!(second.counter, 2);
+}
+
+#[test]
+fn explicit_apple_pins_intersect_and_only_the_default_gate_yields() {
+    let apps =
+        [hellas_attestation::DEFAULT_APP_ID, APP_ID].map(|id| id.parse::<AppleAppId>().unwrap());
+    let builds = [REAL_CD_HASH.into(), [1; 32].into()];
+    let policy = |ids, hashes| ApplePolicy::from_requirements(ids, hashes).unwrap();
+    let gate = ApplePolicy::new([apps[0].clone()].into(), None).unwrap();
+    let build_only = policy(None, Some(&builds));
+    assert!(!ApplePolicy::default().has_explicit_pins());
+    assert_eq!(policy(None, None).into_pins(), (None, None));
+    assert!(gate.has_explicit_pins() && build_only.has_explicit_pins());
+    assert_eq!(gate, policy(Some(&apps[..1]), None));
+    assert!(ApplePolicy::new(Default::default(), None).is_err());
+    assert!(ApplePolicy::new(apps.clone().into(), Some(Default::default())).is_err());
+
+    for (error, ids, hashes) in [
+        ("Apple app ID policy", Some(&[][..]), None),
+        ("Apple CDHash policy", None, Some(&[][..])),
+    ] {
+        let error = Err(AttestationError::Malformed(error));
+        assert_eq!(ApplePolicy::from_requirements(ids, hashes), error);
+        assert_eq!(gate.narrowed(ids, hashes), error);
+    }
+
+    let job = build_only.narrowed(Some(&apps[1..]), None).unwrap();
+    assert_eq!(job, policy(Some(&apps[1..]), Some(&builds)));
+    let target = policy(Some(&apps), Some(&builds[..1]));
+    assert_eq!(
+        target
+            .narrowed(Some(&apps[1..]), Some(&builds))
+            .unwrap()
+            .into_pins(),
+        (Some(apps[1..].to_vec()), Some(builds[..1].to_vec()))
+    );
+    let conflict = Err(AttestationError::Malformed(
+        "Apple policy: the job and target pins conflict",
+    ));
+    assert_eq!(gate.narrowed(Some(&apps[1..]), None), conflict);
+    assert_eq!(target.narrowed(None, Some(&builds[1..])), conflict);
 }

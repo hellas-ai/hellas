@@ -7,6 +7,8 @@ use crate::grant_client::GrantClientError;
 use crate::job::{Job, JobError, JobInput};
 use futures::{future::BoxFuture, stream::BoxStream};
 use hellas_authority::model::grant::records::GrantPolicy;
+use hellas_client::fetch::admit_routed_fetch;
+#[cfg(test)]
 use hellas_fetch::http::HttpFetchRequest;
 use hellas_gateway::{
     ComputeEvent, PaymentRequired, WorkEvent, WorkExecutionBackend, WorkFetchRequest,
@@ -365,18 +367,25 @@ impl WorkRequest {
         }
     }
 
-    /// The one input `policy` admits for this request. A Fetch tries each
-    /// Fetch contract of `policy`, its body first completed under `terms`;
-    /// a complete HTTP job's body is repaired too. Two admitting contracts
-    /// are refused, never chosen between.
+    /// Prepare routed or fully addressed Fetch requests under the client's
+    /// admission rules. Other inputs need only the policy check.
     pub fn admitted(
         &self,
         policy: &InvocationPolicy,
         assurance: hellas_rpc::Assurance,
         retain: bool,
     ) -> Result<JobInput, JobError> {
-        let (given, target, service, method, body, assurance) = match self {
-            WorkRequest::Job(
+        match self {
+            Self::Fetch(request) => admit_routed_fetch(
+                policy,
+                &request.service,
+                &request.method,
+                &request.body,
+                None,
+                assurance,
+                retain,
+            ),
+            Self::Job(
                 JobInput::Fetch {
                     target,
                     contract,
@@ -386,112 +395,20 @@ impl WorkRequest {
                     assurance,
                 },
                 _,
-            ) => (
-                Some(contract),
-                Some(*target),
+            ) => admit_routed_fetch(
+                policy,
                 service,
                 method,
                 request,
+                Some((contract, *target)),
                 *assurance,
+                retain,
             ),
-            WorkRequest::Job(input, _) => {
+            Self::Job(input, _) => {
                 input.admits(policy, retain)?;
-                return Ok(input.clone());
-            }
-            WorkRequest::Fetch(request) => (
-                None,
-                None,
-                &request.service,
-                &request.method,
-                &request.body,
-                assurance,
-            ),
-        };
-        use hellas_rpc::fetch::FetchTarget;
-        // A gateway service names its bound route. An explicitly addressed job can
-        // select generic egress even when that service sells a credentialed product.
-        let routed_resource = target.is_none() && policy.admissions.iter().any(|entry| matches!(entry,
-            Admission::Fetch { admission } if admission.resource.is_some() && matches!(&admission.route,
-                FetchRoutePolicy::SealedRoute {service: s, method: m} if s == service && m == method)));
-        let mut admitted = None;
-        let mut refusal = None;
-        // The buyer classifies the result under its own contract, so it
-        // admits only an offer of that contract.
-        let local = hellas_rpc::FetchContract::http()?.manifest_id();
-        for entry in &policy.admissions {
-            let Admission::Fetch { admission } = entry else {
-                continue;
-            };
-            if admission.contract.manifest_id() != local {
-                refusal = Some(JobError::Invalid(format!(
-                    "the offer's Fetch contract {} is not this node's {}; nothing was paid",
-                    admission.contract.adaptor(),
-                    hellas_fetch::HTTP_ADAPTOR,
-                )));
-                continue;
-            }
-            if given.is_some_and(|contract| contract != &admission.contract)
-                || matches!(&admission.route, FetchRoutePolicy::SealedRoute {service: s, method: m} if service != s || method != m)
-            {
-                continue;
-            }
-            if routed_resource && admission.resource.is_none() {
-                continue;
-            }
-            let prepare = || {
-                let (request, selected) = match &admission.resource {
-                    Some(resource) => {
-                        let mut request = HttpFetchRequest::decode(body)
-                            .map_err(|e| JobError::Invalid(e.to_string()))?;
-                        let op = resource
-                            .terms
-                            .prepare(&mut request)
-                            .map_err(|e| JobError::Invalid(e.to_string()))?;
-                        (
-                            serde_json::to_vec(&request)?,
-                            FetchTarget::Resource {
-                                resource: resource.resource,
-                                operation: op.operation,
-                            },
-                        )
-                    }
-                    None => (body.clone(), FetchTarget::Generic),
-                };
-                if target.is_some_and(|t| t != selected) {
-                    return Err(JobError::Invalid(
-                        "requested Fetch product is outside the offer".into(),
-                    ));
-                }
-                let input = JobInput::Fetch {
-                    target: selected,
-                    contract: admission.contract.clone(),
-                    service: service.clone(),
-                    method: method.clone(),
-                    request,
-                    assurance,
-                };
-                // Check the candidate's own terms and then uniqueness under the full policy.
-                let candidate = InvocationPolicy {
-                    admissions: vec![entry.clone()],
-                    limits: policy.limits,
-                };
-                input.admits(&candidate, retain)?;
-                input.admits(policy, retain)?;
-                Ok(input)
-            };
-            match prepare() {
-                Ok(_) if admitted.is_some() => {
-                    return Err(JobError::Invalid(
-                        "several Fetch admissions can prepare this request".into(),
-                    ));
-                }
-                Ok(input) => admitted = Some(input),
-                Err(error) => refusal = Some(error),
+                Ok(input.clone())
             }
         }
-        admitted.ok_or_else(|| {
-            refusal.unwrap_or_else(|| JobError::Invalid("the policy admits no Fetch".into()))
-        })
     }
 }
 

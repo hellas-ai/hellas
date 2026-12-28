@@ -66,6 +66,9 @@ impl Executor {
                         owner,
                         ..
                     } = paid.as_ref();
+                    // Opening, replay and settlement all trust the same provider.
+                    let mut options = options.clone();
+                    options.require_job(job)?;
                     let open = |open| {
                         unless_stopped(
                             &stop,
@@ -83,6 +86,9 @@ impl Executor {
                     };
                     let request = WorkRequest::Job(job.input().clone(), job.source_hints().clone());
                     let terms = ExecutionTerms::Paid { price: job.price() };
+                    if let Some(attempt) = &self.attempt {
+                        attempt.matches(job.input(), terms)?;
+                    }
                     let mut completed = match self.attempt {
                         None => {
                             let mut session = open(PaidOpen::Job(job, None)).await??;
@@ -98,6 +104,16 @@ impl Executor {
                                     network: options.config.network(),
                                     provider: options.provider,
                                 })?;
+                                within(
+                                    context,
+                                    deadline,
+                                    options.check_replay(
+                                        owner.principal(),
+                                        settlement_key.party_key(),
+                                        &completed,
+                                    ),
+                                )
+                                .await??;
                                 replay(context, deadline, &mut attempt, completed, controls.deliver)
                                     .await?
                             }
@@ -128,7 +144,7 @@ impl Executor {
                             context,
                             deadline,
                             crate::paid_client::settle_channel(
-                                options,
+                                &options,
                                 paid.setup_id,
                                 owner.principal(),
                                 settlement_key,
@@ -152,6 +168,11 @@ impl Executor {
                         policy,
                         ..
                     } = grant.as_ref();
+                    let mut options = options.clone();
+                    options
+                        .target
+                        .require_job(job)
+                        .map_err(crate::grant_client::GrantClientError::from)?;
                     let request = WorkRequest::Job(job.input().clone(), job.source_hints().clone());
                     let terms = ExecutionTerms::Grant {
                         resource: policy.resource,
@@ -162,10 +183,7 @@ impl Executor {
                             deadline,
                             &stop,
                             None,
-                            crate::grant_client::GrantSession::open(
-                                options.clone(),
-                                transport.clone(),
-                            ),
+                            crate::grant_client::GrantSession::open(options, transport.clone()),
                         )
                         .await??;
                         let signer = session.execution_signer().clone();
@@ -177,7 +195,10 @@ impl Executor {
                         closed?;
                         return Ok(completed);
                     };
+                    attempt.matches(job.input(), terms)?;
+                    attempt.bind_grant_target(&options)?;
                     if let Some(retained) = attempt.retained_result()? {
+                        attempt.check_grant_replay(&options)?;
                         let provider_key = hellas_auth::PublicKey::Secp256k1(
                             hellas_authority::model::grant::records::grant_producer(
                                 &options.target.offer().provider,
@@ -207,7 +228,7 @@ impl Executor {
                         deadline,
                         &stop,
                         None,
-                        attempt.open_grant_session(options.clone(), transport.clone()),
+                        attempt.open_grant_session(options, transport.clone()),
                     )
                     .await??;
                     let signer = session.execution_signer().clone();
@@ -228,6 +249,7 @@ impl Executor {
                 .await;
             }
             BackendState::Local { execution, timeout } => {
+                job.check_local_requirements()?;
                 local_policy = super::local::policy(job.input(), *timeout)?;
                 (
                     &execution.backend,
@@ -235,7 +257,10 @@ impl Executor {
                     &local_policy,
                 )
             }
-            BackendState::Fetch { execution, policy } => (execution, job.input().content(), policy),
+            BackendState::Fetch { execution, policy } => {
+                job.check_local_requirements()?;
+                (execution, job.input().content(), policy)
+            }
         };
         let completed = super::local::run(
             execution,
@@ -290,3 +315,6 @@ async fn unresolved(
         run => Ok(run?),
     }
 }
+
+#[cfg(test)]
+mod tests;

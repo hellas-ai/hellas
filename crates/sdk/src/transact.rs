@@ -56,6 +56,7 @@ pub(crate) async fn prepare(
     resume: bool,
     purchase: Option<&Purchase>,
 ) -> Result<(u64, PreparedInvocation)> {
+    session.check_job_trust(job)?;
     let descriptor = session.descriptor();
     let channel = descriptor.channel().id();
     let runner = hellas_auth::PublicKey::Secp256k1(

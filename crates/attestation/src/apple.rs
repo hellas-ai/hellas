@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 use std::str::FromStr;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -183,21 +183,11 @@ impl From<[u8; 32]> for AppleCdHash {
     }
 }
 
-/// The consumer's Apple requirements: the accepted `TEAMID.bundle` app IDs
-/// and, optionally, the exact builds (CDHashes) accepted for them.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Accepted app IDs and builds. Without an explicit app list only Gate is accepted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ApplePolicy {
-    require_apple_app_id: BTreeSet<AppleAppId>,
+    require_apple_app_id: Option<BTreeSet<AppleAppId>>,
     require_apple_cdhash: Option<BTreeSet<AppleCdHash>>,
-}
-
-impl Default for ApplePolicy {
-    fn default() -> Self {
-        Self {
-            require_apple_app_id: BTreeSet::from([AppleAppId(DEFAULT_APP_ID.to_owned())]),
-            require_apple_cdhash: None,
-        }
-    }
 }
 
 impl ApplePolicy {
@@ -208,8 +198,11 @@ impl ApplePolicy {
         if require_apple_app_id.is_empty() {
             return Err(AttestationError::Malformed("Apple app ID policy"));
         }
+        if matches!(&require_apple_cdhash, Some(hashes) if hashes.is_empty()) {
+            return Err(AttestationError::Malformed("Apple CDHash policy"));
+        }
         Ok(Self {
-            require_apple_app_id,
+            require_apple_app_id: Some(require_apple_app_id),
             require_apple_cdhash,
         })
     }
@@ -218,14 +211,65 @@ impl ApplePolicy {
         app_ids: Option<&[AppleAppId]>,
         cd_hashes: Option<&[AppleCdHash]>,
     ) -> Result<Self, AttestationError> {
-        let app_ids = match app_ids {
-            Some(ids) => ids.iter().cloned().collect(),
-            None => Self::default().require_apple_app_id,
-        };
-        Self::new(
-            app_ids,
-            cd_hashes.map(|hashes| hashes.iter().copied().collect()),
+        Self::default().narrowed(app_ids, cd_hashes)
+    }
+
+    pub fn has_explicit_pins(&self) -> bool {
+        self.require_apple_app_id.is_some() || self.require_apple_cdhash.is_some()
+    }
+
+    /// Return only explicit pins for saving with a job.
+    pub fn into_pins(self) -> (Option<Vec<AppleAppId>>, Option<Vec<AppleCdHash>>) {
+        (
+            self.require_apple_app_id
+                .map(|ids| ids.into_iter().collect()),
+            self.require_apple_cdhash
+                .map(|hashes| hashes.into_iter().collect()),
         )
+    }
+
+    /// Intersect job and target requirements. Only an implicit Gate default
+    /// yields to another app ID.
+    pub fn narrowed(
+        &self,
+        app_ids: Option<&[AppleAppId]>,
+        cd_hashes: Option<&[AppleCdHash]>,
+    ) -> Result<Self, AttestationError> {
+        fn intersect<T: Clone + Ord>(
+            current: Option<&BTreeSet<T>>,
+            added: Option<&[T]>,
+            name: &'static str,
+        ) -> Result<Option<BTreeSet<T>>, AttestationError> {
+            let Some(added) = added else {
+                return Ok(current.cloned());
+            };
+            if added.is_empty() {
+                return Err(AttestationError::Malformed(name));
+            }
+            let pins: BTreeSet<_> = added
+                .iter()
+                .filter(|pin| current.is_none_or(|set| set.contains(*pin)))
+                .cloned()
+                .collect();
+            if pins.is_empty() {
+                return Err(AttestationError::Malformed(
+                    "Apple policy: the job and target pins conflict",
+                ));
+            }
+            Ok(Some(pins))
+        }
+        Ok(Self {
+            require_apple_app_id: intersect(
+                self.require_apple_app_id.as_ref(),
+                app_ids,
+                "Apple app ID policy",
+            )?,
+            require_apple_cdhash: intersect(
+                self.require_apple_cdhash.as_ref(),
+                cd_hashes,
+                "Apple CDHash policy",
+            )?,
+        })
     }
 
     /// Register a credential whose RP ID is one of the accepted app IDs.
@@ -235,19 +279,17 @@ impl ApplePolicy {
         root: &[u8],
         anchor: AnchorTime,
     ) -> Result<RegisteredAppleCredential, AttestationError> {
+        static GATE: LazyLock<BTreeSet<AppleAppId>> =
+            LazyLock::new(|| [AppleAppId(DEFAULT_APP_ID.into())].into());
         let registered = register_apple(credential, root, anchor)?;
-        if !self
-            .require_apple_app_id
+        let app_ids = self.require_apple_app_id.as_ref().unwrap_or(&GATE);
+        if !app_ids
             .iter()
             .any(|id| apple_app_id_hash(&id.0) == registered.rp_id_hash)
         {
             return Err(AttestationError::AppleAppIdMismatch {
                 rp_id_hash: registered.rp_id_hash,
-                required: self
-                    .require_apple_app_id
-                    .iter()
-                    .map(|id| id.0.clone())
-                    .collect(),
+                required: app_ids.iter().map(|id| id.0.clone()).collect(),
             });
         }
         Ok(registered)

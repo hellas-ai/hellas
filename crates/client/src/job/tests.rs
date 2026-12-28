@@ -50,6 +50,7 @@ async fn folder_round_trip_preserves_semantics_and_exact_signed_input() {
     job.save(&default_folder).await.unwrap();
     job.require_apple_app_id = Some(vec!["TEAM123456.app".parse().unwrap()]);
     job.require_apple_cdhash = Some(vec![[0xab; 32].into()]);
+    assert!(job.save(&default_folder).await.is_err());
     let folder = directory.path().join(job.folder_digest().to_string());
     job.save(&folder).await.unwrap();
     let loaded = Job::load(&folder).await.unwrap();
@@ -158,20 +159,24 @@ async fn folder_paths_cannot_follow_a_symlink_outside_or_inside_the_folder() {
     assert!(Job::load(directory.path()).await.is_err());
 }
 
-#[tokio::test]
-async fn compute_folder_round_trip_binds_environment_plan_and_price() {
-    use hellas_channel::test_support::channel::{environment, plan, work_policy};
-    let content = || hellas_channel::test_support::channel::program_content();
-    let job = Job::compute(
-        20,
-        hellas_channel::test_support::channel::evaluator(),
+async fn compute_job(evaluator: &str, price: u64) -> Job {
+    use hellas_channel::test_support::channel::{environment, plan, program_content};
+    Job::compute(
+        price,
+        evaluator.into(),
         environment(),
         plan(),
         vec![],
-        content().await,
+        program_content().await,
     )
     .await
-    .unwrap();
+    .unwrap()
+}
+
+#[tokio::test]
+async fn compute_folder_round_trip_binds_environment_plan_and_price() {
+    use hellas_channel::test_support::channel::{environment, evaluator, work_policy};
+    let job = compute_job(&evaluator(), 20).await;
     let directory = tempfile::tempdir().unwrap();
     job.save(directory.path()).await.unwrap();
     let loaded = Job::load(directory.path()).await.unwrap();
@@ -182,64 +187,125 @@ async fn compute_folder_round_trip_binds_environment_plan_and_price() {
         .unwrap();
     assert_eq!(prepared.request.nonce, [7; 32]);
     assert_eq!(prepared.request.assurance, Assurance::ProducerSigned);
-    let attested = loaded
-        .input()
-        .prepare_for(
-            &loaded.manifest(),
-            &key,
-            [7; 32],
-            runner(),
-            &work_policy(),
-            true,
-            Assurance::AppleAppAttest,
-        )
-        .unwrap();
-    assert_eq!(attested.request.assurance, Assurance::AppleAppAttest);
-    assert_ne!(
-        prepared.request.commitment().unwrap(),
-        attested.request.commitment().unwrap()
-    );
-    assert_eq!(prepared.input, attested.input);
     assert_eq!(
         prepared.manifest(),
-        &environment()
-            .manifest(&hellas_channel::test_support::channel::evaluator())
-            .unwrap()
+        &environment().manifest(&evaluator()).unwrap()
     );
     assert_eq!(prepared.request.runner_public_key, runner());
+    assert_ne!(job.digest(), compute_job(&evaluator(), 21).await.digest());
+}
+
+#[tokio::test]
+async fn compute_folder_round_trip_preserves_assurance_and_apple_requirements() {
+    use hellas_channel::test_support::channel::{evaluator, work_policy};
+    let basic = compute_job(&evaluator(), 20).await;
+    let apps = Some(vec!["TEAM123456.app".parse().unwrap()]);
+    let hashes = Some(vec![[0xab; 32].into()]);
+    let apple = Assurance::AppleAppAttest;
+    let with = |assurance, apps, hashes| {
+        basic
+            .clone()
+            .with_requirements(assurance, apps, hashes)
+            .unwrap()
+    };
+    let job = with(apple, apps.clone(), hashes.clone());
+    assert_eq!(basic.folder_digest(), basic.digest());
     assert_ne!(
-        job.digest(),
-        Job::compute(
-            21,
-            hellas_channel::test_support::channel::evaluator(),
-            environment(),
-            plan(),
-            vec![],
-            content().await
-        )
-        .await
-        .unwrap()
-        .digest()
+        basic.folder_digest(),
+        with(apple, None, None).folder_digest()
     );
+
+    let directory = tempfile::tempdir().unwrap();
+    let folder = directory.path();
+    job.save(folder).await.unwrap();
+    let saved = Job::load(folder).await.unwrap();
+    saved.save(folder).await.unwrap();
+    assert_eq!(saved.assurance(), apple);
+    assert_eq!(saved.require_apple_app_id, apps);
+    assert_eq!(saved.require_apple_cdhash, hashes);
+    assert_eq!(saved.folder_digest(), job.folder_digest());
+    assert!(saved.check_local_requirements().is_err());
+
+    let builds = [[0xcd; 32].into(), [0xab; 32].into()];
+    let other = ["TEAM123456.other".parse().unwrap()];
+    let combine = |apps, hashes| {
+        let policy = ApplePolicy::from_requirements(apps, hashes).unwrap();
+        saved.required_trust(Assurance::ProducerSigned, &policy)
+    };
+    assert!(combine(Some(&other), None).is_err());
+    assert!(combine(None, Some(&builds[..1])).is_err());
+    let (required, pins) = combine(None, Some(&builds)).unwrap();
+    assert_eq!(required, apple);
+    assert_eq!(pins.into_pins(), (apps.clone(), hashes.clone()));
+
+    for other in [
+        with(Assurance::ProducerSigned, apps.clone(), hashes.clone()),
+        with(apple, None, hashes),
+        with(apple, apps, None),
+    ] {
+        assert_ne!(other.folder_digest(), saved.folder_digest());
+        assert!(other.save(folder).await.is_err());
+    }
+
+    let channel = Digest::from_bytes([9; 32]);
+    let key = ProducerSigningKey::generate();
+    let prepare = |j: &Job| {
+        j.prepare(&key, j.purchase_nonce(channel, 1), runner(), &work_policy())
+            .unwrap()
+    };
+    let (plain, attested) = (prepare(&basic), prepare(&saved));
+    assert_eq!(basic.canonical_bytes(), saved.canonical_bytes());
+    assert_eq!(basic.digest(), saved.digest());
+    assert_eq!(
+        basic.input().tracking_digest(),
+        saved.input().tracking_digest()
+    );
+    assert_eq!(plain.request.nonce, attested.request.nonce);
+    assert_eq!(plain.input, attested.input);
+    assert_eq!(attested.request.assurance, apple);
+    assert_ne!(
+        plain.request.commitment().unwrap(),
+        attested.request.commitment().unwrap()
+    );
+
+    // An empty pin list matches no provider, so it is refused by name.
+    let path = folder.join("job.toml");
+    let saved: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    for (pin, error) in [
+        ("require_apple_app_id", "Apple app ID policy"),
+        ("require_apple_cdhash", "Apple CDHash policy"),
+    ] {
+        let mut doc = saved.clone();
+        doc["compute"][pin] = toml::Value::Array(vec![]);
+        std::fs::write(&path, toml::to_string(&doc).unwrap()).unwrap();
+        let refused = Job::load(folder).await.err().unwrap().to_string();
+        assert!(refused.contains(error), "{refused}");
+    }
+    let mut empty = basic.clone();
+    empty.require_apple_app_id = Some(vec![]);
+    let unsaved = tempfile::tempdir().unwrap();
+    assert!(empty.save(unsaved.path()).await.is_err());
+
+    // Repeating an unpinned job must reuse folders written before Compute had assurance.
+    let old = tempfile::tempdir().unwrap();
+    basic.save(old.path()).await.unwrap();
+    let path = old.path().join("job.toml");
+    let mut doc: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    let compute = doc["compute"].as_table_mut().unwrap();
+    assert_eq!(
+        compute.remove("assurance").unwrap().as_str(),
+        Some("producer-signed")
+    );
+    std::fs::write(path, toml::to_string(&doc).unwrap()).unwrap();
+    let loaded = Job::load(old.path()).await.unwrap();
+    assert_eq!(loaded.assurance(), Assurance::ProducerSigned);
+    basic.save(old.path()).await.unwrap();
 }
 
 #[tokio::test]
 async fn saved_jobs_and_attempts_distinguish_compute_evaluators() {
-    use hellas_channel::test_support::channel::{environment, plan, program_content};
-    let job = async |evaluator: &str| {
-        Job::compute(
-            20,
-            evaluator.into(),
-            environment(),
-            plan(),
-            vec![],
-            program_content().await,
-        )
-        .await
-        .unwrap()
-    };
-    let hip = job("test/hip").await;
-    let cuda = job("test/cuda").await;
+    let hip = compute_job("test/hip", 20).await;
+    let cuda = compute_job("test/cuda", 20).await;
     let folder = tempfile::tempdir().unwrap();
     hip.save(folder.path()).await.unwrap();
     assert!(cuda.save(folder.path()).await.is_err());

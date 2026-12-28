@@ -643,7 +643,7 @@ pub enum PaidOpen<'a> {
 /// The one paid channel opener, for commands and gateway pools alike. Any
 /// error is before this request's proposal.
 pub async fn open_paid_session(
-    options: PaidWorkOptions,
+    mut options: PaidWorkOptions,
     endpoint: iroh::Endpoint,
     settlement_key: hellas_kernel::Secp256k1Signer,
     owner: std::sync::Arc<crate::client_owner::ClientOwner>,
@@ -696,6 +696,10 @@ pub async fn open_paid_session(
         return Err(ExecutionError::Identity);
     }
     let fresh = !purchase.has_target() || attempt.newly_bound;
+    if !fresh {
+        // Bound recovery skips the fresh-job preflight, never the trust check.
+        options.require_job(job)?;
+    }
     let newly_bound = &mut attempt.newly_bound;
     let mut session = PaidWorkSession::open_inner(
         options,
@@ -729,23 +733,70 @@ pub async fn open_paid_session(
     Ok(session)
 }
 
+fn grant_channel_client(
+    options: &crate::grant_client::GrantSessionOptions,
+) -> Result<hellas_channel::model::grant::ChannelClient> {
+    Ok(hellas_channel::model::grant::ChannelClient {
+        principal: options.principal,
+        node: hellas_auth::authority::NodeKey::from_public_key(options.signer.public_key())
+            .map_err(|_| ExecutionError::Identity)?,
+    })
+}
+
 impl ExecutionAttempt {
+    fn bind_grant_target(
+        &mut self,
+        options: &crate::grant_client::GrantSessionOptions,
+    ) -> Result<()> {
+        if !matches!(self.terms, ExecutionTerms::Grant { .. }) {
+            return Err(ExecutionError::Identity);
+        }
+        let offer = options.target.offer();
+        self.bind_target(ExecutionTarget {
+            network: offer.network,
+            provider: hellas_client::ProviderAddress::of(&offer.provider)
+                .map_err(crate::grant_client::GrantClientError::from)?,
+        })
+    }
+
+    /// A replay opens no session, so its signed proposal must name this offer's
+    /// grant and channel. The provider may have reset the grant to a newer
+    /// generation than the caller's offer, but never to an older one.
+    fn check_grant_replay(&self, options: &crate::grant_client::GrantSessionOptions) -> Result<()> {
+        use hellas_channel::model::grant::{GrantJobAuthorizationV1, grant_channel_id};
+        let AttemptRecord::Grant(GrantAttempt { record, .. }) = &self.record else {
+            return Err(ExecutionError::Identity);
+        };
+        let encoded = record
+            .authorization
+            .as_ref()
+            .ok_or(ExecutionError::Identity)?;
+        let authorization =
+            GrantJobAuthorizationV1::decode(encoded).map_err(|_| ExecutionError::Identity)?;
+        let offer = options.target.offer();
+        let channel = grant_channel_id(
+            offer.network,
+            offer.provider.content_id(),
+            offer.grant.id,
+            grant_channel_client(options)?,
+            authorization.generation,
+        );
+        if authorization.grant_id != offer.grant.id
+            || authorization.generation < offer.generation
+            || record.channel != Some(channel)
+        {
+            return Err(ExecutionError::Identity);
+        }
+        Ok(())
+    }
+
     /// Bind the selected grant provider before opening its non-spending session.
     pub async fn open_grant_session(
         &mut self,
         options: crate::grant_client::GrantSessionOptions,
         transport: crate::grant_client::GrantTransport,
     ) -> Result<crate::grant_client::GrantSession> {
-        if !matches!(self.terms, ExecutionTerms::Grant { .. }) {
-            return Err(ExecutionError::Identity);
-        }
-        let offer = options.target.offer();
-        let provider = hellas_client::ProviderAddress::of(&offer.provider)
-            .map_err(crate::grant_client::GrantClientError::from)?;
-        self.bind_target(ExecutionTarget {
-            network: offer.network,
-            provider,
-        })?;
+        self.bind_grant_target(&options)?;
         let mut session = crate::grant_client::GrantSession::open(options, transport).await?;
         let result = match &mut self.record {
             AttemptRecord::Grant(attempt) => attempt.bind_channel(session.store().channel().id),
@@ -1685,11 +1736,7 @@ impl ExecutionAttempt {
         if tracker.record.target.as_ref() != Some(&target) {
             return Err(ExecutionError::Identity);
         }
-        let client = hellas_channel::model::grant::ChannelClient {
-            principal: options.principal,
-            node: hellas_auth::authority::NodeKey::from_public_key(options.signer.public_key())
-                .map_err(|_| ExecutionError::Identity)?,
-        };
+        let client = grant_channel_client(options)?;
         let channel = offer.channel(client);
         if tracker.record.channel != Some(channel) {
             return Err(ExecutionError::Identity);

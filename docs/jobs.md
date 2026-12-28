@@ -257,6 +257,7 @@ adaptor = "compute-0.0.1"
 price = 20
 
 [compute]
+assurance = "producer-signed"
 environment = "environment.cbor"
 inputs = []
 objects = [{ path = "object-0.bin", object = { id = [97, 181, …], bytes = 232 } }]
@@ -474,7 +475,9 @@ model discovery. Other configured methods on that path keep their normal routing
 Apple-attested providers must match the [requester's Apple policy](paid-gateway.md).
 The job commands take repeatable `--require-apple-app-id` and
 `--require-apple-cdhash` flags. Use `--assurance apple-app-attest` to require
-a Secure Enclave provider. A job folder can declare these settings:
+a Secure Enclave provider. Either Apple pin also requires Apple evidence.
+Saved jobs record these settings under `[compute]` or `[fetch]`. Additional
+pins on replay must overlap the saved pins. This Fetch job requires one app ID.
 
 ```toml
 [fetch]

@@ -516,6 +516,74 @@ fn checked_descriptor(
     Ok(descriptor)
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// The enrollment a test's retained offer names. A recorded Apple device
+    /// keeps its producer key, so the test cannot sign that offer itself.
+    pub(crate) static RECORDED_ENROLLMENT: hellas_rpc::ProviderEnrollmentBundle;
+}
+
+async fn retained_setup(
+    args: &PaidWorkOptions,
+    setup_id: SetupId,
+) -> Result<hellas_channel::work_store::SetupState> {
+    let verifier = Secp256k1Verifier::new();
+    let setup = SetupStore::open_existing(
+        &args.journal_root(),
+        args.config.network(),
+        setup_id,
+        hellas_kernel::Side::A,
+        &verifier,
+    )
+    .await?;
+    let setup = setup.into_state().await;
+    let (_, signed) = setup
+        .offer()
+        .ok_or(PaidClientError::MissingState("settlement signed offer"))?;
+    signed.check()?;
+    let provider = &signed.offer().provider;
+    #[cfg(test)]
+    let recorded = RECORDED_ENROLLMENT.try_with(Clone::clone).ok();
+    #[cfg(test)]
+    let provider = recorded.as_ref().unwrap_or(provider);
+    args.trust().verify_enrollment(provider)?;
+    if hellas_client::ProviderAddress::of(provider)? != args.provider {
+        return Err(PaidClientError::RetainedEnrollment(args.provider));
+    }
+    Ok(setup)
+}
+
+impl PaidWorkOptions {
+    /// A saved result alone cannot establish Apple enrollment or the channel signer.
+    /// These options must already include the job's requirements.
+    pub(crate) async fn check_replay(
+        &self,
+        owner: PrincipalId,
+        delegate: Key,
+        completed: &crate::execution::Completed,
+    ) -> Result<()> {
+        if self.assurance == hellas_rpc::Assurance::ProducerSigned
+            && !self.apple_policy.has_explicit_pins()
+        {
+            return Ok(());
+        }
+        let paid = completed
+            .paid
+            .ok_or(PaidClientError::MissingState("paid receipt"))?;
+        let setup = retained_setup(self, paid.setup_id).await?;
+        let channel = checked_descriptor(&setup, paid.setup_id, owner, delegate)?.channel();
+        if channel.id() != paid.channel_id
+            || hellas_auth::PublicKey::Secp256k1(channel.signer(hellas_kernel::Side::B).to_bytes())
+                != completed.provider_key
+        {
+            return Err(PaidClientError::InputMismatch(
+                "retained result signer or channel",
+            ));
+        }
+        Ok(())
+    }
+}
+
 async fn open_settlement(
     args: &PaidWorkOptions,
     setup_id: SetupId,
@@ -535,23 +603,8 @@ async fn open_settlement(
         return Err(PaidClientError::MissingState("settlement setup journal"));
     }
     let verifier = Secp256k1Verifier::new();
-    let setup = SetupStore::open_existing(
-        &args.journal_root(),
-        args.config.network(),
-        setup_id,
-        hellas_kernel::Side::A,
-        &verifier,
-    )
-    .await?;
-    let setup = setup.into_state().await;
-    let (_, signed) = setup
-        .offer()
-        .ok_or(PaidClientError::MissingState("settlement signed offer"))?;
-    signed.check()?;
-    args.trust().verify_enrollment(&signed.offer().provider)?;
-    if hellas_client::ProviderAddress::of(&signed.offer().provider)? != args.provider {
-        return Err(PaidClientError::RetainedEnrollment(args.provider));
-    }
+    let setup = retained_setup(args, setup_id).await?;
+    let (_, signed) = setup.offer().expect("checked retained offer");
     let descriptor = checked_descriptor(&setup, setup_id, owner, delegate)?;
     let channel = descriptor.channel().clone();
     let origin = setup

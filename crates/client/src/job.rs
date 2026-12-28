@@ -1,5 +1,5 @@
 //! Caller-owned job folders. Purchase nonces derive from durable channel state.
-use hellas_attestation::{AppleAppId, AppleCdHash};
+use hellas_attestation::{AppleAppId, AppleCdHash, ApplePolicy};
 use hellas_auth::{Digest, ProducerSigningKey, PublicKey, hash_tuple};
 use hellas_rpc::{
     Assurance, ContentRef, FetchContract, JsonBytes, ProgramManifest,
@@ -53,6 +53,8 @@ pub struct Job {
     price: u64,
     input: Arc<JobInput>,
     manifest: ProgramManifest,
+    // Compute assurance is a consumer requirement. Fetch binds it in JobInput.
+    compute_assurance: Assurance,
     pub require_apple_app_id: Option<Vec<AppleAppId>>,
     pub require_apple_cdhash: Option<Vec<AppleCdHash>>,
     source_hints: hellas_store::content::SourceHints,
@@ -120,6 +122,12 @@ struct ComputeFiles {
     plan: compute::Plan,
     inputs: Vec<FileArtifact>,
     objects: Vec<ContentFile>,
+    #[serde(default, with = "AssuranceName")]
+    assurance: Assurance,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    require_apple_app_id: Option<Vec<AppleAppId>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    require_apple_cdhash: Option<Vec<AppleCdHash>>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -342,6 +350,7 @@ impl Job {
         Ok(Self {
             price,
             input: Arc::new(input),
+            compute_assurance: Assurance::default(),
             require_apple_app_id: None,
             require_apple_cdhash: None,
             manifest,
@@ -418,8 +427,57 @@ impl Job {
     pub fn assurance(&self) -> Assurance {
         match self.input.as_ref() {
             JobInput::Fetch { assurance, .. } => *assurance,
-            JobInput::Compute { .. } => Assurance::ProducerSigned,
+            JobInput::Compute { .. } => self.compute_assurance,
         }
+    }
+    /// Both the target and the saved job constrain the provider.
+    pub fn required_trust(
+        &self,
+        assurance: Assurance,
+        policy: &ApplePolicy,
+    ) -> Result<(Assurance, ApplePolicy)> {
+        let policy = policy
+            .narrowed(
+                self.require_apple_app_id.as_deref(),
+                self.require_apple_cdhash.as_deref(),
+            )
+            .map_err(|error| invalid(error.to_string()))?;
+        Ok((self.assurance().max(assurance), policy))
+    }
+    /// Local execution signs its own output and has no Apple provider.
+    pub fn check_local_requirements(&self) -> Result<()> {
+        if self.assurance() != Assurance::ProducerSigned
+            || self.require_apple_app_id.is_some()
+            || self.require_apple_cdhash.is_some()
+        {
+            return Err(invalid(
+                "local execution cannot satisfy Apple assurance or app and build pins",
+            ));
+        }
+        Ok(())
+    }
+    /// Save the consumer's requirements with the job. Fetch already commits
+    /// to its assurance in the request, so the two must agree.
+    pub fn with_requirements(
+        mut self,
+        assurance: Assurance,
+        app_ids: Option<Vec<AppleAppId>>,
+        cdhashes: Option<Vec<AppleCdHash>>,
+    ) -> Result<Self> {
+        if matches!(self.input(), JobInput::Compute { .. }) {
+            self.compute_assurance = assurance;
+        } else if self.assurance() != assurance {
+            return Err(invalid("assurance differs from the Fetch request"));
+        }
+        self.require_apple_app_id = app_ids;
+        self.require_apple_cdhash = cdhashes;
+        self.check_requirements()?;
+        Ok(self)
+    }
+    /// An empty pin list could never be satisfied.
+    fn check_requirements(&self) -> Result<()> {
+        self.required_trust(self.assurance(), &ApplePolicy::default())?;
+        Ok(())
     }
     pub fn manifest(&self) -> ProgramManifest {
         self.manifest.clone()
@@ -516,14 +574,15 @@ impl Job {
     /// Auto-saved folders distinguish consumer requirements without changing the purchase identity.
     pub fn folder_digest(&self) -> Digest {
         let job = self.digest();
-        if self.require_apple_app_id.is_none() && self.require_apple_cdhash.is_none() {
+        let pins = (&self.require_apple_app_id, &self.require_apple_cdhash);
+        let requirements = if self.compute_assurance != Assurance::default() {
+            hellas_rpc::canonical_dag_cbor(&(self.compute_assurance.to_byte(), pins))
+        } else if pins.0.is_some() || pins.1.is_some() {
+            hellas_rpc::canonical_dag_cbor(&pins)
+        } else {
             return job;
         }
-        let requirements = hellas_rpc::canonical_dag_cbor(&(
-            &self.require_apple_app_id,
-            &self.require_apple_cdhash,
-        ))
-        .expect("job requirements contain only strings");
+        .expect("job requirements contain only strings and an assurance byte");
         hash_tuple("hellas.job.folder.v1", &[job.as_bytes(), &requirements])
     }
     pub fn purchase_nonce(&self, channel: Digest, proposal_nonce: u64) -> [u8; 32] {
@@ -536,8 +595,15 @@ impl Job {
         runner: PublicKey,
         policy: &InvocationPolicy,
     ) -> Result<PreparedInvocation> {
-        self.input
-            .prepare(&self.manifest, key, nonce, runner, policy, true)
+        self.input.prepare_for(
+            &self.manifest,
+            key,
+            nonce,
+            runner,
+            policy,
+            true,
+            self.assurance(),
+        )
     }
     pub async fn load(root: &Path) -> Result<Self> {
         let root = root.to_owned();
@@ -570,7 +636,7 @@ impl Job {
                     )
                     .await?,
                 )?;
-                let mut job = Self::fetch(
+                Self::fetch(
                     fetch.target,
                     doc.payment.price,
                     contract,
@@ -582,10 +648,12 @@ impl Job {
                     )
                     .await?,
                     fetch.assurance,
-                )?;
-                job.require_apple_app_id = fetch.require_apple_app_id;
-                job.require_apple_cdhash = fetch.require_apple_cdhash;
-                job
+                )?
+                .with_requirements(
+                    fetch.assurance,
+                    fetch.require_apple_app_id,
+                    fetch.require_apple_cdhash,
+                )?
             }
             (None, Some(compute)) => {
                 let bytes = read(&compute.environment, compute::MAX_ENVIRONMENT_BYTES).await?;
@@ -636,6 +704,11 @@ impl Job {
                     content,
                 )
                 .await?
+                .with_requirements(
+                    compute.assurance,
+                    compute.require_apple_app_id,
+                    compute.require_apple_cdhash,
+                )?
             }
             _ => return Err(invalid("job must contain exactly one application input")),
         };
@@ -650,6 +723,7 @@ impl Job {
     }
     /// Publish job.toml after its caller-owned inputs. Reuse only an exact job.
     pub async fn save(&self, root: &Path) -> Result<()> {
+        self.check_requirements()?;
         self.validate_content().await?;
         let root = root.to_owned();
         let check = root.clone();
@@ -659,7 +733,12 @@ impl Job {
         .await
         .map_err(|error| invalid(error.to_string()))??;
         if occupied {
-            if Self::load(&root).await?.canonical_bytes() == self.canonical_bytes() {
+            let saved = Self::load(&root).await?;
+            if saved.assurance() == self.assurance()
+                && saved.require_apple_app_id == self.require_apple_app_id
+                && saved.require_apple_cdhash == self.require_apple_cdhash
+                && saved.canonical_bytes() == self.canonical_bytes()
+            {
                 return Ok(());
             }
             return Err(invalid("destination contains a different job"));
@@ -784,6 +863,9 @@ impl Job {
                     plan: plan.clone(),
                     inputs: files,
                     objects: object_files,
+                    assurance: self.compute_assurance,
+                    require_apple_app_id: self.require_apple_app_id.clone(),
+                    require_apple_cdhash: self.require_apple_cdhash.clone(),
                 });
             }
         }

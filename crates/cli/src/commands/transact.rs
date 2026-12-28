@@ -335,6 +335,14 @@ pub struct FetchArgs {
 use hellas_sdk::home::{Home as Context, TargetSpec};
 
 impl ClientArgs {
+    fn apply_requirements(&self, job: Job) -> super::CliResult<Job> {
+        Ok(job.with_requirements(
+            self.assurance.unwrap_or_default(),
+            self.require_apple_app_id.clone(),
+            self.require_apple_cdhash.clone(),
+        )?)
+    }
+
     fn paid_provider(&self) -> super::CliResult<&Provider> {
         self.provider
             .as_ref()
@@ -889,13 +897,13 @@ async fn run_quoted(
         .await?;
         let result = async {
             let price = target.quote_price(deadline).await?;
-            let job = build(price).await?;
+            let job = client.apply_requirements(build(price).await?)?;
             let directory = save.unwrap_or_else(|| {
                 context
                     .chain
                     .client()
                     .join("jobs")
-                    .join(job.digest().to_string())
+                    .join(job.folder_digest().to_string())
             });
             job.save(&directory).await?;
             note(format!("job: {}", directory.display()));
@@ -929,16 +937,15 @@ async fn run_job(
     evidence: Option<&Path>,
     present: impl FnOnce(&Completed, &str) -> super::CliResult<Sink> + Send,
 ) -> super::CliResult<()> {
+    let (assurance, policy) = job.required_trust(
+        client.assurance.unwrap_or_default(),
+        &client.apple_policy()?,
+    )?;
     let mut effective = client.clone();
-    effective.require_apple_app_id = client
-        .require_apple_app_id
-        .clone()
-        .or_else(|| job.require_apple_app_id.clone());
-    effective.require_apple_cdhash = client
-        .require_apple_cdhash
-        .clone()
-        .or_else(|| job.require_apple_cdhash.clone());
-    let assurance = effective.assurance.unwrap_or_default().max(job.assurance());
+    (
+        effective.require_apple_app_id,
+        effective.require_apple_cdhash,
+    ) = policy.into_pins();
     bounded(&context.context, client.timeout, async |deadline| {
         let mut target = within(
             &context.context,
@@ -1052,6 +1059,10 @@ pub async fn run(args: TransactArgs, context: &Context) -> super::CliResult<()> 
         .await;
     };
     let job = Job::load(job).await?;
+    #[cfg(feature = "compute")]
+    if args.target.local {
+        job.check_local_requirements()?;
+    }
     let output = args.output.as_deref();
     run_job(
         &args.client,
@@ -1112,7 +1123,7 @@ pub async fn fetch(args: FetchArgs, context: &Context) -> super::CliResult<()> {
             .await?;
             let policy = policy
                 .context("local execution runs Compute jobs; Fetch needs --provider or --access")?;
-            let mut job = quoted_fetch_job(
+            let job = args.client.apply_requirements(quoted_fetch_job(
                 &policy,
                 &contract,
                 request,
@@ -1120,9 +1131,7 @@ pub async fn fetch(args: FetchArgs, context: &Context) -> super::CliResult<()> {
                 args.max_response_bytes.is_none(),
                 price,
                 assurance,
-            )?;
-            job.require_apple_app_id = args.client.require_apple_app_id.clone();
-            job.require_apple_cdhash = args.client.require_apple_cdhash.clone();
+            )?)?;
             let directory = args.save_job.clone().unwrap_or_else(|| {
                 context
                     .chain
