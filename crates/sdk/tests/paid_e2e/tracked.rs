@@ -487,7 +487,7 @@ fn executor_retries_unspent_attempts_replays_and_bounds_settlement() {
                 let delivered = delivered.clone();
                 Box::new(move |_| {
                     delivered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    Ok(())
+                    Box::pin(std::future::ready(Ok(())))
                 })
             };
             let context = hellas_channel::test_support::context();

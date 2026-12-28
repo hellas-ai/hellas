@@ -1171,6 +1171,7 @@ impl PaidWorkSession {
                     Box<PreparedInvocation>,
                 ),
             }
+            let mut expired = Vec::new();
             let pending = client
                 .with_state(|state| {
                     state
@@ -1192,11 +1193,7 @@ impl PaidWorkSession {
                                 .as_ref()
                                 .is_ok_and(|pending| *pending >= state.cursor().0);
                             if !payable && !failed {
-                                tracing::info!(
-                                    work_id = %hex::encode(job.work_id().as_bytes()),
-                                    payment_deadline = ?deadline,
-                                    "retaining expired unpaid job without retrying execution",
-                                );
+                                expired.push((job.work_id(), deadline));
                             }
                             failed || payable
                         })
@@ -1204,6 +1201,13 @@ impl PaidWorkSession {
                         .collect::<Vec<_>>()
                 })
                 .await?;
+            for (work, deadline) in expired {
+                tracing::info!(
+                    work_id = %hex::encode(work.as_bytes()),
+                    payment_deadline = ?deadline,
+                    "retaining expired unpaid job without retrying execution",
+                );
+            }
             for work in pending {
                 let recovered = {
                     let mut endpoint = client.client().await?;
@@ -1288,7 +1292,8 @@ impl PaidWorkSession {
                         })
                         .await?;
                 let job_content = if retained_upload {
-                    match client.client().await?.retained_content(work_id)? {
+                    let content = client.client().await?.retained_content(work_id)?;
+                    match content {
                         Some(content) => content,
                         None => {
                             tracing::warn!(

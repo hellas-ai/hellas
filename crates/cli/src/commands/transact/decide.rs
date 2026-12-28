@@ -32,17 +32,20 @@ impl DecideArgs {
 pub async fn decide(mut args: DecideArgs, context: &Context) -> super::super::CliResult<()> {
     let body = if hellas_private::is_stdin(&args.request) {
         args.claim_stdin()?;
-        let mut body = Vec::new();
-        args.stdin
-            .take()
-            .context("standard input is unavailable")?
-            .take(MAX_REQUEST_BYTES as u64 + 1)
-            .read_to_end(&mut body)?;
-        ensure!(
-            body.len() <= MAX_REQUEST_BYTES,
-            "request exceeds {MAX_REQUEST_BYTES} bytes"
-        );
-        body
+        let stdin = args.stdin.take().context("standard input is unavailable")?;
+        args.placement
+            .read_stdin(context, move || {
+                let mut body = Vec::new();
+                stdin
+                    .take(MAX_REQUEST_BYTES as u64 + 1)
+                    .read_to_end(&mut body)?;
+                ensure!(
+                    body.len() <= MAX_REQUEST_BYTES,
+                    "request exceeds {MAX_REQUEST_BYTES} bytes"
+                );
+                Ok(body)
+            })
+            .await?
     } else {
         super::super::read_bounded_regular_file(&args.request, "request", MAX_REQUEST_BYTES)?
     };
@@ -65,8 +68,7 @@ pub async fn decide(mut args: DecideArgs, context: &Context) -> super::super::Cl
             |_| args.output.clone(),
             |response| {
                 let response = package.decision_response(name, &request, response)?;
-                println!("{response}");
-                Ok(())
+                Ok(line(response.to_string()))
             },
         )
         .await

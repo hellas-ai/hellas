@@ -13,7 +13,7 @@ impl TracerGuard {
         if let Some(provider) = self.provider
             && let Err(err) = provider.shutdown()
         {
-            eprintln!("warning: failed to flush traces: {err}");
+            crate::stdio::note(format!("warning: failed to flush traces: {err}"));
         }
     }
 }
@@ -57,7 +57,9 @@ where
         Ok(e) => e,
         Err(_) => {
             // Exporter errors can contain configured URLs or header values.
-            eprintln!("warning: failed to build OTLP trace exporter; check OTEL configuration");
+            crate::stdio::note(
+                "warning: failed to build OTLP trace exporter; check OTEL configuration".into(),
+            );
             return (None, None);
         }
     };
@@ -101,7 +103,7 @@ fn otlp_exporter_enabled(exporter: Option<&str>, has_endpoint: bool) -> bool {
         Some("otlp") => true,
         Some("none") => false,
         Some(_) => {
-            eprintln!("warning: unsupported OTEL exporter; use otlp or none");
+            crate::stdio::note("warning: unsupported OTEL exporter; use otlp or none".into());
             false
         }
         None => has_endpoint,

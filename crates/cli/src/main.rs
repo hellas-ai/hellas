@@ -3,7 +3,7 @@
 use hellas_private::StoreLocation;
 
 use clap::{Parser, Subcommand};
-use commonware_runtime::{Runner as _, Supervisor as _, tokio::Context};
+use commonware_runtime::{Clock as _, Runner as _, Supervisor as _, tokio::Context};
 use iroh::EndpointId;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -20,6 +20,7 @@ mod machines;
 mod metrics;
 mod owner;
 mod platform_hardening;
+mod stdio;
 mod tracing_config;
 
 /// Commands that act for the principal create its home key on first use.
@@ -237,7 +238,10 @@ fn main() {
         Ok(true) => return,
         Ok(false) => {}
         Err(error) => {
-            eprintln!("error: failed to start Catena worker: {error}");
+            stdio::fatal(
+                format!("error: failed to start Catena worker: {error}"),
+                None,
+            );
             std::process::exit(1);
         }
     }
@@ -251,13 +255,33 @@ fn main() {
     .start(|context| async_main(context, cli));
 }
 
+// All diagnostics and exporters share one exit budget. A blocked sink must
+// not hold the process open after the command has finished.
+async fn drain(
+    context: &Context,
+    tracer: Option<tracing_config::TracerGuard>,
+    error: Option<String>,
+) {
+    let logs = async {
+        if let Some(tracer) = tracer {
+            tracer.shutdown().await;
+        }
+    };
+    tokio::select! {
+        _ = futures::future::join(logs, stdio::flush(error)) => {}
+        () = context.sleep(std::time::Duration::from_secs(1)) => {}
+    }
+}
+
+async fn startup_error(context: &Context, code: i32, error: impl std::fmt::Display) -> ! {
+    drain(context, None, Some(format!("{error:#}"))).await;
+    std::process::exit(code)
+}
+
 async fn async_main(context: Context, cli: Cli) {
     let home = match identity::resolve_home(cli.home.as_deref()) {
         Ok(home) => StoreLocation::from_home(&home, cli.durability),
-        Err(error) => {
-            eprintln!("error: {error:#}");
-            std::process::exit(2);
-        }
+        Err(error) => startup_error(&context, 2, error).await,
     };
     let selected_chain = if let Some(path) = &cli.chain_config {
         hellas_sdk::work_config::load_chain_profile(path).map_err(anyhow::Error::from)
@@ -272,16 +296,17 @@ async fn async_main(context: Context, cli: Cli) {
     };
     let selected_chain = match selected_chain {
         Ok(chain) => chain,
-        Err(error) => {
-            eprintln!("error: {error:#}");
-            std::process::exit(2);
-        }
+        Err(error) => startup_error(&context, 2, error).await,
     };
     if matches!(&cli.command, Commands::Serve { .. })
         && let Err(err) = platform_hardening::harden_provider_process()
     {
-        eprintln!("error: failed to harden provider process: {err}");
-        std::process::exit(1);
+        startup_error(
+            &context,
+            1,
+            format!("failed to harden provider process: {err}"),
+        )
+        .await;
     }
     #[cfg(feature = "otel")]
     let metrics = match &cli.command {
@@ -316,10 +341,9 @@ async fn async_main(context: Context, cli: Cli) {
         metrics,
     )
     .await;
-    tracer_provider.shutdown();
-
-    if let Err(err) = result {
-        eprintln!("error: {err:#}");
+    let error = result.as_ref().err().map(|err| format!("{err:#}"));
+    drain(&context, Some(tracer_provider), error).await;
+    if result.is_err() {
         std::process::exit(1);
     }
 }

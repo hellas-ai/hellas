@@ -716,8 +716,9 @@ async fn truncated_transcription_never_reaches_stdout() {
         )],
         metadata: hellas_rpc::JsonBytes(vec![]),
     };
-    let error =
-        show_model_output(&package, &output, |_| panic!("printed partial text")).unwrap_err();
+    let error = show_model_output(&package, &output, |_| panic!("printed partial text"))
+        .err()
+        .unwrap();
     assert_eq!(
         error.to_string(),
         "transcription reached the token limit; retry a shorter recording"
@@ -815,4 +816,35 @@ fn fetch_selects_transport_from_the_parsed_scheme_and_rejects_plaintext_tls_flag
         assert!(args.request().is_err());
     }
     assert!(fetch_args(&[]).request().unwrap().tls.is_some());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn media_output_to_a_stalled_pipe_obeys_the_deadline() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("image.png");
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `name` is a valid C string for the whole call.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let save = save_media(path.clone(), b"png".to_vec());
+    let (entered, started) = std::sync::mpsc::channel();
+    let sink = Box::new(move || {
+        let _ = entered.send(());
+        save()
+    });
+    let context = hellas_channel::test_support::context();
+    let error = bounded(
+        &context,
+        Some(Duration::from_millis(100)),
+        async |deadline| within(&context, deadline, show(sink)).await,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("exceeded --timeout"), "{error}");
+    // Opening the reader releases the shared output thread. A slow thread
+    // instead skips the abandoned sink, and nothing will ever open the pipe.
+    if started.recv().is_ok() {
+        assert_eq!(std::fs::read(&path).unwrap(), b"png");
+    }
 }

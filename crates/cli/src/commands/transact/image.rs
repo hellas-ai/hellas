@@ -40,9 +40,8 @@ pub async fn image(mut args: ImageArgs, context: &Context) -> super::super::CliR
                 let ModelResponse::Image(image) = response else {
                     bail!("expected image");
                 };
-                std::fs::write(&args.output, image.png(args.width, args.height)?)?;
-                println!("{}", args.output.display());
-                Ok(())
+                let png = image.png(args.width, args.height)?;
+                Ok(save_media(args.output.clone(), png))
             },
         )
         .await

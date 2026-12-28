@@ -1490,17 +1490,22 @@ fn run(
         );
 
         let (trigger, _, _) = futures::future::select_all(waiters).await;
-        // Chain peer serving ends with its endpoint, which the runtime stop
-        // below would otherwise drop mid-connection.
-        peer_endpoint.close().await;
+        // Close peers before stopping the runtime. A second signal must
+        // interrupt this wait as well as the consensus shutdown.
+        let close_peers = peer_endpoint.close();
 
         match trigger {
             ShutdownTrigger::Signal(signal) => {
+                let force = shutdown_signal();
                 info!(signal, "received shutdown signal");
                 ::tokio::select! {
-                    () = graceful_stop(context, engine_handle, consensus_mailboxes) => return,
-                    second = shutdown_signal() => {
-                        eprintln!("received second shutdown signal ({second}), forcing exit");
+                    () = async {
+                        close_peers.await;
+                        graceful_stop(context, engine_handle, consensus_mailboxes).await;
+                    } => return,
+                    second = force => {
+                        // The CLI queues this best-effort warning without waiting for stderr.
+                        warn!(signal = second, "received second shutdown signal, forcing exit");
                         std::process::exit(1);
                     }
                 }
@@ -1523,6 +1528,7 @@ fn run(
         }
 
         // Let systemd restart the validator after an unexpected task exit.
+        close_peers.await;
         stop_runtime(context).await;
         std::process::exit(1);
     });

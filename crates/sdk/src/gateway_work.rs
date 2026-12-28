@@ -343,7 +343,7 @@ impl<E: GatewayEvent, X: std::fmt::Display + Send + 'static> Requester<E, X> {
                     .map(WorkEvent::Output)
                     .map_err(Into::into),
             );
-            Ok(())
+            Box::pin(std::future::ready(Ok(())))
         })
     }
 }
@@ -1534,6 +1534,7 @@ impl Backend {
         .await?;
         self.health(None, generation);
         requester.delivery()(&completed)
+            .await
             .map_err(|error| committed(ExecutionError::Delivery(error)))?;
         Ok(completed)
     }
@@ -1603,6 +1604,7 @@ impl Backend {
             self.health(None, 0);
         }
         requester.delivery()(&completed)
+            .await
             .map_err(|error| committed(ExecutionError::Delivery(error)))?;
         Ok(completed)
     }

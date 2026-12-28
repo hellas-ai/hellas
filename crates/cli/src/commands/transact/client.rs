@@ -1,4 +1,4 @@
-use super::{ClientArgs, Context};
+use super::{ClientArgs, Context, line, show};
 use hellas_sdk::paid_client::{channel_is_settled, retained_settlement_channels, settle_channel};
 use hellas_sdk::work_config::WorkConfig;
 type CliResult<T> = super::super::CliResult<T>;
@@ -16,8 +16,7 @@ pub(super) async fn settle(args: &ClientArgs, context: &Context) -> CliResult<()
     let config = config(args, context).await?;
     let journals = context.chain.client_journals(&provider.address.to_string());
     if !journals.exists() {
-        println!("no open channels with {}", provider.address);
-        return Ok(());
+        return show(line(format!("no open channels with {}", provider.address))).await;
     }
     let owner = hellas_auth::authority::PrincipalId::from_public_key(
         hellas_auth::PublicKey::P256(context.owner()?.party_key().to_bytes()),
@@ -52,13 +51,17 @@ pub(super) async fn settle(args: &ClientArgs, context: &Context) -> CliResult<()
         }
         let receipt =
             settle_channel(&options, channel.setup_id, owner, &context.settlement).await?;
-        println!(
+        show(line(format!(
             "settled channel {}: provider payout {}",
             receipt.channel, receipt.provider_payout
-        );
+        )))
+        .await?;
         closed += 1;
     }
     content.close().await;
-    println!("settled {closed} channels with {}", provider.address);
-    Ok(())
+    show(line(format!(
+        "settled {closed} channels with {}",
+        provider.address
+    )))
+    .await
 }

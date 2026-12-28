@@ -31,8 +31,7 @@ pub async fn text(mut args: TextArgs, context: &Context) -> super::super::CliRes
                 let ModelResponse::Tokens(tokens) = response else {
                     bail!("expected generated tokens");
                 };
-                println!("{}", presentation.decode(&tokens)?);
-                Ok(())
+                Ok(line(presentation.decode(&tokens)?))
             },
         )
         .await

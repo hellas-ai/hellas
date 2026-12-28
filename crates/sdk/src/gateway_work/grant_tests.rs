@@ -1165,10 +1165,15 @@ async fn single_signed_model_responses_route_refuses_stored_continuation() {
 }
 
 /// A command's grant target runs a job once through the same lifecycle, and
-/// a rerun of its attempt delivers the retained result without executing.
+/// a rerun of its attempt delivers the retained result without executing,
+/// even when earlier deliveries stalled or finished late.
 #[tokio::test]
 async fn the_command_executor_runs_a_grant_once_and_replays_it() {
-    use crate::execution::{ExecutionAttempt, ExecutionTerms, Executor, stop_on};
+    use crate::execution::{
+        ExecutionAttempt, ExecutionError, ExecutionTerms, Executor, RequestStopped, stop_on,
+    };
+    use commonware_runtime::Clock as _;
+    use futures::{FutureExt as _, future::BoxFuture};
     let template = chat_resource("https://private.fixture", 6);
     let mut allowance = Allowance::chat(ids::ALLOWANCE, FRIEND);
     use_http(&mut allowance.definition.policies[0], template.clone());
@@ -1211,7 +1216,7 @@ async fn the_command_executor_runs_a_grant_once_and_replays_it() {
     let delivered = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let signer = ProducerSigningKey::generate();
     let context = hellas_channel::test_support::context();
-    let run = |attempt| {
+    let run = |attempt, timeout: Option<Duration>, delivery: BoxFuture<'static, _>| {
         let delivered = delivered.clone();
         Executor {
             backend: crate::Backend::grant(
@@ -1227,34 +1232,58 @@ async fn the_command_executor_runs_a_grant_once_and_replays_it() {
             &context,
             &job,
             &signer,
-            None,
+            timeout.map(|timeout| context.current() + timeout),
             stop_on(std::future::pending()),
             Default::default(),
             Box::new(move |_| {
                 delivered.fetch_add(1, Ordering::SeqCst);
-                Ok(())
+                delivery
             }),
         )
     };
-    let first = run(ExecutionAttempt::open(&path, job.input(), terms).unwrap())
-        .await
-        .unwrap();
-    assert!(first.live.is_some());
-    let replay = run(ExecutionAttempt::open_existing(&path, job.input(), terms).unwrap())
-        .await
-        .unwrap();
+    let retained = || ExecutionAttempt::open_existing(&path, job.input(), terms).unwrap();
+    // A stalled first delivery or replay, and a success after the deadline,
+    // stay unreported and can be delivered again without executing.
+    let mut attempt = ExecutionAttempt::open(&path, job.input(), terms).unwrap();
+    let mut transcript = None;
+    let short = Duration::from_millis(50);
+    let clock = hellas_channel::test_support::context();
+    // Ready on its first poll, but only once the deadline has passed.
+    let late = async move {
+        let end = clock.current() + short;
+        while clock.current() < end {
+            std::thread::yield_now();
+        }
+        Ok(())
+    };
+    for (timeout, delivery) in [
+        (Duration::from_secs(2), std::future::pending().boxed()),
+        (short, std::future::pending().boxed()),
+        (short, late.boxed()),
+        (Duration::ZERO, std::future::ready(Ok(())).boxed()),
+    ] {
+        let calls = delivered.load(Ordering::SeqCst);
+        let error = run(attempt, Some(timeout), delivery).await.err().unwrap();
+        assert!(
+            matches!(error, ExecutionError::Stopped(RequestStopped::Deadline)),
+            "{error}"
+        );
+        if timeout.is_zero() {
+            assert_eq!(delivered.load(Ordering::SeqCst), calls);
+        }
+        attempt = retained();
+        let facts = attempt.inspect().unwrap();
+        assert!(facts.result_available && !facts.reported);
+        transcript = Some(attempt.retained_result().unwrap().unwrap().transcript);
+    }
+    let calls = delivered.load(Ordering::SeqCst);
+    let ready = std::future::ready(Ok(())).boxed();
+    let replay = run(attempt, None, ready).await.unwrap();
     assert!(replay.live.is_none());
-    assert_eq!(replay.work_id, first.work_id);
-    assert_eq!(replay.transcript, first.transcript);
+    assert_eq!(Some(replay.transcript), transcript);
     assert_eq!(host.backend.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(delivered.load(Ordering::SeqCst), 2);
-    assert!(
-        ExecutionAttempt::open_existing(&path, job.input(), terms)
-            .unwrap()
-            .inspect()
-            .unwrap()
-            .reported
-    );
+    assert_eq!(delivered.load(Ordering::SeqCst), calls + 1);
+    assert!(retained().inspect().unwrap().reported);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
