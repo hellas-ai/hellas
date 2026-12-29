@@ -29,10 +29,10 @@ pub async fn faucet(
     let accounts: Vec<FaucetAccount> = serde_json::from_str(faucet_json)?;
     ensure!(!accounts.is_empty(), "compiled faucet accounts are empty");
     let account = &accounts[rand::random_range(0..accounts.len())];
-    eprintln!(
+    crate::stdio::note(format!(
         "devnet faucet account {}: {}",
         account.index, account.address
-    );
+    ));
     let balance = pay(
         amount,
         &faucet_passkey(account)?,

@@ -11,12 +11,17 @@ static REDACT_PANICS: AtomicBool = AtomicBool::new(false);
 /// running. A CLI process cannot safely continue after losing an owned task.
 pub(crate) fn install_fatal_panic_hook() {
     INSTALL_PANIC_HOOK.call_once(|| {
-        let previous = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
+        std::panic::set_hook(Box::new(|info| {
             if REDACT_PANICS.load(Ordering::Relaxed) {
-                eprintln!("provider process panicked; sensitive details suppressed");
+                crate::stdio::fatal(
+                    "provider process panicked; sensitive details suppressed".into(),
+                    None,
+                );
             } else {
-                previous(info);
+                let trace = std::env::var_os("RUST_BACKTRACE")
+                    .is_some_and(|v| v != "0")
+                    .then(std::backtrace::Backtrace::force_capture);
+                crate::stdio::fatal(info.to_string(), trace);
             }
             std::process::exit(1);
         }));
@@ -91,6 +96,122 @@ mod tests {
                 assert!(stderr.contains("task failure fixture"));
             }
         }
+    }
+
+    /// The blocking end of a pipe nobody reads.
+    async fn full_pipe() -> (std::os::fd::OwnedFd, tokio::net::unix::pipe::Receiver) {
+        let (writer, reader) = tokio::net::unix::pipe::pipe().unwrap();
+        writer.writable().await.unwrap();
+        while writer.try_write(&[0; 4096]).is_ok() {}
+        (writer.into_blocking_fd().unwrap(), reader)
+    }
+
+    async fn child(
+        test: &str,
+        key: &str,
+        value: impl AsRef<std::ffi::OsStr>,
+        stderr: impl Into<std::process::Stdio>,
+    ) -> std::process::Output {
+        use commonware_runtime::Clock as _;
+        let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--nocapture",
+                &format!("platform_hardening::tests::{test}"),
+            ])
+            .env(key, value)
+            .env("RUST_LOG", "warn")
+            .env("OTEL_SDK_DISABLED", "true")
+            .stdout(std::process::Stdio::piped())
+            .stderr(stderr)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let clock = hellas_channel::test_support::context();
+        tokio::select! {
+            output = child.wait_with_output() => output.unwrap(),
+            () = clock.sleep(std::time::Duration::from_secs(10)) => panic!("{test} blocked"),
+        }
+    }
+
+    #[tokio::test]
+    async fn full_stderr_cannot_stall_tracing_or_stdout() {
+        const LOG: &str = "HELLAS_BLOCKED_STDERR_TEST_LOG";
+        if let Some(path) = std::env::var_os(LOG) {
+            let guard = crate::tracing_config::init_tracing(
+                Some(std::path::Path::new(&path)),
+                #[cfg(feature = "otel")]
+                None,
+            );
+            tracing::warn!("upstream failed");
+            for _ in 0..1024 {
+                tracing::info!(target: "hellas_request", status = 403, "gateway refused request");
+            }
+            crate::stdio::note("diagnostic".into());
+            crate::stdio::show(crate::stdio::line("result delivered".into()))
+                .await
+                .unwrap();
+            crate::drain(&hellas_channel::test_support::context(), Some(guard), None).await;
+            return;
+        }
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let (stderr, _reader) = full_pipe().await;
+        let child = child(
+            "full_stderr_cannot_stall_tracing_or_stdout",
+            LOG,
+            log.path(),
+            stderr,
+        )
+        .await;
+        assert!(child.status.success());
+        assert!(String::from_utf8_lossy(&child.stdout).contains("result delivered"));
+        let events = std::fs::read_to_string(log.path()).unwrap();
+        assert!(events.contains("upstream failed"));
+        assert!(events.contains("gateway refused request"));
+    }
+
+    #[tokio::test]
+    async fn full_stderr_cannot_stall_a_fatal_provider_panic() {
+        let (stderr, _reader) = full_pipe().await;
+        let child = child(
+            "task_panics_exit_the_process",
+            "HELLAS_FATAL_PANIC_TEST",
+            "provider",
+            stderr,
+        )
+        .await;
+        assert_eq!(child.status.code(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn full_stdout_cannot_outlast_a_deadline_or_hide_the_error() {
+        use commonware_runtime::Clock as _;
+        use std::os::fd::AsRawFd as _;
+        const CHILD: &str = "HELLAS_BLOCKED_STDOUT_TEST";
+        if std::env::var_os(CHILD).is_some() {
+            // The test harness prints before this test runs, so fill stdout here.
+            let (stdout, _reader) = full_pipe().await;
+            // SAFETY: both descriptors are open and owned by this process.
+            assert_eq!(unsafe { libc::dup2(stdout.as_raw_fd(), 1) }, 1);
+            let clock = hellas_channel::test_support::context();
+            tokio::select! {
+                _ = crate::stdio::show(crate::stdio::line("lost".into())) => panic!("wrote"),
+                () = clock.sleep(std::time::Duration::from_millis(100)) => {}
+            }
+            crate::stdio::note("diagnostic".into());
+            crate::drain(&clock, None, Some("deadline".into())).await;
+            std::process::exit(3);
+        }
+        let child = child(
+            "full_stdout_cannot_outlast_a_deadline_or_hide_the_error",
+            CHILD,
+            "1",
+            std::process::Stdio::piped(),
+        )
+        .await;
+        assert_eq!(child.status.code(), Some(3));
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(stderr.contains("diagnostic\nerror: deadline"), "{stderr}");
     }
 
     #[test]

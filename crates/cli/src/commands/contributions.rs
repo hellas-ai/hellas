@@ -40,10 +40,10 @@ pub async fn contact(
 
 /// The provider is a machine: show its enrollment, never a principal.
 pub(super) fn offer_fingerprints(offer: &SignedOffer) -> CliResult<()> {
-    eprintln!(
+    crate::stdio::note(format!(
         "Provider enrollment: {}",
         offer.offer().provider.content_id()
-    );
+    ));
     Ok(())
 }
 

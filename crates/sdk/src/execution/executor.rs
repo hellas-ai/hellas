@@ -3,7 +3,7 @@
 use super::{
     AttemptError, Completed, Controls, Delivery, ExecutionAttempt, ExecutionError,
     ExecutionObservers, ExecutionSession, ExecutionTarget, ExecutionTerms, PaidOpen, Result, Stop,
-    Terminal, before_proposal, open_paid_session, unless_stopped, within,
+    Terminal, before_proposal, hand_over, open_paid_session, unless_stopped, within,
 };
 use crate::job::Job;
 use crate::{BackendState, gateway_work::WorkRequest};
@@ -98,7 +98,8 @@ impl Executor {
                                     network: options.config.network(),
                                     provider: options.provider,
                                 })?;
-                                replay(&mut attempt, completed, controls.deliver)?
+                                replay(context, deadline, &mut attempt, completed, controls.deliver)
+                                    .await?
                             }
                             None => {
                                 if attempt.inspect()?.terminal == Terminal::Rejected {
@@ -192,7 +193,14 @@ impl Executor {
                             paid: None,
                             live: None,
                         };
-                        return replay(&mut attempt, completed, controls.deliver);
+                        return replay(
+                            context,
+                            deadline,
+                            &mut attempt,
+                            completed,
+                            controls.deliver,
+                        )
+                        .await;
                     }
                     let mut session = before_proposal(
                         context,
@@ -241,22 +249,23 @@ impl Executor {
             controls.observers,
         )
         .await?;
-        controls
-            .deliver
-            .map_or(Ok(()), |deliver| deliver(&completed))
-            .map_err(ExecutionError::Delivery)?;
+        if let Some(deliver) = controls.deliver {
+            hand_over(context, deadline, &completed, deliver).await?;
+        }
         Ok(completed)
     }
 }
 
 /// Deliver retained bytes again; nothing is opened or proposed.
-fn replay(
+async fn replay(
+    context: &commonware_runtime::tokio::Context,
+    deadline: Option<std::time::SystemTime>,
     attempt: &mut ExecutionAttempt,
     completed: Completed,
     deliver: Option<Delivery<'_>>,
 ) -> Result<Completed> {
     if let Some(deliver) = deliver {
-        deliver(&completed).map_err(ExecutionError::Delivery)?;
+        hand_over(context, deadline, &completed, deliver).await?;
     }
     attempt.reported()?;
     Ok(completed)

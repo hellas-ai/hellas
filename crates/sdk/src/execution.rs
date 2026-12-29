@@ -529,10 +529,15 @@ pub fn stop_on(signal: impl std::future::Future<Output = ()> + Send + 'static) -
     signal.boxed().shared()
 }
 
-/// Hands a verified completion to its consumer before it is reported.
+/// Hands a verified completion to its consumer before it is reported. The
+/// request deadline drops a consumer that stalls.
 pub type Delivery<'a> = Box<
-    dyn FnOnce(&Completed) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>
-        + Send
+    dyn FnOnce(
+            &Completed,
+        ) -> futures::future::BoxFuture<
+            'a,
+            std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>,
+        > + Send
         + 'a,
 >;
 
@@ -562,6 +567,33 @@ pub async fn within<T>(
     }
 }
 
+/// Refuses a deadline that has already passed.
+fn unexpired(
+    context: &commonware_runtime::tokio::Context,
+    deadline: Option<SystemTime>,
+) -> std::result::Result<(), RequestStopped> {
+    if deadline.is_some_and(|deadline| context.current() >= deadline) {
+        return Err(RequestStopped::Deadline);
+    }
+    Ok(())
+}
+
+/// Hand `completed` over before `deadline`. An expired request does not reach
+/// the consumer, and success after expiry does not count. The caller reports
+/// only success, so a retained result can be delivered again.
+async fn hand_over(
+    context: &commonware_runtime::tokio::Context,
+    deadline: Option<SystemTime>,
+    completed: &Completed,
+    deliver: Delivery<'_>,
+) -> Result<()> {
+    unexpired(context, deadline)?;
+    within(context, deadline, deliver(completed))
+        .await?
+        .map_err(ExecutionError::Delivery)?;
+    Ok(unexpired(context, deadline)?)
+}
+
 /// Run `operation` until `deadline`, abandoning it on `stop` unless
 /// `proposed` says its proposal may already have left this process. An
 /// operation is not started once its deadline has passed.
@@ -572,9 +604,7 @@ pub(crate) async fn before_proposal<T>(
     proposed: Option<&AtomicBool>,
     operation: impl std::future::Future<Output = T>,
 ) -> std::result::Result<T, RequestStopped> {
-    if deadline.is_some_and(|deadline| context.current() >= deadline) {
-        return Err(RequestStopped::Deadline);
-    }
+    unexpired(context, deadline)?;
     // Boxed: the operation is a whole open or run, which must not be copied
     // through both frames.
     let operation = Box::pin(within(context, deadline, operation));
@@ -823,9 +853,12 @@ impl ExecutionSession<'_> {
             attempt.matches(input, terms).map_err(pre)?;
         }
         let proposed = Arc::new(AtomicBool::new(false));
+        let context = match &self {
+            Self::Paid(session) => session.context().clone(),
+            Self::Grant(session) => session.context().clone(),
+        };
         let completed = match (self, terms) {
             (Self::Paid(session), ExecutionTerms::Paid { price }) => {
-                let context = session.context().clone();
                 run_paid(
                     SessionSource::Direct(session),
                     request,
@@ -837,7 +870,6 @@ impl ExecutionSession<'_> {
                 .await?
             }
             (Self::Grant(session), ExecutionTerms::Grant { resource }) => {
-                let context = session.context().clone();
                 run_grant(
                     SessionSource::Direct(session),
                     request,
@@ -850,7 +882,9 @@ impl ExecutionSession<'_> {
             _ => return Err(pre(ExecutionError::Identity)),
         };
         if let Some(deliver) = deliver {
-            deliver(&completed).map_err(|error| committed(ExecutionError::Delivery(error)))?;
+            hand_over(&context, deadline, &completed, deliver)
+                .await
+                .map_err(committed)?;
             if let Some(attempt) = attempt {
                 attempt.reported().map_err(committed)?;
             }

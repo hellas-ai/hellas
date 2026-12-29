@@ -132,12 +132,13 @@ async fn a_home_contact_receives_access_and_executes_a_compute_job() {
             None,
             crate::execution::stop_on(std::future::pending()),
             Default::default(),
-            Box::new(|_| Ok(())),
+            Box::new(|_| Box::pin(std::future::ready(Ok(())))),
         )
     };
     let first = run().await.unwrap();
     assert_eq!(first.output.artifacts[0].bytes.as_bytes(), &[0]);
     let replay = run().await.unwrap();
+    assert!(first.live.is_some() && replay.live.is_none());
     assert_eq!(first.transcript, replay.transcript);
     assert_eq!(
         host.backend.calls.load(std::sync::atomic::Ordering::SeqCst),

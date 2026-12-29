@@ -55,7 +55,7 @@ impl Revisions {
                 if let Some(Locator::Hub(reference)) = locator
                     && let Some(pinned) = cache
                         .pin(reference, &pool, |repo, sha| {
-                            eprintln!("resolved hf://{repo}@{sha}")
+                            crate::stdio::note(format!("resolved hf://{repo}@{sha}"));
                         })
                         .with_context(|| format!("resolve Hub revision for {}", path.display()))?
                 {

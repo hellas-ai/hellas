@@ -1,4 +1,5 @@
 //! Job folders and helpers share the SDK transaction and its existing journals.
+use crate::stdio::{Sink, line, note, show};
 use anyhow::{Context as _, bail, ensure};
 use clap::Args;
 use commonware_runtime::{Clock as _, Supervisor as _};
@@ -11,7 +12,7 @@ use hellas_sdk::BackendState;
 use hellas_sdk::daemon_config::PaidAcceptance;
 use hellas_sdk::{
     Backend,
-    execution::{Completed, ExecutionError, Executor, RequestStopped},
+    execution::{Completed, Delivery, ExecutionError, Executor, RequestStopped},
     job::{Job, JobInput},
     paid_client::{PaidQuote, PaidWorkOptions},
 };
@@ -451,6 +452,34 @@ struct ModelArgs {
     target: TargetArgs,
 }
 impl ModelArgs {
+    /// Reading stdin spends the same timeout as execution. The detached reader
+    /// may wait for EOF, but cannot keep the runtime alive after a timeout.
+    async fn read_stdin<T: Send + 'static>(
+        &mut self,
+        context: &Context,
+        read: impl FnOnce() -> super::CliResult<T> + Send + 'static,
+    ) -> super::CliResult<T> {
+        let (runtime, timeout) = (&context.context, self.client.timeout);
+        let started = runtime.current();
+        let input = bounded(runtime, timeout, async |deadline| {
+            within(runtime, deadline, async {
+                let (sender, input) = tokio::sync::oneshot::channel();
+                std::thread::Builder::new().spawn(move || {
+                    let _ = sender.send(read());
+                })?;
+                input.await.context("stdin reader stopped")?
+            })
+            .await
+        })
+        .await?;
+        let spent = runtime
+            .current()
+            .duration_since(started)
+            .unwrap_or_default();
+        self.client.timeout = timeout.map(|timeout| timeout.saturating_sub(spent));
+        Ok(input)
+    }
+
     async fn open(
         &mut self,
         context: &Context,
@@ -520,7 +549,7 @@ impl ModelArgs {
         package: &ModelPackage,
         job: ComputeJob,
         evidence: impl FnOnce(&Path) -> Option<PathBuf>,
-        show: impl FnOnce(ModelResponse) -> super::CliResult<()> + Send,
+        present: impl FnOnce(ModelResponse) -> super::CliResult<Sink> + Send,
     ) -> super::CliResult<()> {
         let evaluator = self.target.renderer()?;
         run_quoted(
@@ -541,7 +570,7 @@ impl ModelArgs {
                 .await?)
             },
             evidence,
-            |_, completed, _| show_model_output(package, &completed.output, show),
+            |_, completed, _| show_model_output(package, &completed.output, present),
         )
         .await
     }
@@ -550,11 +579,18 @@ impl ModelArgs {
 fn show_model_output(
     package: &ModelPackage,
     output: &InvocationOutput,
-    show: impl FnOnce(ModelResponse) -> super::CliResult<()>,
-) -> super::CliResult<()> {
-    show(package.decode(output)?)?;
-    std::io::stdout().lock().flush()?;
-    Ok(())
+    present: impl FnOnce(ModelResponse) -> super::CliResult<Sink>,
+) -> super::CliResult<Sink> {
+    present(package.decode(output)?)
+}
+
+/// Writes a media file, then shows its path. `path` may be a pipe, so even
+/// opening it belongs to the output writer.
+fn save_media(path: PathBuf, bytes: Vec<u8>) -> Sink {
+    Box::new(move || {
+        std::fs::write(&path, bytes)?;
+        line(path.display().to_string())()
+    })
 }
 
 impl TargetArgs {
@@ -755,30 +791,30 @@ fn print_quote(quote: &PaidQuote) {
         Some(_) => "already funded".to_owned(),
         None => format!("{} funding", quote.funding_value),
     };
-    eprintln!(
+    note(format!(
         "Paid quote: {price} per job, {funding}. Fee payer {:?}.",
         terms.fee_payer
-    );
-    eprintln!(
+    ));
+    note(format!(
         "Job deadlines from proposal (blocks): acceptance +{}, dispatch +{}, delivery +{}, payment +{}.",
         deadlines.acceptance.get(),
         deadlines.dispatch.get(),
         deadlines.terminal.get(),
         deadlines.payment.get()
-    );
-    eprintln!(
+    ));
+    note(format!(
         "Horizon at height {}. Response {}, filing {}, evidence {}. Maximum unilateral wait after a start {}.",
         terms.horizon.get(),
         window(timing.response),
         window(timing.filing),
         window(timing.evidence),
         window(wait)
-    );
+    ));
     match quote.observed_block_ms {
-        Some(ms) => {
-            eprintln!("Estimates use {ms} ms per observed block. A chain halt freezes the windows.")
-        }
-        None => eprintln!("Block-rate estimate unavailable. A chain halt freezes the windows."),
+        Some(ms) => note(format!(
+            "Estimates use {ms} ms per observed block. A chain halt freezes the windows."
+        )),
+        None => note("Block-rate estimate unavailable. A chain halt freezes the windows.".into()),
     }
     for side in hellas_kernel::Side::ALL {
         let t = side.get(&terms.side);
@@ -816,10 +852,10 @@ fn print_quote(quote: &PaidQuote) {
                 shortfall.deposit, shortfall.violation
             )
         };
-        eprintln!(
+        note(format!(
             "Side {side:?}: cap {}, deposit {}, job price max {}. Penalties: understate {}, violation {}, missed turn {}. First {} of forfeitures goes to the other side, remainder to {remainder}. Deposit {coverage}.",
             t.cap, t.deposit, t.job_price_max, p.understate, p.violation, p.miss, route.award
-        );
+        ));
     }
 }
 
@@ -837,7 +873,7 @@ async fn run_quoted(
     save: Option<PathBuf>,
     build: impl AsyncFnOnce(u64) -> super::CliResult<Job>,
     evidence: impl FnOnce(&Path) -> Option<PathBuf>,
-    present: impl FnOnce(&Job, &Completed, &str) -> super::CliResult<()> + Send,
+    present: impl FnOnce(&Job, &Completed, &str) -> super::CliResult<Sink> + Send,
 ) -> super::CliResult<()> {
     bounded(&context.context, client.timeout, async |deadline| {
         let mut target = within(
@@ -862,7 +898,7 @@ async fn run_quoted(
                     .join(job.digest().to_string())
             });
             job.save(&directory).await?;
-            eprintln!("job: {}", directory.display());
+            note(format!("job: {}", directory.display()));
             let evidence = evidence(&directory);
             execute(
                 client,
@@ -891,7 +927,7 @@ async fn run_job(
     context: &Context,
     job: &Job,
     evidence: Option<&Path>,
-    present: impl FnOnce(&Completed, &str) -> super::CliResult<()> + Send,
+    present: impl FnOnce(&Completed, &str) -> super::CliResult<Sink> + Send,
 ) -> super::CliResult<()> {
     let mut effective = client.clone();
     effective.require_apple_app_id = client
@@ -933,7 +969,7 @@ async fn execute(
     job: &Job,
     deadline: Option<SystemTime>,
     evidence: Option<&Path>,
-    present: impl FnOnce(&Completed, &str) -> super::CliResult<()> + Send,
+    present: impl FnOnce(&Completed, &str) -> super::CliResult<Sink> + Send,
 ) -> super::CliResult<()> {
     let mut sources = std::collections::BTreeMap::<_, Vec<_>>::new();
     for hint in &client.source_hints {
@@ -951,27 +987,39 @@ async fn execute(
     let stop = hellas_sdk::execution::stop_on(async {
         let _ = tokio::signal::ctrl_c().await;
     });
-    let deliver = |completed: &Completed| -> super::CliResult<()> {
+    let result = |completed: &Completed| -> super::CliResult<Sink> {
         if let Some(directory) = evidence {
             save_outputs(directory, job, completed, &provider)?;
         }
-        let cut = is_cut(job, completed);
         if let Outcome::Failed(reason) = &completed.output.outcome
-            && !cut
+            && !is_cut(job, completed)
         {
             bail!("work {} failed: {reason:?}", completed.work_id);
         }
-        present(completed, &provider)?;
-        // The caller's cap cut a response it still pays for: the prefix is
-        // delivered above, and the exit status says it is incomplete.
-        if cut {
-            bail!(
-                "work {}: the response was cut by the response cap you signed; its delivered prefix is the output",
-                completed.work_id
-            );
-        }
-        Ok(())
+        present(completed, &provider)
     };
+    // The executor applies --timeout to this wait, and reports the attempt only
+    // once its output is written. Ctrl-C ends the wait too.
+    let deliver: Delivery<'_> = Box::new(|completed| {
+        let sink = result(completed);
+        let cut = is_cut(job, completed).then_some(completed.work_id);
+        let shown = async move {
+            tokio::select! {
+                biased;
+                shown = show(sink?) => shown?,
+                _ = tokio::signal::ctrl_c() => bail!("interrupted while writing the result"),
+            }
+            // The caller's cap cut a response it still pays for: the prefix is
+            // delivered above, and the exit status says it is incomplete.
+            if let Some(work) = cut {
+                bail!(
+                    "work {work}: the response was cut by the response cap you signed; its delivered prefix is the output"
+                );
+            }
+            Ok(())
+        };
+        Box::pin(async { shown.await.map_err(Into::into) })
+    });
     let completed = executor
         .run(
             runtime,
@@ -980,16 +1028,16 @@ async fn execute(
             deadline,
             stop,
             Default::default(),
-            Box::new(|completed| deliver(completed).map_err(Into::into)),
+            deliver,
         )
         .await?;
     if let Some(paid) = completed.paid
         && let Some(payout) = paid.settled
     {
-        eprintln!(
+        note(format!(
             "settled channel {}: provider payout {payout}",
             paid.channel_id
-        );
+        ));
     }
     Ok(())
 }
@@ -1023,21 +1071,21 @@ fn present_job(
     completed: &Completed,
     provider: &str,
     output: Option<&Path>,
-) -> super::CliResult<()> {
+) -> super::CliResult<Sink> {
+    let mut text = String::new();
     if output.is_none() {
         if is_https(job) {
             use base64::{Engine as _, engine::general_purpose::STANDARD};
-            println!(
-                "output-0000 (base64): {}",
+            text = format!(
+                "output-0000 (base64): {}\n",
                 STANDARD.encode(http_body(job, completed)?)
             );
         } else {
-            println!("output: {}", serde_json::to_string(&completed.output)?);
+            text = format!("output: {}\n", serde_json::to_string(&completed.output)?);
         }
     }
-    println!("{}", wording(provider, job, completed));
-    std::io::stdout().lock().flush()?;
-    Ok(())
+    text.push_str(&wording(provider, job, completed));
+    Ok(line(text))
 }
 
 pub async fn fetch(args: FetchArgs, context: &Context) -> super::CliResult<()> {
@@ -1083,7 +1131,7 @@ pub async fn fetch(args: FetchArgs, context: &Context) -> super::CliResult<()> {
                     .join(job.folder_digest().to_string())
             });
             job.save(&directory).await?;
-            eprintln!("job: {}", directory.display());
+            note(format!("job: {}", directory.display()));
             execute(
                 &args.client,
                 context,
@@ -1093,15 +1141,18 @@ pub async fn fetch(args: FetchArgs, context: &Context) -> super::CliResult<()> {
                 None,
                 |completed, provider| {
                     let body = http_body(&job, completed)?;
-                    if let Some(path) = &args.output {
-                        write(path, &body)?;
-                    } else {
-                        std::io::stdout().lock().write_all(&body)?;
-                    }
-                    eprintln!("{}", wording(provider, &job, completed));
-                    std::io::stdout().lock().flush()?;
-                    std::io::stderr().lock().flush()?;
-                    Ok(())
+                    let (path, wording) = (args.output.clone(), wording(provider, &job, completed));
+                    Ok(Box::new(move || {
+                        if let Some(path) = path {
+                            write(&path, &body)?;
+                        } else {
+                            let mut output = std::io::stdout().lock();
+                            output.write_all(&body)?;
+                            output.flush()?;
+                        }
+                        note(wording);
+                        Ok(())
+                    }))
                 },
             )
             .await

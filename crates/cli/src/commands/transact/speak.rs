@@ -33,7 +33,11 @@ impl SpeakArgs {
 pub async fn speak(mut args: SpeakArgs, context: &Context) -> super::super::CliResult<()> {
     args.claim_stdin()?;
     let text = match args.stdin.take() {
-        Some(stdin) => speech_text(args.text.take(), stdin)?,
+        Some(stdin) => {
+            args.placement
+                .read_stdin(context, move || speech_text(None, stdin))
+                .await?
+        }
         None => speech_text(args.text.take(), std::io::empty())?,
     };
     let package = args.placement.open(context, Some(&args.companions)).await?;
@@ -54,9 +58,7 @@ pub async fn speak(mut args: SpeakArgs, context: &Context) -> super::super::CliR
                 let ModelResponse::Speech(audio) = response else {
                     bail!("expected speech");
                 };
-                std::fs::write(&args.output, audio.wav_bytes()?)?;
-                println!("{}", args.output.display());
-                Ok(())
+                Ok(save_media(args.output.clone(), audio.wav_bytes()?))
             },
         )
         .await

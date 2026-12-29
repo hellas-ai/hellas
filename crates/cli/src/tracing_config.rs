@@ -1,6 +1,8 @@
-use std::io::IsTerminal as _;
+use std::io::{self, IsTerminal as _, Write};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, Weak, mpsc};
+use tokio::sync::oneshot;
 
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::format::{FormatEvent, FormatFields, Writer};
@@ -14,19 +16,135 @@ use tracing_subscriber::reload;
 #[cfg_attr(not(feature = "otel"), path = "tracing_config/noop.rs")]
 mod telemetry;
 
+// fmt formats a complete event before calling write_all. Bound both the
+// number of waiting events and their size, and never report a write error
+// back to fmt (its fallback would print synchronously on the caller).
+const LOG_QUEUE: usize = 256;
+const MAX_EVENT: usize = 64 * 1024;
+
+enum Log {
+    Event(Box<[u8]>),
+    Flush(mpsc::Sender<()>),
+}
+type LogQueue = mpsc::SyncSender<Log>;
+static FILE: OnceLock<Weak<LogQueue>> = OnceLock::new();
+
+pub(crate) fn drain_file(done: mpsc::Sender<()>) {
+    if let Some(queue) = FILE.get().and_then(Weak::upgrade) {
+        let _ = queue.try_send(Log::Flush(done));
+    }
+}
+
+struct LogWriter {
+    queue: Weak<LogQueue>,
+    dropped: Arc<AtomicUsize>,
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogWriter {
+    type Writer = &'a Self;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self
+    }
+}
+
+impl Write for &LogWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if let Some(queue) = self.queue.upgrade()
+            && (bytes.len() > MAX_EVENT || queue.try_send(Log::Event(bytes.into())).is_err())
+        {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct LogSink {
+    queue: Arc<LogQueue>,
+    dropped: Arc<AtomicUsize>,
+    done: oneshot::Receiver<()>,
+}
+
+impl LogSink {
+    // Each destination owns its thread, including the potentially blocking
+    // open of a named pipe. Runtime shutdown never joins these threads.
+    fn new<W: Write>(open: impl FnOnce() -> Option<W> + Send + 'static) -> Self {
+        let (queue, events) = mpsc::sync_channel(LOG_QUEUE);
+        let (finished, done) = oneshot::channel();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let sink = Self {
+            queue: Arc::new(queue),
+            dropped: dropped.clone(),
+            done,
+        };
+        std::thread::spawn(move || {
+            let Some(mut output) = open() else { return };
+            for event in events {
+                let _ = match event {
+                    Log::Event(bytes) => output.write_all(&bytes),
+                    Log::Flush(_done) => output.flush(),
+                };
+            }
+            let count = dropped.load(Ordering::Relaxed);
+            if count != 0 {
+                let _ = writeln!(output, "warning: dropped {count} tracing events");
+            }
+            let _ = output.flush();
+            let _ = finished.send(());
+        });
+        sink
+    }
+
+    // The global subscriber must not keep the sender alive at shutdown.
+    fn writer(&self) -> LogWriter {
+        LogWriter {
+            queue: Arc::downgrade(&self.queue),
+            dropped: self.dropped.clone(),
+        }
+    }
+
+    async fn shutdown(self) {
+        drop(self.queue);
+        let _ = self.done.await;
+    }
+}
+
 pub struct TracerGuard {
+    stderr: LogSink,
+    file: Option<LogSink>,
     traces: telemetry::TracerGuard,
     #[cfg(feature = "otel")]
     metrics: opentelemetry_sdk::metrics::SdkMeterProvider,
 }
 
 impl TracerGuard {
-    pub fn shutdown(self) {
-        self.traces.shutdown();
-        #[cfg(feature = "otel")]
-        if let Err(error) = self.metrics.shutdown() {
-            eprintln!("warning: failed to flush metrics: {error}");
-        }
+    pub async fn shutdown(self) {
+        let exports = async {
+            #[cfg(not(feature = "otel"))]
+            self.traces.shutdown();
+            #[cfg(feature = "otel")]
+            {
+                let (finished, done) = oneshot::channel();
+                std::thread::spawn(move || {
+                    self.traces.shutdown();
+                    if let Err(error) = self.metrics.shutdown() {
+                        crate::stdio::note(format!("warning: failed to flush metrics: {error}"));
+                    }
+                    let _ = finished.send(());
+                });
+                let _ = done.await;
+            }
+        };
+        let file = async {
+            if let Some(file) = self.file {
+                file.shutdown().await;
+            }
+        };
+        tokio::join!(self.stderr.shutdown(), file, exports);
     }
 }
 
@@ -50,9 +168,9 @@ fn build_meter_provider(
             .build()
         {
             Ok(exporter) => builder = builder.with_periodic_exporter(exporter),
-            Err(_) => {
-                eprintln!("warning: failed to build OTLP metric exporter; check OTEL configuration")
-            }
+            Err(_) => crate::stdio::note(
+                "warning: failed to build OTLP metric exporter; check OTEL configuration".into(),
+            ),
         }
     }
     builder.build()
@@ -148,33 +266,33 @@ pub fn init_tracing(
     let (filter_layer, filter_handle) = reload::Layer::new(base_env_filter());
     let _ = LOG_FILTER.set(filter_handle);
 
+    let stderr = LogSink::new(|| Some(io::stderr()));
     let fmt_layer = tracing_subscriber::fmt::layer()
         .event_format(EventOnly)
-        .with_ansi(std::io::stderr().is_terminal())
-        .with_writer(std::io::stderr);
-    let file_layer = log_file.and_then(|path| {
-        // Open append-mode so successive runs accumulate; line-buffered
-        // happens naturally per-event because the fmt layer flushes
-        // after each record.
-        match std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-        {
-            Ok(f) => Some(
-                tracing_subscriber::fmt::layer()
-                    .event_format(EventOnly)
-                    .with_writer(std::sync::Mutex::new(f))
-                    .with_ansi(false),
-            ),
-            Err(err) => {
-                eprintln!(
-                    "warning: --log-file {} could not be opened: {err}",
-                    path.display()
-                );
-                None
-            }
-        }
+        .with_ansi(io::stderr().is_terminal())
+        .with_writer(stderr.writer());
+    let file = log_file.map(|path| {
+        let path = path.to_owned();
+        LogSink::new(move || {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .inspect_err(|err| {
+                    crate::stdio::note(format!(
+                        "warning: --log-file {} could not be opened: {err}",
+                        path.display()
+                    ))
+                })
+                .ok()
+        })
+    });
+    let file_layer = file.as_ref().map(|sink| {
+        let _ = FILE.set(Arc::downgrade(&sink.queue));
+        tracing_subscriber::fmt::layer()
+            .event_format(EventOnly)
+            .with_writer(sink.writer())
+            .with_ansi(false)
     });
 
     let registry = tracing_subscriber::registry()
@@ -183,6 +301,8 @@ pub fn init_tracing(
         .with(file_layer);
 
     TracerGuard {
+        stderr,
+        file,
         traces: install_with_otel(registry),
         #[cfg(feature = "otel")]
         metrics: meter_provider,

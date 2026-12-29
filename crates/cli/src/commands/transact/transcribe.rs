@@ -42,8 +42,7 @@ pub async fn transcribe(
                 let ModelResponse::Transcription(transcription) = response else {
                     bail!("expected transcription");
                 };
-                println!("{}", transcription.text);
-                Ok(())
+                Ok(line(transcription.text))
             },
         )
         .await
