@@ -18,6 +18,10 @@ pub struct PaidQuote {
     pub observed_block_ms: Option<u64>,
     pub funding_value: u64,
     input_count: usize,
+    // Reusing a quote skips the authenticated dial before owner approval.
+    provider: hellas_client::ProviderAddress,
+    assurance: hellas_rpc::Assurance,
+    apple_policy: hellas_client::ApplePolicy,
     funding: QuoteFunding,
     /// Finalized block offsets measured from each job's certified proposal anchor.
     pub deadline_offsets: hellas_kernel::WorkJobDeadlines,
@@ -76,6 +80,12 @@ impl PaidQuote {
         delegation: hellas_kernel::CoinDelegation,
         tip: &CertifiedTip,
     ) -> Result<()> {
+        if self.provider != args.provider
+            || self.assurance != args.assurance
+            || self.apple_policy != args.apple_policy
+        {
+            return Err(PaidClientError::InputMismatch("quote provider trust"));
+        }
         check_offer(args, &self.policy, &self.terms)?;
         // An old certificate cannot show that the quote is still unexpired.
         if !tip.recent(args.context.current()) {
@@ -322,6 +332,9 @@ pub(super) async fn check_quote(
         },
     };
     Ok(PaidQuote {
+        provider: args.provider,
+        assurance: args.assurance,
+        apple_policy: args.apple_policy.clone(),
         policy,
         terms,
         observed_height: height.get(),

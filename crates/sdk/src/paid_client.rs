@@ -20,6 +20,8 @@ pub use content::recover_content;
 pub use error::PaidClientError;
 pub use funding::{RecoveredFundingChannel, recover_funding_channels, recover_funding_intent};
 pub use offer::{PaidQuote, request_paid_quote};
+#[cfg(test)]
+pub(crate) use settlement::RECORDED_ENROLLMENT;
 pub use settlement::{
     FinalizedChannelSettlement, RetainedSettlementChannel, channel_is_settled,
     finalized_channel_settlement, retained_settlement_channels, settle_channel,
@@ -216,6 +218,12 @@ impl PaidWorkOptions {
     /// Reject impossible deadlines and collateral before connecting or signing.
     pub fn validate(&self) -> Result<()> {
         validate_terms(self.expected_price, self.timeout)
+    }
+
+    pub(crate) fn require_job(&mut self, job: &crate::job::Job) -> Result<()> {
+        (self.assurance, self.apple_policy) =
+            job.required_trust(self.assurance, &self.apple_policy)?;
+        Ok(())
     }
 
     /// The trust every connection to the addressed provider must satisfy.
@@ -754,7 +762,7 @@ impl PaidWorkSession {
     }
 
     async fn open_stages(
-        args: PaidWorkOptions,
+        mut args: PaidWorkOptions,
         endpoint: Endpoint,
         settlement_key: Secp256k1Signer,
         owner: Arc<ClientOwner>,
@@ -763,6 +771,7 @@ impl PaidWorkSession {
         open: &mut Deadline,
     ) -> Result<Self> {
         if let Some(job) = intent.job.as_deref() {
+            args.require_job(job)?;
             job.validate_content().await?;
         }
 
@@ -1042,6 +1051,17 @@ impl PaidWorkSession {
             job.source_hints(),
         )
         .await?)
+    }
+
+    pub(crate) fn check_job_trust(&self, job: &crate::job::Job) -> Result<()> {
+        let (assurance, policy) =
+            job.required_trust(self.args.assurance, &self.args.apple_policy)?;
+        if assurance > self.provider_assurance || policy != self.args.apple_policy {
+            return Err(PaidClientError::InvalidOptions(
+                "reopen the session with the job's Apple requirements",
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn assurance(&self) -> hellas_rpc::Assurance {

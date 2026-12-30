@@ -172,7 +172,6 @@ impl AccessClient {
             assurance,
         )?;
         let input = job.input();
-        input.admits(&policy.invocation_policy, false)?;
         let runner = hellas_auth::PublicKey::Secp256k1(
             grant_producer(&self.session.offer().offer().provider)
                 .map_err(GrantClientError::from)?

@@ -660,8 +660,6 @@ async fn generic_fetch_through_a_grant_uses_the_provider_sealed_credential_witho
         &hint,
         "--access",
         string(&access),
-        "--require-apple-app-id",
-        "2F53L9ZR3N.ai.test",
     ];
     let mut caller_credential = arguments.clone();
     caller_credential.extend(["-H", "Authorization: Bearer caller-secret"]);
@@ -670,15 +668,20 @@ async fn generic_fetch_through_a_grant_uses_the_provider_sealed_credential_witho
     // The seller's credential header is replaced, never caller-set.
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(stderr.contains("header policy"), "{stderr}");
-    let mut attested = arguments.clone();
-    attested.extend(["--assurance", "apple-app-attest"]);
-    let refused = host.client.output(&attested).await;
-    assert!(!refused.status.success());
-    let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(
-        stderr.contains("Apple App Attest assurance requires a Secure Enclave provider root"),
-        "{stderr}"
-    );
+    for requirement in [
+        ["--require-apple-app-id", "2F53L9ZR3N.ai.test"],
+        ["--assurance", "apple-app-attest"],
+    ] {
+        let mut attested = arguments.clone();
+        attested.extend(requirement);
+        let refused = host.client.output(&attested).await;
+        assert!(!refused.status.success());
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            stderr.contains("Apple App Attest assurance requires a Secure Enclave provider root"),
+            "{stderr}"
+        );
+    }
     assert_eq!(host.https.calls.load(Ordering::SeqCst), 0);
     let result: Value = serde_json::from_str(&host.client.run(&arguments).await).unwrap();
     assert_eq!(result["choices"][0]["message"]["content"], "hello");

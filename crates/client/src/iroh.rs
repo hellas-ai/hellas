@@ -45,6 +45,29 @@ impl ProviderTrustAnchor {
         }
     }
 
+    #[cfg(feature = "fetch")]
+    pub(crate) fn require_job(
+        &mut self,
+        job: &crate::job::Job,
+        provider: &ProviderEnrollmentBundle,
+    ) -> ClientResult<()> {
+        let (assurance, policy) = job
+            .required_trust(self.required_assurance, &self.policy)
+            .map_err(|error| ClientError::source("provider trust requirements", error))?;
+        if assurance != self.required_assurance || policy != self.policy {
+            // A credential registered against another policy cannot be reused.
+            let narrowed = Self::new(
+                self.expected_genesis,
+                assurance,
+                policy,
+                self.counter_store.clone(),
+            );
+            narrowed.verify_enrollment(provider)?;
+            *self = narrowed;
+        }
+        Ok(())
+    }
+
     pub fn policy(&self) -> &ApplePolicy {
         &self.policy
     }
@@ -113,7 +136,7 @@ impl ProviderTrustAnchor {
         }
         let genesis = &bundle.genesis;
         let statement = &genesis.statement;
-        if self.required_assurance == Assurance::AppleAppAttest
+        if (self.required_assurance == Assurance::AppleAppAttest || self.policy.has_explicit_pins())
             && statement.root_kind != RootKind::SecureEnclave
         {
             return Err(ClientError::protocol(

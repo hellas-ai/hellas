@@ -492,6 +492,45 @@ fn executor_retries_unspent_attempts_replays_and_bounds_settlement() {
             };
             let context = hellas_channel::test_support::context();
             let attempt = ExecutionAttempt::open_paid(&path, job.input(), PRICE).unwrap();
+            let pinned = job
+                .clone()
+                .with_requirements(job.assurance(), None, Some(vec![[0xab; 32].into()]))
+                .unwrap();
+            let reject_pins = async |attempt| {
+                let result = executor(attempt, case.options.clone(), false)
+                    .run(
+                        &context,
+                        &pinned,
+                        &signer,
+                        None,
+                        stop_on(std::future::pending()),
+                        Default::default(),
+                        deliver(),
+                    )
+                    .await;
+                assert!(matches!(
+                    result,
+                    Err(ExecutionError::Paid(PaidClientError::Client(_)))
+                ));
+            };
+            reject_pins(attempt).await;
+            // A quote obtained under looser requirements cannot authorize funding.
+            let cached = hellas_sdk::execution::open_paid_session(
+                case.options.clone(),
+                case.endpoint.clone(),
+                client_settlement(),
+                case.owner.clone(),
+                SessionFundingOptions::default(),
+                hellas_sdk::execution::PaidOpen::Job(&pinned, Some(&case.quote)),
+                None,
+            )
+            .await;
+            assert!(matches!(
+                cached,
+                Err(ExecutionError::Paid(PaidClientError::Client(_)))
+            ));
+            assert!(case.approvals.0.lock().unwrap().is_empty());
+            let attempt = ExecutionAttempt::open_existing_paid(&path, job.input(), PRICE).unwrap();
             let refused = executor(attempt, capped(&case.options, 0), false)
                 .run(
                     &context,
@@ -530,6 +569,35 @@ fn executor_retries_unspent_attempts_replays_and_bounds_settlement() {
             let attempt = ExecutionAttempt::open_existing_paid(&path, job.input(), PRICE).unwrap();
             assert_eq!(attempt.inspect().unwrap().payment, Payment::Paid);
             assert!(attempt.inspect().unwrap().reported);
+            reject_pins(attempt).await;
+            // Another job on this provider cannot be answered with these bytes.
+            let mut input = job.input().clone();
+            let hellas_sdk::job::JobInput::Fetch { request, .. } = &mut input else {
+                panic!("a Fetch job");
+            };
+            *request = String::from_utf8(BODY.to_vec())
+                .unwrap()
+                .replace("4096", "4095")
+                .into();
+            for (price, input) in [(PRICE, input), (PRICE + 1, job.input().clone())] {
+                let other = hellas_sdk::job::Job::from_input(price, input).unwrap();
+                let attempt =
+                    ExecutionAttempt::open_existing_paid(&path, job.input(), PRICE).unwrap();
+                let result = executor(attempt, case.options.clone(), false)
+                    .run(
+                        &context,
+                        &other,
+                        &signer,
+                        None,
+                        stop_on(std::future::pending()),
+                        Default::default(),
+                        deliver(),
+                    )
+                    .await;
+                assert!(matches!(result, Err(ExecutionError::Identity)));
+            }
+            assert_eq!(delivered.load(std::sync::atomic::Ordering::SeqCst), 1);
+            let attempt = ExecutionAttempt::open_existing_paid(&path, job.input(), PRICE).unwrap();
             // Nothing is sealed while settling: finality never arrives.
             let deadline = context.current() + Duration::from_secs(3);
             let replayed = executor(attempt, case.options.clone(), true)

@@ -1164,6 +1164,25 @@ async fn single_signed_model_responses_route_refuses_stored_continuation() {
     remote.shutdown().await;
 }
 
+fn grant_job(template: &hellas_fetch::HttpResource, policy: &GrantPolicy) -> crate::job::Job {
+    let http = hellas_authority::test_support::http_body(
+        template,
+        br#"{"model":"fixture","messages":[],"max_tokens":6}"#,
+    );
+    let input = WorkRequest::Fetch(WorkFetchRequest {
+        service: "http".into(),
+        method: "fetch".into(),
+        body: serde_json::to_vec(&http).unwrap(),
+    })
+    .admitted(
+        &policy.invocation_policy,
+        hellas_rpc::Assurance::ProducerSigned,
+        false,
+    )
+    .unwrap();
+    crate::job::Job::from_input(0, input).unwrap()
+}
+
 /// A command's grant target runs a job once through the same lifecycle, and
 /// a rerun of its attempt delivers the retained result without executing,
 /// even when earlier deliveries stalled or finished late.
@@ -1192,22 +1211,7 @@ async fn the_command_executor_runs_a_grant_once_and_replays_it() {
         .await;
     let options = host.options(vec![]);
     let policy = options.target.offer().grant.policies[0].clone();
-    let http = hellas_authority::test_support::http_body(
-        &template,
-        br#"{"model":"fixture","messages":[],"max_tokens":6}"#,
-    );
-    let input = WorkRequest::Fetch(WorkFetchRequest {
-        service: "http".into(),
-        method: "fetch".into(),
-        body: serde_json::to_vec(&http).unwrap(),
-    })
-    .admitted(
-        &policy.invocation_policy,
-        hellas_rpc::Assurance::ProducerSigned,
-        false,
-    )
-    .unwrap();
-    let job = crate::job::Job::from_input(0, input).unwrap();
+    let job = grant_job(&template, &policy);
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("attempt.json");
     let terms = ExecutionTerms::Grant {
@@ -1284,6 +1288,101 @@ async fn the_command_executor_runs_a_grant_once_and_replays_it() {
     assert_eq!(host.backend.calls.load(Ordering::SeqCst), 1);
     assert_eq!(delivered.load(Ordering::SeqCst), calls + 1);
     assert!(retained().inspect().unwrap().reported);
+}
+
+/// An access file names the generation it was issued at. After the owner resets
+/// the grant, the same file replays, runs and recovers jobs, but still answers
+/// only its own job, provider, grant and channel.
+#[tokio::test]
+async fn one_access_file_replays_and_recovers_across_a_grant_reset() {
+    use crate::execution::{
+        ExecutionAttempt, ExecutionError, ExecutionTerms, Executor, Terminal, stop_on,
+    };
+    let fixture = Fixture::builder().with_budget(100).build().await;
+    let (options, policy) = (fixture.options(), &fixture.backend().policy);
+    let job = grant_job(&fixture.template, policy);
+    let terms = ExecutionTerms::Grant {
+        resource: policy.resource,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let [first, second] = ["first", "second"].map(|name| root.path().join(name));
+    let signer = ProducerSigningKey::generate();
+    let context = hellas_channel::test_support::context();
+    let run = async |path: &std::path::Path,
+                     options: &crate::grant_client::GrantSessionOptions,
+                     run_job: &crate::job::Job| {
+        Executor {
+            backend: crate::Backend::grant(
+                policy.clone(),
+                options.clone(),
+                fixture.backend().transport.clone(),
+            ),
+            funding: Default::default(),
+            attempt: Some(ExecutionAttempt::open(path, job.input(), terms).unwrap()),
+            settle: false,
+        }
+        .run(
+            &context,
+            run_job,
+            &signer,
+            None,
+            stop_on(std::future::pending()),
+            Default::default(),
+            Box::new(|_| Box::pin(std::future::ready(Ok(())))),
+        )
+        .await
+    };
+    assert!(run(&first, options, &job).await.unwrap().live.is_some());
+    fixture
+        .command(WorkControlCommand::NewGeneration {
+            id: ids::ALLOWANCE,
+            expected_generation: 0,
+        })
+        .await;
+    assert!(run(&first, options, &job).await.unwrap().live.is_none());
+    assert!(run(&second, options, &job).await.unwrap().live.is_some());
+    assert!(run(&second, options, &job).await.unwrap().live.is_none());
+
+    let other = async |key, grant| {
+        crate::test_support::Host::builder()
+            .with_transport_key(key)
+            .with_allowance(Allowance::chat(grant, FRIEND))
+            .build()
+            .await
+            .options(vec![])
+    };
+    let other_provider = other(6, ids::ALLOWANCE).await;
+    let other_grant = other(5, hellas_auth::authority::GrantId([99; 16])).await;
+    let mut other_client = options.clone();
+    other_client.principal = ROOT.principal();
+    let newer = |generation| fixture.host.options_for_generation(vec![], generation);
+    let mut input = job.input().clone();
+    let crate::job::JobInput::Fetch { method, .. } = &mut input else {
+        panic!("expected a Fetch job");
+    };
+    method.push_str("-other");
+    let other_job = crate::job::Job::from_input(0, input).unwrap();
+    for (path, options, job) in [
+        (&second, &other_provider, &job),
+        (&second, &other_grant, &job),
+        (&second, &other_client, &job),
+        (&second, options, &other_job),
+        (&second, &newer(2), &job),
+        (&first, &newer(1), &job),
+    ] {
+        let refused = run(path, options, job).await;
+        assert!(matches!(refused, Err(ExecutionError::Identity)));
+    }
+
+    // A crash before the result was saved recovers from the provider on the
+    // new generation, without executing again.
+    std::fs::remove_dir_all(root.path().join(".hellas-execution")).unwrap();
+    let Err(ExecutionError::Unresolved(facts)) = run(&second, options, &job).await else {
+        panic!("expected the accepted job's recovered facts");
+    };
+    assert_eq!(facts.terminal, Terminal::Verified);
+    assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 2);
+    fixture.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

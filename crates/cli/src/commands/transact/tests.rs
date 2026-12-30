@@ -620,6 +620,12 @@ async fn run_writes_one_call_job_that_transact_loads_unchanged() {
             "run",
             "--provider",
             &id,
+            "--assurance",
+            "apple-app-attest",
+            "--require-apple-app-id",
+            "TEAM123456.app",
+            "--require-apple-cdhash",
+            &"ab".repeat(32),
             "--source",
             &source,
             "--entry",
@@ -651,10 +657,20 @@ async fn run_writes_one_call_job_that_transact_loads_unchanged() {
         )
         .await
         .unwrap();
+    let job = args.client.apply_requirements(job).unwrap();
     let folder = root.path().join("job");
     job.save(&folder).await.unwrap();
     let loaded = Job::load(&folder).await.unwrap();
     assert_eq!(loaded.digest(), job.digest());
+    assert_eq!(loaded.assurance(), Assurance::AppleAppAttest);
+    assert_eq!(
+        loaded.require_apple_app_id,
+        args.client.require_apple_app_id
+    );
+    assert_eq!(
+        loaded.require_apple_cdhash,
+        args.client.require_apple_cdhash
+    );
     let JobInput::Compute {
         plan,
         inputs,

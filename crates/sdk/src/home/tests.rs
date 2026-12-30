@@ -124,20 +124,36 @@ async fn a_home_contact_receives_access_and_executes_a_compute_job() {
     .unwrap();
     assert!(job.input().admits(target.policy().unwrap(), false).is_err());
     host.revise_policy(revised).await;
-    let run = || {
-        target.executor(&job, None, false).unwrap().run(
-            &home.context,
-            &job,
-            &home.producer,
-            None,
-            crate::execution::stop_on(std::future::pending()),
-            Default::default(),
-            Box::new(|_| Box::pin(std::future::ready(Ok(())))),
-        )
+    let run = async |job: &Job| {
+        target
+            .executor(job, None, false)
+            .unwrap()
+            .run(
+                &home.context,
+                job,
+                &home.producer,
+                None,
+                crate::execution::stop_on(std::future::pending()),
+                Default::default(),
+                Box::new(|_| Box::pin(std::future::ready(Ok(())))),
+            )
+            .await
     };
-    let first = run().await.unwrap();
+    let pinned = job
+        .clone()
+        .with_requirements(job.assurance(), None, Some(vec![[0xab; 32].into()]))
+        .unwrap();
+    assert!(matches!(
+        run(&pinned).await,
+        Err(crate::execution::ExecutionError::Grant(_))
+    ));
+    let first = run(&job).await.unwrap();
     assert_eq!(first.output.artifacts[0].bytes.as_bytes(), &[0]);
-    let replay = run().await.unwrap();
+    assert!(matches!(
+        run(&pinned).await,
+        Err(crate::execution::ExecutionError::Grant(_))
+    ));
+    let replay = run(&job).await.unwrap();
     assert!(first.live.is_some() && replay.live.is_none());
     assert_eq!(first.transcript, replay.transcript);
     assert_eq!(
