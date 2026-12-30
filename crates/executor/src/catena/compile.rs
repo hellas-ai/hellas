@@ -220,8 +220,6 @@ pub fn compile_cancellable(
     let (send, receive) = oneshot::channel();
     let child_cancel = cancel.clone();
     std::thread::spawn(move || {
-        let _key_guard = key_guard;
-        let _slot = slot;
         #[cfg(test)]
         if let Ok(mut hook) = WORKER_ENTER_HOOK.lock()
             && let Some(tx) = hook.take()
@@ -236,6 +234,8 @@ pub fn compile_cancellable(
                 compile_child(&sources, &executable, child_cancel.clone(), dialect)
             })
             .map_err(|error| error.to_string());
+        // The operation is over before its caller hears of it.
+        drop((key_guard, slot));
         let _ = send.send(result);
     });
     let result = cancel.block_on(receive);
