@@ -125,7 +125,7 @@ mod stream;
 use admission::{AdmissionError, WorkAdmission, WorkPermit};
 pub use stream::{
     PaidProgress, PaidResultStream, ProgressError, fetch_result_stream, grant_event_bytes,
-    grant_output_budget,
+    output_budget,
 };
 
 mod content;
@@ -688,8 +688,7 @@ impl PaidEndpoint {
         .map_err(|error| Refusal::invalid(error.to_string()))?;
         let facts = crate::job::check_paid_input(ready.channel(), &authorization, policy, &bundle)?;
         if facts.fetch().is_some() {
-            stream::paid_output_budget(facts)
-                .map_err(|error| Refusal::invalid(error.to_string()))?;
+            output_budget(facts, None).map_err(|error| Refusal::invalid(error.to_string()))?;
         }
 
         let manifest = bundle.manifest();

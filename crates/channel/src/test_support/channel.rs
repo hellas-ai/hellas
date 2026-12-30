@@ -4,8 +4,8 @@ use super::transport::transport_pair;
 use crate::model::setup::ObservedChannel;
 use crate::model::work::{WorkAuthorization, encode_kernel, signing_hash, work_id};
 use crate::work::{
-    BackendFault, PaidEndpoint, RunOutcome, WorkBackend, WorkService, fetch_result_stream,
-    run_accepted_work,
+    BackendFault, ClientChannel as _, JobProposal, PaidEndpoint, RunOutcome, WorkBackend,
+    WorkService, fetch_result_stream, run_accepted_work,
 };
 use hellas_kernel::{ChannelTerms, ChannelTiming, Penalty, PenaltyRoute, Side, SideTerms};
 use hellas_private::StoreLocation;
@@ -1141,7 +1141,6 @@ pub async fn accept_fetch(
     root: &std::path::Path,
     policy: InvocationPolicy,
 ) -> (WorkService, ReadyChannel, Digest) {
-    use crate::work::{ClientChannel as _, JobProposal};
     let mut input = fetch_bundle(1);
     input.application_policy = JsonBytes(policy.canonical_bytes().unwrap());
     let ready = ready_of(&descriptor_with(policy), CURSOR);

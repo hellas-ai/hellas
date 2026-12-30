@@ -139,10 +139,11 @@ enum Authorization {
 
 impl WorkAdmission {
     pub fn output_budget(&self, facts: AdmissionFacts) -> Result<OutputBudget, OutputError> {
-        match &self.0 {
-            Authorization::Reserved(work) if !work.is_owed() => super::grant_output_budget(facts),
-            _ => super::stream::paid_output_budget(facts),
-        }
+        let cache_charge: Option<fn(usize) -> usize> = match &self.0 {
+            Authorization::Reserved(work) if !work.is_owed() => Some(super::grant_event_bytes),
+            _ => None,
+        };
+        super::output_budget(facts, cache_charge)
     }
 
     pub fn payment(caller: hellas_auth::PublicKey) -> Self {

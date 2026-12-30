@@ -4,7 +4,9 @@ use std::pin::Pin;
 
 use futures_core::Stream;
 use hellas_fetch::http::{HttpFetchRequest, HttpFraming};
-use hellas_rpc::{InputCommitment, protocol::invocation::fetch::CredentialSelection};
+use hellas_rpc::{
+    InputCommitment, fetch::FetchPayloadError, protocol::invocation::fetch::CredentialSelection,
+};
 
 pub type FetchProviderResult<T> = Result<T, FetchProviderError>;
 pub type FetchProviderStream =
@@ -83,6 +85,12 @@ pub enum FetchProviderErrorKind {
 pub struct FetchProviderError {
     kind: FetchProviderErrorKind,
     message: String,
+}
+
+impl From<FetchPayloadError> for FetchProviderError {
+    fn from(error: FetchPayloadError) -> Self {
+        Self::failed(error.to_string())
+    }
 }
 
 impl FetchProviderError {

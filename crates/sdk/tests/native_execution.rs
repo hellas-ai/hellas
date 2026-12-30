@@ -41,7 +41,7 @@ mod speech;
 mod tracked;
 
 use commonware_runtime::Clock as _;
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering::SeqCst};
 use std::time::Duration;
 
 use hellas_auth::authority::{self as auth, UnixMillis};
@@ -654,7 +654,6 @@ struct PausedFetch {
 }
 impl HttpTransport for PausedFetch {
     fn run(&self, request: CheckedHttpRequest) -> hellas_executor::FetchProviderFuture<'_> {
-        use std::sync::atomic::Ordering::SeqCst;
         Box::pin(async move {
             if self.fail.swap(false, SeqCst) {
                 return Err(hellas_executor::FetchProviderError::failed(

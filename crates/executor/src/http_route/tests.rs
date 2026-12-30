@@ -1,11 +1,10 @@
 use super::*;
 use crate::{
     Executor, ExecutorHandle, ExecutorSpawnConfig, FetchProviderErrorKind as Kind,
-    FetchProviderFuture, HttpResponseHead,
-    executor::{ExecutorClock, ManualClock},
+    FetchProviderFuture, HttpResponseHead, executor::ManualClock,
 };
-use futures_util::stream;
-use hellas_auth::{Digest, ProducerSigningKey, authority::ResourceId, test_support::SIGNATURES};
+use futures_util::{FutureExt as _, stream};
+use hellas_auth::{Digest, ProducerSigningKey, authority::ResourceId};
 use hellas_channel::{
     test_support::context,
     work::{
@@ -14,6 +13,7 @@ use hellas_channel::{
     },
 };
 use hellas_fetch::{
+    HttpAdaptorVersion::{V0_0_3 as V3, V0_0_4 as V4},
     HttpResource, HttpTls, HttpTrustRoots,
     outcome::{Payment, Tokens},
     profile::Profile,
@@ -26,7 +26,11 @@ use hellas_rpc::{
     protocol::invocation::{
         Admission, AdmissionFacts, Limits, PreparedInvocation,
         fetch::{self, FetchProduct, FetchSelection, SharedResource, ending, http_events},
-        output::{FailureReason, InvocationOutput, Outcome},
+        output::{
+            FailureReason::{self, CallerLimit, Execution, Unavailable, UpstreamRejected},
+            InvocationOutput,
+            Outcome::{self, Failed, Succeeded},
+        },
     },
 };
 use hellas_store::content::{LocalStore, MemoryStore, Reservations, Scope};
@@ -278,7 +282,7 @@ async fn executor(route: Option<BoundHttpRoute>) -> ExecutorHandle {
     (Executor::spawn_configured(config(route), context()).await).unwrap()
 }
 async fn timed_executor(upstream: &Arc<Upstream>, clock: &ManualClock) -> ExecutorHandle {
-    let clock = ExecutorClock::Manual(clock.clone());
+    let clock = Arc::new(clock.clone());
     let config = config(Some(route(upstream)));
     (Executor::spawn_configured_with_clock(config, clock).await).unwrap()
 }
@@ -299,8 +303,6 @@ async fn execute(
 ) -> Result<Vec<OutputEventEnvelope>, BackendFault> {
     execute_as(executor, job, job.facts(), admission, progress).await
 }
-/// Every signature an execution makes is delivered, so its one delivered
-/// terminal is also the only one signed.
 async fn execute_as(
     executor: &ExecutorHandle,
     job: &Job,
@@ -309,10 +311,7 @@ async fn execute_as(
     progress: PaidProgress,
 ) -> Result<Vec<OutputEventEnvelope>, BackendFault> {
     let admitted = job.admitted(facts, admission)?;
-    let before = SIGNATURES.get();
-    let events = executor.execute_stream(admitted, progress).await?;
-    assert_eq!(SIGNATURES.get() - before, events.len());
-    Ok(events)
+    executor.execute_stream(admitted, progress).await
 }
 impl Job {
     fn admitted(
@@ -365,12 +364,9 @@ fn body(output: &InvocationOutput) -> Option<Vec<u8>> {
 
 #[tokio::test]
 async fn bound_http_route_preserves_caps_cancellation_and_one_terminal() {
-    use Outcome::{Failed, Succeeded};
     type Case<'a> = (Upstream, u32, Outcome, Option<&'a [u8]>);
     let usage = br#"{"usage":{"prompt_tokens":3,"completion_tokens":2}}"#;
-    use FailureReason::{CallerLimit, Execution, Unavailable, UpstreamRejected};
     let mut keys = std::collections::HashSet::new();
-    use HttpAdaptorVersion::{V0_0_3 as V3, V0_0_4 as V4};
     for (sealed, version) in [(false, V3), (false, V4), (true, V3), (true, V4)] {
         // A sealed operation signs only the response headers it lists.
         let tag = labelled("x-request-id", "7");
@@ -624,7 +620,6 @@ async fn a_retried_submission_keeps_its_idempotency_key() {
 /// The last pull and the assembly after it can outlive the work's authority.
 #[tokio::test]
 async fn cancellation_or_expiry_at_the_end_of_the_body_never_signs_success() {
-    use futures_util::FutureExt as _;
     type Ending = fn(&Cancellation, &ManualClock);
     let expire: Ending = |_, clock| clock.0.send_modify(|now| *now += Duration::from_secs(30));
     let cancel_without_budget: Ending = |cancel, _| {

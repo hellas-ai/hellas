@@ -72,34 +72,33 @@ impl BoundHttpRoute {
     /// the signed policy, and nothing is sent until the response is pulled.
     pub(crate) fn admit(&self, job: &Admitted) -> Result<AdmittedFetch, ExecutorError> {
         let prepared = job.invocation();
-        let invalid = |e: &dyn std::fmt::Display| ExecutorError::InvalidInput(e.to_string());
+        let invalid = |reason: &str| ExecutorError::InvalidInput(reason.into());
         let (facts, selection) = job
             .facts()
             .and_then(|facts| Some((facts, facts.fetch()?)))
-            .ok_or_else(|| invalid(&"missing accepted Fetch selection"))?;
-        let policy = InvocationPolicy::from_canonical_bytes(prepared.application_policy.as_bytes())
-            .map_err(|e| invalid(&e))?;
-        let (admission, credentials) = selection.dispatch(&policy).map_err(|e| invalid(&e))?;
+            .ok_or_else(|| invalid("missing accepted Fetch selection"))?;
+        let policy =
+            InvocationPolicy::from_canonical_bytes(prepared.application_policy.as_bytes())?;
+        let (admission, credentials) = selection.dispatch(&policy)?;
         let [artifact] = prepared.input.artifacts.as_slice() else {
-            return Err(invalid(&"missing Fetch request"));
+            return Err(invalid("missing Fetch request"));
         };
-        let events: Vec<InputEventEnvelope> =
-            decode_canonical_dag_cbor(artifact.bytes.as_bytes()).map_err(|e| invalid(&e))?;
-        let input = verify_input_events(&events).map_err(|e| invalid(&e))?;
+        let events: Vec<InputEventEnvelope> = decode_canonical_dag_cbor(artifact.bytes.as_bytes())?;
+        let input = verify_input_events(&events)?;
         if !self.serves(&input.service, &input.method) {
-            return Err(invalid(&"Fetch route unavailable"));
+            return Err(invalid("Fetch route unavailable"));
         }
         if let FetchRoutePolicy::SealedRoute { service, method } = &admission.route
             && (input.service != *service || input.method != *method)
         {
-            return Err(invalid(&"Fetch signed route is not admitted"));
+            return Err(invalid("Fetch signed route is not admitted"));
         }
         let environment = input.execution_environment;
         if !self.environments.contains(&environment)
             || environment != prepared.request.execution_environment
             || environment != admission.contract.manifest_id()
         {
-            return Err(invalid(&"Fetch route manifest mismatch"));
+            return Err(invalid("Fetch route manifest mismatch"));
         }
         let selected = credentials
             .as_ref()
@@ -108,9 +107,9 @@ impl BoundHttpRoute {
                 operation: selected.operation,
             });
         if selected != input.target {
-            return Err(invalid(&"Fetch credentials differ from the signed target"));
+            return Err(invalid("Fetch credentials differ from the signed target"));
         }
-        let http = HttpFetchRequest::decode(input.body.as_bytes()).map_err(|e| invalid(&e))?;
+        let http = HttpFetchRequest::decode(input.body.as_bytes())?;
         Ok(AdmittedFetch {
             response: Projection {
                 transport: self.transport.clone(),
@@ -126,10 +125,7 @@ impl BoundHttpRoute {
                 payload_bytes: 0,
             },
             admission: admission.clone(),
-            budget: job
-                .admission()
-                .output_budget(facts)
-                .map_err(|e| invalid(&e))?,
+            budget: job.admission().output_budget(facts)?,
             max_output_bytes: facts.limits.max_output_bytes,
         })
     }
@@ -197,7 +193,7 @@ impl Projection {
                     self.response_headers(),
                     private.unwrap_or_default(),
                 )
-                .map_err(|_| failed("invalid HTTP response headers"))?;
+                .map_err(|e| failed(&format!("invalid HTTP response headers: {e}")))?;
                 self.stage = Stage::Body {
                     status: head.status,
                     framing: head.framing,
@@ -233,9 +229,9 @@ impl Projection {
                         base64: STANDARD.encode(bytes),
                     })?
                 }
-                None if framing.can_complete(&self.method, status) => encode_http_terminal(framing)
-                    .map(Projected::Terminal)
-                    .map_err(|_| failed("HTTP terminal encoding failed"))?,
+                None if framing.can_complete(&self.method, status) => {
+                    Projected::Terminal(encode_http_terminal(framing)?)
+                }
                 None => return Err(failed("invalid HTTP body end mode")),
             },
             Stage::Ended => return Err(failed("HTTP response already ended")),
@@ -256,9 +252,8 @@ impl Projection {
 }
 
 fn event(event: HttpResponseEvent) -> Result<Projected, FetchProviderError> {
-    encode_fetch_event_payload(&OutputEvent::Adaptor(AdaptorEvent::Http(event)))
-        .map(Projected::Event)
-        .map_err(|_| FetchProviderError::failed("HTTP event encoding failed"))
+    let event = OutputEvent::Adaptor(AdaptorEvent::Http(event));
+    Ok(Projected::Event(encode_fetch_event_payload(&event)?))
 }
 
 #[cfg(test)]

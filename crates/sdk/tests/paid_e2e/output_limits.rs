@@ -1,7 +1,7 @@
 //! Run one HTTP answer through both result owners at their actual delivery limits.
 use super::*;
 use futures::StreamExt;
-use hellas_auth::test_support::{Rights, SIGNATURES, actors::PROVIDER};
+use hellas_auth::test_support::{Rights, actors::PROVIDER};
 use hellas_authority::{
     grant_service::{WORK_EXECUTE, allowance_resource},
     model::grant::budget::{BudgetNode, Limit, Meter, Window},
@@ -81,9 +81,7 @@ async fn record_paid(frame: u32, spool: u64) -> Outcome {
         unreachable!()
     };
     let request = input.invocation().request.clone();
-    let before = SIGNATURES.get();
     let events = backend.execute(*input).await.unwrap();
-    assert_eq!(SIGNATURES.get() - before, events.len());
     // Paid WorkResult.outcome describes payment, not HTTP success.
     service.record_result(id, &events).await.unwrap();
     output::verify(

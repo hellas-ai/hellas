@@ -330,22 +330,12 @@ fn checksummed_v2_reuses_only_verified_records() {
     std::fs::write(&index, v1).unwrap();
     assert_eq!(Records::default().load(&index), 0);
 
-    // Older v2 writers included the optional list even when it was empty.
-    for count in [0_u64, 1] {
-        bytes.truncate(cap - FASTRESUME_CHECKSUM_BYTES);
-        bytes.extend_from_slice(&count.to_le_bytes());
-        if count == 1 {
-            let identity = FileIdentity::of(&std::fs::metadata(&b).unwrap());
-            write_identity(&mut bytes, identity);
-        }
-        bytes.extend_from_slice(&sha2::Sha256::digest(&bytes));
-        std::fs::write(&index, &bytes).unwrap();
-        let reopened = Records::default();
-        assert_eq!(reopened.load(&index), 1);
-        let (known, _) = reopened.index_entry(&a, Require, &ram, false).unwrap();
-        assert_eq!(known, indexed);
-        assert!(reopened.index_entry(&b, Require, &ram, false).is_err());
-    }
+    std::fs::write(&index, &bytes).unwrap();
+    let reopened = Records::default();
+    assert_eq!(reopened.load(&index), 1);
+    let (known, _) = reopened.index_entry(&a, Require, &ram, false).unwrap();
+    assert_eq!(known, indexed);
+    assert!(reopened.index_entry(&b, Require, &ram, false).is_err());
 
     bytes[FASTRESUME_HEADER_BYTES] ^= 1;
     std::fs::write(&index, bytes).unwrap();

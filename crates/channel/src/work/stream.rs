@@ -46,46 +46,51 @@ impl TranscriptSize {
     }
 
     fn encoded_len(self) -> Result<usize, PaidWorkError> {
-        let mut header = hellas_rpc::value::DagCborEncoder::new();
-        header.array(self.events);
         self.members
-            .checked_add(header.into_bytes().len())
+            .checked_add(transcript_header(self.events))
             .ok_or(PaidWorkError::Overflow {
                 field: "transcript length",
             })
     }
 }
 
-fn field_len(tag: u32, bytes: usize) -> usize {
-    prost::encoding::key_len(tag) + prost::encoding::encoded_len_varint(bytes as u64) + bytes
+fn transcript_header(events: u64) -> usize {
+    let mut header = hellas_rpc::value::DagCborEncoder::new();
+    header.array(events);
+    header.into_bytes().len()
 }
 
-// Smallest WorkStreamEvent containing this envelope. A singleton transcript
-// has a one-byte CBOR array header. The terminal also carries two fixed fields.
+/// The size of the frame that carries one event as its whole transcript.
 fn frame_len(envelope: usize, terminal: bool) -> usize {
-    let transcript = 1 + envelope;
-    if terminal {
-        let result = field_len(1, WorkResult::ENCODED_SIZE) + field_len(2, Sig::LENGTH);
-        field_len(4, result + field_len(3, transcript))
+    let transcript = vec![0; transcript_header(1) + envelope];
+    let outcome = if terminal {
+        work_stream_event::Outcome::Terminal(hellas_rpc::pb::work::WorkStreamTerminal {
+            result: vec![0; WorkResult::ENCODED_SIZE],
+            provider_signature: vec![0; Sig::LENGTH],
+            terminal_transcript: transcript,
+        })
     } else {
-        field_len(1, transcript)
+        work_stream_event::Outcome::Prefix(transcript)
+    };
+    WorkStreamEvent {
+        outcome: Some(outcome),
     }
+    .encoded_len()
 }
 
-pub(super) fn paid_output_budget(
-    facts: AdmissionFacts,
-) -> Result<output::OutputBudget, output::OutputError> {
-    output::OutputBudget::new(facts, frame_len, None)
-}
-
+/// What a grant's delivery cache reserves for one event: its payload as a CBOR
+/// integer array, at most two bytes per byte, and its envelope.
 pub fn grant_event_bytes(payload: usize) -> usize {
     payload.saturating_mul(2).saturating_add(1024)
 }
 
-pub fn grant_output_budget(
+/// Bounds a result by the frames that deliver it, and by what `cache_charge`
+/// reserves for each event where a grant retains them.
+pub fn output_budget(
     facts: AdmissionFacts,
+    cache_charge: Option<fn(usize) -> usize>,
 ) -> Result<output::OutputBudget, output::OutputError> {
-    output::OutputBudget::new(facts, frame_len, Some(grant_event_bytes))
+    output::OutputBudget::new(facts, frame_len, cache_charge)
 }
 
 // The terminal authenticates the complete stream without repeating it in one frame.
@@ -133,7 +138,9 @@ fn prefix_batches(
                 break;
             };
             // WorkStreamEvent.prefix is length-delimited protobuf field 1.
-            let frame_bytes = field_len(1, bytes);
+            let frame_bytes = prost::encoding::key_len(1)
+                + prost::encoding::encoded_len_varint(bytes as u64)
+                + bytes;
             if frame_bytes > (frame_limit as usize).min(64 * 1024) {
                 break;
             }

@@ -6,7 +6,8 @@ use crate::{
     BoundHttpRoute, ExecutorError,
     http_route::{AdmittedFetch, Projected},
 };
-use commonware_runtime::Clock as _;
+use commonware_runtime::Clock;
+use futures_util::future::BoxFuture;
 use hellas_auth::ProducerSigningKey;
 use hellas_channel::work::{
     Admitted, BackendFault, PaidProgress, WorkBackend,
@@ -104,7 +105,7 @@ struct Capacity {
 pub struct Executor {
     config: ExecutorSpawnConfig,
     /// Arms each execution's deadline.
-    clock: ExecutorClock,
+    clock: Arc<dyn ExecutorClock>,
     fetch_capacity: Capacity,
     #[cfg(feature = "compute")]
     gpu_capacity: Capacity,
@@ -128,12 +129,12 @@ impl Executor {
         config: ExecutorSpawnConfig,
         context: commonware_runtime::tokio::Context,
     ) -> Result<ExecutorHandle, ExecutorError> {
-        Self::spawn_configured_with_clock(config, ExecutorClock::Runtime(Arc::new(context))).await
+        Self::spawn_configured_with_clock(config, Arc::new(context)).await
     }
 
     pub(crate) async fn spawn_configured_with_clock(
         config: ExecutorSpawnConfig,
-        clock: ExecutorClock,
+        clock: Arc<dyn ExecutorClock>,
     ) -> Result<ExecutorHandle, ExecutorError> {
         if config.fetch_max_in_flight == 0 {
             return Err(ExecutorError::ResourceExhausted(
@@ -239,7 +240,7 @@ impl ExecutorHandle {
             CapacityDomain::Fetch => {
                 let route = self.inner.config.fetch_route.as_ref();
                 let route = route.ok_or(AdmissionError::Unsupported(domain))?;
-                Some(route.admit(&input).map_err(BackendFault::caused_by)?)
+                Some(route.admit(&input)?)
             }
         };
         let capacity = self.capacity(domain)?;
@@ -260,11 +261,12 @@ impl ExecutorHandle {
         #[cfg(not(feature = "compute"))]
         let _content = content;
         if prepared.request.runner_public_key != self.inner.config.producer_key.public_key() {
-            return Err(BackendFault::caused_by(ExecutorError::PolicyDenied(
+            return Err(ExecutorError::PolicyDenied(
                 "invocation names a different provider".into(),
-            )));
+            )
+            .into());
         }
-        let clock = &self.inner.clock;
+        let clock = &*self.inner.clock;
         let expired = sleep_until(clock, admission.deadline());
         let active = tokio::select! {
             permit = capacity.active.clone().acquire_owned() => permit.map_err(|_| AdmissionError::Closed)?,
@@ -352,7 +354,7 @@ impl ExecutorHandle {
                 let (phase, load_started) =
                     PreparationPhase::new(preparation_deadline, grant, timeout, cancel.clone());
                 let worker_phase = phase.clone();
-                let worker_clock = clock.clone();
+                let worker_clock = self.inner.clock.clone();
                 let task = tokio::spawn(async move {
                     let opened = {
                         let opening = async {
@@ -461,13 +463,12 @@ impl ExecutorHandle {
                 let _active = active;
                 let deadline =
                     execution_deadline(clock.current(), grant, timeout).ok_or_else(|| {
-                        BackendFault::caused_by(ExecutorError::InvalidInput(
-                            "execution deadline overflow".into(),
-                        ))
+                        ExecutorError::InvalidInput("execution deadline overflow".into())
                     })?;
                 let fetch = fetch.ok_or(AdmissionError::Unsupported(domain))?;
-                self.run_fetch(prepared, fetch, running, deadline, progress)
-                    .await
+                Ok(self
+                    .run_fetch(prepared, fetch, running, deadline, progress)
+                    .await?)
             }
         }
     }
@@ -478,10 +479,7 @@ impl ExecutorHandle {
         running: Arc<RunningWork>,
         deadline: SystemTime,
         progress: Option<PaidProgress>,
-    ) -> Result<Vec<OutputEventEnvelope>, BackendFault> {
-        let invalid = |e: &dyn std::fmt::Display| {
-            BackendFault::caused_by(ExecutorError::InvalidInput(e.to_string()))
-        };
+    ) -> Result<Vec<OutputEventEnvelope>, ExecutorError> {
         let AdmittedFetch {
             mut response,
             admission,
@@ -489,8 +487,7 @@ impl ExecutorHandle {
             max_output_bytes,
         } = fetch;
         let key = &self.inner.config.producer_key;
-        let mut stream =
-            OutputStream::admitted(&prepared.request, key, budget).map_err(|e| invalid(&e))?;
+        let mut stream = OutputStream::admitted(&prepared.request, key, budget)?;
         let expired = self.inner.clock.sleep_until(deadline);
         tokio::pin!(expired);
         let (mut events, mut payload_bytes, mut offset) = (0u32, 0u64, 0u64);
@@ -504,7 +501,7 @@ impl ExecutorHandle {
             };
             match next {
                 Ok(Projected::Event(payload)) => {
-                    let frame = fetch::frame_event(&payload).map_err(|e| invalid(&e))?;
+                    let frame = fetch::frame_event(&payload)?;
                     events += 1;
                     payload_bytes += payload.len() as u64;
                     // The last admitted event is the terminal's.
@@ -540,9 +537,9 @@ impl ExecutorHandle {
                 }
             }
         };
-        let result = match terminal {
+        let (_, events) = match terminal {
             Ok(terminal) => {
-                let mut output = fetch::output(&[], &terminal).map_err(|e| invalid(&e))?;
+                let mut output = fetch::output(&[], &terminal)?;
                 output.artifacts = stream.artifacts();
                 // Nothing is signed as a success that its admission would refuse.
                 let refused = fetch::validate_output(
@@ -563,49 +560,25 @@ impl ExecutorHandle {
                     } else {
                         refused
                     }
-                })
+                })?
             }
-            Err(reason) => stream.fail(reason),
+            Err(reason) => stream.fail(reason)?,
         };
-        result.map(|(_, events)| events).map_err(|e| invalid(&e))
+        Ok(events)
     }
 }
-#[derive(Clone)]
-pub(crate) enum ExecutorClock {
-    Runtime(Arc<commonware_runtime::tokio::Context>),
-    #[cfg(test)]
-    Manual(ManualClock),
+/// The time an executor measures its deadlines by.
+pub(crate) trait ExecutorClock: Send + Sync {
+    fn current(&self) -> SystemTime;
+    fn sleep_until(&self, deadline: SystemTime) -> BoxFuture<'static, ()>;
 }
 
-impl ExecutorClock {
+impl ExecutorClock for commonware_runtime::tokio::Context {
     fn current(&self) -> SystemTime {
-        match self {
-            Self::Runtime(context) => context.current(),
-            #[cfg(test)]
-            Self::Manual(clock) => clock.current(),
-        }
+        Clock::current(self)
     }
-
-    fn sleep_until(&self, deadline: SystemTime) -> impl Future<Output = ()> + Send + 'static {
-        let runtime = match self {
-            Self::Runtime(context) => Some(context.sleep_until(deadline)),
-            #[cfg(test)]
-            Self::Manual(_) => None,
-        };
-        #[cfg(test)]
-        let manual = match self {
-            Self::Manual(clock) => Some(clock.sleep_until(deadline)),
-            Self::Runtime(_) => None,
-        };
-        async move {
-            if let Some(sleep) = runtime {
-                sleep.await;
-            }
-            #[cfg(test)]
-            if let Some(sleep) = manual {
-                sleep.await;
-            }
-        }
+    fn sleep_until(&self, deadline: SystemTime) -> BoxFuture<'static, ()> {
+        Box::pin(Clock::sleep_until(self, deadline))
     }
 }
 
@@ -735,7 +708,7 @@ impl PreparationPhase {
 
 #[cfg(feature = "compute")]
 async fn supervise_compute<T>(
-    clock: &ExecutorClock,
+    clock: &dyn ExecutorClock,
     phase: &PreparationPhase,
     load_started: tokio::sync::oneshot::Receiver<Option<SystemTime>>,
     cancelled: impl Future<Output = ()>,
@@ -762,23 +735,6 @@ async fn supervise_compute<T>(
     }
 }
 
-#[cfg(test)]
-#[derive(Clone)]
-pub(crate) struct ManualClock(pub(crate) tokio::sync::watch::Sender<SystemTime>);
-
-#[cfg(test)]
-impl ManualClock {
-    fn current(&self) -> SystemTime {
-        *self.0.borrow()
-    }
-    fn sleep_until(&self, dl: SystemTime) -> impl Future<Output = ()> + Send + 'static {
-        let mut rx = self.0.subscribe();
-        async move {
-            let _ = rx.wait_for(|now| *now >= dl).await;
-        }
-    }
-}
-
 /// One execution's deadline: the grant's, or `timeout` from `now`, whichever
 /// comes first. `None` when `now + timeout` is not a representable time.
 fn execution_deadline(
@@ -792,7 +748,7 @@ fn execution_deadline(
 
 /// Waits until `deadline`; forever without one.
 fn sleep_until(
-    clock: &ExecutorClock,
+    clock: &dyn ExecutorClock,
     deadline: Option<SystemTime>,
 ) -> impl Future<Output = ()> + Send + 'static {
     let expired = deadline.map(|deadline| clock.sleep_until(deadline));
@@ -829,6 +785,29 @@ impl WorkBackend for ExecutorHandle {
         progress: PaidProgress,
     ) -> Result<Vec<OutputEventEnvelope>, BackendFault> {
         self.invoke(input, Some(progress)).await
+    }
+}
+
+#[cfg(test)]
+pub(crate) use manual_clock::ManualClock;
+#[cfg(test)]
+mod manual_clock {
+    use super::*;
+
+    /// Time a test moves by hand.
+    #[derive(Clone)]
+    pub(crate) struct ManualClock(pub(crate) tokio::sync::watch::Sender<SystemTime>);
+
+    impl ExecutorClock for ManualClock {
+        fn current(&self) -> SystemTime {
+            *self.0.borrow()
+        }
+        fn sleep_until(&self, deadline: SystemTime) -> BoxFuture<'static, ()> {
+            let mut now = self.0.subscribe();
+            Box::pin(async move {
+                let _ = now.wait_for(|now| *now >= deadline).await;
+            })
+        }
     }
 }
 
@@ -951,7 +930,7 @@ mod content_tests {
         let ms = Duration::from_millis;
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(9);
         let clock = ManualClock(tokio::sync::watch::channel(t0).0);
-        let clk = ExecutorClock::Manual(clock.clone());
+        let clk = clock.clone();
         let cancel = catena::Cancellation::default();
         let (p0, g0) = (Some(t0 + ms(100)), Some(t0 + ms(250)));
         let (ph, rx) = PreparationPhase::new(p0, g0, ms(200), cancel.clone());

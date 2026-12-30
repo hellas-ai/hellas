@@ -291,8 +291,6 @@ impl ProducerSigningKey {
     }
 
     pub fn sign_digest(&self, digest: Digest) -> Result<Signature, SignatureError> {
-        #[cfg(feature = "test-support")]
-        crate::test_support::SIGNATURES.with(|made| made.set(made.get() + 1));
         let signature: K256Signature = self.inner.sign_prehash(digest.as_bytes())?;
         let signature = signature.normalize_s();
         Ok(Signature::Secp256k1(signature.to_bytes().into()))

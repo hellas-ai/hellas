@@ -3,11 +3,6 @@
 use crate::{Digest, ProducerSigningKey, PublicKey, authority as auth, authority::*};
 use hellas_kernel::{PayloadHash, SoftPasskey};
 
-thread_local! {
-    /// How many signatures this thread's producer keys have made.
-    pub static SIGNATURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Actor {
     Root,

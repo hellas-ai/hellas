@@ -16,7 +16,9 @@ use hellas_channel::job::WorkContext;
 
 use hellas_channel::model::work::{PrivateRecord, encode_transcript};
 use hellas_channel::work::admission::{WorkAdmission, WorkPermit};
-use hellas_channel::work::{BackendFault, PaidProgress, PaidResultStream, WorkBackend};
+use hellas_channel::work::{
+    BackendFault, PaidProgress, PaidResultStream, WorkBackend, grant_event_bytes, output_budget,
+};
 use hellas_rpc::OutputEventEnvelope;
 use hellas_rpc::pb::work::Refusable;
 use hellas_rpc::pb::work::{
@@ -72,7 +74,7 @@ const fn fetch_transient_ram(bytes: usize) -> usize {
 /// sixteen maximum-size Fetch jobs or more smaller ones.
 const MAX_RAM: usize = 16 * FETCH_JOB_RAM;
 fn event_ram(event: &OutputEventEnvelope) -> usize {
-    hellas_channel::work::grant_event_bytes(event.payload().len())
+    grant_event_bytes(event.payload().len())
 }
 fn transcript_ram(events: &[OutputEventEnvelope]) -> usize {
     events.iter().fold(0usize, |bytes, event| {
@@ -540,7 +542,7 @@ impl GrantService {
                 )
                 .map_err(NodeStoreError::from)?;
                 if facts.fetch().is_some() {
-                    hellas_channel::work::grant_output_budget(facts)
+                    output_budget(facts, Some(grant_event_bytes))
                         .map_err(|_| refused(GrantRefusalCode::ResponseCap))?;
                 }
                 let manifest = input.manifest();

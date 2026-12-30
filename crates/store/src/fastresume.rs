@@ -530,17 +530,7 @@ fn parse(bytes: &[u8]) -> Option<Vec<(FileIdentity, Indexed)>> {
         }
         verified.push((identity, Indexed { id, chunks, len }));
     }
-    // Version 2 permits a trailing list of unverified identities. Check its
-    // framing and ignore it. Only verified records satisfy Require.
-    if at != bytes.len() {
-        let unverified = take_usize(&mut at)?;
-        if unverified > MAX_FASTRESUME_RECORDS - count
-            || unverified.checked_mul(FASTRESUME_IDENTITY_BYTES)? != bytes.len() - at
-        {
-            return None;
-        }
-    }
-    Some(verified)
+    (at == bytes.len()).then_some(verified)
 }
 
 /// True when `path` cannot be content: HuggingFace caches carry lock
