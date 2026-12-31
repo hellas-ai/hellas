@@ -115,17 +115,10 @@ enum OfferRefusalCode {
 }
 
 message ExchangeSetupRequest {
-  // Required even when bundle is empty; checked against the selected journal.
+  // Selects the opening. The bundle must agree with that opening's own terms
+  // and signatures.
   bytes setup_id = 2;
-  // Canonical `ChannelSetup` the caller has journaled, or
-  // empty to ask for the provider's own proposal.
-  //
-  // Empty is unambiguous rather than a sentinel: no revision encodes to
-  // zero bytes, so there is nothing an empty field could be confused
-  // with.
-  //
-  // The selector only chooses a journal. Bundle terms and signatures must
-  // independently agree with that journal's authenticated terms and parties.
+  // Canonical `ChannelSetup` with the client's signature.
   bytes bundle = 1;
 }
 

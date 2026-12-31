@@ -7,7 +7,7 @@ use crate::model::{
     work::xfh,
 };
 use hellas_auth::{Digest, PublicKey, Signature};
-use hellas_kernel::{PayloadHash, Secp256k1Signer, Secp256k1Verifier};
+use hellas_kernel::{PayloadHash, Secp256k1Signer};
 use hellas_rpc::ProviderEnrollmentBundle;
 use hellas_rpc::pb::work::{OfferRefusalCode, OfferRefused};
 use hellas_rpc::protocol::value::{BoundedCborError, decode_canonical_bounded, encode_bounded};
@@ -139,8 +139,6 @@ pub enum PaidOfferError {
     Provider,
     #[error("paid offer signature is invalid")]
     Signature,
-    #[error(transparent)]
-    Setup(#[from] crate::model::bundle::SetupBundleError),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,31 +154,14 @@ pub struct PaidOffer {
 
 impl PaidOffer {
     fn check(&self) -> Result<(), PaidOfferError> {
-        self.proposal.check(&Secp256k1Verifier::new())?;
         let terms = self.proposal.terms();
-        if self.policy.network != self.proposal.network() || self.policy.timing != terms.timing {
-            return Err(PaidOfferError::Malformed);
-        }
-        self.policy
-            .admit(self.proposal.edge(), *terms)
-            .map_err(|_| PaidOfferError::Malformed)?;
-        for worker in hellas_kernel::Side::ALL {
-            let payer = worker.other();
-            let cap = terms.side[payer.index()].cap;
-            if cap == 0 {
-                continue;
-            }
-            let price = self.policy.fixed_price;
-            let limits = self.policy.channel_policy.for_payer(payer);
-            if price > cap
-                || price > terms.side[worker.index()].job_price_max
-                || price > limits.compute_credit_limit
-                || price > limits.delivery_credit_limit
-            {
-                return Err(PaidOfferError::Malformed);
-            }
-        }
-        if self.proposal.revision() != 1
+        if self.policy.network != self.proposal.network()
+            || self.policy.admit(self.proposal.edge(), *terms).is_err()
+            || !self
+                .policy
+                .channel_policy
+                .admits_price(self.policy.fixed_price, &terms.side)
+            || self.proposal.revision() != 1
             || self.addresses.len() > 16
             || self
                 .addresses

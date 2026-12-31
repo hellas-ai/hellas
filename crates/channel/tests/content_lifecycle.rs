@@ -1372,67 +1372,6 @@ async fn recovery_refuses_another_channel_or_side_in_the_checkpoint() {
     }
 }
 
-/// A paid channel journal written by the previous release names the store to
-/// remove instead of failing to decode its checkpoint.
-#[tokio::test]
-async fn a_previous_format_paid_channel_names_the_store_to_reset() {
-    use hellas_channel::work_store::{
-        WorkStoreError,
-        journal::{Journal, JournalError, JournalKind},
-    };
-    let root = tempfile::tempdir().unwrap();
-    let location = hellas_private::StoreLocation::for_test(root.path());
-    let ready = fixture::ready();
-    let node = fixture::content_store(root.path()).await;
-    let store = ChannelStore::open(
-        &location,
-        ready.channel().clone(),
-        hellas_kernel::Side::B,
-        fixture::origin(),
-        node.clone(),
-        &Secp256k1Verifier::new(),
-    )
-    .await
-    .unwrap();
-    drop(store);
-    let stem = format!(
-        "channel-{}",
-        hex::encode(ChannelStore::journal_key(ready.channel()))
-    );
-    let path = Journal::path(&location, &stem);
-    hellas_channel::work_store::journal::test_support::set_kind(&path, 6).await;
-    let error = ChannelStore::recover(
-        &location,
-        ready.channel().clone(),
-        hellas_kernel::Side::B,
-        node.clone(),
-        &Secp256k1Verifier::new(),
-    )
-    .await
-    .err()
-    .unwrap();
-    let WorkStoreError::Journal(
-        error @ JournalError::Retired {
-            kind: JournalKind::Channel,
-            found: 6,
-            expected: 7,
-            ..
-        },
-    ) = error
-    else {
-        panic!("a previous-format channel was not refused by format: {error:?}");
-    };
-    let message = error.to_string();
-    assert!(message.contains(&path.display().to_string()), "{message}");
-    let remove = format!("remove the store directory {}", root.path().display());
-    assert!(message.contains(&remove), "{message}");
-    assert!(matches!(
-        Journal::inspect(&location, &stem).await,
-        Err(JournalError::Retired { found: 6, .. })
-    ));
-    node.close().await;
-}
-
 #[tokio::test]
 async fn even_an_empty_channel_claims_its_upper_before_offline_owner_use() {
     let root = tempfile::tempdir().unwrap();

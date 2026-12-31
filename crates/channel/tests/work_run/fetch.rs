@@ -951,20 +951,6 @@ async fn fetch_refuses_payload_journals_and_retention_requests() {
     assert_no_bodies(provider_dir.path());
 }
 
-#[test]
-fn fetch_close_descriptor_round_trips_and_rejects_profile_version_confusion() {
-    use hellas_channel::model::setup::WorkChannelDescriptor;
-    let descriptor = descriptor_with(policy());
-    let bytes = descriptor.encode().unwrap();
-    assert_eq!(WorkChannelDescriptor::decode(&bytes).unwrap(), descriptor);
-    let mut trailing = bytes.clone();
-    trailing.push(0);
-    assert!(WorkChannelDescriptor::decode(&trailing).is_err());
-    let mut wrong_version = bytes;
-    wrong_version[0] ^= 0xff;
-    assert!(WorkChannelDescriptor::decode(&wrong_version).is_err());
-}
-
 #[tokio::test]
 async fn fetch_output_limits_include_terminal_and_bad_results_are_never_payable() {
     let provider_dir = temp();

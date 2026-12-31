@@ -322,13 +322,10 @@ Both products exclude Set-Cookie, credential and account fields,
 hop-by-hop and Connection-nominated fields, forwarding and trace fields,
 and the reserved `x-hellas-*` prefix.
 
-The sealed shared-Responses upstream is retired: there is no `responses`
-resource kind, `openai_responses` or `external_responses` upstream,
-`stateless_responses_v1` schema, `daemon::Options::open_upstream` or Responses
-gateway presentation. A document that names them is refused. A Responses share
-is an HTTP resource with an `openai-responses-v1` operation, as
-`backend add-responses` writes (below).
-The HTTP wire rules use the `http_v3` schema (`http-0.0.4`) and a new manifest ID. Reissue contracts and policies that name a previous HTTP manifest or a fixed endpoint; a node refuses stored state that names an `http_v2` contract, so close its channels before upgrading. The Fetch input transcript now signs a product event. Buyers must sign fresh requests, and operators must reissue resource policies with materialised response headers. New paid and grant journals record the accepted Fetch selection, and paid authorizations commit to that selection.
+A Responses share is an HTTP resource with an `openai-responses-v1` operation, as
+`backend add-responses` writes (below). The HTTP wire rules use the `http_v3`
+schema (`http-0.0.4`). Paid and grant jobs record the accepted Fetch selection,
+and paid authorizations commit to it.
 
 `hellas fetch` runs only under the HTTPS contract its caller names with
 `--contract`: `http`, the contract built into the release, or an exact
@@ -513,9 +510,6 @@ same grant. A revoked grant stays revoked. A share is refused while a different
 grant in force already gives the recipient one of its allowances, such as an
 embedder sharing `A` and then `A` with `B`: the two would overwrite each other’s
 terms. Share the same resources to change a derived grant, or revoke it first.
-A legacy grant created with a custom grant ID cannot be updated in place even
-for the exact same resource selection: revoke it first, re-run the share to
-migrate to the derived grant ID, and replace the recipient's credential bundle.
 Concurrent edits fail their revision check; inspect and rerun. Each successful
 call issues a new credential for the contact's device, so use a new output path.
 
@@ -882,9 +876,6 @@ before retrying. Invalid authority records and invalid Work limits return
 `InvalidArgument`; authorization failures remain non-disclosing.
 
 ## Node durability
-
-The Commonware upgrade changes the genesis payload and execution storage format.
-Custom networks need a fresh network ID and genesis. Keep the old data separate.
 
 `hellas --durability crash <command>` (the default) commits journals, including
 payment and authority journals, using SQLite WAL with `synchronous=NORMAL`.

@@ -1,12 +1,13 @@
 use crate::paid_provider::{MountedWork, WorkRunner, WorkRunnerConfig};
+use crate::work_config::WorkConfig;
 use hellas_chain::FinalizedWorkView;
 use hellas_channel::test_support::channel::{
     certified, client, provider, provider_producer, signer, work_policy,
 };
 use hellas_channel::work::WorkBackend;
 use hellas_channel::work_close::TxSink;
-use hellas_channel::work_handshake::{PaymentAdmission, SetupEndpoint};
-use hellas_channel::work_store::{ChannelStore, JobPhase, SetupStore};
+use hellas_channel::work_open::FinalizedSetup;
+use hellas_channel::work_store::{ChannelStore, JobPhase, SetupResources, Setups};
 use hellas_kernel::{EdgeId, NetworkId, PartyKeys, Secp256k1Signer, Secp256k1Verifier};
 use hellas_private::StoreLocation;
 use hellas_rpc::pb::work::{
@@ -15,6 +16,7 @@ use hellas_rpc::pb::work::{
     accept_work_response, admit_certificate_response, exchange_setup_response,
 };
 use hellas_rpc::services::{work::WorkHandler, work_setup::WorkSetupHandler};
+use hellas_storage::home::HomeDatabase;
 use hellas_wire::peers::{PeerDirectory, PeerId};
 use hellas_wire::{TransportContext, WireStatus};
 use iroh::{Endpoint, endpoint::presets};
@@ -39,9 +41,8 @@ use hellas_channel::model::work::{
 };
 use hellas_channel::work::{BackendFault, WorkRefusal};
 use hellas_channel::work_close::BlockSourceError;
-use hellas_channel::work_handshake::{apply_setup_exchange, prepare_setup_exchange};
 use hellas_channel::work_store::{
-    Channel, ChannelRecord, SetupEnd, SetupOrigin, SetupRecord, SetupState, TerminalOutcome,
+    Channel, ChannelRecord, SetupOrigin, SetupState, TerminalOutcome,
 };
 use hellas_kernel::{
     Auth, BlockHeight, BufferWriter, ChannelAction, ChannelRecord as Contest, ChannelTerms, CoinId,
@@ -363,7 +364,7 @@ async fn exchange_routed_setup(
     setup: &MountedSetup,
     content: hellas_store::content::DiskStore,
     client_secret: u8,
-    setup_id: hellas_channel::model::bundle::SetupId,
+    offer: OfferFixture,
 ) -> ExchangeSetupResponse {
     let local_peer = PeerId::from_bytes(*server.id().as_bytes());
     let directory = Arc::new(PeerDirectory::with_config(
@@ -427,10 +428,7 @@ async fn exchange_routed_setup(
         .await
         .expect("the routed setup client dials");
     let response = WorkSetupClientImpl::new(IrohTransport::new(connection.clone()))
-        .exchange_setup(ExchangeSetupRequest {
-            setup_id: setup_id.as_bytes().to_vec(),
-            bundle: Vec::new(),
-        })
+        .exchange_setup(offer.exchange_request())
         .await
         .expect("the routed setup request completes");
     connection.close(0_u32.into(), b"routed setup complete");
@@ -449,9 +447,8 @@ fn advanced_setup_bundle(response: ExchangeSetupResponse) -> ChannelSetup {
     }
 }
 
-/// Two empty first requests carry no selector at all. The authenticated
-/// dialling peers are therefore the only route identities, and each must
-/// reach the exact setup service that owns its configured journal.
+/// Each authenticated dialling peer reaches the setup service that owns its
+/// own offer.
 #[tokio::test]
 async fn two_vouched_peers_receive_their_distinct_configured_offers() {
     let dir = temp();
@@ -470,28 +467,19 @@ async fn two_vouched_peers_receive_their_distinct_configured_offers() {
             .public()
             .as_bytes(),
     );
-    first
-        .seed_provider_offer(dir.path(), admits(), first_peer)
-        .await;
-    second
-        .seed_provider_offer(dir.path(), admits(), second_peer)
-        .await;
+    first.seed_provider_offer(dir.path(), first_peer).await;
+    second.seed_provider_offer(dir.path(), second_peer).await;
     let content = hellas_channel::test_support::channel::content_store(dir.path()).await;
-    let setup_mount = MountedSetup::with_content_store(content.clone());
+    let setup_mount = MountedSetup::new(content.clone());
     let runner = WorkRunner::discover(
-        WorkRunnerConfig {
-            chain: crate::test_support::chain_dir(dir.path(), network()),
-
-            settlement_key: provider(),
-            context: std::sync::Arc::new(hellas_channel::test_support::context()),
-        },
+        provider_config(dir.path()),
         MountedWork::default(),
         setup_mount.clone(),
     )
     .await
     .expect("both owned provider journals are discovered");
     content.finish_recovery().await.unwrap();
-    assert_eq!(runner.journal_count(), 2, "both journals keep a clock");
+    assert_eq!(runner.clock_count(), 2, "both journals keep a clock");
 
     let alpn = <WorkSetup as ServiceMarker>::ALPN.as_bytes();
     let server = Endpoint::builder(presets::Minimal)
@@ -518,7 +506,7 @@ async fn two_vouched_peers_receive_their_distinct_configured_offers() {
             &setup_mount,
             content.clone(),
             first_secret,
-            first.proposed().setup_id(),
+            first,
         )
         .await,
     );
@@ -529,12 +517,12 @@ async fn two_vouched_peers_receive_their_distinct_configured_offers() {
             &setup_mount,
             content.clone(),
             second_secret,
-            second.proposed().setup_id(),
+            second,
         )
         .await,
     );
-    assert_eq!(first_bundle.revision(), 1);
-    assert_eq!(second_bundle.revision(), 1);
+    assert_eq!(first_bundle.revision(), 3);
+    assert_eq!(second_bundle.revision(), 3);
     assert_ne!(
         first_bundle, second_bundle,
         "the two peers do not receive one global first mount",
@@ -552,14 +540,14 @@ async fn two_vouched_peers_receive_their_distinct_configured_offers() {
 
     assert!(
         setup_mount
-            .service(&TransportContext::default(), first.proposed().setup_id())
+            .opening(&TransportContext::default(), first.proposed().setup_id())
             .unwrap()
             .is_none(),
         "an absent identity has no route",
     );
     assert!(
         setup_mount
-            .service(
+            .opening(
                 &TransportContext {
                     peer: Some(PeerIdentity(first_peer.into_bytes())),
                     ..TransportContext::default()
@@ -572,7 +560,7 @@ async fn two_vouched_peers_receive_their_distinct_configured_offers() {
     );
     assert!(
         setup_mount
-            .service(
+            .opening(
                 &vouched_context(PeerId::from_bytes([0xff; 32])),
                 first.proposed().setup_id()
             )
@@ -580,24 +568,6 @@ async fn two_vouched_peers_receive_their_distinct_configured_offers() {
             .is_none(),
         "an unknown vouched peer has no route",
     );
-    let exact_first = setup_mount
-        .service(&vouched_context(first_peer), first.proposed().setup_id())
-        .unwrap()
-        .expect("the first route owns one exact setup service");
-    assert!(
-        setup_mount
-            .mount(first_peer, first.proposed().setup_id(), &exact_first)
-            .is_err(),
-        "a duplicate mount is refused without replacing the original",
-    );
-    assert!(
-        setup_mount
-            .service(&vouched_context(first_peer), first.proposed().setup_id())
-            .unwrap()
-            .is_some(),
-        "the original mount remains usable",
-    );
-
     drop(runner);
     server.close().await;
 }
@@ -609,11 +579,7 @@ async fn discover_two_route_runner(
     content: &hellas_store::content::DiskStore,
 ) -> WorkRunner {
     let runner = match WorkRunner::discover(
-        WorkRunnerConfig {
-            chain: crate::test_support::chain_dir(root, network()),
-            settlement_key: provider(),
-            context: std::sync::Arc::new(hellas_channel::test_support::context()),
-        },
+        provider_config(root),
         work_mount.clone(),
         setup_mount.clone(),
     )
@@ -686,21 +652,20 @@ async fn accept_mounted_route(
     response.response
 }
 
-/// Completing one setup moves only that route from WorkSetup to Work.
-/// The other peer keeps its revision-one offer and cannot see the new
-/// channel through either a global mount or the completing peer's key.
+/// Completing one opening mounts only its own channel. The other peer keeps
+/// its revision-one offer and cannot reach the new channel.
 #[tokio::test]
-async fn completion_clears_and_mounts_only_the_completing_route() {
+async fn completion_mounts_only_the_completing_route() {
     let dir = temp();
     let first = OfferFixture::first();
     let second = OfferFixture::second();
     first.write_completed_setup(dir.path()).await;
     second
-        .seed_provider_offer(dir.path(), admits(), second_route_peer())
+        .seed_provider_offer(dir.path(), second_route_peer())
         .await;
     let work_mount = MountedWork::default();
     let content = hellas_channel::test_support::channel::content_store(dir.path()).await;
-    let setup_mount = MountedSetup::with_content_store(content.clone());
+    let setup_mount = MountedSetup::new(content.clone());
     let mut runner =
         discover_two_route_runner(dir.path(), &work_mount, &setup_mount, &content).await;
     let source = Chain::after_mount(&mut runner, &[first]).await;
@@ -708,16 +673,6 @@ async fn completion_clears_and_mounts_only_the_completing_route() {
     assert!(
         runner.tick(&source).await,
         "both journal steps are answered"
-    );
-    assert!(
-        setup_mount
-            .service(
-                &vouched_context(first_route_peer()),
-                OfferFixture::first().proposed().setup_id()
-            )
-            .unwrap()
-            .is_none(),
-        "the completing setup route is cleared",
     );
     assert!(
         work_mount
@@ -759,31 +714,9 @@ async fn completion_clears_and_mounts_only_the_completing_route() {
         "A's route accepts A's authorization",
     );
 
-    let second_setup = setup_mount
-        .service(
-            &vouched_context(second_route_peer()),
-            OfferFixture::second().proposed().setup_id(),
-        )
-        .unwrap()
-        .expect("B's setup route remains mounted");
-    let response: WithTrailer<ExchangeSetupResponse> = second_setup
-        .exchange_setup(
-            ExchangeSetupRequest {
-                setup_id: second.edge().as_bytes().to_vec(),
-                bundle: Vec::new(),
-            },
-            vouched_context(second_route_peer()),
-        )
-        .await
-        .unwrap_or_else(|error| panic!("B's setup route answers: {error}"))
-        .into();
-    let proposal = advanced_setup_bundle(response.response);
-    assert_eq!(proposal.revision(), 1, "B remains at revision one");
-    assert_eq!(
-        proposal.parties().get(Side::A).signer(),
-        second.client().party_key(),
-        "B still receives B's configured proposal",
-    );
+    let waiting = provider_config(dir.path()).setups();
+    let waiting = waiting.get(second.proposed().setup_id()).await.unwrap();
+    assert!(!waiting.unwrap().signed(), "B's opening is untouched");
 }
 
 /// Readiness is recomputed from the selected route's fresh coherent
@@ -799,7 +732,7 @@ async fn requests_use_local_observation_and_one_contested_route_does_not_disable
     second.write_completed_setup(dir.path()).await;
     let work_mount = MountedWork::default();
     let content = hellas_channel::test_support::channel::content_store(dir.path()).await;
-    let setup_mount = MountedSetup::with_content_store(content.clone());
+    let setup_mount = MountedSetup::new(content.clone());
     let mut runner =
         discover_two_route_runner(dir.path(), &work_mount, &setup_mount, &content).await;
     let source = Chain::after_mount(&mut runner, &[first, second]).await;
@@ -941,7 +874,7 @@ async fn one_tick_drives_every_owned_journal_without_connected_clients() {
     ]);
     let work_mount = MountedWork::default();
     let content = hellas_channel::test_support::channel::content_store(dir.path()).await;
-    let setup_mount = MountedSetup::with_content_store(content.clone());
+    let setup_mount = MountedSetup::new(content.clone());
     let mut runner =
         discover_two_route_runner(dir.path(), &work_mount, &setup_mount, &content).await;
 
@@ -1013,7 +946,7 @@ async fn one_tick_drives_every_owned_journal_without_connected_clients() {
     );
     assert_eq!(submitted.len(), 4);
     assert_eq!(
-        runner.journal_count(),
+        runner.clock_count(),
         2,
         "both journals remain on the clock without a client",
     );
@@ -1153,27 +1086,21 @@ fn provider_policy() -> ProviderChannelPolicy {
     }
 }
 
-fn recorded_offer(one: ChannelSetup, peer: PeerId, policy: ProviderChannelPolicy) -> SetupRecord {
-    let key = provider_producer();
-    let provider = hellas_channel::test_support::enrollment(&key, &key, [0x63; 32], [3; 32]);
-    let offer = hellas_channel::model::offer::SignedPaidOffer::sign(
-        hellas_channel::model::offer::PaidOffer {
-            provider,
-            proposal: one,
-            policy,
-            addresses: vec![],
-        },
-        &self::provider(),
-    )
-    .unwrap();
-    SetupRecord::Offer {
-        peer: peer.into_bytes(),
-        offer: Box::new(offer),
+/// What the provider with its home at `root` drives its channels with.
+pub(crate) fn provider_config(root: &Path) -> WorkRunnerConfig {
+    WorkRunnerConfig {
+        work: client_config(root),
+        settlement_key: provider(),
+        context: Arc::new(hellas_channel::test_support::context()),
     }
 }
 
-fn admits() -> PaymentAdmission {
-    PaymentAdmission::Admits(Box::new(provider_policy()))
+/// The chain the home at `root` buys and sells work on.
+fn client_config(root: &Path) -> WorkConfig {
+    WorkConfig {
+        chain: crate::test_support::chain_dir(root, network()),
+        database: HomeDatabase::at(&StoreLocation::for_test(root)),
+    }
 }
 
 // ── The handshake this journal retains ────────────────────────────
@@ -1198,20 +1125,22 @@ fn payload_at(height: u64) -> [u8; 32] {
 }
 
 fn origin() -> SetupOrigin {
-    SetupOrigin {
-        edge: setup_edge(),
-        height: ORIGIN,
-        payload: payload_at(ORIGIN),
-    }
+    OfferFixture::first().origin()
 }
 
-/// A provider's setup journal, complete and recording where its
-/// channel begins — which is exactly what a restarting node finds.
+/// A content store beside the one the node under test opens.
+async fn seeding(home: &Path) -> hellas_store::content::DiskStore {
+    let root = tempfile::tempdir_in(home).unwrap().keep();
+    hellas_channel::test_support::channel::content_store(&root).await
+}
+
 fn provider_journals(home: &Path) -> std::path::PathBuf {
-    (crate::test_support::chain_dir(home, network()).provider_journals()).into_path_buf()
+    provider_config(home).journal_root().into_path_buf()
 }
 
-pub(crate) async fn write_setup_journal(root: &Path) -> SetupState {
+/// A provider's completed opening, recording where its channel begins, which
+/// is exactly what a restarting node finds.
+pub(crate) async fn write_setup(root: &Path) -> SetupState {
     OfferFixture::first()
         .write_completed_setup_for(root, default_route_peer())
         .await
@@ -1664,7 +1593,6 @@ fn same_channel(held: &WorkChannelQuery, asked: &WorkChannelQuery) -> bool {
 /// The chain as an offer nobody has answered sees it: nothing opened, and
 /// every coin it was asked about still live.
 fn unanswered_offer(query: WorkChannelQuery) -> WorkChannelSnapshot {
-    let live = query.funding.clone();
     WorkChannelSnapshot::new(
         query,
         LatestBlock {
@@ -1676,7 +1604,7 @@ fn unanswered_offer(query: WorkChannelQuery) -> WorkChannelSnapshot {
         hellas_channel::test_support::channel::now_ms(),
         None,
         None,
-        live,
+        true,
     )
     .unwrap()
 }
@@ -1689,7 +1617,7 @@ fn answering(snapshot: &WorkChannelSnapshot, query: WorkChannelQuery) -> WorkCha
         snapshot.certified_at_ms(),
         snapshot.edge().copied(),
         snapshot.record().and_then(Contest::to_chunk),
-        BTreeSet::new(),
+        false,
     )
     .unwrap()
 }
@@ -1839,11 +1767,7 @@ impl FinalizedWorkView for NodeChain {
             ));
         }
         let held = self.held();
-        let live_funding = query
-            .funding
-            .intersection(&held.live_funding)
-            .copied()
-            .collect();
+        let funded = query.funding.is_subset(&held.live_funding);
         Ok(Some(hellas_chain::Verified::assume_for_tests(
             WorkChannelSnapshot::new(
                 query,
@@ -1856,7 +1780,7 @@ impl FinalizedWorkView for NodeChain {
                 hellas_channel::test_support::channel::now_ms(),
                 held.payment,
                 held.pending,
-                live_funding,
+                funded,
             )
             .unwrap(),
         )))
@@ -1887,13 +1811,9 @@ impl TxSink for NodeChain {
 async fn runner(root: &Path, _policy: ProviderChannelPolicy, mount: &MountedWork) -> WorkRunner {
     let content = hellas_channel::test_support::channel::content_store(root).await;
     let runner = match WorkRunner::discover(
-        WorkRunnerConfig {
-            chain: crate::test_support::chain_dir(root, network()),
-            settlement_key: provider(),
-            context: std::sync::Arc::new(hellas_channel::test_support::context()),
-        },
+        provider_config(root),
         mount.clone(),
-        MountedSetup::with_content_store(content.clone()),
+        MountedSetup::new(content.clone()),
     )
     .await
     {
@@ -1937,30 +1857,6 @@ fn adjudicated_payment_closes(chain: &Chain) -> usize {
             )
         })
         .count()
-}
-
-async fn seed_provider_offer(root: &Path, admission: PaymentAdmission) {
-    let PaymentAdmission::Admits(policy) = admission else {
-        panic!("admitting fixture policy")
-    };
-    let location = StoreLocation::for_test(&provider_journals(root));
-    let mut store = SetupStore::open(
-        &location,
-        network(),
-        proposed().setup_id(),
-        Side::B,
-        &Secp256k1Verifier::new(),
-    )
-    .await
-    .unwrap();
-    let peer = PeerId::from_bytes(*SecretKey::from_bytes(&[0x62; 32]).public().as_bytes());
-    store
-        .commit(
-            recorded_offer(proposed(), peer, *policy),
-            &Secp256k1Verifier::new(),
-        )
-        .await
-        .unwrap();
 }
 
 #[derive(Clone, Copy)]
@@ -2011,6 +1907,13 @@ impl OfferFixture {
     fn edge(self) -> EdgeId {
         self.proposed().edge()
     }
+    fn origin(self) -> SetupOrigin {
+        SetupOrigin {
+            edge: self.edge(),
+            height: ORIGIN,
+            payload: payload_at(ORIGIN),
+        }
+    }
     fn proposed(self) -> ChannelSetup {
         ChannelSetup::offer(network(), self.payment_funding(), self.payment_terms()).unwrap()
     }
@@ -2045,80 +1948,57 @@ impl OfferFixture {
         self.write_completed_setup_for(root, peer).await;
     }
 
-    /// The same journal, routed to `peer`.
+    /// The same opening, routed to `peer`.
     async fn write_completed_setup_for(self, root: &Path, peer: PeerId) -> SetupState {
-        let verifier = Secp256k1Verifier::new();
-        let journals = provider_journals(root);
-        let location = StoreLocation::for_test(&journals);
-        let mut store = match SetupStore::open(
-            &location,
-            network(),
-            self.proposed().setup_id(),
-            Side::B,
-            &verifier,
-        )
-        .await
-        {
-            Ok(store) => store,
-            Err(error) => panic!("the routed setup journal opens: {error}"),
-        };
-        let one = self.proposed();
-        let two = self.countersigned(one.clone());
-        let three = self.completed(two.clone());
-        let close_descriptor = self.descriptor();
-        for record in [
-            recorded_offer(one.clone(), peer, provider_policy()),
-            SetupRecord::Bundle {
-                bundle: two.encode(),
-            },
-            SetupRecord::ArmedBundle {
-                bundle: three.encode(),
-                close_descriptor: Box::new(close_descriptor),
-            },
-            SetupRecord::Complete {
-                edge: self.edge(),
-                origin_height: ORIGIN,
-                origin_payload: payload_at(ORIGIN),
-            },
-        ] {
-            if let Err(error) = store.commit(record, &verifier).await {
-                panic!("the routed setup record commits: {error}");
-            }
-        }
-        store.into_state().await
+        let config = provider_config(root);
+        let resources = config.setup_resources(seeding(root).await);
+        self.complete(&config.setups(), resources, peer).await
     }
 
-    async fn write_completed_client_setup(self, root: &Path) {
-        let verifier = Secp256k1Verifier::new();
-        let mut store = SetupStore::open(
-            &StoreLocation::for_test(root),
-            network(),
-            self.proposed().setup_id(),
-            Side::A,
-            &verifier,
-        )
-        .await
-        .unwrap();
-        let one = self.proposed();
-        let two = self.countersigned(one.clone());
-        let three = self.completed(two.clone());
-        let offer = recorded_offer(one, first_route_peer(), provider_policy());
-        for record in [
-            offer,
-            SetupRecord::ArmedBundle {
-                bundle: two.encode(),
-                close_descriptor: Box::new(self.descriptor()),
-            },
-            SetupRecord::Bundle {
-                bundle: three.encode(),
-            },
-            SetupRecord::Complete {
-                edge: self.edge(),
-                origin_height: ORIGIN,
-                origin_payload: payload_at(ORIGIN),
-            },
-        ] {
-            store.commit(record, &verifier).await.unwrap();
+    /// The buyer's opening of the same channel, and its journal's place.
+    async fn write_completed_client_setup(self, config: &WorkConfig) -> StoreLocation {
+        let provider = hellas_client::ProviderAddress::of(&self.offer().offer().provider).unwrap();
+        let journals = config.chain.client_journals(&provider.to_string());
+        let resources = SetupResources {
+            signer: self.client(),
+            journals: journals.clone(),
+            content: seeding(config.chain.home().as_ref()).await,
+        };
+        self.complete(&config.setups(Side::A), resources, first_route_peer())
+            .await;
+        journals
+    }
+
+    /// Signs one side's opening and shows it the live channel at `ORIGIN`.
+    async fn complete(
+        self,
+        setups: &Setups,
+        resources: SetupResources,
+        peer: PeerId,
+    ) -> SetupState {
+        let (opening, _) = setups.create(peer, self.offer(), resources).await.unwrap();
+        let signed = self.completed(self.countersigned(self.proposed()));
+        hellas_channel::test_support::channel::receive_setup(&opening, signed).await;
+        let live = FinalizedSetup {
+            query: opening.query().clone(),
+            height: ORIGIN,
+            certified_at_ms: 0,
+            payload: payload_at(ORIGIN),
+            payment: Some(self.live_payment()),
+            record: None,
+            funded: false,
+        };
+        opening.observe(&live).await.unwrap()
+    }
+
+    fn offer(self) -> hellas_channel::model::offer::SignedPaidOffer {
+        hellas_channel::test_support::channel::signed_offer(self.proposed(), provider_policy())
+    }
+
+    fn exchange_request(self) -> ExchangeSetupRequest {
+        ExchangeSetupRequest {
+            setup_id: self.proposed().setup_id().as_bytes().to_vec(),
+            bundle: self.countersigned(self.proposed()).encode(),
         }
     }
 
@@ -2209,54 +2089,17 @@ impl OfferFixture {
             hellas_channel::test_support::channel::now_ms(),
             Some(payment),
             pending,
-            BTreeSet::new(),
+            true,
         )
         .unwrap()
     }
 
-    async fn seed_provider_offer(self, root: &Path, admission: PaymentAdmission, peer: PeerId) {
-        let PaymentAdmission::Admits(policy) = admission else {
-            panic!("admitting fixture policy")
-        };
-        let location = StoreLocation::for_test(&provider_journals(root));
-        let mut store = SetupStore::open(
-            &location,
-            network(),
-            self.proposed().setup_id(),
-            Side::B,
-            &Secp256k1Verifier::new(),
-        )
-        .await
-        .unwrap();
-        store
-            .commit(
-                recorded_offer(self.proposed(), peer, *policy),
-                &Secp256k1Verifier::new(),
-            )
-            .await
-            .unwrap();
+    async fn seed_provider_offer(self, root: &Path, peer: PeerId) {
+        let config = provider_config(root);
+        let resources = config.setup_resources(seeding(root).await);
+        let created = config.setups().create(peer, self.offer(), resources).await;
+        created.unwrap();
     }
-}
-
-async fn client_setup(root: &Path, policy: ProviderChannelPolicy) -> SetupEndpoint {
-    let location = StoreLocation::for_test(root);
-    let store = match SetupStore::open(
-        &location,
-        network(),
-        proposed().setup_id(),
-        Side::A,
-        &Secp256k1Verifier::new(),
-    )
-    .await
-    {
-        Ok(store) => store,
-        Err(error) => panic!("the empty client root opens its first setup: {error}"),
-    };
-    SetupEndpoint::new(
-        store,
-        client(),
-        PaymentAdmission::Proposes(Box::new(policy)),
-    )
 }
 
 fn signed_accept_request() -> AcceptWorkRequest {
@@ -2304,19 +2147,14 @@ struct RunningPaidNode {
 impl RunningPaidNode {
     async fn start(root: &Path, source: NodeChain) -> Self {
         let content = hellas_channel::test_support::channel::content_store(root).await;
-        let setup_mount = MountedSetup::with_content_store(content.clone());
+        let setup_mount = MountedSetup::new(content.clone());
         let execution_calls = Arc::new(AtomicUsize::new(0));
         let peer = PeerId::from_bytes(*SecretKey::from_bytes(&[0x62; 32]).public().as_bytes());
         let work_mount = MountedWork::with_backend(AnsweringPaidBackend {
             calls: Arc::clone(&execution_calls),
         });
         let runner = match WorkRunner::discover(
-            WorkRunnerConfig {
-                chain: crate::test_support::chain_dir(root, network()),
-
-                settlement_key: provider(),
-                context: std::sync::Arc::new(hellas_channel::test_support::context()),
-            },
+            provider_config(root),
             work_mount.clone(),
             setup_mount.clone(),
         )
@@ -2652,11 +2490,6 @@ impl RunningPaidNode {
                     .service(&self.context(), descriptor().channel().id())
                     .unwrap()
                     .is_some()
-                    && self
-                        .setup_mount
-                        .service(&self.context(), proposed().setup_id())
-                        .unwrap()
-                        .is_none()
                 {
                     break;
                 }
@@ -2664,13 +2497,6 @@ impl RunningPaidNode {
             }
         }
         .await;
-        assert!(
-            self.setup_mount
-                .service(&self.context(), proposed().setup_id())
-                .unwrap()
-                .is_none(),
-            "the matching setup is cleared when its channel mounts",
-        );
     }
 
     async fn wait_for_cursor(&self, height: u64) {
@@ -2705,48 +2531,38 @@ impl RunningPaidNode {
     }
 }
 
-async fn run_advertised_paid_exchange(
-    root: &Path,
-    client_root: &Path,
-    policy: ProviderChannelPolicy,
-    contested: bool,
-) {
-    seed_provider_offer(root, PaymentAdmission::Admits(Box::new(policy.clone()))).await;
+async fn run_advertised_paid_exchange(root: &Path, client_root: &Path, contested: bool) {
+    let peer = PeerId::from_bytes(*SecretKey::from_bytes(&[0x62; 32]).public().as_bytes());
+    OfferFixture::first().seed_provider_offer(root, peer).await;
     let source = NodeChain::new();
     let node = RunningPaidNode::start(root, source.clone()).await;
     assert!(
         node.setup_mount
-            .service(&node.context(), proposed().setup_id())
+            .opening(&node.context(), proposed().setup_id())
             .unwrap()
             .is_some(),
         "the runner mounts the exact setup it drives before the first dial",
     );
 
-    let mut caller = client_setup(client_root, policy).await;
-    let first = node
-        .exchange_setup(ExchangeSetupRequest {
-            setup_id: proposed().setup_id().as_bytes().to_vec(),
-            bundle: Vec::new(),
-        })
-        .await;
-    if let Err(error) = apply_setup_exchange(&mut caller, first).await {
-        panic!("WorkSetup round 1 imports the driven provider offer: {error}");
-    }
-    if let Err(error) = caller.propose_payment().await {
-        panic!("the client journals its payment proposal: {error}");
-    }
-    let second = node.exchange_setup(prepare_setup_exchange(&caller)).await;
-    if let Err(error) = apply_setup_exchange(&mut caller, second).await {
-        panic!("WorkSetup round 2 imports the provider countersignature: {error}");
-    }
+    let resources =
+        hellas_channel::test_support::channel::setup_resources(client_root, client()).await;
+    let peer = PeerId::from_bytes([0x63; 32]);
+    let setups = client_config(client_root).setups(Side::A);
+    let created = setups.create(peer, OfferFixture::first().offer(), resources);
+    let (caller, _) = created.await.unwrap();
+    let signed = caller.sign().await.unwrap();
+    let request = signed.request().unwrap();
+    let lost = node.exchange_setup(request.clone()).await;
+    node.wait_for_mount().await;
+    let answer = node.exchange_setup(request).await;
     assert_eq!(
-        caller.state().revision(),
-        Some(3),
-        "both ALPN rounds complete the three-revision setup",
+        answer, lost,
+        "a lost answer is repeated after the channel opened"
     );
+    let signed = caller.accept_exchange(answer).await.unwrap();
+    assert_eq!(signed.bundle().revision(), 3);
     drop(caller);
 
-    node.wait_for_mount().await;
     source.held().height += 1;
     let setup_opens = source
         .submitted()
@@ -2815,14 +2631,13 @@ async fn run_advertised_paid_exchange(
     node.shutdown().await;
 }
 
-/// An empty-root offer traverses the two ALPN setup rounds, the
+/// An empty-root offer traverses the setup ALPN, the
 /// production runner finalizes and mounts it, and a valid paid proposal
 /// reaches that exact service. A second independent offer opens a
 /// contest after mount and proves readiness is re-read per request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn paid_setup_and_accept_reach_the_mounted_services_over_the_advertised_alpns() {
     let fixture = temp();
-    let policy = provider_policy();
     for (name, contested) in [("ready", false), ("contested", true)] {
         let root = fixture.path().join(format!("provider-{name}"));
         let client_root = fixture.path().join(format!("client-{name}"));
@@ -2840,7 +2655,7 @@ async fn paid_setup_and_accept_reach_the_mounted_services_over_the_advertised_al
             entries.next().is_none(),
             "each provider fixture starts from an empty root",
         );
-        run_advertised_paid_exchange(&root, &client_root, policy.clone(), contested).await;
+        run_advertised_paid_exchange(&root, &client_root, contested).await;
     }
 }
 
@@ -2853,7 +2668,7 @@ async fn paid_setup_and_accept_reach_the_mounted_services_over_the_advertised_al
 #[tokio::test]
 async fn a_restart_with_an_open_contest_is_answered_on_the_clock() {
     let dir = temp();
-    write_setup_journal(dir.path()).await;
+    write_setup(dir.path()).await;
     let start_id = write_contested_channel(dir.path()).await;
     let mount = MountedWork::default();
     let mut runner = runner(dir.path(), provider_policy(), &mount).await;
@@ -2911,7 +2726,7 @@ async fn a_restart_with_an_open_contest_is_answered_on_the_clock() {
 #[tokio::test]
 async fn the_paid_work_clock_submits_adjudication_when_consensus_makes_it_due_and_not_before() {
     let dir = temp();
-    write_setup_journal(dir.path()).await;
+    write_setup(dir.path()).await;
     let start_id = write_contested_channel(dir.path()).await;
     let mount = MountedWork::default();
     let mut runner = runner(dir.path(), provider_policy(), &mount).await;
@@ -2970,7 +2785,7 @@ async fn the_paid_work_clock_submits_adjudication_when_consensus_makes_it_due_an
 #[tokio::test]
 async fn recovery_answers_a_contest_when_its_peer_route_is_already_mounted() {
     let existing = temp();
-    write_setup_journal(existing.path()).await;
+    write_setup(existing.path()).await;
     write_contested_channel(existing.path()).await;
     let routes = MountedWork::default();
     let _existing_runner = runner(existing.path(), provider_policy(), &routes).await;
@@ -2983,7 +2798,7 @@ async fn recovery_answers_a_contest_when_its_peer_route_is_already_mounted() {
         .unwrap();
 
     let recovered = temp();
-    write_setup_journal(recovered.path()).await;
+    write_setup(recovered.path()).await;
     let start = write_contested_channel(recovered.path()).await;
     let mount = MountedWork::default();
     mount.mount(first_route_peer(), &occupied).await.unwrap();
@@ -3009,11 +2824,11 @@ async fn recovery_answers_a_contest_when_its_peer_route_is_already_mounted() {
 #[tokio::test]
 async fn a_close_no_source_retains_settles_unverified_and_retires_the_channel() {
     let dir = temp();
-    write_setup_journal(dir.path()).await;
+    write_setup(dir.path()).await;
     write_contested_channel(dir.path()).await;
     let mount = MountedWork::default();
     let content = hellas_channel::test_support::channel::content_store(dir.path()).await;
-    let setups = MountedSetup::with_content_store(content.clone());
+    let setups = MountedSetup::new(content.clone());
     let mut runner = discover_two_route_runner(dir.path(), &mount, &setups, &content).await;
     let service = mount
         .service(
@@ -3037,7 +2852,7 @@ async fn a_close_no_source_retains_settles_unverified_and_retires_the_channel() 
         hellas_channel::test_support::channel::now_ms(),
         None,
         None,
-        BTreeSet::new(),
+        true,
     )
     .unwrap()]);
 
@@ -3061,7 +2876,7 @@ async fn a_close_no_source_retains_settles_unverified_and_retires_the_channel() 
         receipt,
         Some(hellas_channel::work_store::ReceiptSettlement::Unverifiable)
     );
-    assert_eq!(runner.journal_count(), 0);
+    assert_eq!(runner.clock_count(), 0);
     assert!(
         mount
             .service(
@@ -3074,11 +2889,11 @@ async fn a_close_no_source_retains_settles_unverified_and_retires_the_channel() 
     let recovered = discover_two_route_runner(
         dir.path(),
         &MountedWork::default(),
-        &MountedSetup::with_content_store(content.clone()),
+        &MountedSetup::new(content.clone()),
         &content,
     )
     .await;
-    assert_eq!(recovered.journal_count(), 0);
+    assert_eq!(recovered.clock_count(), 0);
     let reads = chain.snapshot_reads();
     assert!(runner.tick(&chain).await);
     assert_eq!(
@@ -3091,7 +2906,7 @@ async fn a_close_no_source_retains_settles_unverified_and_retires_the_channel() 
 #[tokio::test]
 async fn the_paid_work_clock_starts_an_expired_channel() {
     let dir = temp();
-    write_setup_journal(dir.path()).await;
+    write_setup(dir.path()).await;
     let mount = MountedWork::default();
     let mut runner = runner(dir.path(), provider_policy(), &mount).await;
     let chain = Chain::single();
@@ -3110,7 +2925,7 @@ async fn the_paid_work_clock_starts_an_expired_channel() {
 #[tokio::test]
 async fn the_clock_serves_work_from_the_channel_it_was_handed() {
     let dir = temp();
-    write_setup_journal(dir.path()).await;
+    write_setup(dir.path()).await;
     let mount = MountedWork::default();
     let mut runner = runner(dir.path(), provider_policy(), &mount).await;
     let chain = Chain::single();
@@ -3147,7 +2962,7 @@ async fn the_clock_serves_work_from_the_channel_it_was_handed() {
     assert_eq!(
         edge,
         setup_edge(),
-        "the mount is the channel the setup journal names",
+        "the mount is the channel the opening names",
     );
     let mounted: WithTrailer<AdmitCertificateResponse> = service
         .admit_certificate(
@@ -3195,7 +3010,7 @@ fn the_clock_resumes_an_accepted_job_after_restart() {
     };
     let first_process = runtime();
     let work_id = first_process.block_on(async {
-        write_setup_journal(dir.path()).await;
+        write_setup(dir.path()).await;
         let work_id = write_accepted_channel(dir.path()).await;
         let mount = MountedWork::with_backend(AnsweringPaidBackend {
             calls: Arc::clone(&calls),
@@ -3380,7 +3195,7 @@ async fn paused_result_stream_stops_when_the_observer_shuts_down() {
 
 async fn open_result_stream_stops(shutdown: bool) {
     let dir = temp();
-    write_setup_journal(dir.path()).await;
+    write_setup(dir.path()).await;
     let work_id = write_accepted_channel(dir.path()).await;
     let backend = BlockingPaidBackend::new();
     let mount = MountedWork::with_backend(backend.clone());
@@ -3477,7 +3292,7 @@ async fn open_result_stream_stops(shutdown: bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_clock_does_not_starve_the_request_path() {
     let dir = temp();
-    write_setup_journal(dir.path()).await;
+    write_setup(dir.path()).await;
     let backend = BlockingPaidBackend::new();
     let mount = MountedWork::with_backend(backend.clone());
     let mut runner = runner(dir.path(), provider_policy(), &mount).await;
@@ -3545,7 +3360,7 @@ async fn the_clock_does_not_starve_the_request_path() {
 #[tokio::test]
 async fn a_clean_shutdown_leaves_a_replayable_journal() {
     let dir = temp();
-    write_setup_journal(dir.path()).await;
+    write_setup(dir.path()).await;
     let start_id = write_contested_channel(dir.path()).await;
     let mount = MountedWork::default();
     let runner = runner(dir.path(), provider_policy(), &mount).await;
@@ -3619,21 +3434,10 @@ async fn a_clean_shutdown_leaves_a_replayable_journal() {
     // The fixture owns the content pool; the production clock reuses its
     // caller's pool across restarts. Finish this fixture's physical handoff.
     content.close().await;
-    // Both files are released, and both replay to what the clock left in them.
-    let location = StoreLocation::for_test(&provider_journals(dir.path()));
-    let setup = match SetupStore::open(
-        &location,
-        network(),
-        proposed().setup_id(),
-        Side::B,
-        &Secp256k1Verifier::new(),
-    )
-    .await
-    {
-        Ok(store) => store,
-        Err(error) => panic!("the setup journal reopens after a clean stop: {error}"),
-    };
-    assert_eq!(setup.state().end(), Some(SetupEnd::Complete));
+    // Both are released, and both hold what the clock left in them.
+    let config = provider_config(dir.path());
+    let setup = config.setups().get(proposed().setup_id()).await.unwrap();
+    assert!(setup.unwrap().origin().is_some());
 
     let channel = open_channel(dir.path()).await;
     assert_eq!(
@@ -3763,7 +3567,7 @@ async fn a_held_read_is_abandoned_at_the_age_bound_and_every_channel_advances() 
     second.write_completed_setup(dir.path()).await;
     let mount = MountedWork::default();
     let content = hellas_channel::test_support::channel::content_store(dir.path()).await;
-    let setups = MountedSetup::with_content_store(content.clone());
+    let setups = MountedSetup::new(content.clone());
     let mut runner = discover_two_route_runner(dir.path(), &mount, &setups, &content).await;
     let source = Chain::after_mount(&mut runner, &[first, second]).await;
     let entered = Arc::new(Semaphore::new(0));
@@ -3856,7 +3660,7 @@ async fn one_peer_routes_distinct_channels_without_crossing_journals() {
     second.write_completed_setup(root.path()).await;
     let original = MountedWork::default();
     let content = hellas_channel::test_support::channel::content_store(root.path()).await;
-    let setup = MountedSetup::with_content_store(content.clone());
+    let setup = MountedSetup::new(content.clone());
     let mut runner = discover_two_route_runner(root.path(), &original, &setup, &content).await;
     let source = Chain::after_mount(&mut runner, &[first, second]).await;
     assert!(runner.tick(&source).await);
@@ -4024,7 +3828,7 @@ async fn grant_and_paid_work_share_a_peer_but_never_a_journal() {
         hellas_channel::test_support::enrollment(key, key, transport.into_bytes(), [7; 32])
     }
     let root = temp();
-    write_setup_journal(root.path()).await;
+    write_setup(root.path()).await;
     let calls = Arc::new(AtomicUsize::new(0));
     let backend = Backend {
         calls: calls.clone(),
@@ -4265,17 +4069,6 @@ async fn offline_startup_restores_retained_pins_and_output_before_the_global_bar
     let journals = StoreLocation::for_test(&provider_journals(root.path()));
     let offer = OfferFixture::first();
     offer.write_completed_setup(root.path()).await;
-    let setup = SetupStore::open(
-        &journals,
-        network(),
-        offer.proposed().setup_id(),
-        Side::B,
-        &Secp256k1Verifier::new(),
-    )
-    .await
-    .unwrap();
-    let origin = setup.state().origin().unwrap();
-    drop(setup);
     let descriptor = offer.descriptor();
     let channel = descriptor.channel().clone();
     let payment = offer.live_payment();
@@ -4284,7 +4077,7 @@ async fn offline_startup_restores_retained_pins_and_output_before_the_global_bar
         &journals,
         channel.clone(),
         Side::B,
-        origin,
+        origin(),
         node.clone(),
         &Secp256k1Verifier::new(),
     )
@@ -4400,20 +4193,12 @@ async fn offline_startup_restores_retained_pins_and_output_before_the_global_bar
     .unwrap();
     assert!(node.collect(&Scope::Owner).await.is_err());
     let mounted = MountedWork::default();
-    let setups = MountedSetup::with_content_store(node.clone());
+    let setups = MountedSetup::new(node.clone());
     // No chain source is supplied to discovery. All storage obligations must
     // already be restored while every service still lacks fresh readiness.
-    let mut runner = WorkRunner::discover(
-        WorkRunnerConfig {
-            chain: crate::test_support::chain_dir(root.path(), network()),
-            settlement_key: provider(),
-            context: std::sync::Arc::new(hellas_channel::test_support::context()),
-        },
-        mounted.clone(),
-        setups,
-    )
-    .await
-    .unwrap();
+    let mut runner = WorkRunner::discover(provider_config(root.path()), mounted.clone(), setups)
+        .await
+        .unwrap();
     assert_eq!(runner.channel_count(), 1);
     assert!(node.collect(&Scope::Owner).await.is_err());
     let pins = node
@@ -4471,13 +4256,9 @@ async fn offline_startup_restores_retained_pins_and_output_before_the_global_bar
     std::fs::copy(&canonical, &duplicate).unwrap();
     let node = hellas_channel::test_support::channel::content_store(root.path()).await;
     let duplicate_result = WorkRunner::discover(
-        WorkRunnerConfig {
-            chain: crate::test_support::chain_dir(root.path(), network()),
-            settlement_key: provider(),
-            context: std::sync::Arc::new(hellas_channel::test_support::context()),
-        },
+        provider_config(root.path()),
         MountedWork::default(),
-        MountedSetup::with_content_store(node.clone()),
+        MountedSetup::new(node.clone()),
     )
     .await;
     assert!(
@@ -4487,57 +4268,20 @@ async fn offline_startup_restores_retained_pins_and_output_before_the_global_bar
     node.close().await;
     drop(node);
     std::fs::remove_file(duplicate).unwrap();
-    // A surviving channel checkpoint must never be skipped merely because its
-    // signed setup descriptor is no longer discoverable under the node root.
-    let setup_stem = Journal::stems(&journals)
-        .unwrap()
-        .into_iter()
-        .find(|stem| stem.starts_with("setup-"))
-        .unwrap();
-    let setup_path = Journal::path(&journals, &setup_stem);
-    std::fs::rename(&setup_path, setup_path.with_extension("held-aside")).unwrap();
-    let node = hellas_channel::test_support::channel::content_store(root.path()).await;
-    let recovered = WorkRunner::discover(
-        WorkRunnerConfig {
-            chain: crate::test_support::chain_dir(root.path(), network()),
-            settlement_key: provider(),
-            context: std::sync::Arc::new(hellas_channel::test_support::context()),
-        },
-        MountedWork::default(),
-        MountedSetup::with_content_store(node.clone()),
-    )
-    .await;
-    assert!(matches!(
-        recovered,
-        Err(crate::paid_provider::PaidProviderError::UnmatchedChannel { .. })
-    ));
-    assert!(node.collect(&Scope::Owner).await.is_err());
-    node.close().await;
 }
 
 async fn write_half_signed_client_job(
     offer: OfferFixture,
-    path: &StoreLocation,
+    config: &WorkConfig,
     node: &hellas_store::content::DiskStore,
-) {
+) -> StoreLocation {
     let verifier = Secp256k1Verifier::new();
-    offer.write_completed_client_setup(path).await;
-    let setup = SetupStore::open_existing(
-        path,
-        network(),
-        offer.proposed().setup_id(),
-        Side::A,
-        &verifier,
-    )
-    .await
-    .unwrap();
-    let origin = setup.state().origin().unwrap();
-    drop(setup);
+    let journals = offer.write_completed_client_setup(config).await;
     let mut journal = ChannelStore::open(
-        path,
+        &journals,
         offer.descriptor().channel().clone(),
         Side::A,
-        origin,
+        offer.origin(),
         node.clone(),
         &verifier,
     )
@@ -4575,59 +4319,32 @@ async fn write_half_signed_client_job(
         journal.state().job_by_id(work).unwrap().phase(),
         hellas_channel::work_store::JobPhase::HalfSigned
     );
+    journals
 }
 
 #[tokio::test]
-async fn offline_client_roots_restore_all_half_signed_obligations_before_collection() {
-    use hellas_store::content::{
-        ContentStore as _, Cursor, DiskStore, IndexMode, Reservations, Scope,
-    };
+async fn offline_clients_restore_all_half_signed_obligations_before_collection() {
+    use hellas_channel::test_support::channel::content_store;
+    use hellas_store::content::{ContentStore as _, Cursor, Scope};
     let root = temp();
-    let paths = [
-        StoreLocation::for_test(&root.path().join("client-one")),
-        StoreLocation::for_test(&root.path().join("client-two")),
-    ];
+    let config = client_config(root.path());
     let offers = [OfferFixture::first(), OfferFixture::second()];
-    let node = DiskStore::open(
-        StoreLocation::for_test(&root.path().join("shared-content")),
-        vec![],
-        IndexMode::Resume,
-        None,
-        Reservations::ram(hellas_channel::content::DEFAULT_MAX_STAGING_BYTES),
-        false,
-    )
-    .await
-    .unwrap();
+    let node = content_store(root.path()).await;
     node.finish_recovery().await.unwrap();
-    let verifier = Secp256k1Verifier::new();
-    for (offer, path) in offers.into_iter().zip(&paths) {
-        write_half_signed_client_job(offer, path, &node).await;
+    for offer in offers {
+        write_half_signed_client_job(offer, &config, &node).await;
     }
     let before = node.stats().unwrap().outstanding;
     assert!(before > 0);
     node.close().await;
     drop(node);
-    let node = DiskStore::open(
-        StoreLocation::for_test(&root.path().join("shared-content")),
-        vec![],
-        IndexMode::Resume,
-        None,
-        Reservations::ram(hellas_channel::content::DEFAULT_MAX_STAGING_BYTES),
-        false,
-    )
-    .await
-    .unwrap();
+    let node = content_store(root.path()).await;
     assert_eq!(node.stats().unwrap().outstanding, 0);
-    for (index, path) in paths.iter().enumerate() {
-        crate::paid_client::recover_content(path, network(), &node)
-            .await
-            .unwrap();
-        assert!(node.collect(&Scope::Owner).await.is_err());
-        assert_eq!(
-            node.stats().unwrap().outstanding,
-            before / 2 * (index as u64 + 1)
-        );
-    }
+    crate::paid_client::recover_content(&config, &node)
+        .await
+        .unwrap();
+    assert!(node.collect(&Scope::Owner).await.is_err());
+    assert_eq!(node.stats().unwrap().outstanding, before);
     assert_eq!(
         node.pins(&Scope::Owner, "channel/", Cursor::default())
             .await
@@ -4638,23 +4355,17 @@ async fn offline_client_roots_restore_all_half_signed_obligations_before_collect
     );
     node.finish_recovery().await.unwrap();
     assert_eq!(node.collect(&Scope::Owner).await.unwrap().bytes, 0);
-    // Offline handles are gone. Canonical online reopening reuses reservations
-    // rather than doubling them; no chain source was contacted to reach this gate.
-    for (offer, path) in offers.into_iter().zip(&paths) {
-        let setup = SetupStore::open_existing(
-            path,
-            network(),
-            offer.proposed().setup_id(),
-            Side::A,
-            &verifier,
-        )
-        .await
-        .unwrap();
+    // The offline handles are gone. Reopening a channel online reuses its
+    // reservations rather than doubling them.
+    let verifier = Secp256k1Verifier::new();
+    let mut journals = None;
+    for opening in config.setups(Side::A).all().await.unwrap() {
+        let root = crate::paid_client::journal_root(&config, &opening).unwrap();
         let journal = ChannelStore::open_existing(
-            path,
-            offer.descriptor().channel().clone(),
+            &root,
+            opening.descriptor().channel().clone(),
             Side::A,
-            setup.state().origin().unwrap(),
+            opening.origin().unwrap(),
             node.clone(),
             &verifier,
         )
@@ -4662,7 +4373,7 @@ async fn offline_client_roots_restore_all_half_signed_obligations_before_collect
         .unwrap();
         assert_eq!(node.stats().unwrap().outstanding, before);
         drop(journal);
-        drop(setup);
+        journals = Some(root);
     }
     node.close().await;
     drop(node);
@@ -4671,36 +4382,20 @@ async fn offline_client_roots_restore_all_half_signed_obligations_before_collect
         provider_coin: 0xa3,
         payment_coin: 0xb3,
     };
-    let node = DiskStore::open(
-        StoreLocation::for_test(&root.path().join("shared-content")),
-        vec![],
-        IndexMode::Resume,
-        None,
-        Reservations::ram(hellas_channel::content::DEFAULT_MAX_STAGING_BYTES),
-        false,
-    )
-    .await
-    .unwrap();
+    let node = content_store(root.path()).await;
     let journal = ChannelStore::open(
-        &paths[1],
+        &journals.unwrap(),
         orphan.descriptor().channel().clone(),
         Side::A,
-        hellas_channel::work_store::SetupOrigin {
-            edge: orphan.edge(),
-            height: ORIGIN,
-            payload: payload_at(ORIGIN),
-        },
+        orphan.origin(),
         node.clone(),
         &verifier,
     )
     .await
     .unwrap();
     drop(journal);
-    crate::paid_client::recover_content(&paths[0], network(), &node)
-        .await
-        .unwrap();
     assert!(matches!(
-        crate::paid_client::recover_content(&paths[1], network(), &node).await,
+        crate::paid_client::recover_content(&config, &node).await,
         Err(crate::paid_client::PaidClientError::UnmatchedChannel { .. })
     ));
     assert!(node.collect(&Scope::Owner).await.is_err());
@@ -4711,10 +4406,10 @@ async fn offline_client_roots_restore_all_half_signed_obligations_before_collect
 async fn provider_stop_waits_for_unaccepted_content_and_reopens_with_old_handlers_alive() {
     use hellas_store::content::{ContentStore as _, Error, PinName, Scope};
     let dir = temp();
-    write_setup_journal(dir.path()).await;
+    write_setup(dir.path()).await;
     let content = hellas_channel::test_support::channel::content_store(dir.path()).await;
     let mount = MountedWork::default();
-    let setup = MountedSetup::with_content_store(content.clone());
+    let setup = MountedSetup::new(content.clone());
     let mut runner = discover_two_route_runner(dir.path(), &mount, &setup, &content).await;
     let source = Chain::after_mount(&mut runner, &[OfferFixture::first()]).await;
     let (stop, stopped) = oneshot::channel();
@@ -4815,7 +4510,7 @@ async fn provider_stop_waits_for_unaccepted_content_and_reopens_with_old_handler
     assert_eq!(content.ram_pool().held(), 0);
 
     let next = MountedWork::default();
-    let setup = MountedSetup::with_content_store(content.clone());
+    let setup = MountedSetup::new(content.clone());
     let mut restarted = discover_two_route_runner(dir.path(), &next, &setup, &content).await;
     assert!(restarted.tick(&source).await);
     let reopened = next
@@ -4846,46 +4541,4 @@ async fn provider_stop_waits_for_unaccepted_content_and_reopens_with_old_handler
         .await
         .unwrap();
     content.close().await;
-}
-
-#[test]
-fn client_open_recovers_a_journal_created_before_store_lock_acquisition() {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .max_blocking_threads(1)
-        .build()
-        .unwrap()
-        .block_on(async {
-            let root = temp();
-            let chain = crate::test_support::chain_dir(root.path(), network());
-            let content = crate::chain_home::open_client_content(&chain)
-                .await
-                .unwrap();
-            let pending = StoreLocation::for_test(&root.path().join("pending-journal"));
-            write_half_signed_client_job(OfferFixture::first(), &pending, &content).await;
-            let outstanding = content.stats().unwrap().outstanding;
-            assert!(outstanding > 0);
-            content.close().await;
-
-            // Hold the only blocking worker: DiskStore::open has started, but
-            // cannot acquire its OS lock until this worker is released.
-            let (entered, ready) = tokio::sync::oneshot::channel();
-            let (release, held) = std::sync::mpsc::channel();
-            let worker = tokio::task::spawn_blocking(move || {
-                entered.send(()).unwrap();
-                held.recv().unwrap();
-            });
-            ready.await.unwrap();
-            let opening = crate::chain_home::open_client_content(&chain);
-            tokio::pin!(opening);
-            assert!(futures::poll!(&mut opening).is_pending());
-            let destination = chain.client_journals("late-provider");
-            std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
-            std::fs::rename(&pending, &destination).unwrap();
-            release.send(()).unwrap();
-            worker.await.unwrap();
-            let content = opening.await.unwrap();
-            assert_eq!(content.stats().unwrap().outstanding, outstanding);
-            content.close().await;
-        });
 }

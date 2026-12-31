@@ -17,11 +17,11 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use crate::model::setup::{
-    ReadyChannel, WorkChannelConfig, WorkChannelDescriptor, payment_terms_hash,
-};
+use crate::model::setup::{ProviderChannelPolicy, ReadyChannel, WorkChannelDescriptor};
 use crate::model::work::{PaidChannelPolicy, private_policy_commitment};
-use crate::work_store::{ChannelRecord, ChannelStore, SetupOrigin};
+use crate::work_store::{
+    ChannelRecord, ChannelStore, SetupDriver, SetupOrigin, SetupResources, SetupState, Setups,
+};
 use hellas_auth::{Digest, ProducerSigningKey, PublicKey};
 use hellas_kernel::{
     BlockHeight, Decode as _, Edge, EdgeId, Fees, NetworkId, Parties, PartyKeys, Secp256k1Signer,
@@ -266,8 +266,8 @@ pub fn payment_terms() -> ChannelTerms {
     }
 }
 
-pub fn provider_policy() -> crate::model::setup::ProviderChannelPolicy {
-    crate::model::setup::ProviderChannelPolicy {
+pub fn provider_policy() -> ProviderChannelPolicy {
+    ProviderChannelPolicy {
         network: network(),
         policy_salt: SALT,
         channel_policy: channel_policy(),
@@ -283,6 +283,21 @@ pub fn setup_offer() -> crate::model::bundle::ChannelSetup {
         [1, 2].map(|byte| List::take([CoinId::from_bytes([byte; 32]); MAX_PARTY_INPUTS], 1));
     crate::model::bundle::ChannelSetup::offer(network(), Funding::new(a, b), payment_terms())
         .unwrap()
+}
+
+/// `proposal` as [`provider`] offers it.
+pub fn signed_offer(
+    proposal: crate::model::bundle::ChannelSetup,
+    policy: crate::model::setup::ProviderChannelPolicy,
+) -> crate::model::offer::SignedPaidOffer {
+    let key = provider_producer();
+    let offer = crate::model::offer::PaidOffer {
+        provider: super::enrollment(&key, &key, [0x62; 32], [3; 32]),
+        proposal,
+        policy,
+        addresses: vec!["127.0.0.1:9000".into()],
+    };
+    crate::model::offer::SignedPaidOffer::sign(offer, &provider()).unwrap()
 }
 
 /// The three signed stages of one funded channel handshake.
@@ -404,7 +419,7 @@ pub fn payment_object_for(terms: ChannelTerms) -> Edge {
     bytes.extend(encode_kernel(&Fees::ZERO));
     bytes.extend(encode_kernel(&terms.rent_until().unwrap()));
     bytes.extend(encode_kernel(&terms.parties));
-    bytes.extend(payment_terms_hash(terms).as_bytes());
+    bytes.extend(terms.hash().as_bytes());
     bytes.push(CHANNEL_CLOSES);
     Edge::decode_exact(&bytes).unwrap()
 }
@@ -722,16 +737,12 @@ pub fn descriptor() -> WorkChannelDescriptor {
 }
 
 pub fn descriptor_with(policy: InvocationPolicy) -> WorkChannelDescriptor {
-    let config = WorkChannelConfig {
-        fixed_price: fixed_price(),
-        network: network(),
-        edge: edge(),
-        payment_terms: payment_terms(),
-        policy_salt: SALT,
-        channel_policy: channel_policy(),
+    let policy = ProviderChannelPolicy {
         invocation_policy: policy,
+        fixed_price: fixed_price(),
+        ..provider_policy()
     };
-    match WorkChannelDescriptor::open(config) {
+    match policy.admit(edge(), payment_terms()) {
         Ok(descriptor) => descriptor,
         Err(error) => panic!("the fixture channel opens: {error}"),
     }
@@ -996,42 +1007,6 @@ impl Default for AnsweringBackend {
     }
 }
 
-pub fn serve_setup(
-    transport: MuxTransport,
-    service: crate::work_handshake::SetupService,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let server = hellas_rpc::services::work_setup::WorkSetupServer(service);
-        while let Ok(Some(inbound)) = transport.accept().await {
-            let _ = Dispatcher::<MuxTransport>::dispatch(&server, inbound).await;
-        }
-    })
-}
-
-pub async fn exchange_setup(
-    service: &crate::work_handshake::SetupService,
-    edge: EdgeId,
-    bundle: Vec<u8>,
-) -> Vec<u8> {
-    use hellas_rpc::pb::work::{ExchangeSetupRequest, exchange_setup_response::Outcome};
-    use hellas_rpc::services::work_setup::WorkSetupHandler;
-    let answered = WorkSetupHandler::exchange_setup(
-        service,
-        ExchangeSetupRequest {
-            setup_id: edge.as_bytes().to_vec(),
-            bundle,
-        },
-        hellas_wire::TransportContext::default(),
-    )
-    .await
-    .expect("the setup handler answers");
-    let response: hellas_rpc::call::WithTrailer<_> = answered.into();
-    match response.response.outcome {
-        Some(Outcome::Advanced(advanced)) => advanced.bundle,
-        other => panic!("expected an advanced revision, got {other:?}"),
-    }
-}
-
 pub fn transcript_chunks(
     request: &InvocationRequest,
     chunks: &[&[u32]],
@@ -1068,16 +1043,28 @@ pub fn ready_of(descriptor: &WorkChannelDescriptor, height: u64) -> ReadyChannel
     }
 }
 
-pub async fn open_setup_store(
-    root: &std::path::Path,
-    network: NetworkId,
-    edge: EdgeId,
-    side: Side,
-) -> crate::work_store::SetupStore {
-    let location = StoreLocation::for_test(root);
-    crate::work_store::SetupStore::open(&location, network, edge, side, &Secp256k1Verifier::new())
-        .await
-        .expect("the setup journal opens")
+/// The openings one side keeps in the home at `root`.
+pub fn setups(root: &std::path::Path, side: Side) -> Setups {
+    let home = hellas_storage::home::HomeDatabase::at(&StoreLocation::for_test(root));
+    Setups::new(home, SALT, side)
+}
+
+/// What the endpoint that signs with `signer` drives its openings with.
+pub async fn setup_resources(root: &std::path::Path, signer: Secp256k1Signer) -> SetupResources {
+    SetupResources {
+        signer,
+        journals: StoreLocation::for_test(root),
+        content: content_store(root).await,
+    }
+}
+
+/// Saves `bundle` as if the other side had just sent it.
+pub async fn receive_setup(
+    driver: &SetupDriver,
+    bundle: crate::model::bundle::ChannelSetup,
+) -> SetupState {
+    let (state, ()) = driver.step(|state| state.extend(bundle)).await.unwrap();
+    state
 }
 
 /// A Fetch invocation on the same financial channel, with ephemeral content.

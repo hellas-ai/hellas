@@ -9,11 +9,7 @@ pub(super) struct Head {
 }
 
 pub(super) trait Read {
-    async fn head(
-        &mut self,
-        directory: &StoreLocation,
-        path: &Path,
-    ) -> Result<Option<Head>, JournalError>;
+    async fn head(&mut self, path: &Path) -> Result<Option<Head>, JournalError>;
     async fn records(&mut self) -> Result<Vec<Vec<u8>>, JournalError>;
 }
 
@@ -47,7 +43,7 @@ where
         }
         let mut reader = self.0.read().await?;
         let head = reader
-            .head(directory, path)
+            .head(path)
             .await?
             .ok_or_else(|| JournalError::Missing {
                 directory: directory.to_path_buf(),

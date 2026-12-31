@@ -128,10 +128,9 @@ mod tests {
     use commonware_glue::stateful::db::{DatabaseSet, Merkleized as _, Unmerkleized as _};
     use commonware_runtime::{Handle, Supervisor as _};
     use hellas_channel::test_support::current;
-    use hellas_channel::work_open::{SetupDriveError, SetupProgress, advance_setup, setup_query};
-    use hellas_kernel::{
-        BlockHash, BlockHeight, Context as KernelContext, Secp256k1Verifier, Side,
-    };
+    use hellas_channel::work_open::{SetupAdvance, SetupDriveError};
+    use hellas_channel::work_store::SetupOrigin;
+    use hellas_kernel::{BlockHash, BlockHeight, Context as KernelContext, Side};
 
     struct RefusingSink;
     impl TxSink for RefusingSink {
@@ -275,17 +274,13 @@ mod tests {
             let mut chain = Chain::start(runtime, "paid_setup_recovery").await;
             chain.seal().await;
             let blocks = WorkBlocks::new(chain.light_client());
-            let (setup, descriptor) = test_channel::offer(&chain.allocations);
+            let offer = test_channel::offer(&chain.allocations);
             let a = tempfile::tempdir().unwrap();
             let b = tempfile::tempdir().unwrap();
-            let mut payer = test_channel::journal(a.path(), Side::A, &setup, &descriptor).await;
-            let mut worker = test_channel::journal(b.path(), Side::B, &setup, &descriptor).await;
-            let verifier = Secp256k1Verifier::new();
-            let query = setup_query(worker.state()).unwrap();
-            let keys = WorkChannelQuery {
-                edge: query.edge,
-                funding: query.funding.clone(),
-            };
+            let payer = test_channel::opening(a.path(), Side::A, &offer).await;
+            let worker = test_channel::opening(b.path(), Side::B, &offer).await;
+            let query = worker.query().clone();
+            let keys = WorkChannelQuery::from(&query);
             assert!(matches!(
                 blocks
                     .clone()
@@ -301,24 +296,15 @@ mod tests {
                 .unwrap()
                 .finalized_setup(&query)
                 .unwrap();
-            assert_eq!(before.live_funding, query.funding);
+            assert!(before.funded);
             assert!(matches!(
-                advance_setup(&before, &RefusingSink, &mut worker, &verifier, current()).await,
+                worker.advance(&before, &RefusingSink, current()).await,
                 Err(SetupDriveError::Source(_))
             ));
-            assert!(worker.state().open_submission_pending());
-            worker.close().await;
-            drop(worker);
-            let mut worker = test_channel::reopen(b.path(), Side::B, &setup).await;
-            assert_eq!(
-                advance_setup(&before, &blocks, &mut worker, &verifier, current())
-                    .await
-                    .unwrap()
-                    .progress,
-                SetupProgress::Submitted {
-                    outcome: SubmitTxOutcome::Enqueued
-                }
-            );
+            assert!(matches!(
+                worker.advance(&before, &blocks, current()).await.unwrap(),
+                SetupAdvance::Submitted(SubmitTxOutcome::Enqueued)
+            ));
             let opened = chain.seal().await;
             assert_eq!(opened.txs().len(), 1);
             let read = blocks
@@ -328,20 +314,23 @@ mod tests {
                 .unwrap()
                 .finalized_setup(&query)
                 .unwrap();
-            assert!(read.live_funding.is_empty());
-            let expected = hellas_channel::work_store::SetupOrigin {
-                edge: setup.edge(),
+            assert!(!read.funded);
+            let expected = SetupOrigin {
+                edge: query.edge,
                 height: 2,
                 payload: opened.digest().into(),
             };
-            for store in [&mut payer, &mut worker] {
-                let result = advance_setup(&read, &blocks, store, &verifier, current())
-                    .await
-                    .unwrap();
-                assert_eq!(result.progress, SetupProgress::Complete(expected));
-                assert_eq!(result.mounted.unwrap().state().side(), store.side());
+            for store in [&payer, &worker] {
+                let advance = store.advance(&read, &blocks, current()).await.unwrap();
+                let SetupAdvance::Mounted { origin, channel } = advance else {
+                    panic!("the live channel is mounted")
+                };
+                assert_eq!(origin, expected);
+                let state = store.state().await.unwrap();
+                assert_eq!(channel.state().side(), state.side());
+                let ready = state.descriptor().check_ready(&read.observed_channel());
+                assert!(ready.is_ok());
             }
-            assert!(descriptor.check_ready(&read.observed_channel()).is_ok());
             chain.shutdown().await;
         });
     }

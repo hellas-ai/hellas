@@ -293,16 +293,6 @@ async fn check_other_enrollment_refused(
         approvals.0.lock().unwrap().is_empty(),
         "another enrollment never reaches funding"
     );
-    assert!(
-        hellas_channel::work_store::discover_setups(
-            &elsewhere.journal_root(),
-            elsewhere.config.network()
-        )
-        .await
-        .unwrap()
-        .setups
-        .is_empty()
-    );
 }
 
 /// A job naming a contract the provider's policy does not admit: the
@@ -442,8 +432,20 @@ fn work_policy() -> InvocationPolicy {
     paid_terms(None)
 }
 
-fn work_config(devnet: &Devnet, journal_root: std::path::PathBuf) -> WorkConfig {
-    WorkConfig::from_chain_dir(devnet.chain_dir(&journal_root, 0)).unwrap()
+fn work_config(devnet: &Devnet, home: std::path::PathBuf) -> WorkConfig {
+    on_chain(devnet.chain_dir(&home, 0))
+}
+
+/// Paid work on `chain`, with the openings of the home it is in.
+fn on_chain(chain: hellas_chain::chain_dir::ChainDir) -> WorkConfig {
+    let database = hellas_storage::home::HomeDatabase::at(chain.home());
+    WorkConfig::from_chain_dir(chain, database).unwrap()
+}
+
+/// The channels this client's home opened.
+async fn openings(options: &PaidWorkOptions) -> Vec<hellas_channel::work_store::SetupState> {
+    let setups = options.config.setups(hellas_kernel::Side::A);
+    setups.all().await.unwrap()
 }
 
 fn paid_policy() -> hellas_channel::model::paid_policy::PaidPolicy {
@@ -582,7 +584,7 @@ async fn start_provider_for(
             request_timeouts: Default::default(),
             context: hellas_channel::test_support::context(),
             prover: Some(Arc::new(SoftwareRoot)),
-            home: location,
+            database: hellas_storage::home::HomeDatabase::at(&location),
             signer,
             transport: identity.transport_key(),
             settlement: Secp256k1Signer::from_secret_scalar(identity.node_secret_bytes()).unwrap(),
@@ -934,16 +936,7 @@ async fn check_gateway_quote(
         Arc::new(hellas_auth::ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap()),
         hellas_channel::test_support::context(),
     );
-    let setups = async || {
-        hellas_channel::work_store::discover_setups(
-            &options.journal_root(),
-            options.config.network(),
-        )
-        .await
-        .unwrap()
-        .setups
-        .len()
-    };
+    let setups = async || openings(options).await.len();
     let before = setups().await;
 
     assert!(
@@ -1043,7 +1036,7 @@ async fn payer_daemon_options(case: &PaidScenario<()>) -> hellas_sdk::daemon::Op
         request_timeouts: Default::default(),
         context: hellas_channel::test_support::context(),
         prover: None,
-        home: StoreLocation::for_test(&case.client_home),
+        database: case.options.config.database.clone(),
         signer: Arc::new(ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap()),
         transport: case.client_transport.clone(),
         settlement: client_settlement(),
@@ -1175,13 +1168,7 @@ async fn paid_fixture_for(
             .unwrap();
             assert_eq!(quote.funding_value, CLIENT_FUNDING);
             assert_eq!(quote.terms.side[0].cap, PRICE * 10);
-            let journals = hellas_channel::work_store::discover_setups(
-                &options.journal_root(),
-                options.config.network(),
-            )
-            .await
-            .unwrap();
-            assert!(journals.setups.is_empty() && journals.unidentified.is_empty());
+            assert!(openings(options).await.is_empty());
             if check_gateway {
                 Box::pin(check_gateway_quote(options, owner.clone())).await;
             }
@@ -1359,12 +1346,8 @@ async fn paid_fixture_with<Q>(
     )
     .unwrap();
     let client_home = root.path().join("requester");
-    let mut client_config = config.clone();
-    client_config.chain = devnet.chain_dir(&client_home, 0);
-    client_config.chain = client_config
-        .chain
-        .with_validators(relays.urls.clone())
-        .unwrap();
+    let client_chain = devnet.chain_dir(&client_home, 0);
+    let client_config = on_chain(client_chain.with_validators(relays.urls.clone()).unwrap());
     let provider_address =
         hellas_sdk::client::ProviderAddress::of(&provider_enrollment(&identity)).unwrap();
     let options = PaidWorkOptions {
@@ -2060,8 +2043,7 @@ async fn paid_finish(case: PaidScenario) {
     second.shutdown().await;
     drop(second);
     let retained = hellas_sdk::paid_client::retained_settlement_channels(
-        &options.journal_root(),
-        options.config.network(),
+        &options.config,
         options.provider,
         owner.principal(),
         owner.delegate(),

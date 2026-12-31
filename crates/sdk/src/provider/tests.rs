@@ -256,7 +256,7 @@ async fn daemon(
             chain: chain.unwrap_or_else(|| {
                 crate::test_support::chain_dir(root, hellas_channel::test_support::network())
             }),
-            home,
+            database: hellas_storage::home::HomeDatabase::at(&home),
             transport,
             settlement: hellas_kernel::Secp256k1Signer::from_secret_scalar(
                 signer.to_secret_bytes(),

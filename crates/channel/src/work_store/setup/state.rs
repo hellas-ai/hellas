@@ -1,497 +1,206 @@
+//! The rules of an opening. A step that is refused changes nothing.
 use super::*;
+use crate::work_open::{FinalizedSetup, SetupQuery};
+use hellas_kernel::{BlockHeight, PartyAuth, Secp256k1Signer, Secp256k1Verifier};
+use hellas_rpc::pb::work::ExchangeSetupRequest;
+use hellas_wire::peers::PeerId;
+
+/// Everything one endpoint keeps of an opening.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetupState {
+    side: Side,
+    peer: PeerId,
+    offer: SignedPaidOffer,
+    bundle: ChannelSetup,
+    /// What the offer's own policy makes of its terms.
+    descriptor: WorkChannelDescriptor,
+    stage: SetupStage,
+}
 
 impl SetupState {
-    pub(super) fn new(network: NetworkId, setup_id: SetupId, side: Side) -> Self {
-        Self {
-            offer: None,
-            network,
-            setup_id,
-            side,
-            bundle: None,
-            bundle_bytes: Vec::new(),
-            close_descriptor: None,
-            open_submission_pending: false,
-            observed_height: None,
-            open_finalized: false,
-            origin: None,
-            end: None,
-        }
-    }
-
-    /// Reopens a checkpoint under its journal identity, checking the retained
-    /// signed bundle and the cursor/outcome invariants.
-    pub(super) fn from_checkpoint<V: SigVerifier>(
-        bytes: &[u8],
-        network: NetworkId,
-        setup_id: SetupId,
+    pub(super) fn new(
         side: Side,
-        verifier: &V,
+        peer: PeerId,
+        offer: SignedPaidOffer,
     ) -> Result<Self, SetupStateError> {
-        let state = Self::decode_checkpoint(bytes)?;
-        if state.network != network {
-            return Err(SetupStateError::WrongChannel { field: "network" });
-        }
-        if state.setup_id != setup_id {
-            return Err(SetupStateError::WrongChannel { field: "setup id" });
-        }
-        if state.side != side {
-            return Err(SetupStateError::WrongRole {
-                step: "replaying a checkpoint",
-            });
-        }
-        check_bundle_signatures(state.bundle_bytes(), verifier)?;
-        state.revalidate()?;
-        Ok(state)
+        let bundle = offer.offer().proposal.clone();
+        Self::restore(side, peer, offer, bundle, SetupStage::Opening)
     }
 
-    /// Checks signed-handshake structure and the compact finalized outcomes.
-    fn revalidate(&self) -> Result<(), SetupStateError> {
-        if let Some((_, offer)) = &self.offer {
-            offer.check().map_err(|_| SetupStateError::Malformed)?;
-            if self.bundle.as_ref().is_none_or(|bundle| {
-                !bundle.encode()[2..].starts_with(&offer.offer().proposal.encode()[2..])
-            }) {
-                return Err(SetupStateError::Malformed);
-            }
-        }
-        if let Some(bundle) = &self.bundle {
-            self.check_offered_bundle(bundle)?;
-            if bundle.network() != self.network {
-                return Err(SetupStateError::WrongChannel { field: "network" });
-            }
-            if bundle.setup_id() != self.setup_id {
-                return Err(SetupStateError::WrongChannel { field: "setup id" });
-            }
-            let executable = matches!(
-                (self.side, bundle.revision()),
-                (Side::A, 2 | 3) | (Side::B, 3)
-            );
-            match (&self.close_descriptor, executable) {
-                (Some(descriptor), true) => describes_bundle(bundle, descriptor)?,
-                (None, false) => {}
-                _ => return Err(SetupStateError::DescriptorMismatch),
-            }
-        } else if self.close_descriptor.is_some() {
-            return Err(SetupStateError::DescriptorMismatch);
-        }
-
-        if (self.observed_height.is_none() && (self.open_finalized))
-            || (self.origin.is_some() != (self.end == Some(SetupEnd::Complete)))
-            || (self.origin.is_some() && !self.open_finalized)
-            || (self.side == Side::A && self.open_submission_pending)
-        {
-            return Err(SetupStateError::Malformed);
-        }
-        if let Some(origin) = self.origin
-            && (Some(origin.edge) != self.edge()
-                || self
-                    .observed_height
-                    .is_none_or(|height| origin.height > height))
-        {
-            return Err(SetupStateError::Malformed);
-        }
-        Ok(())
+    pub(super) fn restore(
+        side: Side,
+        peer: PeerId,
+        offer: SignedPaidOffer,
+        bundle: ChannelSetup,
+        stage: SetupStage,
+    ) -> Result<Self, SetupStateError> {
+        let descriptor = offer.offer().policy.admit(bundle.edge(), *bundle.terms())?;
+        Ok(Self {
+            side,
+            peer,
+            offer,
+            bundle,
+            descriptor,
+            stage,
+        })
     }
 
-    fn check_offered_bundle(&self, bundle: &ChannelSetup) -> Result<(), SetupStateError> {
-        if let Some((_, signed)) = &self.offer {
-            bundle.check_extends(&signed.offer().proposal)?;
-        }
-        Ok(())
-    }
-
-    /// Returns the revision this endpoint has durably retained.
     #[must_use]
-    pub fn revision(&self) -> Option<u8> {
-        self.bundle.as_ref().map(ChannelSetup::revision)
+    pub const fn side(&self) -> Side {
+        self.side
     }
 
-    /// Returns the retained revision itself.
-    ///
-    /// Beside [`Self::bundle_bytes`] rather than instead of it, and the
-    /// two are for different things. An endpoint that is *re-exporting*
-    /// what it already exported wants the bytes, verbatim. An endpoint
-    /// that is about to add its own signature wants the value, because
-    /// re-decoding bytes this journal has already decoded and checked
-    /// would be a second parse whose failure would have no meaning.
+    /// The other side's transport key.
     #[must_use]
-    pub const fn bundle(&self) -> Option<&ChannelSetup> {
-        self.bundle.as_ref()
+    pub const fn peer(&self) -> PeerId {
+        self.peer
     }
 
-    pub fn offer(&self) -> Option<(&[u8; 32], &crate::model::offer::SignedPaidOffer)> {
-        self.offer.as_ref().map(|(peer, offer)| (peer, offer))
-    }
-
-    /// Returns the exact bytes of the retained revision.
-    ///
-    /// The bytes that were handed in, kept verbatim rather than
-    /// re-encoded from the decoded value: a recovered endpoint
-    /// re-exports the artifact it exported before, and "the encoding of
-    /// what those bytes decode to" would be that artifact only as long
-    /// as the codec is a fixed point. This does not need it to be.
     #[must_use]
-    pub fn bundle_bytes(&self) -> Option<&[u8]> {
-        self.bundle.as_ref().map(|_| self.bundle_bytes.as_slice())
+    pub const fn offer(&self) -> &SignedPaidOffer {
+        &self.offer
     }
 
-    /// Returns the close-only descriptor retained beside this side's
-    /// executable setup revision.
+    /// The latest revision both sides' signatures reached.
     #[must_use]
-    pub const fn close_descriptor(&self) -> Option<&WorkChannelDescriptor> {
-        self.close_descriptor.as_ref()
+    pub const fn bundle(&self) -> &ChannelSetup {
+        &self.bundle
     }
 
-    /// Returns the setup journal's route identity.
     #[must_use]
-    pub const fn setup_id(&self) -> SetupId {
-        self.setup_id
+    pub const fn descriptor(&self) -> &WorkChannelDescriptor {
+        &self.descriptor
     }
 
-    pub fn edge(&self) -> Option<EdgeId> {
-        self.bundle.as_ref().map(ChannelSetup::edge)
-    }
-
-    /// Whether the journal has recorded an Open submission that is still unresolved.
     #[must_use]
-    pub const fn open_submission_pending(&self) -> bool {
-        self.open_submission_pending
+    pub fn setup_id(&self) -> SetupId {
+        self.bundle.setup_id()
     }
 
-    /// Returns the highest certified height this journal has recorded a
-    /// read at. A read below it is a read of a state already passed.
+    /// Whether this side signed, so the channel can open and owe a close.
     #[must_use]
-    pub const fn observed_height(&self) -> Option<u64> {
-        self.observed_height
+    pub fn signed(&self) -> bool {
+        self.bundle.signed_by(self.side)
     }
 
-    /// Returns where the channel was finalized, once setup completed.
     #[must_use]
     pub const fn origin(&self) -> Option<SetupOrigin> {
-        self.origin
+        match self.stage {
+            SetupStage::Complete(origin) => Some(origin),
+            _ => None,
+        }
     }
 
-    /// Returns how setup ended, if it has.
+    /// Whether it ended without a channel.
     #[must_use]
-    pub const fn end(&self) -> Option<SetupEnd> {
-        self.end
+    pub const fn expired(&self) -> bool {
+        matches!(self.stage, SetupStage::Expired)
     }
 
-    pub fn funding_coins(&self) -> BTreeSet<CoinId> {
-        let Some(bundle) = &self.bundle else {
-            return BTreeSet::new();
-        };
-        let f = bundle.funding();
-        f.get(hellas_kernel::Side::A)
-            .iter()
-            .chain(f.get(hellas_kernel::Side::B).iter())
-            .copied()
-            .collect()
-    }
-
-    pub fn open_tx(&self) -> Option<Tx> {
-        self.bundle.as_ref().and_then(ChannelSetup::open)
-    }
-    pub fn horizon(&self) -> Option<u64> {
-        self.bundle.as_ref().map(|b| b.terms().horizon.get())
-    }
-
-    pub fn decide(&self, observed: &ObservedSetup<'_>) -> SetupDecision {
-        if let Some(end) = self.end {
-            return match end {
-                SetupEnd::Complete => SetupDecision::Complete,
-                SetupEnd::Aborted(abort) => SetupDecision::Abort(abort),
-                SetupEnd::Faulted(fault) => SetupDecision::Fault(fault),
-            };
-        }
-        let Some(bundle) = &self.bundle else {
-            return SetupDecision::AwaitingCounterparty;
-        };
-        if let Some(edge) = observed.payment {
-            if edge.terms() != bundle.terms().hash() || edge.parties() != bundle.parties() {
-                return SetupDecision::Fault(SetupFault::UnexplainedState);
-            }
-            return SetupDecision::Complete;
-        }
-        let terms = bundle.terms();
-        if terms
-            .timing
-            .deadlines(
-                hellas_kernel::BlockHeight::new(observed.height),
-                terms.horizon,
-            )
-            .is_none()
-        {
-            return if self.open_submission_pending {
-                SetupDecision::AwaitingCounterparty
-            } else {
-                SetupDecision::Abort(SetupAbort::OpenExpired)
-            };
-        }
-        if !self.funding_coins().is_subset(observed.live_funding) {
-            return if self.open_submission_pending {
-                SetupDecision::AwaitingCounterparty
-            } else {
-                SetupDecision::Abort(SetupAbort::FundingSpent)
-            };
-        }
-        if self.side == Side::B && bundle.revision() == 3 {
-            SetupDecision::SubmitOpen
-        } else {
-            SetupDecision::AwaitingCounterparty
-        }
-    }
-
-    /// Applies one record, or says why it may not be applied.
-    pub(super) fn apply(&mut self, record: &SetupRecord) -> Result<Applied, SetupStateError> {
-        if let Some(end) = self.end {
-            // Completion is idempotent, so a retried completion is not
-            // an error — but only the *same* completion is a retry. One
-            // naming another origin is this caller's finalized read
-            // disagreeing with the journal's, and an `Ok` would say the
-            // block it computed is durable when the journal holds a
-            // different one. Every other retried record here is compared
-            // against what it repeats; this one is too.
-            if let (
-                SetupEnd::Complete,
-                SetupRecord::Complete {
-                    edge,
-                    origin_height,
-                    origin_payload,
-                },
-            ) = (end, record)
-            {
-                let same = self.origin.as_ref().is_some_and(|origin| {
-                    origin.edge == *edge
-                        && origin.height == *origin_height
-                        && origin.payload == *origin_payload
-                });
-                return if same {
-                    Ok(Applied::Redundant)
-                } else {
-                    Err(SetupStateError::Ended(end))
-                };
-            }
-            if matches!(record, SetupRecord::Ended { outcome } if *outcome == end) {
-                return Ok(Applied::Redundant);
-            }
-            return Err(SetupStateError::Ended(end));
-        }
-        match record {
-            SetupRecord::Offer { peer, offer } => {
-                offer.check().map_err(|_| SetupStateError::Malformed)?;
-                if let Some(held) = &self.offer {
-                    return if held == &(*peer, offer.as_ref().clone()) {
-                        Ok(Applied::Redundant)
-                    } else {
-                        Err(SetupStateError::Malformed)
-                    };
-                }
-                self.apply_bundle(&offer.offer().proposal.encode())?;
-                self.offer = Some((*peer, offer.as_ref().clone()));
-                Ok(Applied::Changed)
-            }
-            SetupRecord::Bundle { bundle } => self.apply_bundle(bundle),
-            SetupRecord::ArmedBundle {
-                bundle,
-                close_descriptor,
-            } => self.apply_armed_bundle(bundle, close_descriptor),
-            SetupRecord::Observed(observed) => self.apply_observation(observed),
-            SetupRecord::OpenSubmissionStarted => {
-                self.require_provider("Open submission")?;
-                self.require_executable("Open submission")?;
-                if self.open_submission_pending {
-                    return Ok(Applied::Redundant);
-                }
-                self.open_submission_pending = true;
-                Ok(Applied::Changed)
-            }
-            SetupRecord::Complete {
-                edge,
-                origin_height,
-                origin_payload,
-            } => {
-                let retained = self.edge();
-                if retained != Some(*edge) {
-                    return Err(SetupStateError::WrongEdge {
-                        named: *edge,
-                        retained,
-                    });
-                }
-                let origin = SetupOrigin {
-                    edge: *edge,
-                    height: *origin_height,
-                    payload: *origin_payload,
-                };
-                if self
-                    .observed_height
-                    .is_some_and(|height| origin.height < height)
-                {
-                    return Err(SetupStateError::Malformed);
-                }
-                self.observed_height = Some(origin.height);
-                self.open_finalized = true;
-                self.open_submission_pending = false;
-                self.origin = Some(origin);
-                self.end = Some(SetupEnd::Complete);
-                Ok(Applied::Changed)
-            }
-            SetupRecord::Ended { outcome } => {
-                if *outcome == SetupEnd::Complete {
-                    // Completion carries the channel's origin, and a
-                    // bare end byte does not. Recording it this way
-                    // would leave a watcher with no cursor.
-                    return Err(SetupStateError::Malformed);
-                }
-                if self.open_submission_pending() {
-                    return Err(SetupStateError::SubmittedOpenUnresolved);
-                }
-                self.end = Some(*outcome);
-                Ok(Applied::Changed)
-            }
-        }
-    }
-
-    fn apply_bundle(&mut self, bytes: &[u8]) -> Result<Applied, SetupStateError> {
-        let bundle = ChannelSetup::decode(bytes)?;
-        if self.bundle.as_ref() == Some(&bundle) {
-            return Ok(Applied::Redundant);
-        }
-        if bundle.network() != self.network {
-            return Err(SetupStateError::WrongChannel { field: "network" });
-        }
-        if bundle.setup_id() != self.setup_id {
-            return Err(SetupStateError::WrongChannel { field: "setup id" });
-        }
-        if let Some(held) = &self.bundle {
-            if bundle.revision() < held.revision() {
-                held.check_extends(&bundle)?;
-                return Ok(Applied::Redundant);
-            }
-            bundle.check_extends(held)?;
-        }
-        if matches!((self.side, bundle.revision()), (Side::A, 2) | (Side::B, 3)) {
-            return Err(SetupStateError::WrongStage {
-                step: "recording an executable revision without its close descriptor",
-                revision: self.revision(),
-            });
-        }
-        self.apply_decoded_bundle(bytes, bundle)
-    }
-
-    fn apply_armed_bundle(
-        &mut self,
-        bytes: &[u8],
-        close_descriptor: &WorkChannelDescriptor,
-    ) -> Result<Applied, SetupStateError> {
-        let bundle = ChannelSetup::decode(bytes)?;
-        let expected_revision = match self.side {
-            Side::A => 2,
-            Side::B => 3,
-        };
-        if bundle.revision() != expected_revision {
-            return Err(SetupStateError::WrongStage {
-                step: "arming an executable setup bundle",
-                revision: self.revision(),
-            });
-        }
-        if self.bundle.as_ref() == Some(&bundle) {
-            if self.close_descriptor.as_ref() == Some(close_descriptor) {
-                return Ok(Applied::Redundant);
-            }
-            return Err(SetupStateError::DescriptorMismatch);
-        }
-        describes_bundle(&bundle, close_descriptor)?;
-        let applied = self.apply_decoded_bundle(bytes, bundle)?;
-        debug_assert_eq!(applied, Applied::Changed);
-        self.close_descriptor = Some(close_descriptor.clone());
-        Ok(Applied::Changed)
-    }
-
-    fn apply_decoded_bundle(
-        &mut self,
-        bytes: &[u8],
-        bundle: ChannelSetup,
-    ) -> Result<Applied, SetupStateError> {
-        self.check_offered_bundle(&bundle)?;
-        if bundle.network() != self.network {
-            return Err(SetupStateError::WrongChannel { field: "network" });
-        }
-        if bundle.setup_id() != self.setup_id {
-            return Err(SetupStateError::WrongChannel { field: "setup id" });
-        }
-        match &self.bundle {
-            None => {
-                if bundle.revision() != 1 {
-                    return Err(SetupStateError::WrongStage {
-                        step: "importing a revision that skips the proposal",
-                        revision: None,
-                    });
-                }
-            }
-            Some(held) if held == &bundle => return Ok(Applied::Redundant),
-            Some(held) => bundle.check_extends(held)?,
-        }
-        self.bundle = Some(bundle);
-        self.bundle_bytes = bytes.to_vec();
-        Ok(Applied::Changed)
-    }
-
-    /// What a certified read teaches this journal, or `None` when it
-    /// teaches nothing: an edge seen live for the first time, or a
-    /// submitted Open past the horizon it could still land by.
+    /// What the client sends until it has the provider's signature.
     #[must_use]
-    pub fn observe(&self, observed: &ObservedSetup<'_>) -> Option<SetupObservation> {
-        let observation = SetupObservation {
-            height: observed.height,
-            edge_live: observed.payment.is_some(),
-        };
-        let mut next = self.clone();
-        next.apply_observation(&observation).ok()?;
-        (next.open_submission_pending != self.open_submission_pending
-            || next.open_finalized != self.open_finalized)
-            .then_some(observation)
+    pub fn request(&self) -> Option<ExchangeSetupRequest> {
+        let waits = self.stage == SetupStage::Opening && !self.bundle.signed_by(Side::B);
+        waits.then(|| ExchangeSetupRequest {
+            setup_id: self.setup_id().as_bytes().to_vec(),
+            bundle: self.bundle.encode(),
+        })
     }
 
-    fn apply_observation(
+    /// What a read must answer to drive this opening.
+    #[must_use]
+    pub fn query(&self) -> SetupQuery {
+        SetupQuery {
+            edge: self.bundle.edge(),
+            funding: self.bundle.funding().iter().collect(),
+        }
+    }
+
+    /// Takes the peer's copy of the bundle. A copy that adds nothing to the
+    /// one held is the peer repeating itself.
+    pub(crate) fn extend(&mut self, bundle: ChannelSetup) -> Result<(), SetupStateError> {
+        self.check_live()?;
+        if bundle.revision() <= self.bundle.revision() {
+            return Ok(self.bundle.check_extends(&bundle)?);
+        }
+        bundle.check_extends(&self.bundle)?;
+        bundle.check(&Secp256k1Verifier::new())?;
+        self.bundle = bundle;
+        Ok(())
+    }
+
+    /// Adds this side's signature. The client signs the offer, and the provider
+    /// what the client signed.
+    pub(crate) fn sign(&mut self, signer: &Secp256k1Signer) -> Result<(), SetupStateError> {
+        self.check_live()?;
+        if self.signed() {
+            return Ok(());
+        }
+        let authority = self
+            .bundle
+            .parties()
+            .get(self.side)
+            .authority_of(signer.party_key())
+            .ok_or(SetupBundleError::BadAuthorization(self.side))?;
+        let consent = signer.sign(self.bundle.consent(self.side, authority));
+        let auth = PartyAuth::new(authority, consent.into());
+        self.bundle = self.bundle.clone().sign(self.side, auth)?;
+        Ok(())
+    }
+
+    fn check_live(&self) -> Result<(), SetupStateError> {
+        if self.expired() {
+            return Err(SetupStateError::Expired);
+        }
+        Ok(())
+    }
+
+    /// Decides from one certified read, and keeps what it decided.
+    pub(crate) fn observe(
         &mut self,
-        observed: &SetupObservation,
-    ) -> Result<Applied, SetupStateError> {
-        if self
-            .observed_height
-            .is_some_and(|height| observed.height < height)
+        read: &FinalizedSetup,
+    ) -> Result<SetupDecision, SetupStateError> {
+        if read.query != self.query() {
+            return Err(SetupStateError::OtherChannel);
+        }
+        match self.stage {
+            SetupStage::Expired => return Ok(SetupDecision::Expired),
+            // Absence below the origin is from before the channel opened.
+            SetupStage::Complete(origin) if read.height < origin.height => {
+                return Ok(SetupDecision::Wait);
+            }
+            SetupStage::Complete(origin) => return Ok(SetupDecision::Complete(origin)),
+            SetupStage::Opening => {}
+        }
+        if read.payment.is_some() {
+            let origin = SetupOrigin {
+                edge: read.query.edge,
+                height: read.height,
+                payload: read.payload,
+            };
+            self.stage = SetupStage::Complete(origin);
+            return Ok(SetupDecision::Complete(origin));
+        }
+        let terms = self.bundle.terms();
+        let height = BlockHeight::new(read.height);
+        let usable = terms.timing.deadlines(height, terms.horizon).is_some();
+        // An Open this side signed can land until its horizon, whoever sends it.
+        if !usable && !(self.signed() && height < terms.horizon) {
+            self.stage = SetupStage::Expired;
+            return Ok(SetupDecision::Expired);
+        }
+        // A read without the coins may be older than they are, so it only
+        // holds the Open back.
+        if self.side == Side::B
+            && usable
+            && read.funded
+            && let Some(open) = self.bundle.open()
         {
-            return Err(SetupStateError::Malformed);
+            return Ok(SetupDecision::SubmitOpen(Box::new(open)));
         }
-        self.observed_height = Some(observed.height);
-        self.open_finalized |= observed.edge_live;
-        if self.open_finalized
-            || self
-                .horizon()
-                .is_some_and(|height| observed.height >= height)
-        {
-            self.open_submission_pending = false;
-        }
-        self.revalidate()?;
-        Ok(Applied::Changed)
-    }
-
-    fn require_provider(&self, step: &'static str) -> Result<(), SetupStateError> {
-        if self.side == Side::B {
-            Ok(())
-        } else {
-            Err(SetupStateError::WrongRole { step })
-        }
-    }
-
-    fn require_executable(&self, step: &'static str) -> Result<(), SetupStateError> {
-        if self.open_tx().is_some() {
-            Ok(())
-        } else {
-            Err(SetupStateError::WrongStage {
-                step,
-                revision: self.revision(),
-            })
-        }
+        Ok(SetupDecision::Wait)
     }
 }
+
+#[cfg(test)]
+mod tests;

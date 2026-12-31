@@ -8,28 +8,27 @@ pub(super) async fn config(args: &ClientArgs, context: &Context) -> CliResult<Wo
     if !args.validators.is_empty() {
         chain = chain.with_validators(args.validators.clone())?;
     }
-    Ok(WorkConfig::from_chain_dir(chain)?)
+    let database = context.database.clone();
+    Ok(WorkConfig::from_chain_dir(chain, database)?)
 }
 
 pub(super) async fn settle(args: &ClientArgs, context: &Context) -> CliResult<()> {
     let provider = args.paid_provider()?;
     let config = config(args, context).await?;
-    let journals = context.chain.client_journals(&provider.address.to_string());
-    if !journals.exists() {
-        return show(line(format!("no open channels with {}", provider.address))).await;
-    }
     let owner = hellas_auth::authority::PrincipalId::from_public_key(
         hellas_auth::PublicKey::P256(context.owner()?.party_key().to_bytes()),
     )?;
     let channels = retained_settlement_channels(
-        &journals,
-        config.network(),
+        &config,
         provider.address,
         owner,
         context.settlement.party_key(),
     )
     .await?;
-    let content = hellas_sdk::chain_home::open_client_content(&context.chain).await?;
+    if channels.is_empty() {
+        return show(line(format!("no open channels with {}", provider.address))).await;
+    }
+    let content = hellas_sdk::chain_home::open_client_content(&config).await?;
     let mut closed = 0;
     for channel in channels {
         let options = args.options_with_config(

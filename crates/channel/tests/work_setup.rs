@@ -1,6 +1,6 @@
 //! A ready channel is bound to its policy, live edge and finalized height.
 use hellas_channel::{
-    model::setup::{ObservedChannel, WorkChannelDescriptor, WorkSetupError},
+    model::setup::{ObservedChannel, WorkSetupError},
     test_support::channel as fixture,
 };
 use hellas_kernel::{ChannelRecord, Side, StartId, StartKind};
@@ -8,10 +8,6 @@ use hellas_kernel::{ChannelRecord, Side, StartId, StartKind};
 #[test]
 fn readiness_tracks_the_committed_edge_and_contest_at_a_single_height() {
     let descriptor = fixture::descriptor();
-    assert_eq!(
-        WorkChannelDescriptor::decode(&descriptor.encode().unwrap()).unwrap(),
-        descriptor
-    );
     let payment = fixture::payment_object();
     let at = fixture::CURSOR;
     let live = fixture::observed_at(at, &payment, None);

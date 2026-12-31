@@ -162,7 +162,7 @@ use crate::work_close::{
 use crate::work_store::channel::UploadState;
 use crate::work_store::{
     Channel, ChannelRecord, ChannelStateError, ChannelStore, JobPhase, JobState, PaidCertificate,
-    TerminalOutcome, WorkStoreError,
+    SetupStateError, TerminalOutcome, WorkStoreError,
 };
 use hellas_auth::Digest;
 use hellas_rpc::OutputEventEnvelope;
@@ -335,14 +335,14 @@ impl From<WorkSetupError> for Refusal {
 }
 
 impl From<WorkStoreError> for Refusal {
-    /// A journal that will not take the record is the provider's own
-    /// storage failing, and the proposal is untouched by it.
+    /// A store that will not take the record is the provider's own storage
+    /// failing, and the proposal is untouched by it.
     fn from(error: WorkStoreError) -> Self {
         let code = match &error {
             WorkStoreError::Channel(channel) => channel_refusal(channel),
-            WorkStoreError::Journal(_) | WorkStoreError::Setup(_) | WorkStoreError::Content(_) => {
-                WorkRefusal::Unavailable
-            }
+            WorkStoreError::Setup(SetupStateError::Expired) => WorkRefusal::Expired,
+            WorkStoreError::Setup(_) => WorkRefusal::Invalid,
+            _ => WorkRefusal::Unavailable,
         };
         Self::new(code, error.to_string())
     }

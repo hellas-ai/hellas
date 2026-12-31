@@ -1,4 +1,5 @@
-//! Durable, append-only endpoint state for setup and paid channels.
+//! Durable endpoint state of paid channels. Openings are rows of the home
+//! database; a channel is an append-only journal of its own.
 //!
 //! Each transition is committed before its signature or result is released.
 //! Crash durability survives process crashes; OS crashes or power loss may roll
@@ -20,11 +21,8 @@ pub use channel::{
     ReceiptSettlement, TerminalOutcome,
 };
 pub use journal::{JournalError, Role};
-pub use setup::{
-    DiscoveredSetup, ObservedSetup, SetupAbort, SetupDecision, SetupDiscovery, SetupDiscoveryError,
-    SetupEnd, SetupFault, SetupObservation, SetupOrigin, SetupRecord, SetupState, SetupStateError,
-    SetupStore, UnidentifiedSetup, discover_setups,
-};
+pub(crate) use setup::SetupDecision;
+pub use setup::{SetupDriver, SetupOrigin, SetupResources, SetupState, SetupStateError, Setups};
 
 /// Why a durable step could not be taken.
 #[derive(Debug, thiserror::Error)]
@@ -34,12 +32,20 @@ pub enum WorkStoreError {
     /// The file could not be opened, replayed, or appended to.
     #[error(transparent)]
     Journal(#[from] JournalError),
-    /// The setup step is not one this handshake may take.
+    #[error(transparent)]
+    Database(#[from] hellas_storage::home::DatabaseError),
+    /// The setup step is not one this opening may take.
     #[error(transparent)]
     Setup(#[from] SetupStateError),
     /// The channel step is not one this state may take.
     #[error(transparent)]
     Channel(#[from] ChannelStateError),
+}
+
+impl From<sqlx::Error> for WorkStoreError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Database(error.into())
+    }
 }
 
 /// Whether applying a record changed anything.

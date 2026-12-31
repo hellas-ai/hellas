@@ -411,15 +411,10 @@ async fn one_step_port_change_retains_the_live_paid_setup() {
         let f = fixture().await;
         let mut opts = options(&f);
         opts.settlement = hellas_channel::test_support::channel::provider();
-        crate::provider::tests::node::write_setup_journal(opts.home.as_ref()).await;
+        crate::provider::tests::node::write_setup(opts.database.home().as_ref()).await;
         opts.chain = crate::test_support::chain_dir(
-            opts.home.as_ref(),
+            opts.database.home().as_ref(),
             hellas_kernel::NetworkId::new("test-network").unwrap(),
-        );
-        assert!(
-            !hellas_channel::work_store::journal::Journal::stems(&opts.chain.provider_journals())
-                .unwrap()
-                .is_empty()
         );
         let enrollment = hellas_channel::test_support::enrollment(
             &hellas_auth::ProducerSigningKey::from_secret_bytes([55; 32]).unwrap(),

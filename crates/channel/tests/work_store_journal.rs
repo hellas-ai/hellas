@@ -36,7 +36,7 @@ async fn measured_run(dir: &std::path::Path) {
 
 const fn measured_id() -> JournalId {
     JournalId {
-        kind: JournalKind::Setup,
+        kind: JournalKind::Channel,
         side: hellas_kernel::Side::B,
         key: [0x5a; 32],
     }
@@ -75,7 +75,7 @@ async fn each_append_and_each_rotation_is_its_own_sample() {
             .iter()
             .all(|sample| sample.field("mode") == Some("crash"))
     );
-    assert_eq!(commits[0].field("kind"), Some("Setup"));
+    assert_eq!(commits[0].field("kind"), Some("Channel"));
     assert_eq!(commits[0].field("role"), Some("B"));
     assert_eq!(commits[0].field("key"), Some("5a".repeat(32).as_str()));
     assert_eq!(commits[0].field("generation"), Some("0"));

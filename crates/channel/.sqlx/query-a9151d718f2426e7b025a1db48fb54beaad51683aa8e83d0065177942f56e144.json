@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT MAX(origin_height) AS \"height?: i64\"\nFROM paid_setup\nWHERE chain = ? AND side = ?\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "height?: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "a9151d718f2426e7b025a1db48fb54beaad51683aa8e83d0065177942f56e144"
+}

@@ -27,7 +27,7 @@ pub struct Home {
     pub producer: ProducerSigningKey,
     owner: std::sync::OnceLock<hellas_kernel::SoftPasskey>,
     pub home: StoreLocation,
-    database: HomeDatabase,
+    pub database: HomeDatabase,
     pub chain: hellas_chain::chain_dir::ChainDir,
     /// Bound on first use; [`Home::close`] closes them however the command ends,
     /// after the executor that borrowed them has finished.

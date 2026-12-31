@@ -45,7 +45,7 @@ pub struct WorkChannelSnapshot {
     certified_at_ms: u64,
     edge: Option<Edge>,
     record: Option<ChannelRecord>,
-    live_funding: BTreeSet<CoinId>,
+    funded: bool,
     #[cfg(feature = "work-watcher")]
     settlement: Option<hellas_channel::model::setup::Settlement>,
 }
@@ -63,11 +63,9 @@ impl WorkChannelSnapshot {
         let edge = snapshot.edge(query.edge)?;
         let slot =
             snapshot.registry_chunk(hellas_kernel::channel_record_slot(network, query.edge))?;
-        let mut live = BTreeSet::new();
+        let mut funded = true;
         for id in &query.funding {
-            if snapshot.coin(*id)?.is_some() {
-                live.insert(*id);
-            }
+            funded &= snapshot.coin(*id)?.is_some();
         }
         Self::new(
             query,
@@ -75,12 +73,13 @@ impl WorkChannelSnapshot {
             snapshot.certified_at_ms,
             edge,
             slot,
-            live,
+            funded,
         )
         .map_err(|error| QueryError::Remote(format!("invalid channel record: {error:?}")))
     }
 
-    /// Assembles objects read from the same certified root.
+    /// Assembles objects read from the same certified root. `funded` says
+    /// whether every coin of the query was live there.
     ///
     /// # Errors
     /// The slot must be absent or contain a canonical record for this edge.
@@ -90,7 +89,7 @@ impl WorkChannelSnapshot {
         certified_at_ms: u64,
         edge: Option<Edge>,
         slot: Option<RegistryChunk>,
-        live_funding: BTreeSet<CoinId>,
+        funded: bool,
     ) -> Result<Self, RecordFault> {
         let record = parse_channel_record(slot, query.edge)?;
         Ok(Self {
@@ -99,7 +98,7 @@ impl WorkChannelSnapshot {
             certified_at_ms,
             edge,
             record,
-            live_funding,
+            funded,
             #[cfg(feature = "work-watcher")]
             settlement: None,
         })
@@ -129,15 +128,15 @@ impl WorkChannelSnapshot {
     pub const fn record(&self) -> Option<&ChannelRecord> {
         self.record.as_ref()
     }
-    /// Requested coins found live at the certified height.
-    #[must_use]
-    pub const fn live_funding(&self) -> &BTreeSet<CoinId> {
-        &self.live_funding
-    }
-    /// Returns the survivors only when this snapshot covers exactly the supplied inputs.
-    #[must_use]
-    pub fn live_funding_of(&self, funding: &BTreeSet<CoinId>) -> Option<&BTreeSet<CoinId>> {
-        (&self.query.funding == funding).then_some(&self.live_funding)
+}
+
+#[cfg(feature = "work-watcher")]
+impl From<&hellas_channel::work_open::SetupQuery> for WorkChannelQuery {
+    fn from(query: &hellas_channel::work_open::SetupQuery) -> Self {
+        Self {
+            edge: query.edge,
+            funding: query.funding.clone(),
+        }
     }
 }
 
@@ -161,7 +160,7 @@ impl WorkChannelSnapshot {
         &self,
         query: &hellas_channel::work_open::SetupQuery,
     ) -> Option<hellas_channel::work_open::FinalizedSetup> {
-        if self.query.edge != query.edge {
+        if self.query.edge != query.edge || self.query.funding != query.funding {
             return None;
         }
         Some(hellas_channel::work_open::FinalizedSetup {
@@ -171,7 +170,7 @@ impl WorkChannelSnapshot {
             payload: self.block.payload.0,
             payment: self.edge,
             record: self.record,
-            live_funding: self.live_funding_of(&query.funding)?.clone(),
+            funded: self.funded,
         })
     }
 }
@@ -276,7 +275,7 @@ mod tests {
     use hellas_kernel::{StartId, StartKind};
 
     #[test]
-    fn snapshot_binds_record_and_funding_to_the_query() {
+    fn snapshot_binds_its_record_to_the_query() {
         let edge = EdgeId::from_bytes([1; 32]);
         let query = WorkChannelQuery {
             edge,
@@ -305,21 +304,16 @@ mod tests {
             100,
             None,
             record.to_chunk(),
-            BTreeSet::new(),
+            false,
         )
         .unwrap();
         assert_eq!(snapshot.record(), Some(&record));
-        assert_eq!(
-            snapshot.live_funding_of(&query.funding),
-            Some(&BTreeSet::new())
-        );
-        assert_eq!(snapshot.live_funding_of(&BTreeSet::new()), None);
         let other = WorkChannelQuery {
             edge: EdgeId::from_bytes([6; 32]),
             ..query
         };
         assert_eq!(
-            WorkChannelSnapshot::new(other, block, 100, None, record.to_chunk(), BTreeSet::new()),
+            WorkChannelSnapshot::new(other, block, 100, None, record.to_chunk(), false),
             Err(RecordFault::Edge)
         );
     }

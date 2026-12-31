@@ -7,7 +7,7 @@ mod ownership;
 
 const fn id() -> JournalId {
     JournalId {
-        kind: JournalKind::Setup,
+        kind: JournalKind::Channel,
         side: hellas_kernel::Side::A,
         key: [0x5a; 32],
     }
@@ -210,74 +210,6 @@ async fn a_rotation_leaves_no_deleted_record_on_disk() {
             file.display()
         );
     }
-}
-
-#[tokio::test]
-async fn pre_cutover_journals_are_refused_without_migration_or_legacy_replay() {
-    let directory = tempfile::tempdir().unwrap();
-    let location = StoreLocation::for_test(directory.path());
-    let path = Journal::path(&location, "old");
-    use sqlx::{Connection as _, SqliteConnection, sqlite::SqliteConnectOptions};
-    let (mut journal, _) = Journal::open_latest(&location, "old", id()).await.unwrap();
-    journal.append(b"old private metadata").await.unwrap();
-    journal.close().await;
-    let options = SqliteConnectOptions::new().filename(&path);
-    let mut conn = SqliteConnection::connect_with(&options).await.unwrap();
-    sqlx::query_file!("queries/test_drop_migrations.sql")
-        .execute(&mut conn)
-        .await
-        .unwrap();
-    conn.close().await.unwrap();
-    assert_err!(
-        Journal::open_latest(&location, "old", id()).await,
-        JournalError::Legacy { .. }
-    );
-    assert_err!(
-        Journal::open_existing(&location, "old", id()).await,
-        JournalError::Legacy { .. }
-    );
-    assert_err!(
-        Journal::inspect(&location, "old").await,
-        JournalError::Legacy { .. }
-    );
-    let mut conn = SqliteConnection::connect_with(&options).await.unwrap();
-    assert_eq!(
-        sqlite::read_records(&mut conn).await.unwrap(),
-        [b"old private metadata"]
-    );
-    assert_err!(
-        sqlite::check_schema(&mut conn, &path, true).await,
-        JournalError::Legacy { .. }
-    );
-    conn.close().await.unwrap();
-}
-
-/// A format-5 channel journal predates the loss totals in its checkpoint.
-/// It is refused by name — no migration, no reset, no panic — both when it is
-/// opened and when discovery inspects it.
-#[tokio::test]
-async fn a_channel_journal_without_loss_totals_is_refused_by_name() {
-    let directory = tempfile::tempdir().unwrap();
-    let location = StoreLocation::for_test(directory.path());
-    let channel = JournalId {
-        kind: JournalKind::Channel,
-        ..id()
-    };
-    let (mut journal, _) = Journal::open_latest(&location, "old", channel)
-        .await
-        .unwrap();
-    journal.append(b"format-5 record").await.unwrap();
-    journal.close().await;
-    test_support::set_kind(&Journal::path(&location, "old"), 5).await;
-    let opened = Journal::open_existing(&location, "old", channel).await;
-    let Err(error @ JournalError::UnknownKind { kind: 5, .. }) = opened else {
-        panic!("a format-5 journal opened: {:?}", opened.map(|_| ()));
-    };
-    assert!(error.to_string().contains("another version"), "{error}");
-    assert!(matches!(
-        Journal::inspect(&location, "old").await,
-        Err(JournalError::UnknownKind { kind: 5, .. })
-    ));
 }
 
 #[tokio::test]

@@ -89,7 +89,7 @@ may authorize a node to post this deposit with
 The expiry must reach H + max(W, E), where H is the signed job horizon. Give every
 funding coin of that side the same delegation. Configure `--deposit-remainder`
 when the signed route sends any excess beyond the award to another destination.
-Keep the node identity and both channel journals across restarts.
+Keep both homes across restarts: they hold the node identities and every channel.
 
 The provider address combines its enrollment ID and transport node ID. Buyers
 pin that enrollment; native programs run with the provider user's permissions.
@@ -195,7 +195,8 @@ The provider records one live offer per client principal and key, subject to
 `max_open_offers`. The original signed offer, policy and authenticated peer
 are durable together. Repeated requests return that offer until its channel
 opens; a buyer resumes an open channel from its own journal, so a later request
-gets a new offer. Unanswered offers expire at the channel admission horizon.
+gets a new offer. An unanswered offer expires once no job could finish before its
+horizon.
 
 One paid edge holds the two caps, two deposits and the close reserve. Anyone can
 file signed evidence against a secured worker while the edge is live. The first
@@ -287,7 +288,7 @@ remain owned by each job. Embedders put the same backend in a
 `daemon_config::Document` and run `daemon::Core`.
 
 A CI runner keeps its device identity and principal key in two secrets and
-needs no home state besides its journals:
+needs no other state in its home than its channels:
 
 ```sh
 printf '%s' "$HELLAS_IDENTITY" | base64 -d > "$RUNNER_TEMP/identity"
@@ -364,7 +365,7 @@ side's missed-turn penalty. A halt leaves the deadline at the same height.
 Losing validator connectivity while blocks continue can cost the watcher its
 turn.
 
-Keep gateway and provider identities and journals across service restarts,
+Keep the gateway's and the provider's homes across service restarts,
 including when the operating system's store is ephemeral. Startup recovers
 retained Compute jobs and re-sends payment certificates idempotently. Fetch
 journals omit bodies. A verified delivery recorded before a crash is paid from
@@ -380,20 +381,19 @@ journal for recovery, as does abrupt process termination.
 
 A killed, out-of-memory or hung buyer closes nothing. Its funding stays in the
 channel until the admission horizon, `channel_lifetime_blocks` after the open,
-which the provider sets. The provider's clock then expires the channel and,
-once the response window has passed, submits the contested close alone: it is
-paid for every job the buyer signed a payment for, and the rest of the buyer's
-funding returns to the buyer's owner. A buyer that restarts with its identity
-and journals keeps using the channel. One that lost its journals, such as a CI
-runner with an empty home, is offered a new channel at once and pays its
-opening tariff again; the old channel still settles at its horizon. At about
-five blocks a second, the example policy's 3,000-block lifetime holds that
-funding for about 10 minutes, then two more for its 600-block response
-window. Its job margins (200 + 4 + 1,196 + 200 blocks) leave each channel
-about 1,400 blocks to propose new jobs, and its 1,196-block delivery margin
-is about four minutes. A buyer refuses a horizon beyond its
-`--max-horizon-blocks`, or a paid backend's `acceptance.max_horizon_blocks`
-(default 100,000, about 5.5 hours).
+which the provider sets. The provider's clock then expires the channel and, once
+the response window has passed, submits the contested close alone: it is paid
+for every job the buyer signed a payment for, and the rest of the buyer's
+funding returns to the buyer's owner. A buyer that restarts with its home keeps
+using the channel. One that lost it, such as a CI runner with an empty home, is
+offered a new channel at once and pays its opening tariff again; the old channel
+still settles at its horizon. At about five blocks a second, the example
+policy's 3,000-block lifetime holds that funding for about 10 minutes, then two
+more for its 600-block response window. Its job margins (200 + 4 + 1,196 + 200
+blocks) leave each channel about 1,400 blocks to propose new jobs, and its
+1,196-block delivery margin is about four minutes. A buyer refuses a horizon
+beyond its `--max-horizon-blocks`, or a paid backend's
+`acceptance.max_horizon_blocks` (default 100,000, about 5.5 hours).
 
 See [HTTP authority](admin.md#http-gateway-authority)
 and the [HTTP gateway guide](http-gateway.md) for stateless and persistent services.
@@ -469,7 +469,7 @@ host's content and authority stores. Wrapped children belong to the CLI.
 Tracking and recovery behavior is described in
 [Tracked native execution](jobs.md#tracked-native-execution).
 
-## Retained settlement and journal upgrades
+## Retained settlement
 
 `hellas transact --settle` and the SDK's `settle_channel` close an existing
 funded channel after the entire provider has stopped, including its background
@@ -480,7 +480,5 @@ has resolved or defaulted. An Agreed settlement can close earlier when both
 sides consent to the current contest facts. After finalized inclusion, inspect
 the ordered side payouts and any nonzero penalty remainders.
 
-Settle or close paid channels on the old chain while it is still available.
 `hellas transact --settle --provider ENROLLMENT_ID@NODE_ID` checks only that
-provider on the selected chain. An empty result on the new chain says
-nothing about channels on the old one.
+provider on the selected chain.

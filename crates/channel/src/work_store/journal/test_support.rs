@@ -165,20 +165,6 @@ pub(super) fn defer_drop(journal: &mut Journal) -> bool {
     true
 }
 
-/// Simulate a file written with an earlier journal format.
-pub async fn set_kind(path: &Path, kind: i64) {
-    use sqlx::Connection as _;
-    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(path);
-    let mut connection = sqlx::SqliteConnection::connect_with(&options)
-        .await
-        .unwrap();
-    sqlx::query_file!("queries/test_kind.sql", kind)
-        .execute(&mut connection)
-        .await
-        .unwrap();
-    connection.close().await.unwrap();
-}
-
 pub use super::sqlite::truncate_wal;
 
 /// Enumerate every table when testing copies of a node's SQLite files.

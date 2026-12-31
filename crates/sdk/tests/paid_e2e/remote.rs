@@ -657,7 +657,7 @@ fn a_paid_open_at_height_two_succeeds_when_blocks_arrive() {
 /// of a slower configured validator that is current, because recovery's own
 /// reads would refuse the stale one anyway.
 ///
-/// The setup journal is not the only retained floor: a completed setup
+/// The opening is not the only retained floor: a completed one
 /// stops advancing while the channel journal it mounted keeps observing.
 /// A source that satisfies the setup floor can therefore be behind the
 /// channel cursor by the time the channel is mounted, and startup must
@@ -682,7 +682,7 @@ pub(super) async fn paid_startup_uses_the_retained_floor(
     .await
     .unwrap();
     let setup_id = session.setup_id();
-    // The setup journal stops at the height that completed the handshake;
+    // The opening stops at the height that completed the handshake;
     // the channel journal continues to observe. Seal well past that setup
     // floor so the two retained cursors separate before the restart.
     let setup_height = case.devnet.height();

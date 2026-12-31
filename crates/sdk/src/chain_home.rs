@@ -2,7 +2,7 @@
 use crate::paid_provider::{MountedSetup, MountedWork, WorkRunner, WorkRunnerConfig};
 use commonware_runtime::Supervisor as _;
 use hellas_chain::chain_dir::ChainDir;
-use hellas_private::StoreLocation;
+use hellas_storage::home::HomeDatabase;
 use hellas_store::content::{DiskStore, IndexMode, Reservations};
 
 #[derive(Debug, thiserror::Error)]
@@ -21,23 +21,26 @@ pub enum ChainHomeError {
 /// then finish recovery. This does not drive or close their channels.
 pub async fn recover_provider_chains(
     context: &commonware_runtime::tokio::Context,
-    home: &StoreLocation,
+    database: &HomeDatabase,
     settlement_key: &hellas_kernel::Secp256k1Signer,
     content: &DiskStore,
 ) -> Result<(), ChainHomeError> {
-    for chain in ChainDir::discover(home)? {
+    for chain in ChainDir::discover(database.home())? {
         if provider_content_identity(&chain)? != Some(content.identity()) {
             continue;
         }
         // DiskStore retains the restored pins and reservations after writers close.
         WorkRunner::discover(
             WorkRunnerConfig {
-                chain,
+                work: crate::work_config::WorkConfig {
+                    chain,
+                    database: database.clone(),
+                },
                 settlement_key: settlement_key.clone(),
                 context: std::sync::Arc::new(context.child("provider_recovery")),
             },
             MountedWork::default(),
-            MountedSetup::with_content_store(content.clone()),
+            MountedSetup::new(content.clone()),
         )
         .await?;
     }
@@ -82,22 +85,13 @@ pub(crate) fn bind_provider_content(chain: &ChainDir, content: &DiskStore) -> st
     }
 }
 
-/// Open the chain's shared client content store and recover every provider root
-/// before cleanup, including providers other than the next operation's target.
-pub async fn open_client_content(chain: &ChainDir) -> Result<DiskStore, ChainHomeError> {
-    open_content(chain.client().child("content"), chain, || {
-        chain.client_journal_roots()
-    })
-    .await
-}
-
-async fn open_content(
-    location: StoreLocation,
-    chain: &ChainDir,
-    journals: impl FnOnce() -> std::io::Result<Vec<StoreLocation>>,
+/// Opens the content store shared by every channel this home buys work on, and
+/// restores what each still needs before cleanup.
+pub async fn open_client_content(
+    config: &crate::work_config::WorkConfig,
 ) -> Result<DiskStore, ChainHomeError> {
     let store = DiskStore::open(
-        location,
+        config.chain.client().child("content"),
         vec![],
         IndexMode::Resume,
         None,
@@ -106,9 +100,7 @@ async fn open_content(
     )
     .await?;
     let restored = async {
-        for root in journals()? {
-            crate::paid_client::recover_content(&root, chain.network(), &store).await?;
-        }
+        crate::paid_client::recover_content(config, &store).await?;
         store.finish_recovery().await?;
         Ok(())
     }
@@ -123,15 +115,18 @@ async fn open_content(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hellas_private::StoreLocation;
 
     #[tokio::test]
     async fn provider_recovery_restores_retained_content_before_cleanup() {
-        use crate::provider::tests::node::{bundle, write_accepted_channel, write_setup_journal};
+        use crate::provider::tests::node::{
+            bundle, provider_config, write_accepted_channel, write_setup,
+        };
         use hellas_channel::test_support::channel::{content_store, provider};
         use hellas_store::content::{ContentStore as _, LocalStore, Scope, owner_pins};
 
         let directory = tempfile::tempdir().unwrap();
-        write_setup_journal(directory.path()).await;
+        write_setup(directory.path()).await;
         write_accepted_channel(directory.path()).await;
         let content = content_store(directory.path()).await;
         let home = StoreLocation::for_test(directory.path());
@@ -150,50 +145,30 @@ mod tests {
         content.close().await;
         let other = content_store(&directory.path().join("other-store")).await;
         assert_ne!(identity, other.identity());
-        let other_chain = crate::test_support::chain_dir(
+        let mut config = provider_config(directory.path());
+        let bound = config.work.chain.clone();
+        config.work.chain = crate::test_support::chain_dir(
             directory.path(),
             hellas_kernel::NetworkId::new("other-chain").unwrap(),
         );
-        WorkRunner::discover(
-            WorkRunnerConfig {
-                chain: other_chain,
-                settlement_key: provider(),
-                context: std::sync::Arc::new(hellas_channel::test_support::context()),
-            },
-            MountedWork::default(),
-            MountedSetup::with_content_store(other.clone()),
-        )
-        .await
-        .unwrap();
-        recover_provider_chains(&context, &home, &provider(), &other)
+        let discover = |config| {
+            let setups = MountedSetup::new(other.clone());
+            WorkRunner::discover(config, MountedWork::default(), setups)
+        };
+        discover(config.clone()).await.unwrap();
+        recover_provider_chains(&context, &config.work.database, &provider(), &other)
             .await
             .unwrap();
-        let error = WorkRunner::discover(
-            WorkRunnerConfig {
-                chain,
-                settlement_key: provider(),
-                context: std::sync::Arc::new(hellas_channel::test_support::context()),
-            },
-            MountedWork::default(),
-            MountedSetup::with_content_store(other.clone()),
-        )
-        .await
-        .err()
-        .unwrap()
-        .to_string();
+        config.work.chain = bound;
+        let error = discover(config.clone()).await.err().unwrap().to_string();
         assert!(error.contains(&hex::encode(identity)));
         assert!(error.contains(&hex::encode(other.identity())));
         other.close().await;
         let content = content_store(directory.path()).await;
         assert_eq!(identity, content.identity());
-        recover_provider_chains(
-            &context,
-            &StoreLocation::for_test(directory.path()),
-            &provider(),
-            &content,
-        )
-        .await
-        .unwrap();
+        recover_provider_chains(&context, &config.work.database, &provider(), &content)
+            .await
+            .unwrap();
         assert_eq!(owner_pins(&content, "channel/").await.unwrap(), pins);
         assert_eq!(content.collect(&Scope::Owner).await.unwrap().objects, 0);
         let input = bundle().canonical_bytes().unwrap();
@@ -215,13 +190,13 @@ mod tests {
         let home = StoreLocation::for_test(directory.path());
         let profile =
             hellas_chain::genesis::ChainProfile::known(hellas_chain::genesis::Chain::Devnet);
-        let chain = ChainDir::open(&home, &profile).unwrap();
-        let root = chain.client_journals("not-a-directory");
+        let config = crate::work_config::WorkConfig::for_chain(profile, &home).unwrap();
+        let root = config.chain.client_journals("not-a-directory");
         std::fs::create_dir_all(root.parent().unwrap()).unwrap();
         std::fs::write(&root, b"bad root").unwrap();
-        assert!(open_client_content(&chain).await.is_err());
+        assert!(open_client_content(&config).await.is_err());
         std::fs::remove_file(&root).unwrap();
-        let content = open_client_content(&chain).await.unwrap();
+        let content = open_client_content(&config).await.unwrap();
         content.close().await;
     }
 }

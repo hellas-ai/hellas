@@ -1,8 +1,8 @@
-//! The daemon keeps the payer journal from the first exported payment signature
+//! The daemon keeps each bought channel from the first exported payment signature
 //! until certified settlement, even when the provider or its route goes away.
 use super::*;
 use hellas_channel::model::offer::SignedPaidOffer;
-use hellas_channel::work_store::{Channel, ChannelStore, SetupEnd};
+use hellas_channel::work_store::{Channel, ChannelStore};
 use hellas_kernel::Side;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -43,61 +43,35 @@ impl PayerChannels {
     pub(crate) async fn restore(
         &self,
         context: &commonware_runtime::tokio::Context,
-        root: &StoreLocation,
         config: &WorkConfig,
         content: &hellas_store::content::DiskStore,
         owner: hellas_auth::authority::PrincipalId,
         signer: &Secp256k1Signer,
     ) -> Result<()> {
-        let found = hellas_channel::work_store::discover_setups(root, config.network()).await?;
-        if !found.unidentified.is_empty() {
-            return Err(PaidClientError::MissingState("unidentified client journal"));
-        }
-        let verifier = Secp256k1Verifier::new();
-        for entry in found
-            .setups
-            .into_iter()
-            .filter(|entry| entry.side == Side::A)
-        {
-            let mut store = SetupStore::open_existing(
-                root,
-                config.network(),
-                entry.setup_id,
-                Side::A,
-                &verifier,
-            )
-            .await?;
-            let state = store.state();
-            let Some(descriptor) = state.close_descriptor().cloned() else {
-                continue;
-            };
-            if matches!(
-                state.end(),
-                Some(SetupEnd::Aborted(_) | SetupEnd::Faulted(_))
-            ) {
+        for setup in config.setups(Side::A).all().await? {
+            // Nothing of this home's is at stake before it signs.
+            if !setup.signed() || setup.expired() {
                 continue;
             }
-            let signed = state
-                .offer()
-                .ok_or(PaidClientError::MissingState("client offer"))?
-                .1
-                .clone();
-            let address = hellas_client::ProviderAddress::of(&signed.offer().provider)?;
-            let journal = match state.origin() {
+            let signed = setup.offer().clone();
+            let descriptor = setup.descriptor().clone();
+            let node = hellas_client::ProviderAddress::of(&signed.offer().provider)?.node;
+            let root = journal_root(config, &setup)?;
+            let journal = match setup.origin() {
                 Some(origin) => {
-                    // Complete is durable before the channel journal is first opened.
+                    // The origin is saved before the channel journal is first opened.
                     let journal = ChannelStore::open(
-                        root,
+                        &root,
                         descriptor.channel().clone(),
                         Side::A,
                         origin,
                         content.clone(),
-                        &verifier,
+                        &Secp256k1Verifier::new(),
                     )
                     .await?;
                     // A settled channel only raises the source floor, whoever signed it.
                     if journal.state().is_settled() {
-                        self.provider(config, address.node)
+                        self.provider(config, node)
                             .floor
                             .fetch_max(journal.state().cursor().0, Ordering::Release);
                         continue;
@@ -106,11 +80,7 @@ impl PayerChannels {
                 }
                 None => None,
             };
-            signed.check()?;
-            check_client_party(&signed.offer().proposal, owner, signer)?;
-            if config.chain.client_journals(&address.to_string()).as_path() != root.as_path() {
-                return Err(PaidClientError::InputMismatch("provider journal directory"));
-            }
+            check_client_party(&signed.offer().proposal, owner, signer.party_key())?;
             let initial = if let Some(journal) = journal {
                 let admission = PaidChannelAdmission::of(journal.state());
                 ChannelState::Funded(
@@ -122,15 +92,15 @@ impl PayerChannels {
                     false,
                 )
             } else {
-                store.set_content_store(content.clone());
-                let setup = SetupEndpoint::new(
-                    store,
-                    signer.clone(),
-                    PaymentAdmission::Proposes(Box::new(signed.offer().policy.clone())),
-                );
-                ChannelState::Armed(SetupService::new(setup))
+                let resources = SetupResources {
+                    signer: signer.clone(),
+                    journals: root,
+                    content: content.clone(),
+                };
+                let setups = config.setups(Side::A);
+                ChannelState::Armed(setups.open(setup.setup_id(), resources).await?.0)
             };
-            self.provider(config, address.node)
+            self.provider(config, node)
                 .start(context, initial, descriptor, signed, config, signer, None);
         }
         Ok(())
@@ -158,7 +128,7 @@ impl PaidChannelAdmission {
 
 #[derive(Clone)]
 pub(super) enum ChannelState {
-    Armed(SetupService),
+    Armed(SetupDriver),
     Funded(ClientService, PaidChannelAdmission, bool),
     Ended,
     /// The observer stopped on a journal error. The channel may still hold
@@ -203,10 +173,10 @@ impl ObservedChannel {
         let mut state = self.state.clone();
         let initial = state.borrow_and_update().clone();
         if let ChannelState::Armed(setup) = initial
-            && setup.state().await?.revision() == Some(2)
+            && let Some(request) = setup.state().await?.request()
         {
             tokio::select! {
-                result = exchange_setup(context, dialer, &setup) => result?,
+                result = exchange_setup(context, dialer, &setup, request) => result?,
                 changed = state.wait_for(|state| !matches!(state, ChannelState::Armed(_))) => {
                     changed.map_err(|_| PaidClientError::NoRetainedChannel)?;
                 }
@@ -446,20 +416,19 @@ async fn release(state: ChannelState) {
                 tracing::warn!(%error, "paid client journal did not close cleanly");
             }
         }
-        ChannelState::Armed(setup) => setup.close().await,
-        ChannelState::Ended | ChannelState::Failed(_) => {}
+        ChannelState::Armed(_) | ChannelState::Ended | ChannelState::Failed(_) => {}
     }
 }
 
 pub(crate) enum ObserverJournal {
-    Setup(SetupService),
+    Setup(SetupDriver),
     Channel(ChannelObserver),
 }
 
 impl ObserverJournal {
     pub(super) async fn cursor(&self) -> Result<u64> {
         match self {
-            Self::Setup(setup) => Ok(setup.state().await?.observed_height().unwrap_or(0)),
+            Self::Setup(_) => Ok(0),
             Self::Channel(client) => Ok(client.with_state(|s| s.cursor().0).await?),
         }
     }

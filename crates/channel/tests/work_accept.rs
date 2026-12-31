@@ -337,7 +337,7 @@ async fn send_accept(
 
 #[tokio::test]
 async fn one_observer_per_endpoint_wakes_both_lanes_on_a_duplex_connection() {
-    use hellas_channel::model::{setup::WorkChannelConfig, work::private_policy_commitment};
+    use hellas_channel::model::{setup::ProviderChannelPolicy, work::private_policy_commitment};
     use hellas_channel::test_support::channel as fixture;
     use hellas_kernel::Side;
 
@@ -347,16 +347,11 @@ async fn one_observer_per_endpoint_wakes_both_lanes_on_a_duplex_connection() {
     terms.private_policy_commitment = private_policy_commitment(network(), &SALT, &policy);
     terms.side[1].cap = 2 * PRICE;
     terms.side[0].job_price_max = 2 * PRICE;
-    let descriptor = WorkChannelDescriptor::open(WorkChannelConfig {
-        network: network(),
-        edge: fixture::edge(),
-        payment_terms: terms,
-        policy_salt: SALT,
+    let policy = ProviderChannelPolicy {
         channel_policy: policy,
-        invocation_policy: work_policy(),
-        fixed_price: PRICE,
-    })
-    .unwrap();
+        ..fixture::provider_policy()
+    };
+    let descriptor = policy.admit(fixture::edge(), terms).unwrap();
     let edge = fixture::payment_object_for(terms);
     let first = fixture::observed_at(CURSOR, &edge, None);
     let ready = descriptor.check_ready(&first).unwrap();

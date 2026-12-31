@@ -22,7 +22,8 @@ pub struct Options {
     pub endpoint: Option<iroh::Endpoint>,
     pub remote_control: crate::node_control::RemoteControlAdmission,
     pub prover: Option<Arc<dyn hellas_attestation::RootProver>>,
-    pub home: hellas_private::StoreLocation,
+    /// The home this daemon keeps its state in.
+    pub database: hellas_storage::home::HomeDatabase,
     pub signer: Arc<hellas_auth::ProducerSigningKey>,
     pub transport: iroh::SecretKey,
     pub settlement: hellas_kernel::Secp256k1Signer,
@@ -44,11 +45,21 @@ impl Options {
     ) -> Result<hellas_chain::chain_dir::ChainDir> {
         match profile {
             Some(profile) => Ok(hellas_chain::chain_dir::ChainDir::prepare(
-                &self.home,
+                self.database.home(),
                 &hellas_chain::genesis::ChainProfile::custom(profile.clone())?,
             )?),
             None => Ok(self.chain.clone()),
         }
+    }
+
+    pub(super) fn work_config(
+        &self,
+        chain: hellas_chain::chain_dir::ChainDir,
+    ) -> Result<crate::work_config::WorkConfig> {
+        let database = self.database.clone();
+        Ok(crate::work_config::WorkConfig::from_chain_dir(
+            chain, database,
+        )?)
     }
 
     fn principal(&self) -> Result<PrincipalId> {
@@ -89,7 +100,7 @@ impl Options {
         Ok(crate::paid_client::PaidWorkOptions {
             // Quoting reads no content. Activation supplies the recovered client store.
             content: self.content.clone(),
-            config: crate::work_config::WorkConfig::from_chain_dir(self.chain_dir(chain)?)?,
+            config: self.work_config(self.chain_dir(chain)?)?,
             provider: provider.parse()?,
             provider_addrs: addresses.clone(),
             assurance: *assurance,
@@ -127,7 +138,6 @@ impl Options {
 
 pub(super) struct Runtime {
     pub options: Options,
-    database: hellas_storage::home::HomeDatabase,
     pub paid: tokio::sync::Mutex<BTreeMap<PathBuf, Arc<super::iroh_listener::Paid>>>,
     pub endpoint: tokio::sync::Mutex<Option<iroh::Endpoint>>,
     clients: tokio::sync::Mutex<BTreeMap<PathBuf, ClientResources>>,
@@ -204,7 +214,7 @@ impl PreparedBackend {
                 capacity,
             } => {
                 options.config.chain.persist()?;
-                let (owner, content) = runtime.client_resources(&options.config.chain).await?;
+                let (owner, content) = runtime.client_resources(&options.config).await?;
                 options.content = content;
                 Ok(BackendEntry {
                     backend: Backend::observed_paid(
@@ -231,7 +241,6 @@ impl Runtime {
     pub fn new(mut options: Options) -> Self {
         Self {
             endpoint: tokio::sync::Mutex::new(options.endpoint.take()),
-            database: hellas_storage::home::HomeDatabase::at(&options.home),
             options,
             paid: Default::default(),
             clients: Default::default(),
@@ -276,31 +285,33 @@ impl Runtime {
 
     pub async fn restore_payer_channels(&self) -> Result<()> {
         let mut clients = self.clients.lock().await;
-        for chain in hellas_chain::chain_dir::ChainDir::discover(&self.options.home)? {
-            let roots = chain.client_journal_roots()?;
-            if roots.is_empty() {
+        for chain in hellas_chain::chain_dir::ChainDir::discover(self.options.database.home())? {
+            let path = chain.as_path().to_owned();
+            let config = self.options.work_config(chain)?;
+            if config
+                .setups(hellas_kernel::Side::A)
+                .all()
+                .await?
+                .is_empty()
+            {
                 continue;
             }
             let principal = match self.options.owner {
                 Some(_) => self.options.principal()?,
                 None => self.options.node.owner().await?,
             };
-            let content = crate::chain_home::open_client_content(&chain).await?;
-            let config = crate::work_config::WorkConfig::from_chain_dir(chain.clone())?;
-            for root in roots {
-                self.observers
-                    .restore(
-                        &self.options.context,
-                        &root,
-                        &config,
-                        &content,
-                        principal,
-                        &self.options.settlement,
-                    )
-                    .await?;
-            }
+            let content = crate::chain_home::open_client_content(&config).await?;
+            self.observers
+                .restore(
+                    &self.options.context,
+                    &config,
+                    &content,
+                    principal,
+                    &self.options.settlement,
+                )
+                .await?;
             clients.insert(
-                chain.as_path().to_owned(),
+                path,
                 ClientResources {
                     content,
                     owner: None,
@@ -312,13 +323,14 @@ impl Runtime {
 
     pub async fn client_resources(
         &self,
-        chain: &hellas_chain::chain_dir::ChainDir,
+        config: &crate::work_config::WorkConfig,
     ) -> Result<(Arc<crate::client_owner::ClientOwner>, DiskStore)> {
+        let chain = &config.chain;
         let mut clients = self.clients.lock().await;
         let resources = match clients.entry(chain.as_path().to_owned()) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => entry.insert(ClientResources {
-                content: crate::chain_home::open_client_content(chain).await?,
+                content: crate::chain_home::open_client_content(config).await?,
                 owner: None,
             }),
         };
@@ -384,7 +396,7 @@ impl Runtime {
                         require_apple_cdhash.as_deref(),
                     )?,
                     self.options.signer.clone(),
-                    &self.database,
+                    &self.options.database,
                     self.consumer_endpoint().await?,
                     self.options.context.child("grant_work"),
                 )?;

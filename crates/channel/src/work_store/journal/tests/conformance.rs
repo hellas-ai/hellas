@@ -18,7 +18,7 @@ impl From<Infallible> for JournalError {
 }
 
 impl Read for State {
-    async fn head(&mut self, _: &StoreLocation, _: &Path) -> Result<Option<Head>, JournalError> {
+    async fn head(&mut self, _: &Path) -> Result<Option<Head>, JournalError> {
         Ok(self.head.clone())
     }
 

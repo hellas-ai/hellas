@@ -49,7 +49,7 @@ pub enum PaidClientError {
     JournalBusy { path: PathBuf },
     #[error("initialized client channel has no matching signed setup at {path}")]
     UnmatchedChannel { path: PathBuf },
-    #[error("multiple active jobs match this prepared input")]
+    #[error("more than one retained job or channel matches")]
     AmbiguousRecovery,
     #[error(
         "channel {} closed, but no validator retains its Close; what it paid is on chain under the edge's payout coins",
@@ -74,19 +74,8 @@ pub enum PaidClientError {
         #[source]
         source: hellas_wire::WireStatus,
     },
-    #[error("authenticated provider key differs from the payment channel")]
-    ProviderIdentityChanged,
-    #[error("the open channel with {0} was funded for a different provider enrollment")]
-    RetainedEnrollment(hellas_client::ProviderAddress),
-    #[error("provider identity lock poisoned")]
-    ProviderIdentityPoisoned,
-    #[error("paid-work setup ended: {0:?}")]
-    SetupEnded(hellas_channel::work_open::SetupProgress),
-    #[error("cannot create journal directory {}: {source}", path.display())]
-    JournalDirectory {
-        path: PathBuf,
-        source: std::io::Error,
-    },
+    #[error("the channel did not open before its offer expired")]
+    SetupExpired,
     #[error("cannot connect to provider {provider}: {source}")]
     Connect {
         provider: iroh::EndpointId,
@@ -100,8 +89,6 @@ pub enum PaidClientError {
     Canonical(#[from] hellas_rpc::protocol::value::CanonicalDecodeError),
     #[error(transparent)]
     Work(#[from] hellas_channel::model::work::PaidWorkError),
-    #[error(transparent)]
-    WorkSetup(#[from] hellas_channel::model::setup::WorkSetupError),
     #[error(transparent)]
     Store(#[from] hellas_channel::work_store::WorkStoreError),
     #[error(transparent)]
@@ -122,10 +109,6 @@ pub enum PaidClientError {
     Setup(#[from] hellas_channel::work_handshake::SetupExchangeError),
     #[error(transparent)]
     SetupDrive(#[from] hellas_channel::work_open::SetupDriveError),
-    #[error(transparent)]
-    BlockSource(#[from] hellas_channel::work_close::BlockSourceError),
-    #[error(transparent)]
-    Config(#[from] crate::work_config::WorkConfigError),
     #[error(transparent)]
     Query(#[from] hellas_chain::QueryError),
     #[error(transparent)]

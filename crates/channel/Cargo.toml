@@ -30,7 +30,7 @@ hellas-fetch = { workspace = true, features = ["usage"] }
 hellas-kernel = { workspace = true, features = ["secp256k1", "webauthn"] }
 hellas-private.workspace = true
 hellas-rpc = { workspace = true, features = ["fetch", "work"] }
-hellas-storage = { workspace = true, features = ["sqlite"] }
+hellas-storage = { workspace = true, features = ["home"] }
 hellas-store.workspace = true
 hellas-webauthn.workspace = true
 hellas-wire.workspace = true
