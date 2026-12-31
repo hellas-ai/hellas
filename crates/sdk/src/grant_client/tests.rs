@@ -94,6 +94,7 @@ fn backend(slots: Arc<Semaphore>, calls: Arc<AtomicUsize>) -> Backend {
 }
 struct Fixture {
     root: tempfile::TempDir,
+    database: hellas_storage::home::HomeDatabase,
     content: hellas_store::content::DiskStore,
     service: GrantService,
     application: Arc<ClientProfile>,
@@ -125,8 +126,10 @@ impl Fixture {
         let application =
             crate::test_support::application_profile(&service.node(), &secret, subject, allowance)
                 .await;
+        let home = StoreLocation::for_test(&root.path().join("client"));
         Self {
             root,
+            database: hellas_storage::home::HomeDatabase::at(&home),
             content,
             service,
             application,
@@ -136,13 +139,12 @@ impl Fixture {
         }
     }
     fn options(&self) -> GrantSessionOptions {
-        let location = StoreLocation::for_test(&self.root.path().join("client"));
         GrantSessionOptions {
             target: pinned_offer(self.grant.clone(), vec![]),
             principal: principal(1).0,
             signer: Arc::new(principal(1).1),
             application: self.application.clone(),
-            journal_root: location,
+            database: self.database.clone(),
             // Control calls stay bounded independently of the signed job limit.
             control_timeout: std::time::Duration::from_secs(5),
             context: std::sync::Arc::new(hellas_channel::test_support::context()),
@@ -190,7 +192,7 @@ impl Fixture {
     }
 }
 #[tokio::test]
-async fn local_sessions_keep_authenticated_payloads_out_of_journals() {
+async fn local_sessions_keep_authenticated_payloads_out_of_every_file() {
     let f = Fixture::new().await;
     let mut session = f.session().await;
     let progress = Arc::new(AtomicUsize::new(0));
@@ -211,30 +213,19 @@ async fn local_sessions_keep_authenticated_payloads_out_of_journals() {
         .unwrap();
     assert_eq!(progress.load(Ordering::SeqCst), 1);
     assert_eq!(f.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(session.store().next_nonce().unwrap(), 2);
+    assert_eq!(session.store_mut().next_nonce().await.unwrap(), 2);
     assert_eq!(result.events.len(), 2);
     session.shutdown().await.unwrap();
-    drop(session);
-    fn check(path: &std::path::Path) {
-        for entry in std::fs::read_dir(path).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                check(&path);
-            } else {
-                let bytes = std::fs::read(path).unwrap();
-                for secret in [
-                    b"sdk-private-input".as_slice(),
-                    b"sdk-private-output".as_slice(),
-                ] {
-                    assert!(!bytes.windows(secret.len()).any(|window| window == secret));
-                }
-            }
+    for path in hellas_channel::test_support::all_files(f.root.path()) {
+        let bytes = std::fs::read(path).unwrap();
+        for secret in [
+            b"sdk-private-input".as_slice(),
+            b"sdk-private-output".as_slice(),
+        ] {
+            assert!(!bytes.windows(secret.len()).any(|window| window == secret));
         }
     }
-    check(f.root.path());
 }
-/// Resolving a lost acceptance after its deadline is decided at the store,
-/// with literal times, by `lost_body_probe_returns_the_old_cosignature_or_a_conclusive_expiry`.
 #[tokio::test]
 async fn lost_acceptance_recovers_before_the_deadline_without_replaying_input() {
     for probe_first in [false, true] {
@@ -243,10 +234,10 @@ async fn lost_acceptance_recovers_before_the_deadline_without_replaying_input() 
         let mut session = f.session().await;
         let input = f.input();
         let offer = session.offer().clone();
-        let channel = session.store().channel().id;
+        let channel = session.channel();
         let a = GrantJobAuthorizationV1 {
             channel_id: channel,
-            generation: session.store().channel().generation,
+            generation: session.offer().offer().generation,
             grant_id: GrantId([1; 16]),
             grant_revision: Revision(1),
             resource_id: policy().resource,
@@ -324,8 +315,8 @@ async fn lost_acceptance_recovers_before_the_deadline_without_replaying_input() 
                     GrantClientError::RecoveryTooEarly
                 ))
             ));
-            assert_eq!(session.store().book().pending_proposal(), Some(id));
-            assert!(session.store().next_nonce().is_err());
+            assert_eq!(session.book().await.unwrap().pending_proposal(), Some(id));
+            assert!(session.store_mut().next_nonce().await.is_err());
             assert_eq!(
                 attempt.inspect().unwrap().acceptance,
                 crate::execution::Acceptance::Unknown
@@ -376,8 +367,26 @@ async fn lost_acceptance_recovers_before_the_deadline_without_replaying_input() 
         assert_eq!(facts.work, Some(id));
         assert_eq!(facts.acceptance, crate::execution::Acceptance::Accepted);
         assert!(resumed.now() < a.acceptance_deadline_ms);
-        assert!(resumed.store().book().pending_proposal().is_none());
-        assert_eq!(resumed.store().next_nonce().unwrap(), 2);
+        assert_eq!(resumed.store_mut().next_nonce().await.unwrap(), 2);
+        // Once the provider may have forgotten a job, its refusal says nothing
+        // about whether the job ran.
+        let now = resumed.now();
+        let late = GrantJobAuthorizationV1 {
+            proposal_nonce: 2,
+            acceptance_deadline_ms: UnixMillis(now.0 + 1),
+            terminal_deadline_ms: UnixMillis(now.0 + 2),
+            delivery_deadline_ms: UnixMillis(now.0 + 3),
+            ..a
+        };
+        resumed
+            .store_mut()
+            .propose(&offer, late, &input, &principal(1).1, now, None)
+            .await
+            .unwrap();
+        let clock = hellas_channel::test_support::context();
+        commonware_runtime::Clock::sleep(&clock, std::time::Duration::from_millis(10)).await;
+        assert_eq!(resumed.recover().await.unwrap(), None);
+        assert_eq!(resumed.store_mut().next_nonce().await.unwrap(), 3);
         resumed.shutdown().await.unwrap();
         assert!(f.calls.load(Ordering::SeqCst) <= 1);
     }
@@ -507,7 +516,7 @@ async fn recovered_metadata_is_bound_to_the_requested_job_channel_and_provider()
         )
         .await
         .unwrap();
-    let channel = session.store().channel().id;
+    let channel = session.channel();
     let target = GrantTarget::from_offer(&f.options().target).unwrap();
     let signature = principal(2)
         .1
@@ -581,7 +590,7 @@ async fn recovered_metadata_is_bound_to_the_requested_job_channel_and_provider()
 }
 
 #[tokio::test]
-async fn failed_open_never_discloses_standing_or_creates_a_client_journal() {
+async fn failed_open_never_discloses_standing_or_writes_to_the_home() {
     use hellas_rpc::services::work::{Open, Work};
     for missing in [false, true] {
         let f = Fixture::new().await;
@@ -654,14 +663,14 @@ async fn failed_open_never_discloses_standing_or_creates_a_client_journal() {
                 .map(ToString::to_string)
                 .collect(),
         );
-        let path = options.journal_root.clone();
+        let home = options.database.home().clone();
         let result = GrantSession::open(options, GrantTransport::Remote(client.clone())).await;
         if missing {
             assert_err!(result, GrantClientError::Client(hellas_client::ClientError::Wire { source, .. }) if source.code() == hellas_wire::WireCode::Unimplemented);
         } else {
             assert_err!(result, GrantClientError::Client(hellas_client::ClientError::Protocol(message)) if message.starts_with("provider genesis pin mismatch"));
         }
-        assert!(!path.exists());
+        assert!(!home.exists());
         assert_eq!(f.calls.load(Ordering::SeqCst), 0);
         finished.send(()).unwrap();
         server.await.unwrap();
@@ -680,13 +689,13 @@ fn request() -> Vec<u8> {
     .unwrap()
 }
 
-/// Open while the journal holds its first durable acknowledgement.
-pub(crate) async fn delayed_open_keeps_response_arrival_clock(
-    arm: impl FnOnce(&std::path::Path) -> hellas_channel::work_store::journal::test_support::AppendHook,
+/// Open while the store holds back its first commit.
+pub(crate) async fn delayed_open_keeps_response_arrival_clock<H>(
+    arm: impl FnOnce(&std::path::Path) -> H,
 ) {
     let f = Fixture::new().await;
-    let _hook = arm(&f.options().journal_root);
-    let mut session = f.session().await;
+    let _hook = arm(f.options().database.home());
+    let session = f.session().await;
     assert!(session.now().0 >= session.standing_now().0 + 500);
     session.shutdown().await.unwrap();
 }

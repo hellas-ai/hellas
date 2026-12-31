@@ -9,8 +9,9 @@ use anyhow::{Context as _, bail, ensure};
 use hellas_auth::ProducerSigningKey;
 use hellas_auth::authority::{NodeKey, PrincipalId, ResourceId, UnixMillis};
 use hellas_kernel::Secp256k1Signer;
-use hellas_private::StoreLocation;
+use hellas_private::{FileLock, StoreLocation};
 use hellas_rpc::Assurance;
+use hellas_storage::home::HomeDatabase;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -26,6 +27,7 @@ pub struct Home {
     pub producer: ProducerSigningKey,
     owner: std::sync::OnceLock<hellas_kernel::SoftPasskey>,
     pub home: StoreLocation,
+    database: HomeDatabase,
     pub chain: hellas_chain::chain_dir::ChainDir,
     /// Bound on first use; [`Home::close`] closes them however the command ends,
     /// after the executor that borrowed them has finished.
@@ -53,6 +55,7 @@ impl Home {
                 .cloned()
                 .map_or_else(std::sync::OnceLock::new, Into::into),
             home: home.clone(),
+            database: HomeDatabase::at(home),
             chain: hellas_chain::chain_dir::ChainDir::open(home, chain)?,
             paid_endpoint: tokio::sync::OnceCell::new(),
             grant_endpoint: tokio::sync::OnceCell::new(),
@@ -104,16 +107,8 @@ pub fn select_attempt(
         .context("purchase directory is missing")?;
     path.durability().create_dir_all(parent)?;
     let pointer = path.as_path().with_extension("latest");
-    struct AttemptPointerLock(std::fs::File);
-    impl Drop for AttemptPointerLock {
-        fn drop(&mut self) {
-            let _ = self.0.unlock();
-        }
-    }
-    let lock = hellas_private::open_lock_beside(&pointer)?;
-    lock.try_lock()
+    let _lock = FileLock::try_acquire(hellas_private::open_lock_beside(&pointer)?)
         .map_err(|_| anyhow::anyhow!("another command is selecting this job's attempt"))?;
-    let _lock = AttemptPointerLock(lock);
     let existing = match hellas_private::read_bounded_regular_file(&pointer, 32) {
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -167,7 +162,7 @@ pub fn select_attempt(
     Ok(attempt)
 }
 
-pub use hellas_client::grant::{data_root, select_policy};
+pub use hellas_client::grant::select_policy;
 
 /// Inputs for placement. Model rendering stays with the client.
 pub enum TargetSpec {
@@ -240,7 +235,7 @@ impl Home {
                     assurance,
                     apple_policy,
                     Arc::new(self.producer.clone()),
-                    &self.home,
+                    &self.database,
                     self.grant_endpoint().await?,
                     commonware_runtime::Supervisor::child(&self.context, "grant_work"),
                 )
@@ -300,7 +295,7 @@ pub(crate) fn access_target(
     assurance: Assurance,
     apple_policy: hellas_client::ApplePolicy,
     signer: Arc<ProducerSigningKey>,
-    home: &StoreLocation,
+    database: &HomeDatabase,
     endpoint: iroh::Endpoint,
     context: commonware_runtime::tokio::Context,
 ) -> anyhow::Result<Target> {
@@ -331,7 +326,7 @@ pub(crate) fn access_target(
     let trust = provider.trust(
         assurance,
         apple_policy,
-        crate::identity::assertion_counters(home),
+        crate::identity::assertion_counters(database.home()),
     );
     let target = UnpinnedOffer::decode(&offer.encode()?, UnixMillis(0))?.pin(&trust)?;
     Ok(Target::grant(
@@ -341,7 +336,7 @@ pub(crate) fn access_target(
             principal,
             signer,
             application: Arc::new(application),
-            journal_root: home.child(data_root(home, &principal)?).child("channels"),
+            database: database.clone(),
             control_timeout: Duration::from_secs(90),
             context: Arc::new(context),
         },
@@ -383,12 +378,7 @@ impl Target {
                 } = grant.as_ref();
                 let offer = options.target.offer();
                 let provider = hellas_client::ProviderAddress::of(&offer.provider)?;
-                let grants = options
-                    .journal_root
-                    .parent()
-                    .and_then(Path::parent)
-                    .context("grant journal root is missing")?;
-                let default_attempt = grants
+                let default_attempt = crate::identity::grant_data_path(options.database.home())
                     .join("grant-attempts")
                     .join(provider.to_string())
                     .join(offer.grant.id.to_string())

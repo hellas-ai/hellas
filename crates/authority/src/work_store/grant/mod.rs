@@ -15,7 +15,9 @@ pub use administration::{
     WORK_ALLOWANCE_CONFIGURE, WORK_ALLOWANCE_READ, WORK_BUDGET_CONFIGURE, WORK_GENERATION_RESET,
     WORK_OFFER_EXPORT, WORK_PAID_POLICY_CONFIGURE, WORK_RESOURCE_REPAIR,
 };
-pub use client::{GrantClientStore, GrantWorkInspection};
+#[cfg(feature = "test-support")]
+pub use client::test_support::CommitHook;
+pub use client::{GrantClientStore, GrantWorkStatus};
 pub mod ledger;
 use crate::model::grant::{ChannelId, GrantJobAuthorizationV1};
 use hellas_auth::Signature;
@@ -60,6 +62,8 @@ pub enum NodeStoreError {
     #[error(transparent)]
     Journal(#[from] super::journal::JournalError),
     #[error(transparent)]
+    Database(#[from] hellas_storage::home::DatabaseError),
+    #[error(transparent)]
     Channel(#[from] super::ChannelStateError),
     #[error(transparent)]
     Grant(#[from] crate::model::grant::records::GrantError),
@@ -89,54 +93,9 @@ impl From<hellas_channel::model::work::PaidWorkError> for NodeStoreError {
     }
 }
 
-/// Comparable error categories; the error retains the detailed cause and context.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NodeStoreErrorKind {
-    Uninitialized,
-    AlreadyInitialized,
-    MissingProvider,
-    MissingMachine,
-    ProviderBound,
-    Authority,
-    Io,
-    WriterPoisoned,
-    ClockJump,
-    Completion,
-    Task,
-    Journal,
-    Channel,
-    Grant,
-    Ledger,
-    Refused,
-    Resource,
-    Input,
-    PaidResource,
-    Malformed,
-}
-impl NodeStoreError {
-    pub fn kind(&self) -> NodeStoreErrorKind {
-        match self {
-            Self::Uninitialized => NodeStoreErrorKind::Uninitialized,
-            Self::AlreadyInitialized => NodeStoreErrorKind::AlreadyInitialized,
-            Self::MissingProvider => NodeStoreErrorKind::MissingProvider,
-            Self::MissingMachine => NodeStoreErrorKind::MissingMachine,
-            Self::ProviderBound => NodeStoreErrorKind::ProviderBound,
-            Self::Authority(_) => NodeStoreErrorKind::Authority,
-            Self::Io(_) => NodeStoreErrorKind::Io,
-            Self::WriterPoisoned => NodeStoreErrorKind::WriterPoisoned,
-            Self::ClockJump => NodeStoreErrorKind::ClockJump,
-            Self::Completion(_) => NodeStoreErrorKind::Completion,
-            Self::Task(_) => NodeStoreErrorKind::Task,
-            Self::Journal(_) => NodeStoreErrorKind::Journal,
-            Self::Channel(_) => NodeStoreErrorKind::Channel,
-            Self::Grant(_) => NodeStoreErrorKind::Grant,
-            Self::Ledger(_) => NodeStoreErrorKind::Ledger,
-            Self::Refused(_) => NodeStoreErrorKind::Refused,
-            Self::Resource(_) => NodeStoreErrorKind::Resource,
-            Self::Input(_) => NodeStoreErrorKind::Input,
-            Self::PaidResource(_) => NodeStoreErrorKind::PaidResource,
-            Self::Malformed => NodeStoreErrorKind::Malformed,
-        }
+impl From<sqlx::Error> for NodeStoreError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Database(error.into())
     }
 }
 

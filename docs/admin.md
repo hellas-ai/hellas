@@ -328,7 +328,7 @@ resource kind, `openai_responses` or `external_responses` upstream,
 gateway presentation. A document that names them is refused. A Responses share
 is an HTTP resource with an `openai-responses-v1` operation, as
 `backend add-responses` writes (below).
-The HTTP wire rules use the `http_v3` schema (`http-0.0.4`) and a new manifest ID. Reissue contracts and policies that name a previous HTTP manifest or a fixed endpoint; a node refuses stored state that names an `http_v2` contract, so close its channels before upgrading. The Fetch input transcript now signs a product event. Buyers must sign fresh requests, and operators must reissue resource policies with materialised response headers. New paid and grant journals record the accepted Fetch selection, and paid authorizations commit to that selection. For incompatible journals, see [Node home format](nix.md#node-home-format).
+The HTTP wire rules use the `http_v3` schema (`http-0.0.4`) and a new manifest ID. Reissue contracts and policies that name a previous HTTP manifest or a fixed endpoint; a node refuses stored state that names an `http_v2` contract, so close its channels before upgrading. The Fetch input transcript now signs a product event. Buyers must sign fresh requests, and operators must reissue resource policies with materialised response headers. New paid and grant journals record the accepted Fetch selection, and paid authorizations commit to that selection.
 
 `hellas fetch` runs only under the HTTPS contract its caller names with
 `--contract`: `http`, the contract built into the release, or an exact
@@ -407,8 +407,6 @@ device signs its jobs with its node key. Channels are created on first accepted 
 standing and delivery require the same principal and device, including after Auth
 grant revisions. A bearer credential has no channel. Work audience IDs are the same
 validated principals used by Auth. Provider trust still pins the provider enrollment.
-CLI grant attempt and journal state is stored per principal, under
-`p256-<compressed key>` in the grant data directory.
 
 The profile has these fields. Unknown fields are refused.
 

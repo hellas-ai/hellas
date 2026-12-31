@@ -363,13 +363,7 @@ async fn inherited_identity_descriptors_cannot_outlive_the_writer() {
     let directory = tempfile::tempdir().unwrap();
     let (store, _secret) = bootstrap(directory.path()).await;
     // A concurrent fork retains this open file description until its exec.
-    let inherited = store
-        ._identity_lock
-        .as_ref()
-        .unwrap()
-        .0
-        .try_clone()
-        .unwrap();
+    let inherited = store._identity_lock.as_ref().unwrap().try_clone().unwrap();
     let before = store.state().clone();
     drop(store);
     let location = StoreLocation::for_test(directory.path());

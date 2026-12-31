@@ -1,6 +1,8 @@
 //! Database owners define operations on these handles. A write operation
 //! must stand alone so a backend can submit all writes in one batch.
 
+#[cfg(feature = "home")]
+pub mod home;
 #[cfg(feature = "test-support")]
 pub mod memory;
 #[cfg(feature = "sqlite")]

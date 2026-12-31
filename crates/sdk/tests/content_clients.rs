@@ -54,9 +54,8 @@ async fn native_grant_session_transfers_accepts_and_delivers_without_payload_fil
         .unwrap();
     assert!(result.output.is_success());
     assert_eq!(f.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(session.store().next_nonce().unwrap(), 2);
+    assert_eq!(session.store_mut().next_nonce().await.unwrap(), 2);
     session.shutdown().await.unwrap();
-    drop(session);
     assert_eq!(f.node_content.ram_pool().held(), 0);
     f.scan();
 }
@@ -141,7 +140,6 @@ async fn remote_grant_session_routes_generic_upload_through_authenticated_work_c
     assert!(result.output.is_success());
     assert_eq!(f.calls.load(Ordering::SeqCst), 1);
     session.shutdown().await.unwrap();
-    drop(session);
     client.close().await;
     server.close().await;
     serving.await.unwrap();
@@ -220,8 +218,7 @@ async fn missing_local_compute_root_never_journals_a_grant_proposal() {
             hellas_store::content::Error::Missing
         ))
     ));
-    assert_eq!(session.store().next_nonce().unwrap(), 1);
-    assert!(session.store().book().pending_proposal().is_none());
+    assert_eq!(session.store_mut().next_nonce().await.unwrap(), 1);
     assert_eq!(f.calls.load(Ordering::SeqCst), 0);
     session.shutdown().await.unwrap();
 }

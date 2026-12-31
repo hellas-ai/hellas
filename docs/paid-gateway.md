@@ -484,5 +484,3 @@ Settle or close paid channels on the old chain while it is still available.
 `hellas transact --settle --provider ENROLLMENT_ID@NODE_ID` checks only that
 provider on the selected chain. An empty result on the new chain says
 nothing about channels on the old one.
-
-For incompatible journals, see [Node home format](nix.md#node-home-format).

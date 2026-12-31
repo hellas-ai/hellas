@@ -127,6 +127,7 @@ impl Options {
 
 pub(super) struct Runtime {
     pub options: Options,
+    database: hellas_storage::home::HomeDatabase,
     pub paid: tokio::sync::Mutex<BTreeMap<PathBuf, Arc<super::iroh_listener::Paid>>>,
     pub endpoint: tokio::sync::Mutex<Option<iroh::Endpoint>>,
     clients: tokio::sync::Mutex<BTreeMap<PathBuf, ClientResources>>,
@@ -230,6 +231,7 @@ impl Runtime {
     pub fn new(mut options: Options) -> Self {
         Self {
             endpoint: tokio::sync::Mutex::new(options.endpoint.take()),
+            database: hellas_storage::home::HomeDatabase::at(&options.home),
             options,
             paid: Default::default(),
             clients: Default::default(),
@@ -382,7 +384,7 @@ impl Runtime {
                         require_apple_cdhash.as_deref(),
                     )?,
                     self.options.signer.clone(),
-                    &self.options.home,
+                    &self.database,
                     self.consumer_endpoint().await?,
                     self.options.context.child("grant_work"),
                 )?;

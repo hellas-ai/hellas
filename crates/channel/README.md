@@ -122,9 +122,10 @@ rejects a weaker output scheme.
   jobs, verifies results and pays. A standalone session owns its payer observer.
   The daemon observes each funded channel across requests and configuration changes,
   and its gateway sessions attach to that channel. `hellas_sdk::transact` executes folders and helper-built jobs.
-- `grant_client::GrantSession` owns a private grant channel and its proposal
-  journal. It lives in `hellas-client` (`hellas_client::grant`, the `grant`
-  feature), so a device can run granted Fetch without the host parts;
+- `grant_client::GrantSession` owns a private grant channel and records its
+  jobs in the home's database. It lives in `hellas-client`
+  (`hellas_client::grant`, the `grant` feature), so a device can run granted
+  Fetch without the host parts;
   `hellas_client::grant::AccessClient` opens one access file and runs Fetch
   jobs under it. Both session types use `WorkLink` for authenticated transport
   and the common Work policy and transcript verification code.

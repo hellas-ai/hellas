@@ -146,7 +146,7 @@ async fn a_fork_inherited_lock_description_cannot_keep_a_closed_owner_alive() {
     let directory = tempfile::tempdir().unwrap();
     let location = StoreLocation::for_test(directory.path());
     let (mut journal, _) = Journal::open_latest(&location, "duty", id()).await.unwrap();
-    let inherited = journal.ownership.as_ref().unwrap().0.try_clone().unwrap();
+    let inherited = journal.ownership.as_ref().unwrap().try_clone().unwrap();
     journal.close().await;
     let (mut replacement, _) = Journal::open_existing(&location, "duty", id())
         .await

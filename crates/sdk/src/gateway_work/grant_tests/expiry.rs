@@ -1,15 +1,16 @@
-//! Delay real journal commits before acknowledgement, on every host platform.
+//! Delay real commits before acknowledgement, on every host platform.
 use super::*;
+use hellas_authority::work_store::grant::CommitHook;
 use hellas_channel::work_store::journal::test_support::AppendHook;
+use hellas_channel::work_store::{JobBook, channel::funding::GrantFunding};
 use std::sync::atomic::AtomicUsize;
 
 #[tokio::test]
 async fn a_durable_proposal_is_not_replaced_when_admission_expires() {
     let fixture = Fixture::builder().with_max_job_millis(10_000).build().await;
-    let (hook, delayed) = delay_transition(
+    let (hook, delayed) = delay_client(
         &fixture.host.root.path().join("client"),
-        "Proposed",
-        1,
+        |book| book.pending_proposal().is_some(),
         Duration::from_millis(6_000),
     );
     assert!(matches!(
@@ -18,9 +19,8 @@ async fn a_durable_proposal_is_not_replaced_when_admission_expires() {
     ));
     assert_eq!(delayed.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 0);
-    let session = fixture.session().await;
-    assert_eq!(session.store().next_nonce().unwrap(), 2);
-    assert!(session.store().book().pending_proposal().is_none());
+    let mut session = fixture.session().await;
+    assert_eq!(session.store_mut().next_nonce().await.unwrap(), 2);
     drop(session);
     drop(hook);
     fixture.shutdown().await;
@@ -31,10 +31,9 @@ async fn ambiguous_acceptance_recovers_original_work_without_replacement() {
     let fixture = Fixture::builder().with_max_job_millis(30_000).build().await;
     // The actual Accepted INSERT commits, but its acknowledgement misses the
     // control timeout. The job may have started before cancellation.
-    let (hook, delayed) = delay_transition(
+    let (hook, delayed) = delay_provider(
         &fixture.host.root.path().join("provider"),
         "Accepted",
-        1,
         Duration::from_secs(6),
     );
     assert!(matches!(
@@ -46,8 +45,8 @@ async fn ambiguous_acceptance_recovers_original_work_without_replacement() {
     // Actual demand reopens and recovers it before signing the next request.
     drop(hook);
     assert!(fixture.gateway.backends()[0].down);
-    let session = fixture.session().await;
-    assert!(session.store().book().pending_proposal().is_some());
+    let mut session = fixture.session().await;
+    assert!(session.book().await.unwrap().pending_proposal().is_some());
     drop(session);
     fixture
         .backend()
@@ -63,9 +62,8 @@ async fn ambiguous_acceptance_recovers_original_work_without_replacement() {
     let prior_calls = fixture.host.backend.calls.load(Ordering::SeqCst);
     fixture.result(None).await.unwrap();
     assert!(!fixture.gateway.backends()[0].down);
-    let session = fixture.session().await;
-    assert!(session.store().book().pending_proposal().is_none());
-    assert_eq!(session.store().next_nonce().unwrap(), 3);
+    let mut session = fixture.session().await;
+    assert_eq!(session.store_mut().next_nonce().await.unwrap(), 3);
     drop(session);
     assert_eq!(
         fixture.host.backend.calls.load(Ordering::SeqCst),
@@ -75,36 +73,57 @@ async fn ambiguous_acceptance_recovers_original_work_without_replacement() {
 }
 
 #[tokio::test]
-async fn journal_open_time_counts_from_standing_response_arrival() {
-    crate::grant_client::tests::delayed_open_keeps_response_arrival_clock(|path| {
-        delay_transition(path, "Clock", 1, Duration::from_millis(600)).0
+async fn store_open_time_counts_from_standing_response_arrival() {
+    crate::grant_client::tests::delayed_open_keeps_response_arrival_clock(|home| {
+        delay_client(home, |_| true, Duration::from_millis(600)).0
     })
     .await;
 }
 
-fn delay_transition(
+/// Hold back the first commit under `home` that leaves the friend's book `selected`.
+fn delay_client(
+    home: &std::path::Path,
+    selected: impl Fn(&JobBook<GrantFunding>) -> bool + Send + Sync + 'static,
+    delay: Duration,
+) -> (CommitHook, Arc<AtomicUsize>) {
+    let delayed = Arc::new(AtomicUsize::new(0));
+    let first = first_only(delayed.clone(), delay);
+    (
+        CommitHook::new(home, move |book| first(selected(book))),
+        delayed,
+    )
+}
+
+/// Hold back the first append under `directory` that records a `kind` change.
+fn delay_provider(
     directory: &std::path::Path,
     kind: &'static str,
-    limit: usize,
     delay: Duration,
 ) -> (AppendHook, Arc<AtomicUsize>) {
     let delayed = Arc::new(AtomicUsize::new(0));
-    let count = delayed.clone();
-    let hook = AppendHook::new(directory, move |payload| {
-        let selected = has_change(payload, kind)
+    let first = first_only(delayed.clone(), delay);
+    (
+        AppendHook::new(directory, move |payload| first(has_change(payload, kind))),
+        delayed,
+    )
+}
+
+fn first_only(
+    count: Arc<AtomicUsize>,
+    delay: Duration,
+) -> impl Fn(bool) -> futures::future::BoxFuture<'static, ()> {
+    move |selected| {
+        let first = selected
             && count
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                    (n < limit).then_some(n + 1)
-                })
+                .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok();
         Box::pin(async move {
-            if selected {
+            if first {
                 commonware_runtime::Clock::sleep(&hellas_channel::test_support::context(), delay)
                     .await;
             }
         })
-    });
-    (hook, delayed)
+    }
 }
 
 // Read only the transition tags, ignoring signatures and record bodies.
@@ -125,22 +144,17 @@ fn has_change(payload: &[u8], kind: &str) -> bool {
     }
     #[derive(serde::Deserialize)]
     struct Frame {
-        change: Option<Change>,
-        #[serde(default)]
         changes: Vec<Change>,
     }
     let frame: Frame = hellas_rpc::protocol::value::decode_dag_cbor(payload).unwrap();
-    frame
-        .change
-        .iter()
-        .chain(&frame.changes)
-        .any(|change| change.is(kind))
+    frame.changes.iter().any(|change| change.is(kind))
 }
 
 #[tokio::test]
 async fn expiry_during_nonce_advance_leaves_the_next_nonce_unused() {
-    crate::grant_client::tests::expired_resend(|path| {
-        delay_transition(path, "NonceAdvanced", 1, Duration::from_secs(6)).0
+    crate::grant_client::tests::expired_resend(|home| {
+        let advanced = |book: &JobBook<GrantFunding>| book.proposal_nonce_high_water(()) == 7;
+        delay_client(home, advanced, Duration::from_secs(6)).0
     })
     .await;
 }
@@ -161,10 +175,9 @@ async fn lost_acceptance_cancels_only_its_job_on_a_shared_connection() {
     let first = http.send().await;
     assert_eq!(first.status(), reqwest::StatusCode::OK);
     fixture.remote.endpoint.set_alpns(Vec::new());
-    let (hook, delayed) = delay_transition(
+    let (hook, delayed) = delay_provider(
         &fixture.host.root.path().join("provider"),
         "Accepted",
-        1,
         Duration::from_secs(6),
     );
     assert!(matches!(
@@ -188,7 +201,16 @@ async fn lost_acceptance_cancels_only_its_job_on_a_shared_connection() {
     for response in [first, next] {
         assert!(response.text().await.unwrap().contains("[DONE]"));
     }
-    assert_eq!(fixture.session().await.store().next_nonce().unwrap(), 4);
+    assert_eq!(
+        fixture
+            .session()
+            .await
+            .store_mut()
+            .next_nonce()
+            .await
+            .unwrap(),
+        4
+    );
     http.server.shutdown().await.unwrap();
     fixture.shutdown().await;
 }

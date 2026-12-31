@@ -20,8 +20,9 @@ recorded status instead of submitting new work. A new attempt path (`--attempt
 FILE`) is an explicit request to execute again and consume the allowance.
 `run`, `image`, `transcribe`, `speak`, `decide`, `text` and `fetch` accept `--access FILE` as the
 alternative to `--pay`; they save a zero-price job and use this same route.
-Grant channel journals and attempts live under `<home>/grants`; paid execution
-lives under `<home>/chains/<full consensus digest>/`.
+The jobs a home asks for under grants are recorded in `<home>/hellas.sqlite`, and
+their attempts live under `<home>/grants`; paid execution lives under
+`<home>/chains/<full consensus digest>/`.
 Grant Compute uses ephemeral provider retention for job payloads. Compiled
 programs are cached independently of payload retention. A signed failed result
 makes the command fail on both first delivery and saved-result replay.

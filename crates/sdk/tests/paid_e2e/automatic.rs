@@ -2161,7 +2161,6 @@ fn grant_composition<'a>(
         use hellas_sdk::node_control::profile::ClientProfile;
 
         let subject = principal(1).0;
-        let data_root = root.join("composition-grants");
         let policies = composition_policies();
         let mut definition = definition(auth::GrantId([71; 16]), subject);
         definition.policies = policies.clone();
@@ -2209,7 +2208,7 @@ fn grant_composition<'a>(
                 hellas_sdk::identity::assertion_counters(root),
             ))
             .unwrap();
-        let location = StoreLocation::for_test(&data_root.join("channels"));
+        let location = StoreLocation::for_test(&root.join("composition-grants"));
         let options = GrantSessionOptions {
             target,
             principal: subject,
@@ -2220,7 +2219,7 @@ fn grant_composition<'a>(
                 credential,
                 local: None,
             }),
-            journal_root: location.clone(),
+            database: hellas_storage::home::HomeDatabase::at(&location),
             control_timeout: Duration::from_secs(10),
             context: std::sync::Arc::new(hellas_channel::test_support::context()),
         };
@@ -2264,7 +2263,6 @@ fn grant_composition<'a>(
             Some(hellas_sdk::execution::ExecutionResult::Grant(_))
         ));
         session.shutdown().await.unwrap();
-        drop(session);
     })
 }
 

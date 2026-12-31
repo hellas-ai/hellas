@@ -1,15 +1,33 @@
 //! WAL readers and a single, long-lived writer.
 use super::{Storage, Transaction};
+use hellas_private::Durability;
 use sqlx::{
     Connection, Error, Executor as _, SqlStr, Sqlite, SqliteConnection, SqlitePool,
     pool::PoolConnection,
     sqlite::{
-        SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteTransactionManager,
+        SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
+        SqliteTransactionManager,
     },
 };
 use sqlx_core::transaction::TransactionManager;
-use std::ops::{Deref, DerefMut};
+use std::{
+    ops::{Deref, DerefMut},
+    path::Path,
+};
 use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard};
+
+/// Open the file at `path` so that a commit survives what `durability` promises.
+pub fn options(path: &Path, durability: Durability) -> SqliteConnectOptions {
+    let options = SqliteConnectOptions::new().filename(path);
+    match durability {
+        Durability::Crash => options.synchronous(SqliteSynchronous::Normal),
+        // On macOS, fsync alone leaves the commit in the drive's cache.
+        Durability::Power if cfg!(target_os = "macos") => options
+            .synchronous(SqliteSynchronous::Full)
+            .pragma("fullfsync", "ON"),
+        Durability::Power => options.synchronous(SqliteSynchronous::Full),
+    }
+}
 
 #[derive(Debug)]
 pub struct Database {
@@ -50,6 +68,36 @@ impl Database {
             writer.close().await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl Database {
+    /// Pause the next commit on SQLite's worker until the sender is dropped.
+    /// Tokio's blocking pool does not control sqlx's dedicated SQLite thread.
+    pub async fn pause_next_commit(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let mut entered = Some(entered);
+        self.writer()
+            .await
+            .unwrap()
+            .lock_handle()
+            .await
+            .unwrap()
+            .set_commit_hook(move || {
+                if let Some(entered) = entered.take() {
+                    let _ = entered.send(());
+                    let _ = blocked.recv();
+                }
+                true
+            });
+        (started, release)
     }
 }
 

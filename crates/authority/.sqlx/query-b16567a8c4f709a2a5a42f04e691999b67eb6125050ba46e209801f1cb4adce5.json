@@ -1,0 +1,86 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n    work, authorization, selection, client_signature, provider_signature,\n    result\nFROM grant_client_job\nWHERE channel = ?;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "work",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "grant_client_job",
+            "name": "work"
+          }
+        }
+      },
+      {
+        "name": "authorization",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "grant_client_job",
+            "name": "authorization"
+          }
+        }
+      },
+      {
+        "name": "selection",
+        "ordinal": 2,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "grant_client_job",
+            "name": "selection"
+          }
+        }
+      },
+      {
+        "name": "client_signature",
+        "ordinal": 3,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "grant_client_job",
+            "name": "client_signature"
+          }
+        }
+      },
+      {
+        "name": "provider_signature",
+        "ordinal": 4,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "grant_client_job",
+            "name": "provider_signature"
+          }
+        }
+      },
+      {
+        "name": "result",
+        "ordinal": 5,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "grant_client_job",
+            "name": "result"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "b16567a8c4f709a2a5a42f04e691999b67eb6125050ba46e209801f1cb4adce5"
+}

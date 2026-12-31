@@ -311,7 +311,9 @@ impl ShareFixture {
             principal: hellas_channel::test_support::subject_of(cid.node_key()),
             signer: Arc::new(cid.node_key().clone()),
             application: application.clone(),
-            journal_root: StoreLocation::for_test(&root.path().join("client")),
+            database: hellas_storage::home::HomeDatabase::at(&StoreLocation::for_test(
+                &root.path().join("client"),
+            )),
         };
         let gw_dir = root.path().join("gateway");
         let gw_content = hellas_channel::test_support::channel::content_store(&gw_dir).await;

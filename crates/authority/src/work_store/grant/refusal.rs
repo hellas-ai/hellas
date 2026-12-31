@@ -104,6 +104,7 @@ impl From<&NodeStoreError> for WorkRefused {
             NodeStoreError::Io(_)
             | NodeStoreError::Uninitialized
             | NodeStoreError::Journal(_)
+            | NodeStoreError::Database(_)
             | NodeStoreError::ClockJump
             | NodeStoreError::WriterPoisoned
             | NodeStoreError::Completion(_)

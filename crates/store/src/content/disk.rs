@@ -10,6 +10,7 @@ use crate::{
     fastresume::{FileIdentity, Records},
 };
 use bytes::Bytes;
+use hellas_private::FileLock;
 use hellas_rpc::{ContentId, ContentRef};
 use hellas_storage::sqlite::Database;
 use metadata::Metadata;
@@ -47,22 +48,14 @@ pub(crate) struct Disk {
     db: Metadata<Database>,
     recovered: AtomicBool,
     work_owned: AtomicBool,
-    ownership: Mutex<Option<ContentLock>>,
+    ownership: Mutex<Option<FileLock>>,
 }
 /// The OS lock refuses a competing owner before SQLite opens the database.
-struct ContentLock(fs::File);
-impl Drop for ContentLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-fn lock_content(path: &FsPath) -> Result<ContentLock> {
-    let file = hellas_private::open_lock_beside(path)?;
-    match file.try_lock() {
-        Ok(()) => Ok(ContentLock(file)),
-        Err(fs::TryLockError::WouldBlock) => Err(Error::Locked),
-        Err(fs::TryLockError::Error(error)) => Err(error.into()),
-    }
+fn lock_content(path: &FsPath) -> Result<FileLock> {
+    FileLock::try_acquire(hellas_private::open_lock_beside(path)?).map_err(|error| match error {
+        fs::TryLockError::WouldBlock => Error::Locked,
+        fs::TryLockError::Error(error) => error.into(),
+    })
 }
 // Ownership is decided by the OS lock without waiting. SQLite may still meet
 // transient locks while creating its WAL or closing a previous owner's connection.

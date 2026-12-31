@@ -8,10 +8,19 @@ repository.workspace = true
 documentation.workspace = true
 
 [features]
-sqlite = ["dep:sqlx", "dep:sqlx-core", "dep:tokio"]
+# The one database of a Hellas home, with its schema.
+home = ["sqlite", "dep:thiserror", "sqlx/macros", "sqlx/migrate", "tokio/rt"]
+sqlite = ["dep:hellas-private", "dep:sqlx", "dep:sqlx-core", "dep:tokio"]
 test-support = ["dep:tokio"]
 
 [dependencies]
+hellas-private = { workspace = true, optional = true }
 sqlx = { workspace = true, optional = true }
 sqlx-core = { version = "0.9", default-features = false, optional = true }
+thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["sync"], optional = true }
+
+[dev-dependencies]
+hellas-private = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

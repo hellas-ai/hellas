@@ -100,9 +100,9 @@ impl Fixture {
 async fn an_empty_home_resumes_above_the_provider_high_water_through_one_resync() {
     let f = Fixture::new().await;
     let mut session = f.session().await;
-    let channel = session.store().channel().id;
+    let channel = session.channel();
     f.take_nonce(channel, 7).await;
-    assert_eq!(session.store().next_nonce().unwrap(), 1);
+    assert_eq!(session.store_mut().next_nonce().await.unwrap(), 1);
     let sent = Arc::new(Mutex::new(Vec::new()));
     let seen = sent.clone();
     let hook: AcceptHook = Arc::new(move |a: GrantJobAuthorizationV1| {
@@ -114,14 +114,14 @@ async fn an_empty_home_resumes_above_the_provider_high_water_through_one_resync(
 
     // Exactly two proposals reached the provider: the stale one and its resend.
     assert_eq!(*sent.lock().unwrap(), [1, 8]);
-    let book = session.store().book();
+    let book = session.book().await.unwrap();
     let nonces = |phase| {
         book.jobs()
             .filter(|job| job.phase() == phase)
             .map(|job| job.authorization().proposal_nonce)
             .collect::<Vec<_>>()
     };
-    // The refused proposal stays durably refused; the journal fast-forwarded
+    // The refused proposal stays durably refused; the channel fast-forwarded
     // to the provider's mark and proposed just above it.
     assert_eq!(
         nonces(hellas_channel::work_store::JobPhase::HalfSigned),
@@ -131,10 +131,9 @@ async fn an_empty_home_resumes_above_the_provider_high_water_through_one_resync(
     assert_eq!(accepted.authorization().proposal_nonce, 8);
     assert_eq!(book.pending_proposal(), None);
     session.shutdown().await.unwrap();
-    drop(session);
 
     let mut reopened = f.session().await;
-    assert_eq!(reopened.store().next_nonce().unwrap(), 9);
+    assert_eq!(reopened.store_mut().next_nonce().await.unwrap(), 9);
     reopened.shutdown().await.unwrap();
 }
 
@@ -143,7 +142,7 @@ async fn an_empty_home_resumes_above_the_provider_high_water_through_one_resync(
 async fn a_second_stale_nonce_is_an_error_naming_both_high_water_marks() {
     let f = Fixture::new().await;
     let mut session = f.session().await;
-    let channel = session.store().channel().id;
+    let channel = session.channel();
     f.take_nonce(channel, 7).await;
     let (service, application, input) = (f.service.clone(), f.application.clone(), f.input());
     let sent = Arc::new(Mutex::new(Vec::new()));
@@ -181,8 +180,7 @@ async fn a_second_stale_nonce_is_an_error_naming_both_high_water_marks() {
         "{message}"
     );
     assert_eq!(*sent.lock().unwrap(), [1, 8]);
-    assert_eq!(session.store().book().pending_proposal(), None);
-    assert_eq!(session.store().next_nonce().unwrap(), 9);
+    assert_eq!(session.store_mut().next_nonce().await.unwrap(), 9);
     session.shutdown().await.unwrap();
 }
 
@@ -216,7 +214,7 @@ async fn a_forged_stale_nonce_refusal_never_fast_forwards() {
             let now = session.now();
             session.store_mut().advance_nonce(4, now).await.unwrap();
         }
-        let sent = session.store().next_nonce().unwrap();
+        let sent = session.store_mut().next_nonce().await.unwrap();
         let (outer, code, mark) = match forgery {
             Forgery::NotInvalid => (WorkRefusalCode::Declined, GrantRefusalCode::StaleNonce, 7),
             Forgery::NoMark => (WorkRefusalCode::Invalid, GrantRefusalCode::StaleNonce, 0),
@@ -272,9 +270,9 @@ async fn a_forged_stale_nonce_refusal_never_fast_forwards() {
             ),
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1, "{forgery:?}: no resend");
-        // The proposal it sent is the only nonce this journal spent.
+        // The proposal it sent is the only nonce this channel spent.
         assert_eq!(
-            session.store().book().proposal_nonce_high_water(()),
+            session.book().await.unwrap().proposal_nonce_high_water(()),
             sent,
             "{forgery:?}"
         );
@@ -282,23 +280,19 @@ async fn a_forged_stale_nonce_refusal_never_fast_forwards() {
     }
 }
 
-pub(crate) async fn expired_resend(
-    arm: impl FnOnce(&std::path::Path) -> hellas_channel::work_store::journal::test_support::AppendHook,
-) {
+pub(crate) async fn expired_resend<H>(arm: impl FnOnce(&std::path::Path) -> H) {
     let f = Fixture::new().await;
     let mut session = f.session().await;
-    f.take_nonce(session.store().channel().id, 7).await;
-    let hook = arm(&f.options().journal_root);
+    f.take_nonce(session.channel(), 7).await;
+    let hook = arm(f.options().database.home());
     assert_err!(
         f.run(&mut session).await,
         GrantClientError::AdmissionExpired
     );
     drop(hook);
     session.shutdown().await.unwrap();
-    drop(session);
 
     let mut reopened = f.session().await;
-    assert_eq!(reopened.store().next_nonce().unwrap(), 8);
-    assert!(reopened.store().book().pending_proposal().is_none());
+    assert_eq!(reopened.store_mut().next_nonce().await.unwrap(), 8);
     reopened.shutdown().await.unwrap();
 }

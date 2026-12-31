@@ -5,7 +5,7 @@ use hellas_auth::authority::{
     AuthorityId, AuthorityState, Credential, CredentialHolder, CredentialSecret, GrantId,
     GrantSpec, NodeKey, PasskeyAssertion, RecoveryCommand, RecoveryRecord,
 };
-use hellas_private::StoreLocation;
+use hellas_private::{FileLock, StoreLocation};
 use serde::Deserialize;
 use std::fs::{File, TryLockError};
 use std::io::Write as _;
@@ -13,21 +13,12 @@ use std::io::Write as _;
 const MARKER: &str = "authority";
 const MAX_MARKER_BYTES: u64 = 4096;
 
-pub(super) struct IdentityLock(File);
-
-impl Drop for IdentityLock {
-    fn drop(&mut self) {
-        // A fork can retain the open file description after this writer closes.
-        let _ = self.0.unlock();
-    }
-}
-
 /// Stable ownership of startup metadata beside the atomically published authority.
 /// Hold this before writing TLS, pending owner approval or application credentials,
 /// and retain it while the process owns the node. Uses the authority's file-lock
 /// discipline; the inode is never replaced during initialization or rotation.
 pub struct StartupLock {
-    _lock: IdentityLock,
+    _lock: FileLock,
 }
 
 impl StartupLock {
@@ -250,14 +241,14 @@ impl NodeStore {
         let (file, temporary) =
             hellas_private::private_tempfile(staging.path(), ".authority-", ".initializing")?
                 .into_parts();
-        let mut identity_lock = lock(file, &marker_path)?;
+        let identity_lock = lock(file, &marker_path)?;
         // Publish the locked marker before sensitive writes. A cleanup can
         // distinguish abandoned stages without racing a live initialization.
         temporary
             .persist_noclobber(&marker_path)
             .map_err(|error| NodeStoreError::Io(error.error))?;
-        identity_lock.0.write_all(&encode(&marker)?)?;
-        identity_lock.0.sync_all()?;
+        (&*identity_lock).write_all(&encode(&marker)?)?;
+        identity_lock.sync_all()?;
         let (mut journal, _) = Journal::open_latest(
             &directory.child(staging.path()),
             "grants",
@@ -377,8 +368,7 @@ fn remove_abandoned_bootstrap_stages(parent: &Path) -> Result<(), NodeStoreError
 }
 
 fn remove_unlocked_bootstrap_stage(path: &Path, marker: File) -> std::io::Result<()> {
-    if marker.try_lock().is_ok() {
-        let _lock = IdentityLock(marker);
+    if let Ok(_lock) = FileLock::try_acquire(marker) {
         // A writer can publish the stage and release the marker after we open it.
         match std::fs::remove_dir_all(path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -442,7 +432,7 @@ fn inspection_snapshot(directory: &StoreLocation) -> Result<tempfile::TempDir, N
 fn read_marker(
     directory: &StoreLocation,
     network: NetworkId,
-) -> Result<(IdentityLock, Marker), NodeStoreError> {
+) -> Result<(FileLock, Marker), NodeStoreError> {
     let path = directory.join(MARKER);
     let identity_lock = match hellas_private::open_regular_file_nofollow_rw(&path) {
         Ok(file) => file,
@@ -455,7 +445,7 @@ fn read_marker(
         return Err(NodeStoreError::Malformed);
     }
     let identity_lock = lock(identity_lock, &path)?;
-    let bytes = hellas_private::read_bounded(&identity_lock.0, MAX_MARKER_BYTES as usize).map_err(
+    let bytes = hellas_private::read_bounded(&*identity_lock, MAX_MARKER_BYTES as usize).map_err(
         |error| {
             if error
                 .get_ref()
@@ -544,14 +534,13 @@ impl Marker {
     }
 }
 
-fn lock(file: File, path: &Path) -> Result<IdentityLock, NodeStoreError> {
-    match file.try_lock() {
-        Ok(()) => Ok(IdentityLock(file)),
-        Err(TryLockError::WouldBlock) => Err(
-            hellas_channel::work_store::journal::JournalError::Locked { path: path.into() }.into(),
-        ),
-        Err(TryLockError::Error(error)) => Err(error.into()),
-    }
+fn lock(file: File, path: &Path) -> Result<FileLock, NodeStoreError> {
+    FileLock::try_acquire(file).map_err(|error| match error {
+        TryLockError::WouldBlock => {
+            hellas_channel::work_store::journal::JournalError::Locked { path: path.into() }.into()
+        }
+        TryLockError::Error(error) => error.into(),
+    })
 }
 
 #[cfg(test)]

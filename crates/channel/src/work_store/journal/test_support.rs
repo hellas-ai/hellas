@@ -57,30 +57,14 @@ impl Journal {
         query.fetch_one(&mut *self.writer().await).await.unwrap()
     }
 
-    /// Pause the next commit on SQLite's worker until the sender is dropped.
-    /// Tokio's blocking pool does not control sqlx's dedicated SQLite thread.
+    /// Pause the next commit until the sender is dropped.
     pub async fn pause_next_statement(
         &mut self,
     ) -> (
         tokio::sync::oneshot::Receiver<()>,
         std::sync::mpsc::Sender<()>,
     ) {
-        let (entered, started) = tokio::sync::oneshot::channel();
-        let (release, blocked) = std::sync::mpsc::channel();
-        let mut entered = Some(entered);
-        self.writer()
-            .await
-            .lock_handle()
-            .await
-            .unwrap()
-            .set_commit_hook(move || {
-                if let Some(entered) = entered.take() {
-                    let _ = entered.send(());
-                    let _ = blocked.recv();
-                }
-                true
-            });
-        (started, release)
+        self.log.as_ref().unwrap().0.pause_next_commit().await
     }
 
     /// Release the paused statement and remove its one-shot test hook.

@@ -1,7 +1,7 @@
 //! Grant policy, resource and administration records.
 use hellas_admission::Revision;
 use hellas_auth::Digest;
-use hellas_auth::authority::{GrantId, NodeKey, PrincipalId, ResourceId, UnixMillis};
+use hellas_auth::authority::{GrantId, PrincipalId, ResourceId, UnixMillis};
 use hellas_kernel::NetworkId;
 use hellas_rpc::ContentId;
 pub mod admin;

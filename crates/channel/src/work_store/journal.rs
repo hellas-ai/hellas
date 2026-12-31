@@ -9,7 +9,7 @@
 //! replaces in one transaction, so a crash leaves either the generation
 //! before it or the one after it, never a mix of the two.
 
-use hellas_private::StoreLocation;
+use hellas_private::{FileLock, StoreLocation};
 use hex::encode as hex;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -61,8 +61,8 @@ pub enum JournalKind {
     /// job, the compute and delivery lost to unpaid jobs, and each job's Fetch
     /// selection.
     Channel = 7,
-    /// Provider-wide, metadata-only grant tree and channel books, and the
-    /// buyer's grant channel, with each job's Fetch selection.
+    /// Provider-wide, metadata-only grant tree and channel books, with each
+    /// job's Fetch selection.
     Grant = 8,
 }
 
@@ -186,7 +186,7 @@ const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 pub struct Journal {
     /// Present until explicit close or final drop.
     log: Option<Log<hellas_storage::sqlite::Database>>,
-    ownership: Option<JournalLock>,
+    ownership: Option<FileLock>,
     durability: hellas_private::Durability,
     id: JournalId,
     generation: u64,
@@ -213,20 +213,11 @@ impl Drop for Journal {
     }
 }
 
-#[derive(Debug)]
-struct JournalLock(std::fs::File);
-impl Drop for JournalLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-fn lock_journal(path: &Path) -> Result<JournalLock, JournalError> {
-    let file = hellas_private::open_lock_beside(path)?;
-    match file.try_lock() {
-        Ok(()) => Ok(JournalLock(file)),
-        Err(std::fs::TryLockError::WouldBlock) => Err(JournalError::Locked { path: path.into() }),
-        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
-    }
+fn lock_journal(path: &Path) -> Result<FileLock, JournalError> {
+    FileLock::try_acquire(hellas_private::open_lock_beside(path)?).map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => JournalError::Locked { path: path.into() },
+        std::fs::TryLockError::Error(error) => error.into(),
+    })
 }
 
 impl Journal {

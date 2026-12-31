@@ -417,26 +417,6 @@ async fn child(root: &Path, funding: &str, phase: &str, seed: &str) -> ! {
         assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
         assert_eq!(fixture.node_content.ram_pool().held(), 0);
         scan(root, &canaries).await.unwrap();
-        if phase == "checkpoint" {
-            let channel = session.store().channel().clone();
-            session.shutdown().await.unwrap();
-            drop(session);
-            let directory = fixture
-                .options(vec![])
-                .journal_root
-                .child(hex::encode(channel.id.0.as_bytes()));
-            let mut client = hellas_authority::work_store::grant::GrantClientStore::open(
-                &directory,
-                common::network(),
-                fixture.enrollment.clone(),
-                channel,
-                fixture.now,
-            )
-            .await
-            .unwrap();
-            client.rotate().await.unwrap();
-            scan(root, &canaries).await.unwrap();
-        }
         ready(root, Some(fixture.root.path()));
         std::future::pending().await
     } else {
@@ -572,8 +552,12 @@ async fn ephemeral_process_loss_keeps_large_paid_and_grant_payloads_out_of_every
         )
         .await;
     }
-    for funding in ["paid", "grant"] {
-        for phase in ["accepted", "success", "checkpoint"] {
+    // A paid channel's journal can also be rotated into a checkpoint.
+    for (funding, phases) in [
+        ("paid", &["accepted", "success", "checkpoint"][..]),
+        ("grant", &["accepted", "success"][..]),
+    ] {
+        for phase in phases {
             async {
                 let root = tempfile::tempdir().unwrap();
                 let data = root.path().join("data"); std::fs::create_dir(&data).unwrap();

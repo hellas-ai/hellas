@@ -78,6 +78,7 @@ hellas-rpc = { workspace = true, features = [
     "host-control",
     "swarm",
 ] }
+hellas-storage = { workspace = true, features = ["home"] }
 hellas-store.workspace = true
 hellas-wire = { workspace = true, features = [
     "mux",
