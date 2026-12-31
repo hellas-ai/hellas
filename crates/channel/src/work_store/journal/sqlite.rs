@@ -2,7 +2,7 @@ use super::{
     storage::{Head, Read, Write},
     *,
 };
-use hellas_storage::sqlite::{Database, Read as Reader, Write as Writer};
+use hellas_storage::sqlite::{self, Database, Read as Reader, Write as Writer};
 use sqlx::{Connection as _, SqliteConnection, sqlite::SqliteConnectOptions};
 
 pub(super) async fn open(
@@ -10,28 +10,13 @@ pub(super) async fn open(
     durability: hellas_private::Durability,
     create: bool,
 ) -> Result<Database, JournalError> {
-    let options = SqliteConnectOptions::new()
-        .filename(path)
+    let options = sqlite::options(path, durability)
         .create_if_missing(create)
-        .synchronous(match durability {
-            hellas_private::Durability::Crash => sqlx::sqlite::SqliteSynchronous::Normal,
-            hellas_private::Durability::Power => sqlx::sqlite::SqliteSynchronous::Full,
-        })
         // A rotation deletes records a channel journal may hold payloads
         // in; zero them rather than leave them in free pages.
         .pragma("secure_delete", "ON")
         // The OS lock already excludes another Hellas journal owner.
         .busy_timeout(SQLITE_BUSY_TIMEOUT);
-    #[cfg(target_os = "macos")]
-    let options = options.pragma(
-        "fullfsync",
-        if durability == hellas_private::Durability::Power {
-            "ON"
-        } else {
-            "OFF"
-        },
-    );
-
     let db = Database::open(options)
         .await
         .map_err(|error| JournalError::from_sqlx(error, path))?;

@@ -55,7 +55,7 @@ const DUTY_FRAMES: u64 = 2 * MAX_OPEN_JOBS as u64 + 1;
 pub struct NodeStore {
     clock: super::clock::ClockBound,
     journal: Journal,
-    _identity_lock: Option<bootstrap::IdentityLock>,
+    _identity_lock: Option<hellas_private::FileLock>,
     pub(super) state: State,
     /// Covers the encoded checkpoint of `state` plus its clock headroom.
     checkpoint_bound: CheckpointBound,

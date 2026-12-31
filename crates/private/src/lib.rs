@@ -93,6 +93,36 @@ impl Durability {
     }
 }
 
+/// An advisory lock on an open file, held until this is dropped.
+#[derive(Debug)]
+#[must_use]
+pub struct FileLock(File);
+impl FileLock {
+    /// Refuses with `WouldBlock` while another handle holds the lock.
+    pub fn try_acquire(file: File) -> Result<Self, std::fs::TryLockError> {
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+    /// Blocks the thread until the current holder releases the lock.
+    pub fn acquire(file: File) -> io::Result<Self> {
+        file.lock()?;
+        Ok(Self(file))
+    }
+}
+impl std::ops::Deref for FileLock {
+    type Target = File;
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // A forked child can keep the open file description, and so the lock,
+        // after this handle closes.
+        let _ = self.0.unlock();
+    }
+}
+
 /// A resolved store path with its node's storage policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoreLocation {

@@ -2,9 +2,8 @@ use super::{
     metadata::{Head, HubFile, Read, Write},
     *,
 };
-use hellas_storage::sqlite::{Database, Read as Reader, Write as Writer};
+use hellas_storage::sqlite::{self, Database, Read as Reader, Write as Writer};
 use prost::Message;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteSynchronous};
 
 impl From<sqlx::Error> for Error {
     fn from(error: sqlx::Error) -> Self {
@@ -20,22 +19,8 @@ impl From<sqlx::Error> for Error {
 }
 
 pub(super) async fn open(root: &StoreLocation) -> Result<Database> {
-    let durability = root.durability();
-    let options = SqliteConnectOptions::new()
-        .filename(root.join("content.sqlite"))
+    let options = sqlite::options(&root.join("content.sqlite"), root.durability())
         .create_if_missing(true)
-        .synchronous(match durability {
-            Durability::Crash => SqliteSynchronous::Normal,
-            Durability::Power => SqliteSynchronous::Full,
-        })
-        .pragma(
-            "fullfsync",
-            if cfg!(target_os = "macos") && durability == Durability::Power {
-                "ON"
-            } else {
-                "OFF"
-            },
-        )
         .busy_timeout(SQLITE_BUSY_TIMEOUT);
     let db = Database::open(options).await?;
     {

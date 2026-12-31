@@ -4327,6 +4327,7 @@ dependencies = [
 name = "hellas-storage"
 version = "0.1.0"
 dependencies = [
+ "hellas-private",
  "sqlx",
  "sqlx-core",
  "tokio",
