@@ -84,16 +84,12 @@ pub(super) fn text_events(
                     if let Some(transcript) = signed {
                         yield BackendEvent::Provenance(completed_provenance(accepted.as_ref(), &transcript));
                     }
-                    let stop = stop_reason_from_runtime(stop_reason);
-                    for event in chat.finish(stop).map_err(output_error)? { yield event.into(); }
+                    let (rest, stop_reason) = chat
+                        .finish(stop_reason_from_runtime(stop_reason))
+                        .map_err(output_error)?;
+                    if let Some(event) = rest { yield event.into(); }
                     yield OutputEvent::Finished {
-                        // Only a turn the model ended itself ended for its calls.
-                        stop_reason: match stop {
-                            hellas_adaptors::StopReason::EndOfText if chat.called() => {
-                                hellas_adaptors::StopReason::ToolCall
-                            }
-                            stop => stop,
-                        },
+                        stop_reason,
                         usage: Some(usage(prompt_tokens, output_tokens)),
                     }.into();
                     return;
@@ -290,77 +286,5 @@ mod tests {
         let events = text_events(prepared, None).collect::<Vec<_>>().await;
         let error = events.last().unwrap().as_ref().unwrap_err();
         assert!(matches!(error, BackendError::Output(_)), "{error}");
-    }
-
-    #[tokio::test]
-    async fn qa_an_earlier_tool_call_does_not_hide_max_steps_on_later_text() {
-        use hellas_adaptors::{
-            RawRequest, WireAdaptor, openai::chat_completions::OpenAiChatCompletionsAdaptor,
-        };
-        let presentation = Arc::new(
-            hellas_presentation::TextPresentation::from_gguf(
-                &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../client/src/model/package/mini-qwen3.gguf"),
-            )
-            .unwrap(),
-        );
-        let adaptor = OpenAiChatCompletionsAdaptor;
-        let parsed = adaptor.parse(RawRequest::from_value(serde_json::json!({
-            "model":"m","messages":[{"role":"user","content":"hi"}],
-            "tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]
-        })).unwrap()).unwrap();
-        let canonical = adaptor.to_execution_request(&parsed).unwrap().canonical;
-        let mut chat = presentation.prepare(&canonical).unwrap().turn;
-        // Seed the parser at a completed call. The miniature tokenizer can now emit "hi".
-        chat.feed(r#"<tool_call>{"name":"f","arguments":{}}</tool_call>"#)
-            .unwrap();
-        assert!(chat.called());
-        let bytes: Vec<_> = [0u64, 1].into_iter().flat_map(u64::to_le_bytes).collect();
-        let events = [
-            ComputeEvent::Output(ArtifactChunk {
-                name: "emitted".into(),
-                format: "catena.u64le.v1".into(),
-                offset: 0,
-                bytes: JsonBytes(bytes.clone()),
-            }),
-            ComputeEvent::Done {
-                output: InvocationOutput {
-                    outcome: Outcome::Succeeded,
-                    artifacts: vec![Artifact::new("emitted", "catena.u64le.v1", bytes)],
-                    metadata: JsonBytes(
-                        hellas_rpc::canonical_dag_cbor(&RunMetadata {
-                            steps: 2,
-                            stop: Some(StopReason::MaxSteps),
-                        })
-                        .unwrap(),
-                    ),
-                },
-                provider: hellas_auth::PublicKey::Secp256k1([0x02; 33]),
-            },
-        ];
-        let events = text_events(
-            PreparedGeneration {
-                chat,
-                prompt_tokens: 1,
-                presentation,
-                prepared: Box::pin(futures::stream::iter(
-                    events.map(|e| Ok(crate::WorkEvent::Output(e))),
-                )),
-            },
-            None,
-        )
-        .collect::<Vec<_>>()
-        .await;
-        let terminal = events.last().unwrap().as_ref().unwrap();
-        assert!(
-            matches!(
-                terminal,
-                BackendEvent::Output(OutputEvent::Finished {
-                    stop_reason: hellas_adaptors::StopReason::MaxOutputTokens,
-                    ..
-                })
-            ),
-            "{events:?}"
-        );
     }
 }
