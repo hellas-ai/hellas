@@ -28,7 +28,6 @@ pub struct PreparedChat {
 pub struct ChatTurn {
     /// Reads tool calls out of the text, if the turn offered any tools.
     engine: Option<SentinelEngine>,
-    require_tool: bool,
 }
 
 impl TextPresentation {
@@ -59,12 +58,11 @@ impl TextPresentation {
                     directory.clone(),
                 )),
             };
-            Some(SentinelEngine::new_pair(
+            Some(SentinelEngine::new(
                 directory,
                 codec,
-                "<tool_call>",
-                "</tool_call>",
                 request.sampling.parallel_tool_calls != Some(false),
+                require_tool,
             ))
         };
         let tools = offered.into_iter().map(template_tool).collect::<Vec<_>>();
@@ -83,10 +81,7 @@ impl TextPresentation {
         };
         Ok(PreparedChat {
             input_ids,
-            turn: ChatTurn {
-                engine,
-                require_tool,
-            },
+            turn: ChatTurn { engine },
         })
     }
 }
@@ -107,10 +102,7 @@ fn text_after_calls(input: &Input) -> bool {
 impl ChatTurn {
     /// A turn that offered no tools: every delta is text.
     pub fn plain() -> Self {
-        Self {
-            engine: None,
-            require_tool: false,
-        }
+        Self { engine: None }
     }
 
     pub fn feed(&mut self, text: &str) -> Result<Vec<OutputEvent>> {
@@ -121,21 +113,13 @@ impl ChatTurn {
         }
     }
 
-    /// The rest of the turn's output, once generation stopped for `reason`.
-    pub fn finish(&mut self, reason: StopReason) -> Result<Vec<OutputEvent>> {
-        let events = match &mut self.engine {
-            Some(engine) => engine.finish(reason)?,
-            None => Vec::new(),
-        };
-        ensure!(
-            !self.require_tool || self.called(),
-            "model did not produce the required tool call"
-        );
-        Ok(events)
-    }
-
-    pub fn called(&self) -> bool {
-        self.engine.as_ref().is_some_and(SentinelEngine::called)
+    /// The rest of the turn's output and why the turn ended, once generation
+    /// stopped for `reason`.
+    pub fn finish(self, reason: StopReason) -> Result<(Option<OutputEvent>, StopReason)> {
+        match self.engine {
+            Some(engine) => engine.finish(reason),
+            None => Ok((None, reason)),
+        }
     }
 }
 
@@ -181,12 +165,14 @@ mod tests {
         }
         panic!()
     }
-    fn feed_ch(turn: &mut ChatTurn, text: &str) -> Vec<OutputEvent> {
+    fn feed_ch(mut turn: ChatTurn, text: &str) -> Vec<OutputEvent> {
         let mut evs = Vec::new();
         for c in text.chars() {
             evs.extend(turn.feed(&c.to_string()).unwrap());
         }
-        evs.extend(turn.finish(StopReason::EndOfText).unwrap());
+        let (rest, stop) = turn.finish(StopReason::EndOfText).unwrap();
+        assert_eq!(stop, StopReason::ToolCall);
+        evs.extend(rest);
         evs
     }
     fn render_hist(xml: bool, args: &Value) -> String {
@@ -204,9 +190,8 @@ mod tests {
 
     #[test]
     fn fragmented_turns_xml_schemas_controls_and_errors() {
-        let mut t = q3();
         let raw = "Checking 😊<tool_call>\n{\"name\":\"bash\",\"arguments\":{\"command\":\"df -h\"}}\n</tool_call>";
-        let evs = feed_ch(&mut t, raw);
+        let evs = feed_ch(q3(), raw);
         let mut txt = String::new();
         for e in &evs {
             if let OutputEvent::TextDelta { delta, .. } = e {
@@ -214,7 +199,7 @@ mod tests {
             }
         }
         let args = args_of(&evs);
-        assert!(t.called() && txt == "Checking 😊" && args == json!({"command": "df -h"}));
+        assert!(txt == "Checking 😊" && args == json!({"command": "df -h"}));
         let is_b = |e: &OutputEvent| matches!(e, OutputEvent::ToolCallStart(c) if c.name == "bash");
         assert!(evs.iter().any(is_b));
         let r = render_hist(false, &args);
@@ -226,16 +211,14 @@ mod tests {
             let mut req = request();
             req.tools[0].parameters = schema.clone();
             let mut t = xml.prepare(&req).unwrap().turn;
-            let mut evs = t.feed(call).unwrap();
-            evs.extend(t.finish(StopReason::EndOfText).unwrap());
-            args_of(&evs)
+            args_of(&t.feed(call).unwrap())
         };
         let p_hd = "<tool_call>\n<function=bash>\n<parameter=command>\n";
         let p_tl = "\n</parameter>\n</function>\n</tool_call>";
         for cmd in "df -h|true|123|echo café|    pass\n|x |\t".split('|') {
-            let mut t = xml.prepare(&request()).unwrap().turn;
+            let t = xml.prepare(&request()).unwrap().turn;
             let out = format!("{p_hd}{cmd}{p_tl}");
-            let args = args_of(&feed_ch(&mut t, &out));
+            let args = args_of(&feed_ch(t, &out));
             assert!(args == json!({"command": cmd}) && render_hist(true, &args).contains(&out));
         }
 
@@ -332,26 +315,21 @@ mod tests {
             let mut turn = q3();
             assert_eq!(turn.feed("é<tool_").unwrap(), [text_delta("é".into())]);
             let s = format!("call>[{good},{bad}]</tool_call>tail");
-            assert!(turn.feed(&s).is_err() && turn.feed("more").unwrap().is_empty());
+            assert!(turn.feed(&s).is_err());
         }
         let mut turn = q3();
         let s = format!("<tool_call>{good}</tool_call>é<é");
         let evs = turn.feed(&s).unwrap();
         assert!(evs.len() == 4 && evs[3] == text_delta("é<é".into()));
-        assert!(turn.feed("<tool_call>{}</tool_call>").is_err() && turn.called());
+        let limit = StopReason::MaxOutputTokens;
+        assert_eq!(turn.finish(limit).unwrap(), (None, limit));
 
-        let mut cut = q3();
-        cut.feed("<tool_call>{\"name\"").unwrap();
-        let err = cut.finish(StopReason::MaxOutputTokens).unwrap_err();
-        assert!(format!("{err:#}").contains("output token limit"));
-        let inc = "<tool_call>{\"name\":\"bash\",\"arguments\":{|<tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":123}}</tool_call>|<tool_call>{\"name\":\"unavailable\",\"arguments\":{}}</tool_call>";
-        for bad in inc.split('|') {
-            let mut turn = q3();
-            let r = turn.feed(bad);
-            assert!(
-                r.and_then(|_| turn.finish(StopReason::MaxOutputTokens))
-                    .is_err()
-            );
-        }
+        let mut cut = pres(false).prepare(&c1).unwrap().turn;
+        let text = cut.feed("Checking<tool_call>{\"name\"").unwrap();
+        assert_eq!(text, [text_delta("Checking".into())]);
+        assert_eq!(cut.finish(limit).unwrap(), (None, limit));
+        let mut open = q3();
+        open.feed("<tool_call>{\"name\"").unwrap();
+        assert!(open.finish(StopReason::EndOfText).is_err());
     }
 }

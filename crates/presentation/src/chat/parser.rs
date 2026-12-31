@@ -56,9 +56,9 @@ impl SentinelMatcher {
         self.buffer.drain(..safe_end).collect()
     }
 
-    /// Drain everything in the buffer (used on stream close).
-    pub fn finish(&mut self) -> String {
-        std::mem::take(&mut self.buffer)
+    /// The text still held back when the stream closes.
+    pub fn finish(self) -> String {
+        self.buffer
     }
 }
 

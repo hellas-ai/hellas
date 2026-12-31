@@ -12,9 +12,9 @@ use serde_json::Value as JsonValue;
 use std::sync::Arc;
 use thiserror::Error;
 
-/// Cap on the bytes buffered inside an open block: large enough for any
-/// plausible structured call, small enough to bound a runaway generation.
-pub const MAX_TOOL_CALL_PAYLOAD_BYTES: usize = 64 * 1024;
+/// What every supported model writes around a call.
+const OPEN: &str = "<tool_call>";
+const CLOSE: &str = "</tool_call>";
 
 /// One candidate call extracted from a payload by a [`PayloadCodec`].
 /// The engine still has to validate it against the offered tools.
@@ -35,14 +35,15 @@ pub enum ParserError {
     MissingField(&'static str),
     #[error("invalid JSON in tool-call payload: {0}")]
     Json(#[from] serde_json::Error),
-    /// The payload itself is left out of the message.
-    #[error("tool-call payload exceeded maximum size of {MAX_TOOL_CALL_PAYLOAD_BYTES} bytes")]
-    PayloadTooLarge,
 }
 
 /// Bytes between sentinels to candidate calls. Codecs are stateless.
 pub trait PayloadCodec: Send {
     fn parse(&self, payload: &str) -> Result<Vec<DecodedCall>, ParserError>;
+}
+
+fn undecodable(error: ParserError) -> anyhow::Error {
+    anyhow::Error::new(error).context(format!("model tool call at {OPEN} could not be decoded"))
 }
 
 /// Output text.
@@ -62,17 +63,15 @@ enum State {
         close: SentinelMatcher,
         payload: String,
     },
-    /// The turn failed: later input is ignored.
-    Terminated,
 }
 
 pub struct SentinelEngine {
     directory: Arc<ToolDirectory>,
     codec: Box<dyn PayloadCodec>,
-    open: &'static str,
-    close: &'static str,
     /// Whether the turn may call more than one tool.
     parallel: bool,
+    /// Whether the turn must call a tool.
+    required: bool,
     state: State,
     next_index: usize,
     /// Tells this turn's call IDs from another's.
@@ -80,124 +79,87 @@ pub struct SentinelEngine {
 }
 
 impl SentinelEngine {
-    pub fn new_pair(
+    pub fn new(
         directory: Arc<ToolDirectory>,
         codec: Box<dyn PayloadCodec>,
-        open: &'static str,
-        close: &'static str,
         parallel: bool,
+        required: bool,
     ) -> Self {
         Self {
             directory,
             codec,
-            open,
-            close,
             parallel,
-            state: State::Outside(SentinelMatcher::new(open)),
+            required,
+            state: State::Outside(SentinelMatcher::new(OPEN)),
             next_index: 0,
             id: uuid::Uuid::new_v4().simple().to_string(),
         }
     }
 
-    /// Whether the turn has called a tool.
-    pub fn called(&self) -> bool {
+    fn called(&self) -> bool {
         self.next_index > 0
     }
 
     /// The events `text` completes. Partial sentinels are held back. The
-    /// first bad call fails the feed whole and ends the turn.
+    /// first bad call fails the feed whole.
     pub fn feed(&mut self, text: &str) -> Result<Vec<OutputEvent>> {
         let mut events = Vec::new();
-        let result = self.advance(text.to_owned(), &mut events);
-        self.settle(result.map(|()| events))
-    }
-
-    /// Release held-back text once generation stopped for `reason`; a call
-    /// still open then is an error.
-    pub fn finish(&mut self, reason: StopReason) -> Result<Vec<OutputEvent>> {
-        let result = match &mut self.state {
-            State::Outside(matcher) => Ok(Some(matcher.finish())
-                .filter(|text| !text.is_empty())
-                .map(text_delta)
-                .into_iter()
-                .collect()),
-            State::Inside { .. } => {
-                let error = self.undecodable(ParserError::Unterminated);
-                Err(match reason {
-                    StopReason::MaxOutputTokens => {
-                        error.context("the output token limit cut a tool call short")
-                    }
-                    _ => error,
-                })
-            }
-            State::Terminated => Ok(Vec::new()),
-        };
-        self.settle(result)
-    }
-
-    fn settle<T>(&mut self, result: Result<T>) -> Result<T> {
-        if result.is_err() {
-            self.state = State::Terminated;
-        }
-        result
-    }
-
-    fn undecodable(&self, error: ParserError) -> anyhow::Error {
-        anyhow::Error::new(error).context(format!(
-            "model tool call at {} could not be decoded",
-            self.open
-        ))
-    }
-
-    fn advance(&mut self, mut input: String, events: &mut Vec<OutputEvent>) -> Result<()> {
+        let mut input = text.to_owned();
         loop {
+            let (State::Outside(matcher) | State::Inside { close: matcher, .. }) = &mut self.state;
+            matcher.push(&input);
+            let (text, rest) = match matcher.try_match() {
+                Some((before, after)) => (before, Some(after)),
+                None => (matcher.flush_safe_text(), None),
+            };
             match &mut self.state {
-                State::Outside(matcher) => {
-                    matcher.push(&input);
-                    let matched = matcher.try_match();
-                    let (text, rest) = match matched {
-                        Some((before, after)) => (before, Some(after)),
-                        None => (matcher.flush_safe_text(), None),
-                    };
-                    if !text.is_empty() {
-                        events.push(text_delta(text));
-                    }
-                    let Some(rest) = rest else { return Ok(()) };
-                    self.state = State::Inside {
-                        close: SentinelMatcher::new(self.close),
-                        payload: String::new(),
-                    };
-                    input = rest;
-                }
-                State::Inside { close, payload } => {
-                    close.push(&input);
-                    let matched = close.try_match();
-                    let (text, rest) = match matched {
-                        Some((before, after)) => (before, Some(after)),
-                        None => (close.flush_safe_text(), None),
-                    };
-                    payload.push_str(&text);
-                    if payload.len() > MAX_TOOL_CALL_PAYLOAD_BYTES {
-                        return Err(self.undecodable(ParserError::PayloadTooLarge));
-                    }
-                    let Some(rest) = rest else { return Ok(()) };
-                    let payload = std::mem::take(payload);
-                    self.state = State::Outside(SentinelMatcher::new(self.open));
-                    self.emit(&payload, events)?;
-                    input = rest;
-                }
-                State::Terminated => return Ok(()),
+                State::Inside { payload, .. } => payload.push_str(&text),
+                State::Outside(_) if text.is_empty() => {}
+                State::Outside(_) => events.push(text_delta(text)),
             }
+            let Some(rest) = rest else { return Ok(events) };
+            input = rest;
+            let next = match self.state {
+                State::Outside(_) => State::Inside {
+                    close: SentinelMatcher::new(CLOSE),
+                    payload: String::new(),
+                },
+                State::Inside { .. } => State::Outside(SentinelMatcher::new(OPEN)),
+            };
+            if let State::Inside { payload, .. } = std::mem::replace(&mut self.state, next) {
+                self.emit(&payload, &mut events)?;
+            }
+        }
+    }
+
+    /// The text still held back once generation stopped for `reason`, and why
+    /// the turn ended. A call still open then is left out if the output limit
+    /// cut it short, and is an error if the model ended it there.
+    pub fn finish(self, reason: StopReason) -> Result<(Option<OutputEvent>, StopReason)> {
+        let called = self.called();
+        match self.state {
+            State::Outside(matcher) => {
+                ensure!(
+                    !self.required || called,
+                    "model did not produce the required tool call"
+                );
+                let text = matcher.finish();
+                let reason = match reason {
+                    // Only a turn the model ended itself ended for its calls.
+                    StopReason::EndOfText if called => StopReason::ToolCall,
+                    reason => reason,
+                };
+                Ok(((!text.is_empty()).then(|| text_delta(text)), reason))
+            }
+            State::Inside { .. } if reason == StopReason::MaxOutputTokens => Ok((None, reason)),
+            State::Inside { .. } => Err(undecodable(ParserError::Unterminated)),
         }
     }
 
     /// Each call of `payload`, once validated, as its start, whole arguments
     /// and end.
     fn emit(&mut self, payload: &str, events: &mut Vec<OutputEvent>) -> Result<()> {
-        let calls = self
-            .codec
-            .parse(payload)
-            .map_err(|error| self.undecodable(error))?;
+        let calls = self.codec.parse(payload).map_err(undecodable)?;
         for DecodedCall { name, args } in calls {
             self.directory.check(&name, &args)?;
             ensure!(

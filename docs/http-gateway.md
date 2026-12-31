@@ -373,8 +373,9 @@ reason `refusal`. That holds for the explanation a Messages seller gives, and
 for a refusal the output limit cut short. A tool call the limit cut short is
 never offered as a whole one: one without arguments counts as whole only when
 the seller says so or went on after it, and a seller that contradicts itself
-about a call fails the response. Built-in tool items reach only a Responses
-client. A Messages turn with text after a tool call keeps its order for a
+about a call fails the response. A call the limit cut short in a local model's
+output is left out, and the response ends for the limit. Built-in tool items
+reach only a Responses client. A Messages turn with text after a tool call keeps its order for a
 Messages or Responses seller and becomes one message for a Chat seller; a
 local model's chat template refuses it. Responses
 `developer` instructions reach a Chat seller as `system`, the role every Chat
