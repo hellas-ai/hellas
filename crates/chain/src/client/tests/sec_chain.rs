@@ -176,6 +176,29 @@ impl LightClientHandler for Mock {
 }
 
 #[tokio::test]
+async fn a_submission_to_a_silent_validator_ends() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let _upgraded = tokio_tungstenite::accept_async(stream).await;
+        std::future::pending::<()>().await
+    });
+    let submit = Duration::from_millis(200);
+    let limits = Limits {
+        submit,
+        ..Limits::default()
+    };
+    let client = RemoteLightClient::connect_with_limits(url, limits, blocks(1).0)
+        .await
+        .unwrap();
+    let tx = crate::domain::test_channel::TestChannel::new(0).open();
+    let outcome = within(BOUND, client.submit_tx(tx)).await.expect("ended");
+    assert!(matches!(outcome, Err(QueryError::SubmitTimeout(limit)) if limit == submit));
+    assert!(client.sources.connection().faulty());
+}
+
+#[tokio::test]
 async fn chain_client_failover_invariants() {
     let (v, bs) = blocks(6);
     let second = &bs[1];

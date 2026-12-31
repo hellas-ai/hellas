@@ -228,10 +228,17 @@ impl Connection {
     /// mux refused the stream: a refused submission never reached the
     /// validator. The submission is the only RPC, so nothing else repeats.
     async fn submit(&self, tx: Transaction) -> Result<DomainSubmitTxOutcome, QueryError> {
-        match submit_over(&self.client().await?, tx.clone()).await {
-            Err(QueryError::Refused(_)) => submit_over(&self.client().await?, tx).await,
-            result => result,
-        }
+        let limit = self.limits.submit;
+        let sent = async {
+            match submit_over(&self.client().await?, tx.clone()).await {
+                Err(QueryError::Refused(_)) => submit_over(&self.client().await?, tx).await,
+                result => result,
+            }
+        };
+        within(limit, sent).await.unwrap_or_else(|| {
+            self.blame();
+            Err(QueryError::SubmitTimeout(limit))
+        })
     }
 }
 

@@ -480,8 +480,8 @@ hellas share --to hellas-contact:… --resource compute \
 
 `--resource` names a configured resource and defaults to the node's only one;
 its account comes from the node's configuration. `--profile` selects the node
-when more than one is paired. Each recipient gets one pool per upstream account,
-so sharing another resource on that account uses the same quota. The allowance
+when more than one is paired. Each resource shared with a recipient has its own
+quota, even when two of them bill the same upstream account. The pool, allowance
 and Auth grant identify the recipient and resource within the authority. The
 command creates the pool under the account, then a subject budget with the supplied limits
 and `--max-in-flight` jobs at once (default 1; a coding agent with subagents needs one
