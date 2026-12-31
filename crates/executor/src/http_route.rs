@@ -8,9 +8,8 @@ use crate::http_transport::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::StreamExt;
 use hellas_channel::work::Admitted;
-use hellas_fetch::{
-    HttpAdaptorVersion,
-    http::{HttpFetchRequest, HttpFraming, HttpResponseEvent, check_attested_headers, wire},
+use hellas_fetch::http::{
+    HttpFetchRequest, HttpFraming, HttpResponseEvent, check_attested_headers, wire,
 };
 use hellas_rpc::{
     ContentId, FetchContract, InputEventEnvelope,
@@ -30,17 +29,13 @@ use hellas_rpc::{
 };
 use std::sync::Arc;
 
-/// The Fetch an executor serves: the service, method and manifests a caller
+/// The Fetch an executor serves: the service, method and manifest a caller
 /// signs, pinned to the transport that answers them.
-///
-/// Both supported HTTP adaptor versions stay bound, so an upgraded provider
-/// keeps serving live channels negotiated under `http-0.0.3` beside new
-/// `http-0.0.4` offers and refuses every other manifest.
 #[derive(Clone)]
 pub struct BoundHttpRoute {
     service: String,
     method: String,
-    environments: [ContentId; 2],
+    environment: ContentId,
     transport: Arc<dyn HttpTransport>,
 }
 
@@ -50,15 +45,10 @@ impl BoundHttpRoute {
         method: impl Into<String>,
         transport: Arc<dyn HttpTransport>,
     ) -> Result<Self, CanonicalDecodeError> {
-        let environment =
-            |version| FetchContract::http_for(version).map(|contract| contract.manifest_id());
         Ok(Self {
             service: service.into(),
             method: method.into(),
-            environments: [
-                environment(HttpAdaptorVersion::V0_0_4)?,
-                environment(HttpAdaptorVersion::V0_0_3)?,
-            ],
+            environment: FetchContract::http()?.manifest_id(),
             transport,
         })
     }
@@ -94,7 +84,7 @@ impl BoundHttpRoute {
             return Err(invalid("Fetch signed route is not admitted"));
         }
         let environment = input.execution_environment;
-        if !self.environments.contains(&environment)
+        if environment != self.environment
             || environment != prepared.request.execution_environment
             || environment != admission.contract.manifest_id()
         {

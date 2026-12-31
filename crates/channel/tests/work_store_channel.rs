@@ -754,11 +754,21 @@ async fn deadlines_cursor_and_verdict_gates() {
         ))
     ));
 
+    // Each step is still allowed at its deadline and refused one block later.
     let (_d, mut s) = open_tmp(ch.clone(), Side::A).await;
     commit_all(&mut s, &[job.proposed(), job.accepted()]).await;
     advance(&mut s, dl.terminal.get() + 1).await;
     let err = commit_with_content(&mut s, job.result_record(&ch), &v).await;
     assert!(matches!(ch_err(err), ChannelStateError::ReceiptLate { .. }));
+    let (_d, mut s) = open_tmp(ch.clone(), Side::A).await;
+    commit_all(&mut s, &[job.proposed(), job.accepted()]).await;
+    advance(&mut s, dl.terminal.get()).await;
+    let verified = ChannelRecord::ResultVerified {
+        work_id: job.work_id,
+    };
+    commit_all(&mut s, &[job.result_record(&ch), verified]).await;
+    advance(&mut s, dl.payment.get()).await;
+    commit_all(&mut s, &[job.paid(&ch)]).await;
 
     // Verdict role/phase gate + payment deadline.
     let (_d, mut ps) = open_tmp(ch.clone(), Side::B).await;
@@ -873,6 +883,20 @@ async fn concurrent_jobs_credit_and_restart_indeterminacy() {
         ch_err(err),
         ChannelStateError::OverCredit {
             ledger: "capacity",
+            used: 0,
+            reserved: PRICE,
+            ..
+        }
+    ));
+    // Paying for a job spends the capacity it reserved; it does not free it.
+    commit_all(&mut s, &provider_sequence(&cap_ch, &a).await[1..]).await;
+    let err = commit_with_content(&mut s, b.proposed(), &v).await;
+    assert!(matches!(
+        ch_err(err),
+        ChannelStateError::OverCredit {
+            ledger: "capacity",
+            used: PRICE,
+            reserved: 0,
             ..
         }
     ));
@@ -906,6 +930,60 @@ async fn concurrent_jobs_credit_and_restart_indeterminacy() {
         ch.deadlines(&f.authorization).unwrap().terminal.get() + ch.payment_terms().timing.evidence;
     commit_all(&mut s, &[cursor_at(through + 1)]).await;
     assert_eq!(s.state().terminals().len(), 1);
+}
+
+/// A client that reads a result and lets the payment deadline pass owes its
+/// price against every later job. One that never got the result owes nothing.
+#[tokio::test]
+async fn only_released_work_left_unpaid_uses_up_the_clients_credit() {
+    let root = temp();
+    let ch = channel();
+    let mut s = open(root.path(), Side::B).await;
+    let (released, withheld) = (job_at(&ch, 1, 0), job_at(&ch, 2, 0));
+    commit_all(&mut s, &provider_sequence(&ch, &released).await[..5]).await;
+    commit_all(&mut s, &provider_sequence(&ch, &withheld).await[..4]).await;
+    let payment = ch.deadlines(&released.authorization).unwrap().payment.get();
+    let edge = fixture::payment_object_for(*ch.payment_terms());
+    for height in [payment, payment + 1] {
+        hellas_channel::work_close::observe(
+            &mut s,
+            &fixture::observed_at(height, &edge, None),
+            &Secp256k1Verifier::new(),
+            hellas_channel::test_support::current(),
+        )
+        .await
+        .unwrap();
+        let open = if height > payment { 0 } else { 2 };
+        assert_eq!(s.state().jobs().count(), open);
+    }
+    let outcome = |job: &Job| &s.state().terminal_by_id(job.work_id).unwrap().outcome;
+    assert!(matches!(
+        outcome(&released),
+        TerminalOutcome::ReleasedUnpaid { price: PRICE, .. }
+    ));
+    assert!(matches!(
+        outcome(&withheld),
+        TerminalOutcome::Expired { .. }
+    ));
+
+    // The debt outlives a compacted journal and a restart.
+    s.rotate().await.unwrap();
+    s.content_store().close().await;
+    drop(s);
+    let mut s = open(root.path(), Side::B).await;
+    let remaining = COMPUTE_LIMIT - PRICE;
+    let over = job_for(&ch, Side::B, 3, remaining + 1, 0);
+    let err = commit_with_content(&mut s, over.proposed(), &Secp256k1Verifier::new()).await;
+    assert!(matches!(
+        ch_err(err),
+        ChannelStateError::OverCredit {
+            ledger: "compute",
+            used: PRICE,
+            reserved: 0,
+            ..
+        }
+    ));
+    commit_all(&mut s, &[job_for(&ch, Side::B, 3, remaining, 0).proposed()]).await;
 }
 
 #[tokio::test]

@@ -176,6 +176,9 @@ pub async fn spawn(
     if let Some(value) = bounds.session_asset_bytes {
         gpu.session_asset_bytes = value.get();
     }
+    if let Some(value) = bounds.preparation_timeout_seconds {
+        config.preparation_timeout = std::time::Duration::from_secs(value.get().into());
+    }
     config.gpu_config = Some(gpu);
     hellas_executor::Executor::spawn_configured(config, context).await
 }

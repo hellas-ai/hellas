@@ -126,9 +126,9 @@ fn routed_contract_refusals_are_specific_to_the_requested_product_and_route() {
         unreachable!()
     };
     let local = admission.contract.clone();
-    let legacy = FetchContract::http_for(hellas_fetch::HttpAdaptorVersion::V0_0_3).unwrap();
+    let other_version = FetchContract::new("http-9.9.9", local.driver()).unwrap();
     let mut wrong = admission.clone();
-    wrong.contract = legacy.clone();
+    wrong.contract = other_version.clone();
     let mut other = wrong.clone();
     other.route = FetchRoutePolicy::sealed_route("other", "fetch").unwrap();
     wrong.resource.as_mut().unwrap().resource = grant.account;
@@ -153,7 +153,7 @@ fn routed_contract_refusals_are_specific_to_the_requested_product_and_route() {
     offer.admissions = vec![entry(generic(admission.clone()))];
     let product = FetchProduct::Resource(grant.resource);
     let custom = FetchContract::new(local.adaptor(), "custom-driver").unwrap();
-    for contract in [&custom, &legacy] {
+    for contract in [&custom, &other_version] {
         admission.contract = contract.clone();
         offer.admissions.push(entry(admission.clone()));
         let quote = |contract: &FetchContract| {

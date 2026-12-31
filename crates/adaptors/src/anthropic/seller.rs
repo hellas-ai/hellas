@@ -470,6 +470,8 @@ impl Decoder {
         };
         let stop = match reason {
             "stop_sequence" => StopReason::StopSequence,
+            // Cut short like `max_tokens`, by the model's own limit.
+            "model_context_window_exceeded" => StopReason::MaxOutputTokens,
             reason => crate::seller::stop_reason(reason, super::stop_reason_json)?,
         };
         if self.open.is_some() || self.stop.is_some_and(|before| before != stop) {

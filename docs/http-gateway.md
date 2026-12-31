@@ -202,9 +202,10 @@ require a Secure Enclave provider. Set `require_apple_app_id` to an array of
 app IDs to replace the default, or `require_apple_cdhash` to an array of
 full CDHashes to restrict accepted builds. See [paid work](paid-gateway.md).
 
-`execution.queue_capacity`, `execution.session_programs` and
-`execution.session_asset_bytes` bound the local executor. Queue capacity may be
-zero (no waiting jobs); cache counts/bytes must be positive. Absent values use
+`execution.queue_capacity`, `execution.session_programs`,
+`execution.session_asset_bytes` and `execution.preparation_timeout_seconds`
+bound the local executor. Queue capacity may be
+zero (no waiting jobs); the others must be positive. Absent values use
 native defaults. Changing them requires a daemon restart.
 For a provider add an iroh listener, for example:
 

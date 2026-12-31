@@ -99,13 +99,6 @@ fn policy_is_bounded_canonical_and_has_no_compile_budget() {
         p.content_id().unwrap().to_string(),
         "203d0e2bdddd43e5912e4526b2d058ee566872e7156c144feb25cc3cc4d05875"
     );
-    let mut v3 = p.clone();
-    fetch_mut(&mut v3).contract =
-        FetchContract::http_for(hellas_fetch::HttpAdaptorVersion::V0_0_3).unwrap();
-    assert_eq!(
-        v3.content_id().unwrap().to_string(),
-        "734065d6369bdddefdcf90425406d2f956a607837d22cee031185c7f99d3a236"
-    );
     assert_eq!(InvocationPolicy::from_canonical_bytes(&bytes).unwrap(), p);
     let mut trailing = bytes.clone();
     trailing.push(0);

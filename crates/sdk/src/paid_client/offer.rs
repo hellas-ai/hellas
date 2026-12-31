@@ -371,7 +371,7 @@ fn accept(
     rate: Result<&BlockRate, ChainNotReady>,
     funding_value: u64,
 ) -> Result<hellas_kernel::WorkJobDeadlines> {
-    if let Some(adaptor) = hellas_rpc::FetchContract::legacy_in_policy(&policy.invocation_policy)? {
+    if let Some(adaptor) = hellas_rpc::FetchContract::unsupported_in(&policy.invocation_policy)? {
         return Err(crate::job::JobError::Invalid(format!(
             "the offer's Fetch contract {adaptor} is not this node's {}; nothing was paid",
             hellas_fetch::HTTP_ADAPTOR,

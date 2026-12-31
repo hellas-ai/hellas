@@ -103,48 +103,17 @@ let
       LC_ALL=C
       home=$1
       generation=$2
-      legacy_marker=$home/.state-generation
 
       refuse() {
         printf 'state generation: %s\n' "$@" "not starting; no chain state was deleted" >&2
         exit 1
       }
       exists() { [ -e "$1" ] || [ -L "$1" ]; }
-      readable_dir() { [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ]; }
       record() {
         printf '%s\n' "$1" > "$marker.new" \
           && sync "$marker.new" \
           && mv -fT "$marker.new" "$marker" \
           && sync "$home"
-      }
-      read_marker() {
-        local file=$1 content
-        [ ! -L "$file" ] && [ -f "$file" ] || refuse "$file is not a regular file"
-        content=$(tr '\000' '?' < "$file") || refuse "cannot read $file"
-        if [[ $content =~ ^[[:space:]]*(0|[1-9][0-9]*)[[:space:]]*$ ]]; then
-          current=''${BASH_REMATCH[1]}
-        else
-          refuse "$file is empty or malformed" \
-            "to keep existing state, write $generation to $marker; to reset it, write 0 to $marker"
-        fi
-      }
-      remove_legacy() {
-        if ! { rm -f -- "$legacy_marker" && sync "$home"; }; then
-          echo "state generation: warning: could not remove legacy $legacy_marker" >&2
-        fi
-      }
-      legacy_unambiguous() {
-        local entry name ok=0
-        shopt -s nullglob dotglob
-        for entry in "$home/chains"/*; do
-          [ "''${entry##*/}" = "$key" ] || ok=1
-        done
-        for entry in "$home/.state-generation-"*; do
-          name=''${entry##*/}
-          [ "$name" = ".state-generation-$key" ] || [ "$name" = ".state-generation-$key.new" ] || ok=1
-        done
-        shopt -u nullglob dotglob
-        return "$ok"
       }
 
       # Resolve the selected chain before any marker decision, including generation 0.
@@ -152,78 +121,38 @@ let
         || refuse "cannot determine the selected chain"
       [[ $key =~ ^[0-9a-f]{64}$ ]] || refuse "unexpected chain state key"
       marker=$home/.state-generation-$key
+      state=$home/chains/$key/validator
+      choose="to keep existing state, write $generation to $marker; to reset it, write 0"
 
       if [ "$generation" -le 0 ]; then
-        exists "$marker" && exit 0
-        if exists "$legacy_marker"; then
-          readable_dir "$home" || exit 0
-          if exists "$home/chains" && ! readable_dir "$home/chains"; then
-            exit 0
-          fi
-          if legacy_unambiguous; then
-            if [ ! -L "$legacy_marker" ] && [ -f "$legacy_marker" ]; then
-              content=$(tr '\000' '?' < "$legacy_marker" 2>/dev/null || true)
-              if [[ $content =~ ^[[:space:]]*0[[:space:]]*$ ]]; then
-                if record 0; then remove_legacy; else
-                  echo "state generation: warning: could not migrate generation 0 to $marker" >&2
-                fi
-              fi
-            fi
-            exit 0
-          fi
-          exists "$home/chains/$key" && exit 0
-        fi
-        record 0 || echo "state generation: warning: could not record generation 0 in $marker" >&2
+        exists "$marker" || record 0 \
+          || echo "state generation: warning: could not record generation 0 in $marker" >&2
         exit 0
       fi
 
-      readable_dir "$home" || refuse "cannot read $home"
+      # State hidden by permissions must not look like no state.
+      [ -d "$home" ] && [ -r "$home" ] && [ -x "$home" ] || refuse "cannot read $home"
       for directory in "$home/chains" "$home/chains/$key"; do
         if exists "$directory" && ! { [ -d "$directory" ] && [ -x "$directory" ]; }; then
           refuse "cannot read $directory"
         fi
       done
-      state=$home/chains/$key/validator
 
-      current=
-      migrating_legacy=0
       if exists "$marker"; then
-        read_marker "$marker"
-        [ "$current" = "$generation" ] && exit 0
-      elif exists "$legacy_marker"; then
-        if exists "$home/chains" && ! readable_dir "$home/chains"; then
-          refuse "cannot read $home/chains"
+        [ ! -L "$marker" ] && [ -f "$marker" ] || refuse "$marker is not a regular file"
+        content=$(tr '\000' '?' < "$marker") || refuse "cannot read $marker"
+        [[ $content =~ ^[[:space:]]*(0|[1-9][0-9]*)[[:space:]]*$ ]] \
+          || refuse "$marker is empty or malformed" "$choose"
+        current=''${BASH_REMATCH[1]}
+        [ "$current" != "$generation" ] || exit 0
+        if exists "$state"; then
+          echo "state generation: changed from $current to $generation; deleting $state" >&2
+          rm -rf -- "$state"
         fi
-        if legacy_unambiguous; then
-          read_marker "$legacy_marker"
-          migrating_legacy=1
-          if [ "$current" = "$generation" ]; then
-            record "$generation"
-            remove_legacy
-            exit 0
-          fi
-          if exists "$state"; then
-            refuse "legacy $legacy_marker ($current) differs from generation $generation while $state exists" \
-              "a legacy marker cannot authorize deleting chain state; to keep that state, write $generation to $marker; to reset it, write 0 to $marker"
-          fi
-        elif exists "$state"; then
-          refuse "$legacy_marker cannot be associated unambiguously with chain $key while $state exists" \
-            "to keep that state, write $generation to $marker; to reset it, write 0 to $marker"
-        fi
-      fi
-
-      if exists "$state"; then
-        if [ -z "$current" ]; then
-          refuse "$marker is missing but $state exists" \
-            "to keep that state, write $generation to $marker; to reset it, write 0"
-        fi
-        echo "state generation: changed from $current to $generation; deleting $state" >&2
-        rm -rf -- "$state"
+      elif exists "$state"; then
+        refuse "$marker is missing but $state exists" "$choose"
       fi
       record "$generation"
-      if [ "$migrating_legacy" = 1 ]; then
-        remove_legacy
-      fi
     '';
 
   validatorOptions =
@@ -428,12 +357,7 @@ let
 
             The current generation is recorded per chain in
             `.state-generation-<state-key>` in the validator's home (outside
-            `chains/`). A legacy `.state-generation` file is migrated only when
-            no other chain exists in the home and it matches the configured
-            generation (or no validator state exists yet); a mismatched legacy
-            marker never deletes retained state. If the marker is unreadable or
-            malformed, is ambiguous across multiple chains, differs from the
-            configured generation while only a legacy marker exists, or is
+            `chains/`). If that marker is unreadable or malformed, or is
             missing although the selected chain has state, the service refuses
             to start and deletes nothing. To keep existing state under the
             current configuration, write the configured `stateGeneration` to

@@ -511,3 +511,67 @@ async fn keep_retains_accepted_terms_but_refuses_stale_new_proposals() {
         &accepted
     );
 }
+
+#[tokio::test]
+async fn disabling_a_grant_releases_its_queued_work_and_admits_none_until_it_returns() {
+    use {crate::test_support::ids, hellas_channel::test_support::actors::FRIEND};
+    let directory = tempfile::tempdir().unwrap();
+    let mut node = work_node(directory.path()).build().await;
+    let queued = node.proposal(FRIEND, ids::ALLOWANCE, 1);
+    node.accept(FRIEND, ids::FRIEND_GRANT, &queued)
+        .await
+        .unwrap();
+    let mut grant = node.store.state().grant(ids::ALLOWANCE).unwrap().clone();
+    grant.revision.0 += 1;
+    grant.enabled = false;
+    node.store.define(grant.clone(), node.now).await.unwrap();
+
+    let state = node.store.state();
+    assert_eq!(
+        state
+            .ledger()
+            .reserved(BudgetNode::Machine.key(), Meter::Requests),
+        0
+    );
+    let book = state
+        .channel(queued.authorization.channel_id)
+        .unwrap()
+        .job_book();
+    assert_eq!(
+        book.terminal_by_id(queued.work()).unwrap().outcome.outcome,
+        GrantOutcome::Released
+    );
+    let refused = node.proposal(FRIEND, ids::ALLOWANCE, 2);
+    let before = node.snapshot();
+    assert_err!(
+        node.accept(FRIEND, ids::FRIEND_GRANT, &refused).await,
+        NodeStoreError::Grant(GrantError::Paused)
+    );
+    assert_eq!(node.snapshot(), before);
+
+    grant.revision.0 += 1;
+    grant.enabled = true;
+    node.store.define(grant, node.now).await.unwrap();
+    let returned = node.proposal(FRIEND, ids::ALLOWANCE, 2);
+    node.accept(FRIEND, ids::FRIEND_GRANT, &returned)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_grant_job_is_accepted_at_its_deadline_and_refused_after_it() {
+    use {crate::test_support::ids, hellas_channel::test_support::actors::FRIEND};
+    let directory = tempfile::tempdir().unwrap();
+    let mut node = work_node(directory.path()).build().await;
+    let late = node.proposal(FRIEND, ids::ALLOWANCE, 1);
+    node.now = late.authorization.acceptance_deadline_ms.just_after();
+    assert_err!(
+        node.accept(FRIEND, ids::FRIEND_GRANT, &late).await,
+        NodeStoreError::Grant(GrantError::Expired)
+    );
+    let timely = node.proposal(FRIEND, ids::ALLOWANCE, 1);
+    node.now = timely.authorization.acceptance_deadline_ms;
+    node.accept(FRIEND, ids::FRIEND_GRANT, &timely)
+        .await
+        .unwrap();
+}

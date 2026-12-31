@@ -66,7 +66,7 @@ impl ContentBinding {
                     }
                     let client =
                         crate::model::grant::ChannelClient::of(self.access.caller(store, now)?)?;
-                    let deadline = if let Some(accepted) = book
+                    let ends = if let Some(accepted) = book
                         .and_then(|book| book.job_by_id(job.id))
                         .filter(|job| job.provider_signature().is_some())
                     {
@@ -74,12 +74,12 @@ impl ContentBinding {
                             return Err(AuthorityError::Denied.into());
                         }
                         store.state().check_resource(work)?;
-                        work.terminal_deadline_ms
+                        work.terminal_deadline_ms.just_after()
                     } else {
                         store.state().check_terms(work, client, now)?;
-                        work.acceptance_deadline_ms
+                        work.acceptance_deadline_ms.just_after()
                     };
-                    if now >= deadline {
+                    if now >= ends {
                         return Err(AuthorityError::Expired.into());
                     }
                     let expires = if store.state().channel_binding(work.channel_id).is_some() {
@@ -97,7 +97,7 @@ impl ContentBinding {
                     {
                         return Err(AuthorityError::Denied.into());
                     }
-                    Ok(expires.min(deadline))
+                    Ok(expires.min(ends))
                 }
                 ScopeKind::Grant(roots) => {
                     if let Some(service) = &self.service {

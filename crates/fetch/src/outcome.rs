@@ -308,7 +308,7 @@ mod tests {
     }
 
     #[cfg(feature = "usage")]
-    fn transcript_pin(v: crate::HttpAdaptorVersion) -> u64 {
+    fn transcript_pin() -> u64 {
         use crate::profile::Profile::*;
         let (s, j, z) = ("text/event-stream", "application/json", "{}");
         let u = r#"{"usage":{"input_tokens":2,"output_tokens":4}}"#;
@@ -320,9 +320,9 @@ mod tests {
         let jr =
             |x| format!(r#"{{"status":"{x}","usage":{{"input_tokens":2,"output_tokens":4}}}}"#);
         let (e0, e1) = (Ending::Complete, Ending::CallerLimit);
-        let mut out = format!("version={}\n", v.as_str());
+        let mut out = format!("version={}\n", crate::HTTP_ADAPTOR);
         let mut run = |nm: &str, p, ct: &str, end, body: &str| {
-            let mut rd = crate::usage::ExchangeReader::for_version(v, Some(&p));
+            let mut rd = crate::usage::ExchangeReader::new(Some(&p));
             let (k1, k2) = ("content-type".into(), "content-encoding".into());
             rd.head(200, &[(k1, ct.into()), (k2, "identity".into())]);
             rd.body(body.as_bytes());
@@ -393,15 +393,7 @@ mod tests {
             crate::HTTP_ADAPTOR,
         );
         #[cfg(feature = "usage")]
-        {
-            use crate::HttpAdaptorVersion::{V0_0_3, V0_0_4};
-            assert_eq!(
-                transcript_pin(V0_0_4),
-                crate::HTTP_ADAPTOR_TRANSCRIPT_DIGEST
-            );
-            let d3 = crate::HTTP_ADAPTOR_V0_0_3_TRANSCRIPT_DIGEST;
-            assert_eq!(transcript_pin(V0_0_3), d3);
-        }
+        assert_eq!(transcript_pin(), crate::HTTP_ADAPTOR_TRANSCRIPT_DIGEST);
     }
 
     #[test]

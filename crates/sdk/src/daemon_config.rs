@@ -39,6 +39,9 @@ pub struct Execution {
     pub queue_capacity: Option<usize>,
     pub session_programs: Option<NonZeroUsize>,
     pub session_asset_bytes: Option<std::num::NonZeroU64>,
+    /// How long one job may hold the GPU before its program starts to load.
+    /// Defaults to 1800 seconds.
+    pub preparation_timeout_seconds: Option<std::num::NonZeroU32>,
 }
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
