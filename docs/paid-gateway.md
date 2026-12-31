@@ -146,8 +146,9 @@ caller waits.
 Execution limits are A's: a job over the upload limit is refused before it
 runs, and a job that exceeds `execution_timeout_ms` is killed with its worker
 process group and is not paid. That timeout starts when the compiled program
-begins to load. Opening content and compiling before it have a separate, fixed
-limit of 30 minutes, or the grant's deadline if that is sooner; a paid job that
+begins to load. Opening content and compiling before it have a separate limit,
+`execution.preparation_timeout_seconds` in the daemon configuration (30 minutes
+by default), or the grant's deadline if that is sooner; a paid job that
 exceeds it ends with the same signed timeout, unpaid. Catena jobs run in a separate worker process;
 that isolation is crash/timeout containment, not a sandbox, and there is no
 memory metering. The compiler and worker processes receive only a fixed list of
