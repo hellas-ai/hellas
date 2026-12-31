@@ -279,3 +279,43 @@ async fn a_model_grant_refuses_an_existing_object_absent_from_the_descriptor() {
         Err(Error::Missing)
     ));
 }
+
+#[tokio::test]
+async fn a_public_watcher_never_learns_what_a_private_pin_holds() {
+    let store = MemoryStore::new(Reservations::ram(1_000_000));
+    let shown = put(&store, "shown", b"shown", PinPolicy::Owner).await;
+    let hidden = put(&store, "hidden", b"hidden", PinPolicy::Owner).await;
+    let from = store
+        .pins(&Scope::Public, "", Cursor::default())
+        .await
+        .unwrap()
+        .cursor;
+    let mut watch = store.watch(&Scope::Public, "", from).await.unwrap();
+    let value = |object, policy| PinValue {
+        target: Target::Object(object),
+        policy,
+        expires: None,
+    };
+    let set = async |pin: &str, old: Option<&PinValue>, new: &PinValue| {
+        store
+            .set_pin(&Scope::Owner, &name(pin), old, Some(new.clone()))
+            .await
+            .unwrap();
+    };
+    let private = value(hidden, PinPolicy::Owner);
+    set("private", None, &private).await;
+    assert!(futures::poll!(watch.next()).is_pending());
+    let public = value(shown, PinPolicy::Public);
+    set("public", None, &public).await;
+    assert!(matches!(
+        watch.next().await.unwrap().unwrap(),
+        PinEvent::Set { name, value, .. }
+            if name.as_str() == "public" && value.as_ref() == Some(&public)
+    ));
+    // Withdrawing it says only that the view changed, not to what.
+    set("public", Some(&public), &private).await;
+    assert!(matches!(
+        watch.next().await.unwrap().unwrap(),
+        PinEvent::Resync { .. }
+    ));
+}
