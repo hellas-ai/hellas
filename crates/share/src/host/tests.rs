@@ -176,11 +176,10 @@ impl ShareFixture {
         let content = hellas_channel::test_support::channel::content_store(root.path()).await;
         content.finish_recovery().await.unwrap();
         let mut doc = share_document("fixture-secret", &upstream.origin, &upstream.roots).unwrap();
+        // Another resource on the first one's upstream account.
         let mut second = doc.resources[0].clone();
         second.name = "responses-2".into();
         second.resource = ResourceId(hellas_auth::Digest::hash(b"r2"));
-        second.account = ResourceId(hellas_auth::Digest::hash(b"a2"));
-        doc.budgets.push((second.account, unlimited()));
         doc.resources.push(second);
         let cfg = hellas_sdk::daemon::testing::configuration(&doc).await;
         let cred_cfg = hellas_providers::HttpCredentialConfig {
@@ -403,7 +402,8 @@ async fn controlled_gateway_projects_the_shared_tls_response() {
 async fn check_overlap_and_legacy_grant(fx: &ShareFixture) {
     use hellas_auth::authority::{GrantCommand::*, *};
     use hellas_authority::grant_service::{WORK_EXECUTE, allowance_resource};
-    use hellas_sdk::node_control::{NodeControl, connect_tls, profile};
+    use hellas_authority::model::grant::admin::{WorkControlCommand, WorkControlReply};
+    use hellas_sdk::node_control::{NodeControl, admin::work, connect_tls, profile};
     let now = hellas_channel::test_support::now();
     let node = fx.provider.core.node().clone();
     let svc = NodeControl::new(node.clone())
@@ -426,14 +426,14 @@ async fn check_overlap_and_legacy_grant(fx: &ShareFixture) {
     };
     let sig = FRIEND.assert(ContactCard::digest(FRIEND.principal(), "friend"));
     let card = ContactCard::new(FRIEND.principal(), "friend".into(), sig).unwrap();
-    let n1 = NonZeroU64::MIN;
-    let q = Some(crate::MeteredQuota {
-        requests_per_day: n1,
-        input_tokens_per_day: n1,
-        cached_input_tokens_per_day: n1,
-        cache_write_tokens_per_day: n1,
-    });
-    let share = |res: &[&str]| {
+    let share = |res: &[&str], daily: u64| {
+        let daily = NonZeroU64::new(daily).unwrap();
+        let q = Some(crate::MeteredQuota {
+            requests_per_day: daily,
+            input_tokens_per_day: daily,
+            cached_input_tokens_per_day: daily,
+            cache_write_tokens_per_day: daily,
+        });
         let mk = |n: &&str| crate::ResourceGrant {
             name: Some((*n).into()),
             limits: vec![],
@@ -453,11 +453,18 @@ async fn check_overlap_and_legacy_grant(fx: &ShareFixture) {
         };
         crate::prepare_grant(&conn.0, ROOT_GRANT, 1, now, fg)
     };
-    let (_one, two) = (
-        share(&["responses"]).await.unwrap(),
-        share(&["responses-2"]).await.unwrap(),
-    );
-    assert!(share(&["responses", "responses-2"]).await.is_err());
+    let one = share(&["responses"], 100).await.unwrap();
+    let inspect = WorkControlCommand::InspectBudget {
+        node: one.bundle.offers[0].offer().grant.budget,
+    };
+    let budget = async || match work(&conn.0, ROOT_GRANT, &inspect).await.unwrap() {
+        WorkControlReply::Budget { definition, .. } => definition,
+        _ => panic!("budget reply"),
+    };
+    let before = budget().await;
+    let two = share(&["responses-2"], 5).await.unwrap();
+    assert_eq!(budget().await, before);
+    assert!(share(&["responses", "responses-2"], 1).await.is_err());
     let caller = hellas_authority::test_support::session(&node, &fx.administrator).await;
     let id = two.bundle.authorization;
     let qg = InspectionQuery::Grant { id };
@@ -484,7 +491,7 @@ async fn check_overlap_and_legacy_grant(fx: &ShareFixture) {
         spec,
     };
     node.grant(&caller, cmd).await.unwrap();
-    let e = share(&["responses-2"]).await.err().unwrap().to_string();
+    let e = share(&["responses-2"], 1).await.err().unwrap().to_string();
     assert!(e.contains("permanently revoked") && e.contains("do not revoke"));
 }
 

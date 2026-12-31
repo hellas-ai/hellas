@@ -102,7 +102,7 @@ fn share_id(
             .iter()
             .map(|resource| resource.0.as_bytes().as_slice()),
     );
-    let digest = hellas_auth::hash_tuple(&format!("hellas.share.{kind}.v1"), &fields);
+    let digest = hellas_auth::hash_tuple(&format!("hellas.share.{kind}.v2"), &fields);
     let mut id = [0; 16];
     id.copy_from_slice(&digest.as_bytes()[..16]);
     id
@@ -363,7 +363,7 @@ where
     .await?;
     let authority = grants.authority;
     let subject = request.contact.card.principal();
-    let mut accounts = BTreeSet::new();
+    let mut chosen = BTreeSet::new();
     let mut selected = Vec::new();
     for mut resource in request.resources {
         let policy = match &resource.name {
@@ -376,10 +376,7 @@ where
                 _ => anyhow::bail!("select one of the node's resources by name"),
             },
         };
-        ensure!(
-            accounts.insert(policy.account),
-            "select one resource per upstream account"
-        );
+        ensure!(chosen.insert(policy.resource), "select each resource once");
         ensure!(
             request.allow_any_program || !policy.invocation_policy.admits_any_program(),
             "this resource admits arbitrary Compute programs; explicit acknowledgement is required"
@@ -462,7 +459,7 @@ where
     )?;
     let mut offers = Vec::new();
     for (policy, resource, duration, id) in selected {
-        let pool = PoolId(share_id("pool", authority, subject, &[policy.account]));
+        let pool = PoolId(share_id("pool", authority, subject, &[policy.resource]));
         offers.push(
             allowance(
                 client,
