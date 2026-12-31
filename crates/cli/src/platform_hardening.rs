@@ -30,6 +30,7 @@ pub(crate) fn install_fatal_panic_hook() {
 
 pub(crate) fn harden_provider_process() -> io::Result<()> {
     disable_core_dumps()?;
+    deny_inspection()?;
     REDACT_PANICS.store(true, Ordering::Relaxed);
     install_fatal_panic_hook();
     Ok(())
@@ -51,6 +52,24 @@ fn disable_core_dumps() -> io::Result<()> {
 
 #[cfg(not(unix))]
 fn disable_core_dumps() -> io::Result<()> {
+    Ok(())
+}
+
+/// Hides this process's environment and memory, which hold API keys, from its
+/// children, which run programs that buyers supply. A child does not inherit
+/// this: starting a program resets it.
+#[cfg(target_os = "linux")]
+fn deny_inspection() -> io::Result<()> {
+    // SAFETY: this prctl reads one integer and touches no memory of ours.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn deny_inspection() -> io::Result<()> {
     Ok(())
 }
 
@@ -96,6 +115,36 @@ mod tests {
                 assert!(stderr.contains("task failure fixture"));
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_hardened_provider_hides_its_environment_from_its_children() {
+        const SECRET: &str = "HELLAS_HARDENED_SECRET_TEST";
+        if std::env::var_os(SECRET).is_some() {
+            let read = || {
+                std::process::Command::new("sh")
+                    .args(["-c", "cat /proc/$PPID/environ"])
+                    .env_clear()
+                    .envs(std::env::var_os("PATH").map(|path| ("PATH", path)))
+                    .output()
+                    .unwrap()
+            };
+            assert!(String::from_utf8_lossy(&read().stdout).contains(SECRET));
+            harden_provider_process().unwrap();
+            let hidden = read();
+            assert!(!hidden.status.success() && hidden.stdout.is_empty());
+            return;
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "platform_hardening::tests::a_hardened_provider_hides_its_environment_from_its_children",
+            ])
+            .env(SECRET, "key")
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{child:?}");
     }
 
     /// The blocking end of a pipe nobody reads.
