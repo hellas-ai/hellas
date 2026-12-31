@@ -17,7 +17,7 @@ use hellas_kernel::Cursor;
 
 pub use channel::{
     Channel, ChannelRecord, ChannelStateError, ChannelStore, EdgeConsumed, FinalizedHeight,
-    Funding, JobBook, JobPhase, JobState, JobTerminal, PaidCertificate, PaymentFunding,
+    Funding, JobBook, JobPhase, JobStage, JobState, JobTerminal, PaidCertificate, PaymentFunding,
     ReceiptSettlement, TerminalOutcome,
 };
 pub use journal::{JournalError, Role};

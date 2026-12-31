@@ -535,20 +535,22 @@ impl Channel<PaymentFunding> {
                 work_id,
                 prepared_input,
                 client_signature,
-                provider_signature,
-                phase,
-                result,
+                stage: _,
                 transcript,
             } = job;
             put_option(&mut out, selection.as_ref(), put_selection);
             out.extend_from_slice(&authorization.encode());
             out.extend_from_slice(work_id.as_bytes());
             out.extend_from_slice(client_signature.as_bytes());
-            put_option(&mut out, provider_signature.as_ref(), |out, signature| {
-                out.extend_from_slice(signature.as_bytes());
-            });
-            out.push(phase.code());
-            put_option(&mut out, result.as_ref(), |out, (result, signature)| {
+            put_option(
+                &mut out,
+                job.provider_signature().as_ref(),
+                |out, signature| {
+                    out.extend_from_slice(signature.as_bytes());
+                },
+            );
+            out.push(job.phase().code());
+            put_option(&mut out, job.result(), |out, (result, signature)| {
                 out.extend_from_slice(&result.encode());
                 out.extend_from_slice(signature.as_bytes());
             });
@@ -676,9 +678,8 @@ impl Channel<PaymentFunding> {
                 authorization,
                 work_id,
                 client_signature,
-                provider_signature,
-                phase,
-                result,
+                stage: JobStage::stored(phase, provider_signature, result)
+                    .ok_or(ChannelStateError::Malformed)?,
                 prepared_input: bytes::Bytes::copy_from_slice(take_bytes(
                     &mut cursor,
                     ChannelStateError::Malformed,

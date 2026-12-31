@@ -292,10 +292,70 @@ impl JobPhase {
             _ => None,
         }
     }
+}
 
-    /// Whether a signed result exists once a job has reached this phase.
-    const fn has_result(self) -> bool {
-        matches!(self, Self::Ready | Self::Verified | Self::Delivered)
+/// A [`JobPhase`], holding the provider's signatures a job in that phase has.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JobStage<F: Funding = PaymentFunding> {
+    HalfSigned,
+    Accepted(F::Signature),
+    Running(F::Signature),
+    Streaming(F::Signature),
+    Ready(JobAnswer<F>),
+    Verified(JobAnswer<F>),
+    Delivered(JobAnswer<F>),
+}
+
+/// The provider's consent to a job and the signed result that answered it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobAnswer<F: Funding = PaymentFunding> {
+    pub provider_signature: F::Signature,
+    pub result: Box<(F::Result, F::Signature)>,
+}
+
+impl<F: Funding> JobStage<F> {
+    /// The stage a stored job was at. `None` when its signatures are not the
+    /// ones its phase needs.
+    pub fn stored(
+        phase: JobPhase,
+        provider_signature: Option<F::Signature>,
+        result: Option<(F::Result, F::Signature)>,
+    ) -> Option<Self> {
+        let Some(consent) = provider_signature else {
+            return (phase == JobPhase::HalfSigned && result.is_none()).then_some(Self::HalfSigned);
+        };
+        let answer = result.map(|result| JobAnswer {
+            provider_signature: consent,
+            result: Box::new(result),
+        });
+        match (phase, answer) {
+            (JobPhase::Accepted, None) => Some(Self::Accepted(consent)),
+            (JobPhase::Running, None) => Some(Self::Running(consent)),
+            (JobPhase::Streaming, None) => Some(Self::Streaming(consent)),
+            (JobPhase::Ready, Some(answer)) => Some(Self::Ready(answer)),
+            (JobPhase::Verified, Some(answer)) => Some(Self::Verified(answer)),
+            (JobPhase::Delivered, Some(answer)) => Some(Self::Delivered(answer)),
+            _ => None,
+        }
+    }
+
+    const fn phase(&self) -> JobPhase {
+        match self {
+            Self::HalfSigned => JobPhase::HalfSigned,
+            Self::Accepted(_) => JobPhase::Accepted,
+            Self::Running(_) => JobPhase::Running,
+            Self::Streaming(_) => JobPhase::Streaming,
+            Self::Ready(_) => JobPhase::Ready,
+            Self::Verified(_) => JobPhase::Verified,
+            Self::Delivered(_) => JobPhase::Delivered,
+        }
+    }
+
+    const fn answer(&self) -> Option<&JobAnswer<F>> {
+        match self {
+            Self::Ready(answer) | Self::Verified(answer) | Self::Delivered(answer) => Some(answer),
+            _ => None,
+        }
     }
 }
 
@@ -633,13 +693,36 @@ pub struct JobState<F: Funding = PaymentFunding> {
     pub selection: Option<FetchSelection>,
     pub prepared_input: bytes::Bytes,
     pub client_signature: F::Signature,
-    pub provider_signature: Option<F::Signature>,
-    pub phase: JobPhase,
-    pub result: Option<(F::Result, F::Signature)>,
+    pub stage: JobStage<F>,
     pub transcript: bytes::Bytes,
 }
 
 impl<F: Funding> JobState<F> {
+    /// A job the client has signed and the provider has not.
+    pub fn proposed(
+        authorization: F::Authorization,
+        work_id: Digest,
+        selection: Option<FetchSelection>,
+        client_signature: F::Signature,
+    ) -> Self {
+        Self {
+            authorization,
+            work_id,
+            selection,
+            prepared_input: bytes::Bytes::new(),
+            client_signature,
+            stage: JobStage::HalfSigned,
+            transcript: bytes::Bytes::new(),
+        }
+    }
+
+    const fn wrong_phase(&self, step: &'static str) -> ChannelStateError {
+        ChannelStateError::WrongPhase {
+            step,
+            phase: self.phase().name(),
+        }
+    }
+
     /// Returns the authorization both parties sign.
     #[must_use]
     pub const fn authorization(&self) -> &F::Authorization {
@@ -669,7 +752,7 @@ impl<F: Funding> JobState<F> {
     /// Returns how far the job has got.
     #[must_use]
     pub const fn phase(&self) -> JobPhase {
-        self.phase
+        self.stage.phase()
     }
 
     /// Returns the client's signature over the `work_id`.
@@ -681,13 +764,21 @@ impl<F: Funding> JobState<F> {
     /// Returns the provider's co-signature, once it exists.
     #[must_use]
     pub const fn provider_signature(&self) -> Option<F::Signature> {
-        self.provider_signature
+        match &self.stage {
+            JobStage::HalfSigned => None,
+            JobStage::Accepted(signature)
+            | JobStage::Running(signature)
+            | JobStage::Streaming(signature) => Some(*signature),
+            JobStage::Ready(answer) | JobStage::Verified(answer) | JobStage::Delivered(answer) => {
+                Some(answer.provider_signature)
+            }
+        }
     }
 
     /// Returns the signed result, once it exists.
     #[must_use]
-    pub const fn result(&self) -> Option<&(F::Result, F::Signature)> {
-        self.result.as_ref()
+    pub fn result(&self) -> Option<&(F::Result, F::Signature)> {
+        self.stage.answer().map(|answer| &*answer.result)
     }
 
     /// Returns the encoded transcript the result was derived from, or
@@ -783,7 +874,7 @@ impl From<&JobState> for Box<ArchivedProposal> {
             authorization: job.authorization,
             selection: job.selection,
             payer_signature: job.client_signature,
-            worker_signature: job.provider_signature,
+            worker_signature: job.provider_signature(),
         })
     }
 }

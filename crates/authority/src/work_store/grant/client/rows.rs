@@ -32,21 +32,20 @@ pub(super) async fn load(
         let work_id = digest(row.work)?;
         let result: Option<SignedResult> = row.result.as_deref().map(decode).transpose()?;
         let provider_signature = row.provider_signature.map(signature).transpose()?;
-        let job = JobState {
-            selection: row.selection.as_deref().map(decode).transpose()?,
-            authorization: GrantJobAuthorizationV1::decode(&row.authorization)?,
-            work_id,
-            prepared_input: bytes::Bytes::new(),
-            client_signature: signature(row.client_signature)?,
-            provider_signature,
-            phase: match (&provider_signature, &result) {
-                (_, Some(_)) => JobPhase::Ready,
-                (Some(_), None) => JobPhase::Accepted,
-                (None, None) => JobPhase::HalfSigned,
-            },
-            result: result.map(|signed| (signed.result, signed.signature)),
-            transcript: bytes::Bytes::new(),
+        let phase = match (&provider_signature, &result) {
+            (_, Some(_)) => JobPhase::Ready,
+            (Some(_), None) => JobPhase::Accepted,
+            (None, None) => JobPhase::HalfSigned,
         };
+        let result = result.map(|signed| (signed.result, signed.signature));
+        let mut job = JobState::proposed(
+            GrantJobAuthorizationV1::decode(&row.authorization)?,
+            work_id,
+            row.selection.as_deref().map(decode).transpose()?,
+            signature(row.client_signature)?,
+        );
+        job.stage =
+            JobStage::stored(phase, provider_signature, result).ok_or(NodeStoreError::Malformed)?;
         state.book.jobs.insert(work_id, job);
     }
     Ok(state)
@@ -88,11 +87,13 @@ pub(super) async fn save(
         let authorization = job.authorization.encode();
         let selection = job.selection.as_ref().map(encode).transpose()?;
         let client = job.client_signature.bytes().as_slice();
-        let provider = job.provider_signature.as_ref();
-        let provider = provider.map(|signature| signature.bytes().as_slice());
+        let provider = job.provider_signature();
+        let provider = provider
+            .as_ref()
+            .map(|signature| signature.bytes().as_slice());
         let result = job
-            .result
-            .map(|(result, signature)| encode(&SignedResult { result, signature }));
+            .result()
+            .map(|&(result, signature)| encode(&SignedResult { result, signature }));
         let result = result.transpose()?;
         query_file!(
             "queries/grant_client_save_job.sql",

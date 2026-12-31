@@ -218,7 +218,7 @@ impl ChannelStore {
             .book
             .jobs
             .values()
-            .filter(|job| matches!(job.phase, JobPhase::Running | JobPhase::Streaming))
+            .filter(|job| matches!(job.stage, JobStage::Running(_) | JobStage::Streaming(_)))
             .map(|job| job.work_id)
             .collect();
         journal.observe_replay(replayed, replay.records.len());

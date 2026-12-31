@@ -17,7 +17,7 @@ use hellas_auth::authority::{ResourceId, UnixMillis};
 use hellas_auth::{Digest, PublicKey};
 use hellas_channel::work_store::channel::funding::GrantFunding;
 use hellas_channel::work_store::{
-    Applied, Channel, JobBook, JobPhase, JobState, JobTerminal, Role,
+    Applied, Channel, JobBook, JobPhase, JobStage, JobState, JobTerminal, Role,
 };
 use hellas_kernel::NetworkId;
 use hellas_rpc::ProviderEnrollmentBundle;
@@ -669,17 +669,7 @@ impl State {
                     .ok_or(GrantError::Unauthorized)?
                     .book;
                 book.propose(
-                    JobState {
-                        selection: None,
-                        authorization: *a,
-                        work_id: id,
-                        prepared_input: bytes::Bytes::new(),
-                        client_signature: *client_signature,
-                        provider_signature: None,
-                        phase: JobPhase::HalfSigned,
-                        result: None,
-                        transcript: bytes::Bytes::new(),
-                    },
+                    JobState::proposed(*a, id, None, *client_signature),
                     Role::Provider,
                 )?;
                 book.accept(id, *provider_signature)?;
@@ -1204,31 +1194,10 @@ impl State {
                 }
                 verify(state.admitted_signer(work)?, j.client, work)?;
                 verify(grant_producer(state.provider()?)?, j.provider, work)?;
-                let phase = JobPhase::from_code(j.phase)?;
-                if !matches!(
-                    phase,
-                    JobPhase::Accepted | JobPhase::Running | JobPhase::Streaming
-                ) {
-                    return Err(NodeStoreError::Malformed);
-                }
-                if book
-                    .jobs
-                    .insert(
-                        work,
-                        JobState {
-                            selection: None,
-                            authorization: j.authorization,
-                            work_id: work,
-                            prepared_input: bytes::Bytes::new(),
-                            client_signature: j.client,
-                            provider_signature: Some(j.provider),
-                            phase,
-                            result: None,
-                            transcript: bytes::Bytes::new(),
-                        },
-                    )
-                    .is_some()
-                {
+                let mut job = JobState::proposed(j.authorization, work, None, j.client);
+                job.stage = JobStage::stored(JobPhase::from_code(j.phase)?, Some(j.provider), None)
+                    .ok_or(NodeStoreError::Malformed)?;
+                if book.jobs.insert(work, job).is_some() {
                     return Err(NodeStoreError::Malformed);
                 }
             }

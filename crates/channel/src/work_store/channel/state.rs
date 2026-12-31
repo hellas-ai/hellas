@@ -228,16 +228,11 @@ impl Channel<PaymentFunding> {
             self.check_authorization(&job.authorization, &job.prepared_input, metadata_only)?;
             check_selection(&job.authorization, job.selection)?;
             if job
-                .phase
+                .phase()
                 .only_role()
                 .is_some_and(|role| role != self.job_role(job.authorization.worker))
-                || job.provider_signature.is_some() != (job.phase != JobPhase::HalfSigned)
-                || job.result.is_some() != job.phase.has_result()
             {
-                return Err(ChannelStateError::WrongPhase {
-                    step: "replaying a checkpoint",
-                    phase: job.phase.name(),
-                });
+                return Err(job.wrong_phase("replaying a checkpoint"));
             }
             if !verifier.verify_sig(
                 job.client_signature,
@@ -250,7 +245,7 @@ impl Channel<PaymentFunding> {
                     party: "the client",
                 });
             }
-            if let Some(provider_signature) = job.provider_signature
+            if let Some(provider_signature) = job.provider_signature()
                 && !verifier.verify_sig(
                     provider_signature,
                     self.channel().signer(job.authorization.worker),
@@ -263,8 +258,9 @@ impl Channel<PaymentFunding> {
                     party: "the provider",
                 });
             }
-            if let Some((result, provider_signature)) = &job.result {
-                if job.phase == JobPhase::Verified && result.outcome != WorkResultOutcome::Finished
+            if let Some((result, provider_signature)) = job.result() {
+                if job.phase() == JobPhase::Verified
+                    && result.outcome != WorkResultOutcome::Finished
                 {
                     return Err(ChannelStateError::WrongChannel {
                         field: "verified failed result",
@@ -752,10 +748,7 @@ impl Channel<PaymentFunding> {
             .filter(|j| j.authorization().worker != self.side)
         {
             if self.channel().deadlines(job.authorization())?.payment.get() >= self.cursor().0 {
-                return Err(ChannelStateError::WrongPhase {
-                    step: "draining payer jobs",
-                    phase: job.phase().name(),
-                });
+                return Err(job.wrong_phase("draining payer jobs"));
             }
         }
         Ok(())
@@ -890,7 +883,7 @@ impl Channel<PaymentFunding> {
             // any doubt falls through to the full apply and its refusal.
             ChannelRecord::PlaintextReleased { work_id } => {
                 self.book.jobs.get(work_id).is_some_and(|job| {
-                    job.authorization.worker == self.side && job.phase.delivered()
+                    job.authorization.worker == self.side && job.phase().delivered()
                 })
             }
             _ => false,
@@ -941,7 +934,7 @@ impl Channel<PaymentFunding> {
                     .book
                     .jobs
                     .get(&work)
-                    .is_some_and(|job| job.result.is_some());
+                    .is_some_and(|job| job.result().is_some());
                 self.validate_root(
                     work,
                     hellas_rpc::Retention::from(authorization.retention.should_retain()),
@@ -973,7 +966,7 @@ impl Channel<PaymentFunding> {
                 let Some(job) = self.book.jobs.get(work_id) else {
                     return self.apply_accepted(*work_id, *provider_signature, verifier);
                 };
-                let later = job.result.is_some();
+                let later = job.result().is_some();
                 self.validate_root(
                     *work_id,
                     hellas_rpc::Retention::from(job.authorization.retention.should_retain()),
@@ -1009,7 +1002,7 @@ impl Channel<PaymentFunding> {
                     *work_id,
                     hellas_rpc::Retention::from(job.authorization.retention.should_retain()),
                     *retained_tree,
-                    job.result.is_none(),
+                    job.result().is_none(),
                 )?;
                 let applied = self.apply_result(
                     *work_id,
@@ -1515,10 +1508,7 @@ impl Channel<PaymentFunding> {
 
     fn refuse_open_job(&self, step: &'static str) -> Result<(), ChannelStateError> {
         match self.book.jobs.values().next() {
-            Some(job) => Err(ChannelStateError::WrongPhase {
-                step,
-                phase: job.phase.name(),
-            }),
+            Some(job) => Err(job.wrong_phase(step)),
             None => Ok(()),
         }
     }
@@ -1650,10 +1640,7 @@ impl Channel<PaymentFunding> {
                 }
                 return Ok(Applied::Redundant);
             }
-            return Err(ChannelStateError::WrongPhase {
-                step: "proposing a job",
-                phase: job.phase.name(),
-            });
+            return Err(job.wrong_phase("proposing a job"));
         }
         self.book.refuse_if_terminated(work_id, "proposing a job")?;
         // A closing channel takes no new work. The close is built from
@@ -1688,15 +1675,8 @@ impl Channel<PaymentFunding> {
 
         self.book.propose(
             JobState {
-                authorization: *authorization,
-                work_id,
-                selection,
                 prepared_input: prepared_input.clone(),
-                client_signature,
-                provider_signature: None,
-                phase: JobPhase::HalfSigned,
-                result: None,
-                transcript: bytes::Bytes::new(),
+                ..JobState::proposed(*authorization, work_id, selection, client_signature)
             },
             self.job_role(authorization.worker),
         )
@@ -1709,14 +1689,11 @@ impl Channel<PaymentFunding> {
         verifier: &V,
     ) -> Result<Applied, ChannelStateError> {
         let job = self.book.open_job(work_id, "co-signing a job")?;
-        if job.provider_signature == Some(provider_signature) {
+        if job.provider_signature() == Some(provider_signature) {
             return Ok(Applied::Redundant);
         }
-        if job.phase != JobPhase::HalfSigned {
-            return Err(ChannelStateError::WrongPhase {
-                step: "co-signing a job",
-                phase: job.phase.name(),
-            });
+        if job.stage != JobStage::HalfSigned {
+            return Err(job.wrong_phase("co-signing a job"));
         }
         let (height, _) = self.funding.cursor;
         let acceptance = self
@@ -1790,7 +1767,7 @@ impl Channel<PaymentFunding> {
     ) -> Result<Applied, ChannelStateError> {
         let (result, provider_signature) = signed;
         let job = self.book.open_job(work_id, "recording a result")?;
-        if let Some((held, signature)) = &job.result {
+        if let Some((held, signature)) = job.result() {
             if held == result && *signature == provider_signature && job.transcript == transcript {
                 return Ok(Applied::Redundant);
             }
@@ -1822,16 +1799,11 @@ impl Channel<PaymentFunding> {
         // marked; the client never sees that marker, and records the
         // result it was sent against the job it accepted.
         let expected = match self.job_role(job.authorization.worker) {
-            Role::Provider => JobPhase::Running,
-            Role::Client => JobPhase::Accepted,
+            Role::Provider => matches!(job.stage, JobStage::Running(_) | JobStage::Streaming(_)),
+            Role::Client => matches!(job.stage, JobStage::Accepted(_)),
         };
-        if job.phase != expected
-            && !(self.side == job.authorization.worker && job.phase == JobPhase::Streaming)
-        {
-            return Err(ChannelStateError::WrongPhase {
-                step: "recording a result",
-                phase: job.phase.name(),
-            });
+        if !expected {
+            return Err(job.wrong_phase("recording a result"));
         }
 
         // A result is owed by a height, and both roles are bounded by
@@ -1882,18 +1854,15 @@ impl Channel<PaymentFunding> {
     ) -> Result<Applied, ChannelStateError> {
         self.require_role(work_id, "recording a verified result", Role::Client)?;
         let job = self.book.open_job(work_id, "recording a verified result")?;
-        let Some((result, _)) = &job.result else {
-            return Err(ChannelStateError::WrongPhase {
-                step: "recording a verified result",
-                phase: job.phase.name(),
-            });
+        let Some((result, _)) = job.result() else {
+            return Err(job.wrong_phase("recording a verified result"));
         };
         if result.outcome != WorkResultOutcome::Finished {
             return Err(ChannelStateError::WrongChannel {
                 field: "verified failed result",
             });
         }
-        if job.phase == JobPhase::Verified {
+        if job.phase() == JobPhase::Verified {
             return Ok(Applied::Redundant);
         }
         if !replaying {
@@ -1947,7 +1916,7 @@ impl Channel<PaymentFunding> {
                 .contains(&authorization.anchor.height.get())
     }
     fn signed_job(job: &JobState) -> Option<(WorkAuthorization, [Sig; 2])> {
-        let worker = job.provider_signature?;
+        let worker = job.provider_signature()?;
         let payer = job.client_signature;
         Some((
             job.authorization,
@@ -2050,7 +2019,6 @@ impl Channel<PaymentFunding> {
             && self.edge_consumed().is_none()
             && job.authorization().worker == self.side
             && job.phase() == JobPhase::Delivered
-            && job.result().is_some()
     }
 
     /// The local unpaid-release terminal for a job whose payment deadline a timely
@@ -2062,10 +2030,12 @@ impl Channel<PaymentFunding> {
         height: u64,
         payload: [u8; 32],
     ) -> Option<TerminalOutcome> {
-        let (result, _) = job.result.as_ref()?;
+        let JobStage::Delivered(answer) = &job.stage else {
+            return None;
+        };
+        let (result, _) = &*answer.result;
         (self.side == job.authorization.worker
             && !self.is_closing()
-            && job.phase == JobPhase::Delivered
             && result.outcome == WorkResultOutcome::Finished
             && !result.violates(&job.authorization))
         .then_some(TerminalOutcome::ReleasedUnpaid {
@@ -2079,14 +2049,8 @@ impl Channel<PaymentFunding> {
     fn apply_plaintext(&mut self, work_id: Digest) -> Result<Applied, ChannelStateError> {
         self.require_role(work_id, "releasing plaintext", Role::Provider)?;
         let job = self.book.open_job(work_id, "releasing plaintext")?;
-        if job.phase.delivered() {
+        if job.phase().delivered() {
             return Ok(Applied::Redundant);
-        }
-        if !matches!(job.phase, JobPhase::Ready | JobPhase::Running) {
-            return Err(ChannelStateError::WrongPhase {
-                step: "releasing plaintext",
-                phase: job.phase.name(),
-            });
         }
         self.check_delivery_limit(job.authorization.worker.other(), job.authorization.price)?;
         self.book.release(work_id)
@@ -2159,18 +2123,10 @@ impl Channel<PaymentFunding> {
                 ..
             } => {
                 self.require_role(work_id, "refuting a result", Role::Client)?;
-                if job.phase != JobPhase::Ready {
-                    return Err(ChannelStateError::WrongPhase {
-                        step: "refuting a result",
-                        phase: job.phase.name(),
-                    });
-                }
-                let Some((result, _)) = &job.result else {
-                    return Err(ChannelStateError::WrongPhase {
-                        step: "refuting a result",
-                        phase: job.phase.name(),
-                    });
+                let JobStage::Ready(answer) = &job.stage else {
+                    return Err(job.wrong_phase("refuting a result"));
                 };
+                let (result, _) = &*answer.result;
                 // Rejection evidence identifies the provider-signed result
                 // already authenticated by delivery.
                 if named.as_bytes() != result_digest(&self.funding.channel, result).as_bytes() {
@@ -2222,7 +2178,7 @@ impl Channel<PaymentFunding> {
         self.book.rest_at(JobTerminal {
             proposal: job.into(),
             work_id: job.work_id,
-            phase: job.phase,
+            phase: job.phase(),
             outcome,
         });
         Ok(())
@@ -2251,27 +2207,13 @@ impl Channel<PaymentFunding> {
                 step: "certifying a job",
             });
         }
-        let payable = match self.job_role(job.authorization.worker) {
-            Role::Provider => job.phase == JobPhase::Delivered,
-            Role::Client => job.phase == JobPhase::Verified,
-        };
-        if !payable {
-            return Err(ChannelStateError::WrongPhase {
-                step: "crediting a payment",
-                phase: job.phase.name(),
-            });
-        }
-        let Some((result, result_signature)) = job.result else {
-            // Unreachable: both phases above are phases a result was
-            // recorded to reach. It is a refusal rather than an `expect`
-            // because nothing here panics on stored state.
-            return Err(ChannelStateError::WrongPhase {
-                step: "crediting a payment",
-                phase: job.phase.name(),
-            });
+        let answer = match (self.job_role(job.authorization.worker), &job.stage) {
+            (Role::Provider, JobStage::Delivered(answer))
+            | (Role::Client, JobStage::Verified(answer)) => answer,
+            _ => return Err(job.wrong_phase("crediting a payment")),
         };
 
-        if signed_result != &(result, result_signature) {
+        if *signed_result != *answer.result {
             return Err(ChannelStateError::WrongChannel {
                 field: "certified receipt",
             });
@@ -2328,7 +2270,7 @@ impl Channel<PaymentFunding> {
             &self.funding.channel,
             self.highest_signed_cumulative(payer),
             &job.authorization,
-            &result,
+            &signed_result.0,
             binding,
             certificate,
         )?;
@@ -2336,7 +2278,7 @@ impl Channel<PaymentFunding> {
         self.book.rest_at(JobTerminal {
             proposal: job.into(),
             work_id: job.work_id,
-            phase: job.phase,
+            phase: job.phase(),
             outcome: TerminalOutcome::Certified {
                 settlement: None,
                 signed_result: Box::new(*signed_result),
@@ -2387,7 +2329,7 @@ impl Channel<PaymentFunding> {
         reserve(
             "delivery",
             self.ledger(payer).released_unpaid(),
-            self.reserved(payer, |job| job.phase.delivered()),
+            self.reserved(payer, |job| job.phase().delivered()),
             price,
             limit,
         )
@@ -2497,7 +2439,11 @@ mod tests {
         );
         assert_eq!(store.len(), before);
         let mut forged = store.state().clone();
-        forged.book.jobs.get_mut(&id).unwrap().phase = JobPhase::Verified;
+        let stage = &mut forged.book.jobs.get_mut(&id).unwrap().stage;
+        let JobStage::Ready(answer) = stage.clone() else {
+            panic!("the failed result is held");
+        };
+        *stage = JobStage::Verified(answer);
         assert!(
             Channel::from_checkpoint(
                 &forged.checkpoint_for_storage(),
