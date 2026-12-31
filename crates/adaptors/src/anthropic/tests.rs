@@ -468,7 +468,7 @@ fn decoder_protocol_calls_and_citations() {
     let bad_pj = r#"{"type":"input_json_delta","partial_json":{"x":1}}"#;
     let bp_v = vec![tu(0, "{}"), td(0, bad_pj), tx(0)];
     assert_eq!(ended(bp_v, "tool_use"), None);
-    for reason in ["max_tokens", "refusal"] {
+    for reason in ["max_tokens", "model_context_window_exceeded", "refusal"] {
         for ds in [&[][..], &["{\"x\":"], &["3"]] {
             assert!(!ended(call(0, "{}", ds), reason).unwrap().0[0].1);
         }
