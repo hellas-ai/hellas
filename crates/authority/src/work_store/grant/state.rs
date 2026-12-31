@@ -969,7 +969,7 @@ impl State {
         Ok(())
     }
 }
-fn verify(
+pub(super) fn verify(
     key: hellas_kernel::Key,
     signature: Signature,
     digest: Digest,

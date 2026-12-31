@@ -521,7 +521,7 @@ pub(crate) struct GrantChannel {
 // Standing resolves every offer generation for this client to the current channel.
 #[derive(PartialEq, Eq, Hash)]
 struct GrantChannelKey {
-    journal_root: std::path::PathBuf,
+    home: std::path::PathBuf,
     network: hellas_kernel::NetworkId,
     provider: hellas_rpc::ContentId,
     grant: hellas_auth::authority::GrantId,
@@ -538,17 +538,15 @@ impl GrantBackend {
     fn channel_key(&self) -> Option<GrantChannelKey> {
         let offer = self.options.target.offer();
         Some(GrantChannelKey {
-            journal_root: self.options.journal_root.as_path().to_owned(),
+            home: self.options.database.home().to_path_buf(),
             network: offer.network,
             provider: offer.provider.content_id(),
             grant: offer.grant.id,
-            client: hellas_authority::model::grant::ChannelClient {
-                principal: self.options.principal,
-                node: hellas_auth::authority::NodeKey::from_public_key(
-                    self.options.signer.public_key(),
-                )
-                .ok()?,
-            },
+            client: hellas_authority::model::grant::ChannelClient::new(
+                self.options.principal,
+                self.options.signer.public_key(),
+            )
+            .ok()?,
         })
     }
 }
@@ -1091,7 +1089,7 @@ impl Backend {
                 if (target.channel.retired.load(Ordering::Acquire)
                     || target.channel.down.load(Ordering::Acquire))
                     && target.channel.active.load(Ordering::Acquire) == 0
-                    && let Some(mut session) = session.take()
+                    && let Some(session) = session.take()
                 {
                     session
                         .shutdown()
@@ -1486,7 +1484,7 @@ impl Backend {
             {
                 return Err(pre(ExecutionError::RecoveryRequired));
             }
-            if let Some(mut session) = guard.take() {
+            if let Some(session) = guard.take() {
                 session
                     .shutdown()
                     .await

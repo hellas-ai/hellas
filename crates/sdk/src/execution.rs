@@ -5,10 +5,12 @@ use crate::paid_client::{PaidWorkOptions, PaidWorkResult, PaidWorkSession};
 use crate::transact::{PaidAttemptPath, Purchase, PurchaseTarget};
 use commonware_runtime::Clock as _;
 use hellas_auth::{Digest, ProducerSigningKey, authority::ResourceId};
+use hellas_authority::work_store::grant::{GrantClientStore, GrantWorkStatus};
 use hellas_channel::model::grant::ChannelId;
-use hellas_channel::model::work::PrivateRecord;
+use hellas_channel::model::work::{PrivateRecord, WorkResultOutcome};
 use hellas_channel::work::PaidProgress;
 use hellas_kernel::NetworkId;
+use hellas_private::FileLock;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -120,7 +122,7 @@ pub(crate) fn prepare_grant_input(
     )?)
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GrantRecord {
     format: String,
@@ -142,21 +144,14 @@ struct GrantTarget {
 
 pub(crate) struct GrantAttempt {
     path: PathBuf,
-    _lock: std::fs::File,
+    _lock: FileLock,
     record: GrantRecord,
 }
-impl Drop for GrantAttempt {
-    fn drop(&mut self) {
-        let _ = self._lock.unlock();
-    }
-}
 impl GrantAttempt {
-    fn persist(&self) -> Result<()> {
-        hellas_private::write_atomically(
-            &self.path,
-            ".writing",
-            &serde_json::to_vec(&self.record)?,
-        )?;
+    /// Save `record` before going by it.
+    fn save(&mut self, record: GrantRecord) -> Result<()> {
+        hellas_private::write_atomically(&self.path, ".writing", &serde_json::to_vec(&record)?)?;
+        self.record = record;
         Ok(())
     }
     fn bind_channel(&mut self, channel: ChannelId) -> Result<()> {
@@ -166,10 +161,10 @@ impl GrantAttempt {
         match self.record.channel {
             Some(existing) if existing != channel => Err(ExecutionError::Identity),
             Some(_) => Ok(()),
-            None => {
-                self.record.channel = Some(channel);
-                self.persist()
-            }
+            None => self.save(GrantRecord {
+                channel: Some(channel),
+                ..self.record.clone()
+            }),
         }
     }
     pub(crate) fn bind_proposal(
@@ -183,9 +178,11 @@ impl GrantAttempt {
         {
             return Err(ExecutionError::RecoveryRequired);
         }
-        self.record.authorization = Some(authorization.encode());
-        self.record.work = Some(*work.as_bytes());
-        self.persist()
+        self.save(GrantRecord {
+            authorization: Some(authorization.encode()),
+            work: Some(*work.as_bytes()),
+            ..self.record.clone()
+        })
     }
     /// Bind the one resend of a proposal the provider refused as stale.
     pub(crate) fn rebind_proposal(
@@ -201,20 +198,24 @@ impl GrantAttempt {
         {
             return Err(ExecutionError::Identity);
         }
-        self.record.authorization = Some(authorization.encode());
-        self.record.work = Some(*work.as_bytes());
-        self.record.rejected = false;
-        self.persist()
+        self.save(GrantRecord {
+            authorization: Some(authorization.encode()),
+            work: Some(*work.as_bytes()),
+            rejected: false,
+            ..self.record.clone()
+        })
     }
     pub(crate) fn mark_rejected(&mut self, work: Digest) -> Result<()> {
         if self.record.work != Some(*work.as_bytes()) {
             return Err(ExecutionError::Identity);
         }
-        if !self.record.rejected {
-            self.record.rejected = true;
-            self.persist()?;
+        if self.record.rejected {
+            return Ok(());
         }
-        Ok(())
+        self.save(GrantRecord {
+            rejected: true,
+            ..self.record.clone()
+        })
     }
 }
 impl crate::grant_client::ProposalJournal for GrantAttempt {
@@ -345,8 +346,7 @@ impl ExecutionAttempt {
             ExecutionTerms::Grant { resource } => {
                 let parent = path.parent().ok_or(ExecutionError::Identity)?;
                 hellas_private::create_dir_all_durable(parent)?;
-                let lock = hellas_private::open_lock_beside(path)?;
-                lock.try_lock()
+                let lock = FileLock::try_acquire(hellas_private::open_lock_beside(path)?)
                     .map_err(|_| crate::transact::PurchaseError::Busy)?;
                 let (record, created) = match hellas_private::read_bounded_regular_file(path, 4096)
                 {
@@ -395,13 +395,13 @@ impl ExecutionAttempt {
                         return Err(ExecutionError::Identity);
                     }
                 }
-                let attempt = GrantAttempt {
+                let mut attempt = GrantAttempt {
                     path: path.to_owned(),
                     _lock: lock,
                     record,
                 };
                 if created {
-                    attempt.persist()?;
+                    attempt.save(attempt.record.clone())?;
                 }
                 AttemptRecord::Grant(attempt)
             }
@@ -430,8 +430,10 @@ impl ExecutionAttempt {
                     Some(existing) if existing == &target => false,
                     Some(_) => return Err(ExecutionError::Identity),
                     None => {
-                        attempt.record.target = Some(target);
-                        attempt.persist()?;
+                        attempt.save(GrantRecord {
+                            target: Some(target),
+                            ..attempt.record.clone()
+                        })?;
                         true
                     }
                 }
@@ -733,16 +735,6 @@ pub async fn open_paid_session(
     Ok(session)
 }
 
-fn grant_channel_client(
-    options: &crate::grant_client::GrantSessionOptions,
-) -> Result<hellas_channel::model::grant::ChannelClient> {
-    Ok(hellas_channel::model::grant::ChannelClient {
-        principal: options.principal,
-        node: hellas_auth::authority::NodeKey::from_public_key(options.signer.public_key())
-            .map_err(|_| ExecutionError::Identity)?,
-    })
-}
-
 impl ExecutionAttempt {
     fn bind_grant_target(
         &mut self,
@@ -759,11 +751,17 @@ impl ExecutionAttempt {
         })
     }
 
-    /// A replay opens no session, so its signed proposal must name this offer's
-    /// grant and channel. The provider may have reset the grant to a newer
-    /// generation than the caller's offer, but never to an older one.
-    fn check_grant_replay(&self, options: &crate::grant_client::GrantSessionOptions) -> Result<()> {
-        use hellas_channel::model::grant::{GrantJobAuthorizationV1, grant_channel_id};
+    /// The job this attempt proposed and its channel, without a session to check
+    /// them against: they must belong to this offer's grant. The provider may
+    /// have reset the grant to a newer generation than the caller's offer, but
+    /// never to an older one.
+    fn recorded_proposal(
+        &self,
+        options: &crate::grant_client::GrantSessionOptions,
+    ) -> Result<(ChannelId, Digest)> {
+        use hellas_channel::model::grant::{
+            ChannelClient, GrantJobAuthorizationV1, grant_channel_id,
+        };
         let AttemptRecord::Grant(GrantAttempt { record, .. }) = &self.record else {
             return Err(ExecutionError::Identity);
         };
@@ -778,7 +776,8 @@ impl ExecutionAttempt {
             offer.network,
             offer.provider.content_id(),
             offer.grant.id,
-            grant_channel_client(options)?,
+            ChannelClient::new(options.principal, options.signer.public_key())
+                .map_err(|_| ExecutionError::Identity)?,
             authorization.generation,
         );
         if authorization.grant_id != offer.grant.id
@@ -787,7 +786,8 @@ impl ExecutionAttempt {
         {
             return Err(ExecutionError::Identity);
         }
-        Ok(())
+        let work = record.work.ok_or(ExecutionError::Identity)?;
+        Ok((channel, Digest::from_bytes(work)))
     }
 
     /// Bind the selected grant provider before opening its non-spending session.
@@ -797,9 +797,9 @@ impl ExecutionAttempt {
         transport: crate::grant_client::GrantTransport,
     ) -> Result<crate::grant_client::GrantSession> {
         self.bind_grant_target(&options)?;
-        let mut session = crate::grant_client::GrantSession::open(options, transport).await?;
+        let session = crate::grant_client::GrantSession::open(options, transport).await?;
         let result = match &mut self.record {
-            AttemptRecord::Grant(attempt) => attempt.bind_channel(session.store().channel().id),
+            AttemptRecord::Grant(attempt) => attempt.bind_channel(session.channel()),
             _ => Err(ExecutionError::Identity),
         };
         if let Err(error) = result {
@@ -849,7 +849,7 @@ impl ExecutionAttempt {
             return Err(ExecutionError::Identity);
         }
         self.newly_bound = false;
-        tracker.bind_channel(session.store().channel().id)?;
+        tracker.bind_channel(session.channel())?;
         Ok(tracker)
     }
 }
@@ -1140,7 +1140,7 @@ pub(crate) fn paid_completed(result: crate::paid_client::PaidWorkResult) -> Comp
 }
 
 /// After acceptance, a stop requests cancellation. On confirmation, retire
-/// the accepted job from the grant client journal. Otherwise keep collecting
+/// the accepted job from the home's records. Otherwise keep collecting
 /// within the existing deadlines.
 pub(crate) async fn run_grant(
     mut source: SessionSource<'_, crate::grant_client::GrantSession>,
@@ -1205,8 +1205,7 @@ pub(crate) async fn run_grant(
     )
     .await?;
     let result = result.map_err(|error| {
-        if !proposed.load(Ordering::Acquire) && session.store().book().pending_proposal().is_none()
-        {
+        if !proposed.load(Ordering::Acquire) {
             pre(error)
         } else {
             committed(error)
@@ -1549,6 +1548,25 @@ pub struct ExecutionFacts {
     pub result_available: bool,
     pub reported: bool,
 }
+impl ExecutionFacts {
+    /// These facts, corrected by what the home's database knows of the job.
+    fn with_grant(self, status: Option<GrantWorkStatus>) -> Self {
+        let (acceptance, terminal) = match status {
+            None | Some(GrantWorkStatus::Pending) => return self,
+            Some(GrantWorkStatus::Refused) => (Acceptance::Rejected, Terminal::Rejected),
+            Some(GrantWorkStatus::Accepted) => (Acceptance::Accepted, self.terminal),
+            Some(GrantWorkStatus::Completed(WorkResultOutcome::Finished)) => {
+                (Acceptance::Accepted, Terminal::Verified)
+            }
+            Some(GrantWorkStatus::Completed(_)) => (Acceptance::Accepted, Terminal::Rejected),
+        };
+        Self {
+            acceptance,
+            terminal,
+            ..self
+        }
+    }
+}
 impl ExecutionAttempt {
     pub(crate) fn expired_before_acceptance(&self) -> bool {
         matches!(&self.record, AttemptRecord::Paid(purchase) if purchase.never_accepted())
@@ -1638,53 +1656,29 @@ impl<'a> ExecutionSession<'a> {
                 {
                     purchase.paid(work)?;
                 }
-                return attempt.inspect();
+                attempt.inspect()
             }
             Self::Grant(session) => {
                 let tracker = attempt.grant_on(session)?;
-                if let Some(work) = tracker.record.work.map(Digest::from_bytes) {
-                    if tracker.record.rejected {
-                        session.resolve_recorded_refusal(work).await?;
-                        return attempt.inspect();
-                    }
-                    match session.store().book().pending_proposal() {
-                        Some(pending) if pending != work => return Err(ExecutionError::Identity),
-                        Some(_) => {
-                            session.recover_tracked(Some(tracker)).await?;
-                        }
-                        None => {
-                            if session.store().book().job_by_id(work).is_some_and(|job| {
-                                job.phase() == hellas_channel::work_store::JobPhase::HalfSigned
-                            }) {
-                                tracker.record.rejected = true;
-                                tracker.persist()?;
-                            }
-                        }
-                    }
-                    let observed =
-                        session.store().book().job_by_id(work).map(|job| {
-                            (job.phase(), job.result().map(|(result, _)| result.outcome))
-                        });
-                    let mut facts = attempt.inspect()?;
-                    if let Some((phase, terminal)) = observed {
-                        if phase != hellas_channel::work_store::JobPhase::HalfSigned {
-                            facts.acceptance = Acceptance::Accepted;
-                        }
-                        if let Some(outcome) = terminal {
-                            facts.terminal = if outcome
-                                == hellas_channel::model::work::WorkResultOutcome::Finished
-                            {
-                                Terminal::Verified
-                            } else {
-                                Terminal::Rejected
-                            };
-                        }
-                    }
-                    return Ok(facts);
+                let Some(work) = tracker.record.work.map(Digest::from_bytes) else {
+                    return attempt.inspect();
+                };
+                if tracker.record.rejected {
+                    session.resolve_recorded_refusal(work).await?;
+                    return attempt.inspect();
                 }
+                let book = session.book().await?;
+                let status = match book.pending_proposal() {
+                    Some(pending) if pending != work => return Err(ExecutionError::Identity),
+                    Some(_) => session.recover_tracked(Some(&mut *tracker)).await?,
+                    None => GrantWorkStatus::of(book, work),
+                };
+                if status == Some(GrantWorkStatus::Refused) {
+                    tracker.mark_rejected(work)?;
+                }
+                Ok(attempt.inspect()?.with_grant(status))
             }
         }
-        attempt.inspect()
     }
 }
 
@@ -1713,69 +1707,23 @@ impl ExecutionAttempt {
         self.inspect()
     }
 
-    /// Inspect the canonical grant journal without opening a network session or
-    /// changing its clock. The caller supplies its existing session options.
+    /// Inspect what this home recorded, without opening a network session or
+    /// changing the channel's clock. The caller supplies its existing session options.
     pub async fn inspect_grant(
         &self,
         options: &crate::grant_client::GrantSessionOptions,
     ) -> Result<ExecutionFacts> {
-        let mut facts = self.inspect()?;
-        let AttemptRecord::Grant(tracker) = &self.record else {
+        let facts = self.inspect()?;
+        let AttemptRecord::Grant(attempt) = &self.record else {
             return Err(ExecutionError::Identity);
         };
-        let Some(work) = tracker.record.work.map(Digest::from_bytes) else {
+        if attempt.record.work.is_none() {
             return Ok(facts);
-        };
-        let offer = options.target.offer();
-        let provider = hellas_client::ProviderAddress::of(&offer.provider)
+        }
+        let (channel, work) = self.recorded_proposal(options)?;
+        let status = GrantClientStore::inspect_work(&options.database, channel, work)
+            .await
             .map_err(crate::grant_client::GrantClientError::from)?;
-        let target = GrantTarget {
-            network: offer.network.as_str().into(),
-            provider,
-        };
-        if tracker.record.target.as_ref() != Some(&target) {
-            return Err(ExecutionError::Identity);
-        }
-        let client = grant_channel_client(options)?;
-        let channel = offer.channel(client);
-        if tracker.record.channel != Some(channel) {
-            return Err(ExecutionError::Identity);
-        }
-        let state = hellas_authority::work_store::grant::GrantChannelState {
-            id: channel,
-            grant: offer.grant.id,
-            generation: offer.generation,
-            client,
-        };
-        let directory = options
-            .journal_root
-            .child(hex::encode(channel.0.as_bytes()));
-        let observed = hellas_authority::work_store::grant::GrantClientStore::inspect_work(
-            &directory,
-            offer.network,
-            offer.provider.clone(),
-            state,
-            work,
-        )
-        .await
-        .map_err(crate::grant_client::GrantClientError::from)?;
-        if let Some(observed) = observed {
-            if observed.phase != hellas_channel::work_store::JobPhase::HalfSigned {
-                facts.acceptance = Acceptance::Accepted;
-            } else if !observed.pending {
-                facts.acceptance = Acceptance::Rejected;
-                facts.terminal = Terminal::Rejected;
-            }
-            if let Some(result) = observed.result {
-                facts.terminal = if result.result.outcome
-                    == hellas_channel::model::work::WorkResultOutcome::Finished
-                {
-                    Terminal::Verified
-                } else {
-                    Terminal::Rejected
-                };
-            }
-        }
-        Ok(facts)
+        Ok(facts.with_grant(status))
     }
 }

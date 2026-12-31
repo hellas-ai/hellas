@@ -317,7 +317,7 @@ crate::test_support::PRICE, hellas_rpc::FetchContract::http().unwrap(), "openai"
                 principal: principal(1).0,
                 signer: Arc::new(principal(1).1),
                 application,
-                journal_root: location,
+                database: hellas_storage::home::HomeDatabase::at(&location),
                 control_timeout: Duration::from_secs(5),
                 context: std::sync::Arc::new(hellas_channel::test_support::context()),
             },

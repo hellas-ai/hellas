@@ -61,8 +61,8 @@ pub enum JournalKind {
     /// job, the compute and delivery lost to unpaid jobs, and each job's Fetch
     /// selection.
     Channel = 7,
-    /// Provider-wide, metadata-only grant tree and channel books, and the
-    /// buyer's grant channel, with each job's Fetch selection.
+    /// Provider-wide, metadata-only grant tree and channel books, with each
+    /// job's Fetch selection.
     Grant = 8,
 }
 

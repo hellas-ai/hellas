@@ -76,24 +76,18 @@ fn work_node(path: &std::path::Path) -> Node {
 }
 
 #[tokio::test]
-async fn client_replays_its_journal_after_a_cancelled_append() {
-    use hellas_authority::work_store::grant::{GrantChannelState, GrantClientStore};
+async fn client_reads_back_what_a_cancelled_write_committed() {
+    use hellas_authority::work_store::grant::GrantClientStore;
     let dir = tempfile::tempdir().unwrap();
     let (mut provider, application) = setup(&dir.path().join("provider")).await;
     let offer = standing(&mut provider).await.offer;
     let (a, sig, input) = proposal(&provider, 1);
-    let channel = GrantChannelState {
-        id: a.channel_id,
-        grant: a.grant_id,
-        generation: 0,
-        client: hellas_channel::test_support::channel_client(principal(1).0),
-    };
-    let location = StoreLocation::for_test(&dir.path().join("client"));
+    let home = StoreLocation::for_test(&dir.path().join("client"));
+    let database = hellas_storage::home::HomeDatabase::at(&home);
     let mut client = GrantClientStore::open(
-        &location,
-        network(),
-        hellas_channel::test_support::software_enrollment(2, [2; 32]),
-        channel,
+        &database,
+        &offer,
+        hellas_channel::test_support::channel_client(principal(1).0),
         UnixMillis(1_000),
     )
     .await
@@ -114,23 +108,25 @@ async fn client_replays_its_journal_after_a_cancelled_append() {
         )
         .await
         .unwrap();
-    // A gateway deadline drops the session future while the append is in flight.
-    let (started, release) = client.pause_next_statement().await;
+    // A gateway deadline drops the session future while the commit is in flight.
+    let (started, release) = database.pause_next_commit().await;
     {
         let mut cancelled = std::pin::pin!(client.accepted(work, accepted, UnixMillis(1_000)));
         tokio::select! {
             entered = started => entered.unwrap(),
-            result = &mut cancelled => panic!("append completed before cancellation: {result:?}"),
+            result = &mut cancelled => panic!("commit completed before cancellation: {result:?}"),
         }
-        assert!(futures::poll!(&mut cancelled).is_pending());
     }
-    client.resume_statements(release).await;
-    client
-        .accepted(work, accepted, UnixMillis(1_000))
-        .await
-        .unwrap();
-    assert_eq!(client.book().pending_proposal(), None);
-    assert_eq!(client.next_nonce().unwrap(), 2);
+    // Reading must wait for the commit, or it would find the state before it.
+    let mut nonce = std::pin::pin!(client.next_nonce());
+    let clock = hellas_channel::test_support::context();
+    let wait = std::time::Duration::from_millis(100);
+    tokio::select! {
+        _ = &mut nonce => panic!("read before the commit ended"),
+        () = commonware_runtime::Clock::sleep(&clock, wait) => {}
+    }
+    drop(release);
+    assert_eq!(nonce.await.unwrap(), 2);
 }
 
 #[tokio::test]

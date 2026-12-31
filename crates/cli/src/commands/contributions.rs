@@ -3,8 +3,6 @@ use super::CliResult;
 use hellas_auth::authority::{ContactCard, PrincipalId};
 use hellas_authority::authenticator::Authenticator;
 use hellas_authority::model::grant::records::SignedOffer;
-#[cfg(test)]
-use hellas_sdk::home::data_root;
 use std::path::Path;
 
 /// The principal controlled by this authenticator.
@@ -63,16 +61,5 @@ mod tests {
             hellas_auth::authority::NodeKey::from_public_key(device.public_key()).unwrap()
         );
         assert!(contact("", &friend, &device).await.is_err());
-    }
-    #[test]
-    fn data_roots_name_the_principal_by_curve_and_key() {
-        let home = tempfile::tempdir().unwrap();
-        let passkey = hellas_kernel::SoftPasskey::from_secret_scalar([0x42; 32]).unwrap();
-        let principal = principal(&passkey).unwrap();
-        let root = data_root(home.path(), &principal).unwrap();
-        assert_eq!(
-            root.file_name().unwrap().to_str().unwrap(),
-            format!("p256-{}", hex::encode(principal.as_bytes()))
-        );
     }
 }

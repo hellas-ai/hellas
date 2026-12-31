@@ -1,3 +1,7 @@
+[common]
+# Authority builds channel as a dependency while preparing its own queries.
+database-url-var = "CHANNEL_DATABASE_URL"
+
 [macros.type-overrides]
 # SQLite gives the three integer counters from PRAGMA wal_checkpoint no
 # declared type, and SQLx cannot step a checkpoint during preparation.

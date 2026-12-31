@@ -251,22 +251,6 @@ line coverage, which is informational and never fails the check. Its output
 holds `lcov.info`, `summary.json` and `summary.txt`. Every test gate runs all of
 its tests and fails at the end, so one build reports every failure.
 
-## Node home format
-
-This release reads grant journals in format 8 and paid channel journals in
-format 7, under `hellas.node.identity.v2`. A network reset alone does not
-require deleting journals.
-
-If Hellas reports an incompatible journal format, use the earlier release
-to settle or close paid channels and finish outstanding grant work before
-stopping the node. Keep a backup of the old home.
-
-- For a legacy content or journal database, move the old home aside and start
-  with a fresh home.
-- For a retired channel journal format, move aside the store named in the error.
-- For `provider/authority`, bootstrap a fresh home and reissue policies and
-  grants. An initialized home refuses to start without its authority journal.
-
 ## Docker
 
 The default `docker` output is a network-only node image. It contains no local Catena or

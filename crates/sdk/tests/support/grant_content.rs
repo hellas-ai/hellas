@@ -22,6 +22,8 @@ use std::{
 
 pub(super) struct Fixture {
     pub(super) root: tempfile::TempDir,
+    /// The buyer's home.
+    pub(super) database: hellas_storage::home::HomeDatabase,
     pub(super) service: GrantService,
     pub(super) node_content: hellas_store::content::DiskStore,
     pub(super) grant: GrantDef,
@@ -147,8 +149,10 @@ impl Fixture {
             credential,
             local: None,
         });
+        let home = hellas_private::StoreLocation::for_test(&root.path().join("client"));
         Self {
             root,
+            database: hellas_storage::home::HomeDatabase::at(&home),
             service,
             node_content,
             grant,
@@ -186,7 +190,7 @@ impl Fixture {
             principal: principal(1).0,
             signer: Arc::new(principal(1).1),
             application: self.application.clone(),
-            journal_root: hellas_private::StoreLocation::for_test(&self.root.path().join("client")),
+            database: self.database.clone(),
             control_timeout: Duration::from_secs(10),
             context: std::sync::Arc::new(hellas_channel::test_support::context()),
         }

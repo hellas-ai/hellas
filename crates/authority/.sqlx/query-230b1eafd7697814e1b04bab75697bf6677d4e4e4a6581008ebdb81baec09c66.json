@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT clock, nonce, pending\nFROM grant_client_channel\nWHERE channel = ?;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "clock",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "grant_client_channel",
+            "name": "clock"
+          }
+        }
+      },
+      {
+        "name": "nonce",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "grant_client_channel",
+            "name": "nonce"
+          }
+        }
+      },
+      {
+        "name": "pending",
+        "ordinal": 2,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "grant_client_channel",
+            "name": "pending"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "230b1eafd7697814e1b04bab75697bf6677d4e4e4a6581008ebdb81baec09c66"
+}

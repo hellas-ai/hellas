@@ -1,0 +1,3 @@
+[common]
+# Channel and store have their own schemas and are built as dependencies.
+database-url-var = "AUTHORITY_DATABASE_URL"

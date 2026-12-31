@@ -7,12 +7,9 @@ use hellas_channel::model::work::{PrivateRecord, WorkAuthorization, work_id};
 use hellas_channel::work_store::channel::purchase::{
     PurchaseDisposition, PurchaseTerminal, PurchaseTracking,
 };
-use hellas_private::{Durability, StoreLocation};
+use hellas_private::{Durability, FileLock, StoreLocation};
 use serde::{Deserialize, Serialize};
-use std::{
-    fs::File,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 /// A paid attempt location bound to one selected chain before any record opens.
 #[derive(Clone, Debug)]
@@ -154,16 +151,6 @@ pub(crate) struct PurchaseTarget {
     pub provider: hellas_client::ProviderAddress,
 }
 
-struct PurchaseLock(File);
-
-impl Drop for PurchaseLock {
-    fn drop(&mut self) {
-        // A concurrently forked child can retain the open file description
-        // after this one closes, so release the lock itself.
-        let _ = self.0.unlock();
-    }
-}
-
 /// Held from before channel funding until output has been successfully reported.
 /// The lock serializes invocations of the same job, including --buy-again.
 pub struct Purchase {
@@ -171,7 +158,7 @@ pub struct Purchase {
     durability: Durability,
     state_key: String,
     journal_root: StoreLocation,
-    _lock: PurchaseLock,
+    _lock: FileLock,
     record: Record,
 }
 impl Purchase {
@@ -208,9 +195,8 @@ impl Purchase {
         let path = path.as_path();
         let parent = path.parent().ok_or(PurchaseError::Identity)?;
         durability.create_dir_all(parent)?;
-        let lock = hellas_private::open_lock_beside(path)?;
-        lock.try_lock().map_err(|_| PurchaseError::Busy)?;
-        let lock = PurchaseLock(lock);
+        let lock = FileLock::try_acquire(hellas_private::open_lock_beside(path)?)
+            .map_err(|_| PurchaseError::Busy)?;
         let (record, created) = match hellas_private::read_bounded_regular_file(path, 4096) {
             Ok(bytes) => (serde_json::from_slice::<Record>(&bytes)?, false),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound && create => (

@@ -56,12 +56,11 @@ impl StandingLocator {
                     .try_into()
                     .map_err(|_| GrantError::Malformed)?,
             ),
-            client: ChannelClient {
-                principal: PrincipalId::from_public_key(hellas_auth::PublicKey::P256(key(49..82)?))
+            client: ChannelClient::new(
+                PrincipalId::from_public_key(hellas_auth::PublicKey::P256(key(49..82)?))
                     .map_err(|_| GrantError::UnsupportedKey)?,
-                node: NodeKey::from_public_key(hellas_auth::PublicKey::Secp256k1(key(83..116)?))
-                    .map_err(|_| GrantError::UnsupportedKey)?,
-            },
+                hellas_auth::PublicKey::Secp256k1(key(83..116)?),
+            )?,
             generation: u64::from_be_bytes(
                 bytes[116..].try_into().map_err(|_| GrantError::Malformed)?,
             ),

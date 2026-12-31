@@ -15,11 +15,8 @@ use hellas_authority::model::grant::records::{GrantPolicy, grant_producer};
 use hellas_fetch::http::HttpFetchRequest;
 use hellas_private::StoreLocation;
 use hellas_rpc::{Assurance, FetchContract, http_fetch::HttpFetchResponse};
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use hellas_storage::home::HomeDatabase;
+use std::{path::Path, sync::Arc, time::Duration};
 
 /// What [`AccessClient::open`] needs besides the access file.
 pub struct AccessOptions {
@@ -71,7 +68,7 @@ pub struct AccessClient {
 
 impl AccessClient {
     /// Open the grant in the access file at `file` for `principal`, whose
-    /// device is `identity`. Journals live under `home`.
+    /// device is `identity`. Its record of jobs lives under `home`.
     pub async fn open(
         file: &Path,
         identity: &crate::identity::LocalIdentity,
@@ -111,7 +108,7 @@ impl AccessClient {
                 principal,
                 signer: Arc::new(identity.node_key.clone()),
                 application: Arc::new(application),
-                journal_root: home.child(data_root(home, &principal)?).child("channels"),
+                database: HomeDatabase::at(home),
                 control_timeout: options.control_timeout,
                 context: Arc::new(context),
             },
@@ -207,8 +204,8 @@ impl AccessClient {
         Ok(GrantFetch { request, result })
     }
 
-    /// Close the session's journal and the endpoint.
-    pub async fn close(mut self) -> anyhow::Result<()> {
+    /// Close the session and the endpoint.
+    pub async fn close(self) -> anyhow::Result<()> {
         let result = self.session.shutdown().await;
         self.endpoint.close().await;
         Ok(result?)
@@ -231,10 +228,4 @@ pub fn select_policy<'a>(
         "grant resource is ambiguous; select --resource"
     );
     Ok(policy)
-}
-
-/// One private tree per principal, named by its curve and compressed key.
-pub fn data_root(home: &Path, principal: &PrincipalId) -> anyhow::Result<PathBuf> {
-    let base = crate::identity::grant_data_path(home);
-    Ok(base.join(format!("p256-{}", hex::encode(principal.as_bytes()))))
 }

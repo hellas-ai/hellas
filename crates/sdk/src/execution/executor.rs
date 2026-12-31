@@ -198,7 +198,7 @@ impl Executor {
                     attempt.matches(job.input(), terms)?;
                     attempt.bind_grant_target(&options)?;
                     if let Some(retained) = attempt.retained_result()? {
-                        attempt.check_grant_replay(&options)?;
+                        let (_, work_id) = attempt.recorded_proposal(&options)?;
                         let provider_key = hellas_auth::PublicKey::Secp256k1(
                             hellas_authority::model::grant::records::grant_producer(
                                 &options.target.offer().provider,
@@ -207,7 +207,7 @@ impl Executor {
                             .to_bytes(),
                         );
                         let completed = Completed {
-                            work_id: attempt.inspect()?.work.ok_or(ExecutionError::Identity)?,
+                            work_id,
                             output: retained.output,
                             transcript: retained.transcript,
                             provider_key,

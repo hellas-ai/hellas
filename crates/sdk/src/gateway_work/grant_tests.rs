@@ -378,10 +378,11 @@ async fn delivered_transcripts_verify_against_the_accepting_provider() {
         .public_key();
     assert!(envelopes[0].verify(&stranger).is_err());
 
-    let session = fixture.session().await;
+    let mut session = fixture.session().await;
     let job = session
-        .store()
         .book()
+        .await
+        .unwrap()
         .job_by_id(hellas_auth::Digest::from_bytes(accepted.commitment_id))
         .expect("the commitment names the accepted job");
     let (result, _) = job.result().expect("the provider signed a result");
@@ -531,7 +532,7 @@ async fn a_disconnected_consumer_cancels_its_accepted_work() {
         ) => panic!("the dropped request was not cancelled, or kept its slot"),
     }
     fixture.host.backend.finish.release();
-    let channel = fixture.session().await.store().channel().id;
+    let channel = fixture.session().await.channel();
     let terminal = async {
         loop {
             let state = fixture.host.world.snapshot().await;
@@ -677,7 +678,16 @@ async fn refreshed_https_bounds_are_checked_before_proposal() {
         drop(guard);
         assert!(stream.next().await.unwrap().is_err());
         assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 0);
-        assert_eq!(fixture.session().await.store().next_nonce().unwrap(), 1);
+        assert_eq!(
+            fixture
+                .session()
+                .await
+                .store_mut()
+                .next_nonce()
+                .await
+                .unwrap(),
+            1
+        );
         fixture.shutdown().await;
     }
 }
@@ -831,7 +841,16 @@ async fn reused_policy_name_cannot_retarget_an_in_flight_request() {
     drop(guard);
     assert!(stream.next().await.unwrap().is_err());
     assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(fixture.session().await.store().next_nonce().unwrap(), 1);
+    assert_eq!(
+        fixture
+            .session()
+            .await
+            .store_mut()
+            .next_nonce()
+            .await
+            .unwrap(),
+        1
+    );
     fixture.shutdown().await;
 }
 
@@ -975,7 +994,7 @@ async fn a_silent_result_outlasts_the_control_timeout() {
 async fn queued_requests_wait_without_a_deadline_and_cancel_on_disconnect() {
     let fixture = Fixture::builder().build().await;
     for disconnect in [false, true] {
-        let held = fixture.backend().channel.session.lock().await;
+        let mut held = fixture.backend().channel.session.lock().await;
         let job = fixture.gateway.backends["test"]
             .job(&WorkRequest::Fetch(fixture.request(None)))
             .unwrap();
@@ -994,7 +1013,15 @@ async fn queued_requests_wait_without_a_deadline_and_cancel_on_disconnect() {
             drop(stream);
             // Finish while the other request still owns the mutex.
             run.await.unwrap();
-            assert_eq!(held.as_ref().unwrap().store().next_nonce().unwrap(), 2);
+            assert_eq!(
+                held.as_mut()
+                    .unwrap()
+                    .store_mut()
+                    .next_nonce()
+                    .await
+                    .unwrap(),
+                2
+            );
             drop(held);
         } else {
             drop(held);
@@ -1026,7 +1053,7 @@ async fn remote_jobs_get_the_configured_deadline_even_on_a_warm_session() {
     )
     .await;
     fixture.result(None).await.unwrap();
-    let channel = fixture.session().await.store().channel().id;
+    let channel = fixture.session().await.channel();
     let state = fixture.host.world.snapshot().await;
     let terminals: Vec<_> = state
         .channel(channel)
@@ -1070,7 +1097,16 @@ async fn disconnect_during_control_does_not_propose() {
         run.await.unwrap();
     }
     drop(held);
-    assert_eq!(fixture.session().await.store().next_nonce().unwrap(), 1);
+    assert_eq!(
+        fixture
+            .session()
+            .await
+            .store_mut()
+            .next_nonce()
+            .await
+            .unwrap(),
+        1
+    );
     assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 0);
     fixture.shutdown().await;
 }
@@ -1381,6 +1417,9 @@ async fn one_access_file_replays_and_recovers_across_a_grant_reset() {
         panic!("expected the accepted job's recovered facts");
     };
     assert_eq!(facts.terminal, Terminal::Verified);
+    let attempt = ExecutionAttempt::open(&second, job.input(), terms).unwrap();
+    let facts = attempt.inspect_grant(options).await.unwrap();
+    assert_eq!(facts.terminal, Terminal::Verified);
     assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 2);
     fixture.shutdown().await;
 }
@@ -1640,23 +1679,25 @@ async fn grant_concurrency(cancel: bool) {
         Err(WorkGatewayError::PreProposal(_))
     ));
     {
-        let session = fixture.session().await;
+        let mut session = fixture.session().await;
         let first = session
-            .store()
             .book()
+            .await
+            .unwrap()
             .job_by_id(first_id)
             .unwrap()
             .authorization()
             .proposal_nonce;
         let second = session
-            .store()
             .book()
+            .await
+            .unwrap()
             .job_by_id(second_id)
             .unwrap()
             .authorization()
             .proposal_nonce;
         assert_eq!([first.min(second), first.max(second)], [1, 2]);
-        assert_eq!(session.store().next_nonce().unwrap(), 3);
+        assert_eq!(session.store_mut().next_nonce().await.unwrap(), 3);
     }
     if cancel {
         assert!(fixture.gateway.jobs.cancel(first_job.id()));
@@ -1740,7 +1781,16 @@ async fn resources_from_one_grant(concurrent: bool) {
         finish(send("test")).await;
         finish(send("second")).await;
     }
-    assert_eq!(fixture.session().await.store().next_nonce().unwrap(), 3);
+    assert_eq!(
+        fixture
+            .session()
+            .await
+            .store_mut()
+            .next_nonce()
+            .await
+            .unwrap(),
+        3
+    );
     assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 2);
     fixture.shutdown().await;
 }
@@ -1786,7 +1836,16 @@ async fn resources_with_different_offer_generations_share_the_current_journal() 
     fixture.gateway.retire(&next).await.unwrap();
     fixture.gateway = next;
     fixture.result(None).await.unwrap();
-    assert_eq!(fixture.session().await.store().next_nonce().unwrap(), 3);
+    assert_eq!(
+        fixture
+            .session()
+            .await
+            .store_mut()
+            .next_nonce()
+            .await
+            .unwrap(),
+        3
+    );
     fixture.shutdown().await;
 }
 
@@ -1926,8 +1985,8 @@ async fn direct_grant_stop_cancels_accepted_work() {
         result,
         Err(AttemptError::Stopped(RequestStopped::Disconnected))
     ));
-    assert_eq!(session.store().book().jobs().len(), 0);
-    assert_eq!(session.store().next_nonce().unwrap(), 2);
+    assert_eq!(session.book().await.unwrap().jobs().len(), 0);
+    assert_eq!(session.store_mut().next_nonce().await.unwrap(), 2);
     drop(session);
     fixture.host.backend.cancelled.notified().await;
     fixture.host.backend.finish.release();

@@ -11,7 +11,7 @@ pub mod handshake;
 pub mod link;
 pub mod profile;
 
-pub use access::{AccessClient, AccessOptions, GrantFetch, data_root, select_policy};
+pub use access::{AccessClient, AccessOptions, GrantFetch, select_policy};
 pub use profile::ClientProfile;
 
 /// Lets tests stand in for a provider's acceptance.
@@ -39,13 +39,13 @@ use commonware_runtime::Clock as _;
 use futures::{StreamExt, stream::BoxStream};
 use hellas_auth::{
     Digest, ProducerSigningKey, PublicKey, Signature,
-    authority::{GrantId, NodeKey, PrincipalId, UnixMillis},
+    authority::{GrantId, PrincipalId, UnixMillis},
 };
 use hellas_authority::model::grant::records::{
     check_grant_provider, grant_producer, grant_transport,
 };
+use hellas_channel::work_store::{JobBook, channel::funding::GrantFunding};
 use hellas_kernel::NetworkId;
-use hellas_private::StoreLocation;
 use hellas_rpc::protocol::invocation::{
     InvocationPolicy, PreparedInvocation, output::StreamVerifier,
 };
@@ -60,6 +60,7 @@ use hellas_rpc::{
         work_stream_event,
     },
 };
+use hellas_storage::home::HomeDatabase;
 use hellas_store::content::{LocalStore, Scope};
 use hellas_wire::StreamTransport as _;
 use hellas_wire::iroh::IrohTransport;
@@ -70,11 +71,12 @@ use std::{
     time::{Duration, SystemTime},
 };
 use {
-    hellas_authority::grant_service::GrantService, hellas_authority::grant_service::GrantWork,
-    hellas_authority::work_store::grant::GrantChannelState,
-    hellas_authority::work_store::grant::GrantClientStore,
-    hellas_authority::work_store::grant::NodeStoreError,
-    hellas_authority::work_store::grant::SignedResult, hellas_channel::work::PaidProgress,
+    hellas_authority::grant_service::GrantService,
+    hellas_authority::grant_service::GrantWork,
+    hellas_authority::work_store::grant::{
+        GrantClientStore, GrantWorkStatus, NodeStoreError, SignedResult,
+    },
+    hellas_channel::work::PaidProgress,
 };
 use {
     hellas_authority::model::grant::ChannelClient, hellas_authority::model::grant::ChannelId,
@@ -95,8 +97,6 @@ pub enum GrantClientError {
     Grant(#[from] GrantError),
     #[error(transparent)]
     Store(#[from] NodeStoreError),
-    #[error("grant session is closed")]
-    Closed,
     #[error("grant attempt binding failed: {0}")]
     Attempt(String),
     #[error(transparent)]
@@ -318,11 +318,7 @@ impl GrantTarget {
         context: &commonware_runtime::tokio::Context,
         timeout: Duration,
     ) -> Result<PinnedOffer> {
-        let client = ChannelClient {
-            principal: client,
-            node: NodeKey::from_public_key(signer.public_key())
-                .map_err(|_| GrantError::UnsupportedKey)?,
-        };
+        let client = ChannelClient::new(client, signer.public_key())?;
         let transport = self.resolve_transport(
             transport,
             trust,
@@ -347,7 +343,8 @@ pub struct GrantSessionOptions {
     /// The node key the application credential is bound to; it signs every job.
     pub signer: Arc<ProducerSigningKey>,
     pub application: Arc<ClientProfile>,
-    pub journal_root: StoreLocation,
+    /// Records the jobs this home asks for.
+    pub database: HomeDatabase,
     /// Bounds connection/control calls and terminal-delivery grace.
     /// Compilation and result waits are bounded only by signed job terms.
     pub control_timeout: Duration,
@@ -443,7 +440,6 @@ enum SessionTransport {
         application: Arc<ClientProfile>,
         signer: Arc<ProducerSigningKey>,
     },
-    Closed,
 }
 /// One control call, bounded by the `deadline` of the operation it serves.
 async fn control_call<T>(
@@ -548,7 +544,6 @@ impl SessionTransport {
                     });
                     Ok(Link::Local(Box::new(work), exporter, client, cancellation))
                 }
-                Self::Closed => Err(GrantClientError::Closed),
             }
         })
         .await?
@@ -834,13 +829,6 @@ pub struct GrantWorkResult {
     /// Provider signature over the channel-bound result.
     pub result_signature: Signature,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Recovery {
-    None,
-    Accepted(Digest),
-    Refused(Digest),
-}
-
 #[derive(Clone, Copy)]
 enum GrantSelection<'a> {
     Name(&'a str),
@@ -864,7 +852,8 @@ impl GrantSession {
         let next = options.target.trust();
         let application = &self.options.application;
         self.store.channel().generation >= options.target.offer().generation
-            && self.options.journal_root == options.journal_root
+            && self.options.database.home() == options.database.home()
+            && self.options.principal == options.principal
             && old.expected_genesis == next.expected_genesis
             && old.required_assurance == next.required_assurance
             && old.policy() == next.policy()
@@ -885,11 +874,7 @@ impl GrantSession {
         if options.control_timeout.is_zero() {
             return Err(GrantError::Signature.into());
         }
-        let client = ChannelClient {
-            principal: options.principal,
-            node: NodeKey::from_public_key(options.signer.public_key())
-                .map_err(|_| GrantError::UnsupportedKey)?,
-        };
+        let client = ChannelClient::new(options.principal, options.signer.public_key())?;
         let target = GrantTarget::from_offer(&options.target)?;
         let context = &options.context;
         let deadline = context.current() + options.control_timeout;
@@ -904,23 +889,7 @@ impl GrantSession {
         let (standing, observed_at) =
             Self::query_standing(&target, client, context, deadline, &link).await?;
         let offer = standing.offer;
-        let channel = offer.offer().channel(client);
-        let path = options
-            .journal_root
-            .child(hex::encode(channel.0.as_bytes()));
-        let store = GrantClientStore::open(
-            &path,
-            target.network,
-            target.provider.clone(),
-            GrantChannelState {
-                id: channel,
-                grant: target.grant,
-                generation: offer.offer().generation,
-                client,
-            },
-            standing.now,
-        )
-        .await?;
+        let store = GrantClientStore::open(&options.database, &offer, client, standing.now).await?;
         Ok(Self {
             options,
             transport,
@@ -938,8 +907,12 @@ impl GrantSession {
     pub fn context(&self) -> &Arc<commonware_runtime::tokio::Context> {
         &self.options.context
     }
-    pub fn store(&self) -> &GrantClientStore {
-        &self.store
+    pub fn channel(&self) -> ChannelId {
+        self.store.channel().id
+    }
+    /// The jobs this session's channel has on record.
+    pub async fn book(&mut self) -> Result<&JobBook<GrantFunding>> {
+        Ok(self.store.book().await?)
     }
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
@@ -1047,21 +1020,22 @@ impl GrantSession {
         self.store.tick(self.now()).await?;
         Ok(standing)
     }
-    /// Look up the original proposal without uploading its input again.
-    /// A signed acceptance is conclusive even while the window is open.
-    pub async fn recover(&mut self) -> Result<Recovery> {
+    /// Look up the proposal still unanswered, if any, without uploading its
+    /// input again, and say how it was answered. A signed acceptance is
+    /// conclusive even while the window is open. `None` also when the provider
+    /// may no longer know.
+    pub async fn recover(&mut self) -> Result<Option<GrantWorkStatus>> {
         self.recover_tracked(None).await
     }
     pub async fn recover_tracked(
         &mut self,
         tracker: Option<&mut (dyn ProposalJournal + '_)>,
-    ) -> Result<Recovery> {
-        let Some(id) = self.store.book().pending_proposal() else {
-            return Ok(Recovery::None);
+    ) -> Result<Option<GrantWorkStatus>> {
+        let book = self.store.book().await?;
+        let Some(id) = book.pending_proposal() else {
+            return Ok(None);
         };
-        let job = self
-            .store
-            .book()
+        let job = book
             .job_by_id(id)
             .ok_or(GrantProtocolError::PendingProposal)?;
         let a = *job.authorization();
@@ -1082,24 +1056,28 @@ impl GrantSession {
             link.accept_existing(request),
         )
         .await??;
-        // The lookup can overtake the original request. Only a probe started
-        // after the seller's acceptance window closed can establish refusal.
-        if standing.now <= a.acceptance_deadline_ms
-            && matches!(
-                response.outcome,
-                Some(accept_work_response::Outcome::Refused(_))
-            )
-        {
-            return Err(GrantClientError::RecoveryTooEarly);
+        if matches!(
+            response.outcome,
+            Some(accept_work_response::Outcome::Refused(_))
+        ) {
+            // The lookup can overtake the original request. Only a probe started
+            // after the seller's acceptance window closed can establish refusal.
+            if standing.now <= a.acceptance_deadline_ms {
+                return Err(GrantClientError::RecoveryTooEarly);
+            }
+            // The seller's clock when it refused is at most what it says now.
+            self.refresh().await?;
         }
+        // Past the delivery deadline the seller may have forgotten a job it
+        // ran, so its refusal only ends the wait for an answer.
+        let forgotten = self.now() > a.delivery_deadline_ms;
+        let tracker = tracker.filter(|_| !forgotten);
         match self.apply_acceptance(id, response, true, tracker).await {
-            Ok(()) => Ok(Recovery::Accepted(id)),
-            Err(error @ GrantClientError::Refused { .. }) => {
-                if self.store.book().pending_proposal().is_none() {
-                    Ok(Recovery::Refused(id))
-                } else {
-                    Err(error)
-                }
+            Ok(()) => Ok(Some(GrantWorkStatus::Accepted)),
+            Err(GrantClientError::Refused { .. })
+                if self.store.book().await?.pending_proposal().is_none() =>
+            {
+                Ok((!forgotten).then_some(GrantWorkStatus::Refused))
             }
             Err(error) => Err(error),
         }
@@ -1155,23 +1133,20 @@ impl GrantSession {
             None => Err(GrantProtocolError::AcceptanceOutcome.into()),
         }
     }
-    /// Finish a journal transition for a refusal already durably recorded by
-    /// the caller's attempt, without contacting the provider again.
+    /// Record a refusal the caller's attempt already saved, without asking the
+    /// provider again.
     pub async fn resolve_recorded_refusal(&mut self, work: Digest) -> Result<()> {
-        let pending = self.store.book().pending_proposal();
-        if pending.is_some_and(|id| id != work)
-            || self
-                .store
-                .book()
-                .job_by_id(work)
-                .is_some_and(|job| job.phase() != hellas_channel::work_store::JobPhase::HalfSigned)
-        {
+        let book = self.store.book().await?;
+        if book.pending_proposal().is_some_and(|id| id != work) {
             return Err(GrantProtocolError::AcceptanceIdentity.into());
         }
-        if pending == Some(work) {
-            self.store.refused(work, self.now()).await?;
+        match GrantWorkStatus::of(book, work) {
+            Some(GrantWorkStatus::Pending) => Ok(self.store.refused(work, self.now()).await?),
+            Some(GrantWorkStatus::Refused) | None => Ok(()),
+            Some(GrantWorkStatus::Accepted | GrantWorkStatus::Completed(_)) => {
+                Err(GrantProtocolError::AcceptanceIdentity.into())
+            }
         }
-        Ok(())
     }
     /// Mark proposal persistence before cancellation could abandon its recovery.
     pub async fn run(
@@ -1183,16 +1158,18 @@ impl GrantSession {
         accepted: Option<crate::work::Accepted>,
         proposed: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<GrantWorkResult> {
-        self.run_selected(
-            GrantSelection::Name(policy_name),
-            input,
-            content,
-            progress,
-            accepted,
-            proposed,
-            None,
-        )
-        .await
+        let delivery = self
+            .propose_selected(
+                GrantSelection::Name(policy_name),
+                input,
+                content,
+                &Default::default(),
+                proposed,
+                None,
+            )
+            .await?;
+        let completed = delivery.collect(progress, accepted, None).await?;
+        self.complete(completed).await
     }
 
     pub fn assurance(&self) -> hellas_rpc::Assurance {
@@ -1208,31 +1185,6 @@ impl GrantSession {
 
     pub fn execution_signer(&self) -> &ProducerSigningKey {
         &self.options.signer
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn run_selected(
-        &mut self,
-        selection: GrantSelection<'_>,
-        input: PreparedInvocation,
-        content: &(LocalStore, Scope),
-        progress: Option<PaidProgress>,
-        accepted: Option<crate::work::Accepted>,
-        proposed: Option<&std::sync::atomic::AtomicBool>,
-        tracker: Option<&mut (dyn ProposalJournal + '_)>,
-    ) -> Result<GrantWorkResult> {
-        let delivery = self
-            .propose_selected(
-                selection,
-                input,
-                content,
-                &Default::default(),
-                proposed,
-                tracker,
-            )
-            .await?;
-        let completed = delivery.collect(progress, accepted, None).await?;
-        self.complete(completed).await
     }
 
     pub async fn propose_resource(
@@ -1270,12 +1222,14 @@ impl GrantSession {
         let acceptance_signature = self
             .store
             .book()
+            .await?
             .job_by_id(id)
             .and_then(|job| job.provider_signature())
             .ok_or(GrantProtocolError::AcceptanceIdentity)?;
         let facts = self
             .store
-            .accepted_facts(id, &policy.invocation_policy, &input)?;
+            .accepted_facts(id, &policy.invocation_policy, &input)
+            .await?;
         Ok(GrantDelivery {
             facts,
             policy,
@@ -1335,7 +1289,7 @@ impl GrantSession {
         proposed: Option<&std::sync::atomic::AtomicBool>,
         mut tracker: Option<&mut (dyn ProposalJournal + '_)>,
     ) -> Result<(GrantPolicy, Digest, Link, SystemTime)> {
-        if self.store.book().pending_proposal().is_some() {
+        if self.store.book().await?.pending_proposal().is_some() {
             return Err(GrantClientError::RecoveryRequired);
         }
         if input.request.assurance > self.assurance() {
@@ -1400,7 +1354,7 @@ impl GrantSession {
             )?,
             input_content: prepared.reference,
             prepared_input_digest,
-            proposal_nonce: self.store.next_nonce()?,
+            proposal_nonce: self.store.next_nonce().await?,
             // Allow admission (including verified asset staging) as long as the
             // control request itself can wait, leaving time for execution.
             acceptance_deadline_ms: UnixMillis(
@@ -1445,7 +1399,7 @@ impl GrantSession {
                 if now > a.acceptance_deadline_ms {
                     return Err(GrantClientError::AdmissionExpired);
                 }
-                a.proposal_nonce = self.store.next_nonce()?;
+                a.proposal_nonce = self.store.next_nonce().await?;
                 match self
                     .send_proposal(
                         &a,
@@ -1474,7 +1428,7 @@ impl GrantSession {
             Err(GrantClientError::Refused {
                 code: GrantRefusalCode::Expired,
                 ..
-            }) if self.store.book().pending_proposal().is_none() => {
+            }) if self.store.book().await?.pending_proposal().is_none() => {
                 return Err(GrantClientError::AdmissionExpired);
             }
             sent => sent?,
@@ -1532,31 +1486,31 @@ impl GrantSession {
         // The seller may already be executing when its acknowledgement is
         // lost. Cancel just this ID, keeping the proposal pending until we
         // can authenticate the seller's recorded decision.
-        if accepted.is_err() && self.store.book().pending_proposal() == Some(id) {
-            link.cancel_work(
-                a.channel_id,
-                id,
-                &self.options.context,
-                self.options.control_timeout,
-            )
-            .await;
+        if let Err(error) = accepted {
+            let book = self.store.book().await;
+            if !book.is_ok_and(|book| book.pending_proposal() != Some(id)) {
+                link.cancel_work(
+                    a.channel_id,
+                    id,
+                    &self.options.context,
+                    self.options.control_timeout,
+                )
+                .await;
+            }
+            return Err(error);
         }
-        accepted?;
         Ok(id)
     }
-    pub async fn shutdown(&mut self) -> Result<()> {
-        let drained = if let SessionTransport::Local { service, .. } = &self.transport {
-            service.drain().await.map_err(GrantClientError::from)
-        } else {
-            Ok(())
-        };
-        self.transport = SessionTransport::Closed;
-        self.store.close().await;
-        drained
+    /// Wait for a local service's running work, then free the channel.
+    pub async fn shutdown(self) -> Result<()> {
+        if let SessionTransport::Local { service, .. } = &self.transport {
+            service.drain().await?;
+        }
+        Ok(())
     }
 }
 /// Accepted work owns its stream and verification state while the session
-/// admits another proposal. Completion only borrows the journal to commit it.
+/// admits another proposal. Completion only borrows the session to record it.
 pub struct GrantDelivery {
     policy: GrantPolicy,
     id: Digest,
@@ -1618,11 +1572,11 @@ async fn disconnect_preserves_verified_delivery_and_waits_for_confirmation_on_er
     use futures::FutureExt;
     use std::future::{pending, ready};
     let stop = ready(()).boxed().shared();
-    let error = || ready(Err::<(), _>(GrantClientError::Closed));
+    let error = || ready(Err::<(), _>(GrantClientError::RecoveryRequired));
     let result = collect_or_cancel(error(), Some(&stop), ready(true)).await;
     assert!(matches!(result, Err(GrantClientError::Cancelled)));
     let result = collect_or_cancel(error(), Some(&stop), ready(false)).await;
-    assert!(matches!(result, Err(GrantClientError::Closed)));
+    assert!(matches!(result, Err(GrantClientError::RecoveryRequired)));
     collect_or_cancel(ready(Ok(())), Some(&stop), pending())
         .await
         .unwrap();

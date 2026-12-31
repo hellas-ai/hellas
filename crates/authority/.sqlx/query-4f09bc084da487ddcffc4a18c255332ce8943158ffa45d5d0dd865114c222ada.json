@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM grant_client_job WHERE channel = ? AND work = ?;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "4f09bc084da487ddcffc4a18c255332ce8943158ffa45d5d0dd865114c222ada"
+}

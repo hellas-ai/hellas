@@ -3,7 +3,7 @@ use hellas_private::StoreLocation;
 
 #[tokio::test]
 async fn signed_model_and_settings_limits_reject_before_client_signing_and_provider_reservation() {
-    use hellas_authority::work_store::grant::{GrantChannelState, GrantClientStore};
+    use hellas_authority::work_store::grant::GrantClientStore;
     use hellas_fetch::resource::TemplateError;
     let directory = tempfile::tempdir().unwrap();
     let (mut store, application) = setup(&directory.path().join("provider")).await;
@@ -13,15 +13,9 @@ async fn signed_model_and_settings_limits_reject_before_client_signing_and_provi
     let original = store.state().clone();
     let location = StoreLocation::for_test(&directory.path().join("client"));
     let mut client = GrantClientStore::open(
-        &location,
-        network(),
-        hellas_channel::test_support::software_enrollment(2, [2; 32]),
-        GrantChannelState {
-            id: template.channel_id,
-            grant: template.grant_id,
-            generation: 0,
-            client: hellas_channel::test_support::channel_client(principal(1).0),
-        },
+        &hellas_storage::home::HomeDatabase::at(&location),
+        &offer,
+        hellas_channel::test_support::channel_client(principal(1).0),
         now,
     )
     .await
@@ -42,8 +36,7 @@ async fn signed_model_and_settings_limits_reject_before_client_signing_and_provi
                 .await,
             NodeStoreError::Grant(GrantError::OutOfScope)
         );
-        assert_eq!(client.next_nonce().unwrap(), 1);
-        assert!(client.book().pending_proposal().is_none());
+        assert_eq!(client.next_nonce().await.unwrap(), 1);
         let signature = principal(1)
             .1
             .sign_digest(grant_work_id(network(), &wrong_price))
@@ -123,8 +116,7 @@ async fn signed_model_and_settings_limits_reject_before_client_signing_and_provi
                 .unwrap();
         a.request_commitment = input.request.commitment().unwrap();
         assert_err!(client.propose(&offer, a, &input, &principal(1).1, now, None).await, NodeStoreError::Resource(error) if error == expected);
-        assert_eq!(client.next_nonce().unwrap(), 1);
-        assert!(client.book().pending_proposal().is_none());
+        assert_eq!(client.next_nonce().await.unwrap(), 1);
         let signature = principal(1)
             .1
             .sign_digest(grant_work_id(network(), &a))

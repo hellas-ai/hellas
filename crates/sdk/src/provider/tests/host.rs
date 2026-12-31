@@ -125,7 +125,7 @@ impl Host {
             principal: FRIEND.principal(),
             signer: Arc::new(FRIEND.node_key()),
             application: self.application.clone(),
-            journal_root: location,
+            database: hellas_storage::home::HomeDatabase::at(&location),
             // Control calls stay bounded independently of the signed job limit.
             control_timeout: std::time::Duration::from_secs(5),
             context: std::sync::Arc::new(context()),

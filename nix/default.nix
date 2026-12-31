@@ -127,17 +127,21 @@ let
       trap 'rm -rf "$scratch"' EXIT
       export CARGO_TARGET_DIR
       CARGO_TARGET_DIR="$(realpath -m "''${CARGO_TARGET_DIR:-target}")"
-      unset SQLX_OFFLINE STORE_DATABASE_URL
-      for owner in store channel; do
+      unset SQLX_OFFLINE STORE_DATABASE_URL CHANNEL_DATABASE_URL AUTHORITY_DATABASE_URL
+      for owner in store channel authority; do
         (
           cd "crates/$owner"
           export DATABASE_URL="sqlite:$scratch/$owner.sqlite"
-          # Store is also built as a dependency of channel, against its own cache.
-          if [[ $owner == store ]]; then
-            export STORE_DATABASE_URL="$DATABASE_URL"
+          # An owner also built as a dependency of the next is checked there
+          # against its own cache, so only the one being prepared has a database.
+          export "''${owner^^}_DATABASE_URL=$DATABASE_URL"
+          migrations=migrations
+          # Authority's tables are part of the home database.
+          if [[ $owner == authority ]]; then
+            migrations=../storage/migrations
           fi
           sqlx database create
-          sqlx migrate run
+          sqlx migrate run --source "$migrations"
           cargo sqlx prepare --check -- --all-targets
         )
       done

@@ -33,6 +33,7 @@ hellas-kernel.workspace = true
 hellas-private.workspace = true
 hellas-providers = { workspace = true, features = ["test-support"] }
 hellas-sdk = { workspace = true, features = ["integration-tests"] }
+hellas-storage = { workspace = true, features = ["home"] }
 hellas-store.workspace = true
 iroh.workspace = true
 rcgen = "0.14"

@@ -89,7 +89,9 @@ async fn local_grant(
             credential,
             local: None,
         }),
-        journal_root: StoreLocation::for_test(&root.join("client")),
+        database: hellas_storage::home::HomeDatabase::at(&StoreLocation::for_test(
+            &root.join("client"),
+        )),
         // The admission window includes the attempt journal flush.
         control_timeout: AccessOptions::default().control_timeout,
         context: Arc::new(hellas_channel::test_support::context()),
@@ -216,9 +218,7 @@ async fn local_grant_session_executes_without_http() {
     hellas_auth::signature::verify_digest_signature(
         &result.provider_key,
         &result.result_signature,
-        result
-            .result
-            .digest(network(), session.store().channel().id.0),
+        result.result.digest(network(), session.channel().0),
     )
     .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -419,7 +419,6 @@ async fn local_grant_session_executes_without_http() {
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     finish.release();
     session.shutdown().await.unwrap();
-    drop(session);
     let unresolved = orphan_attempt.inspect_grant(&options).await.unwrap();
     assert_eq!(
         unresolved.acceptance,

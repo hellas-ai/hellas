@@ -132,6 +132,14 @@ pub struct ChannelClient {
     pub node: NodeKey,
 }
 impl ChannelClient {
+    pub fn new(
+        principal: PrincipalId,
+        node: hellas_auth::PublicKey,
+    ) -> Result<Self, records::GrantError> {
+        let node =
+            NodeKey::from_public_key(node).map_err(|_| records::GrantError::UnsupportedKey)?;
+        Ok(Self { principal, node })
+    }
     /// The channel client an authenticated caller acts as. A bearer credential
     /// holds no node key and so has no channel.
     pub fn of(caller: &AuthenticatedCaller) -> Result<Self, records::GrantError> {
