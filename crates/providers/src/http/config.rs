@@ -3,7 +3,7 @@
 //! Only a document that redacts it, such as the daemon's, carries a literal
 //! secret.
 use super::{HttpCredential, HttpEgressPolicy, HttpFetchProvider};
-use hellas_executor::{FetchProviderError, FetchRouteEntry};
+use hellas_executor::FetchProviderError;
 use hellas_private::Zeroizing;
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc};
@@ -298,19 +298,11 @@ impl HttpSecretConfig {
 }
 
 impl HttpProviderConfig {
-    pub fn into_entry(
+    /// The transport for this egress policy, with its credentials resolved.
+    pub fn into_transport(
         self,
         context: commonware_runtime::tokio::Context,
-    ) -> Result<FetchRouteEntry, FetchProviderError> {
-        Ok(self.into_entries(context)?.swap_remove(0))
-    }
-
-    /// Build entries for every supported HTTP adaptor version (`http-0.0.4`
-    /// and legacy `http-0.0.3`), sharing one connection pool and credentials.
-    pub fn into_entries(
-        self,
-        context: commonware_runtime::tokio::Context,
-    ) -> Result<Vec<FetchRouteEntry>, FetchProviderError> {
+    ) -> Result<HttpFetchProvider, FetchProviderError> {
         let mut credentials = Vec::new();
         for config in self.credentials {
             let header_value = config.source.into_secret()?;
@@ -323,7 +315,7 @@ impl HttpProviderConfig {
                 header_value,
             });
         }
-        let current = HttpFetchProvider::new(
+        Ok(HttpFetchProvider::new(
             HttpEgressPolicy {
                 allowed_hosts: self.allowed_hosts,
                 plain_http_hosts: self.plain_http_hosts,
@@ -332,20 +324,7 @@ impl HttpProviderConfig {
             credentials,
             context,
         )?
-        .with_silence_timeout_seconds(self.silence_timeout_seconds);
-        [
-            hellas_fetch::HttpAdaptorVersion::V0_0_4,
-            hellas_fetch::HttpAdaptorVersion::V0_0_3,
-        ]
-        .into_iter()
-        .map(|version| {
-            let provider = current.with_adaptor_version(version)?;
-            let factory = super::HttpFetchAdaptorFactory::new_for(version)
-                .map_err(|_| super::fault("invalid HTTP execution contract"))?;
-            FetchRouteEntry::new(std::sync::Arc::new(provider), std::sync::Arc::new(factory))
-                .map_err(|_| super::fault("invalid HTTP Fetch route"))
-        })
-        .collect()
+        .with_silence_timeout_seconds(self.silence_timeout_seconds))
     }
 }
 

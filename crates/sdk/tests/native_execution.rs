@@ -29,6 +29,8 @@ mod grant;
 mod http_bounds;
 #[path = "paid_e2e/http_fixture.rs"]
 mod http_fixture;
+#[path = "paid_e2e/output_limits.rs"]
+mod output_limits;
 #[path = "paid_e2e/remote.rs"]
 mod remote;
 #[path = "paid_e2e/settlement.rs"]
@@ -39,7 +41,7 @@ mod speech;
 mod tracked;
 
 use commonware_runtime::Clock as _;
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering::SeqCst};
 use std::time::Duration;
 
 use hellas_auth::authority::{self as auth, UnixMillis};
@@ -53,19 +55,18 @@ use hellas_chain::test_support::devnet::{
 use hellas_chain::{FinalizedWorkView as _, LightClient as _};
 use hellas_channel::model::work::PaidChannelPolicy;
 use hellas_channel::test_support::{HANG_GUARD, enrollment};
-use hellas_executor::{
-    FetchAdaptorError, FetchAdaptorFactory, FetchAdaptorSession, FetchCall, FetchProjector,
-    MockFetchProvider, PreparedFetchRequest, ProjectedFetch,
-};
+use hellas_executor::{BoundHttpRoute, CheckedHttpRequest, HttpTransport};
 use hellas_kernel::{CoinId, Key, Secp256k1Signer};
-use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent, OutputEvent};
+#[cfg(target_os = "linux")]
+use hellas_rpc::ContentId;
+use hellas_rpc::output::OutputEvent;
 use hellas_rpc::protocol::invocation::{self as invocation, InvocationPolicy, PreparedInvocation};
-use hellas_rpc::{Assurance, ContentId, Retention};
+use hellas_rpc::{Assurance, Retention};
 use hellas_sdk::paid_client::{
     PaidWorkOptions, PaidWorkSession, SessionFundingOptions, SessionOpenMode,
 };
 use hellas_sdk::work_config::WorkConfig;
-use hellas_sdk::{FetchRoute, FetchRouteEntry, FetchRouteRegistry, NodeIdentity, RootProver};
+use hellas_sdk::{NodeIdentity, RootProver};
 use hellas_store::content::{LocalStore, MemoryStore, Reservations, Scope};
 
 // Paid fixtures dial explicit addresses, including the reserved provider
@@ -510,7 +511,8 @@ async fn start_provider_for(
     PausedFetch,
     hellas_store::content::DiskStore,
 ) {
-    let (routes, paused) = routes();
+    let paused = PausedFetch::default();
+    let route = BoundHttpRoute::new("openai", "responses", Arc::new(paused.clone())).unwrap();
     let content =
         hellas_channel::test_support::channel::content_store(&root.join("provider-state")).await;
     let location = StoreLocation::for_test(&root.join("provider-state"));
@@ -529,7 +531,7 @@ async fn start_provider_for(
         store,
         hellas_channel::test_support::context(),
     );
-    let mut executor = hellas_executor::ExecutorSpawnConfig::new(signer.clone(), routes);
+    let mut executor = hellas_executor::ExecutorSpawnConfig::new(signer.clone(), Some(route));
     executor.fetch_max_in_flight = 1;
     executor.fetch_queue_capacity = 1;
     let execution = hellas_executor::Executor::spawn_configured(
@@ -641,109 +643,44 @@ impl hellas_authority::authenticator::Authenticator for Approvals {
     }
 }
 
-/// The upstream: one programmed response, projected as one text delta and
-/// a finished terminal.
-#[derive(Clone)]
+/// A test can delay or fail the upstream's fixed response.
+#[derive(Clone, Default)]
 struct PausedFetch {
-    inner: MockFetchProvider,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
     pause: Arc<std::sync::atomic::AtomicBool>,
     fail: Arc<std::sync::atomic::AtomicBool>,
     started: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
 }
-impl hellas_executor::FetchProvider for PausedFetch {
-    fn execution_environment(&self) -> ContentId {
-        hellas_executor::FetchProvider::execution_environment(&self.inner)
-    }
-    fn run(&self, request: PreparedFetchRequest) -> hellas_executor::FetchProviderFuture<'_> {
+impl HttpTransport for PausedFetch {
+    fn run(&self, request: CheckedHttpRequest) -> hellas_executor::FetchProviderFuture<'_> {
         Box::pin(async move {
-            if self.fail.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            if self.fail.swap(false, SeqCst) {
                 return Err(hellas_executor::FetchProviderError::failed(
                     "upstream unavailable",
                 ));
             }
-            let response = hellas_executor::FetchProvider::run(&self.inner, request).await?;
-            if self.pause.load(std::sync::atomic::Ordering::SeqCst) {
+            assert_eq!(serde_json::to_vec(request.http()).unwrap(), BODY);
+            self.calls.fetch_add(1, SeqCst);
+            if self.pause.load(SeqCst) {
                 self.started.notify_one();
                 self.release.notified().await;
             }
-            Ok(response)
+            Ok(hellas_executor::FetchProviderResponse {
+                head: hellas_executor::HttpResponseHead {
+                    framing: hellas_rpc::output::HttpFraming::Length,
+                    dropped_non_ascii: false,
+                    status: 200,
+                    headers: vec![],
+                },
+                stream: Box::pin(futures::stream::iter([Ok(b"paid-output".to_vec())])),
+            })
         })
     }
 }
 impl PausedFetch {
-    fn calls(&self, service: &str, method: &str, body: &[u8]) -> usize {
-        self.inner.calls(service, method, body)
-    }
-}
-fn routes() -> (FetchRouteRegistry, PausedFetch) {
-    let environment = hellas_rpc::FetchContract::http().unwrap().manifest_id();
-    let upstream = MockFetchProvider::new(environment);
-    upstream.insert("openai", "responses", BODY, [b"upstream".to_vec()]);
-    let upstream = PausedFetch {
-        inner: upstream,
-        pause: Arc::default(),
-        fail: Arc::default(),
-        started: Arc::default(),
-        release: Arc::default(),
-    };
-    let mut routes = FetchRouteRegistry::new();
-    routes
-        .register(
-            FetchRoute::new("openai", "responses"),
-            FetchRouteEntry::new(Arc::new(upstream.clone()), Arc::new(Adaptor(environment)))
-                .unwrap(),
-        )
-        .unwrap();
-    (routes, upstream)
-}
-
-struct Adaptor(ContentId);
-impl FetchAdaptorFactory for Adaptor {
-    fn execution_environment(&self) -> ContentId {
-        self.0
-    }
-    fn create(&self, call: &FetchCall) -> Result<FetchAdaptorSession, FetchAdaptorError> {
-        Ok(FetchAdaptorSession {
-            provider_request: PreparedFetchRequest::new(call, call.body.clone()),
-            projector: Box::new(Projector(false)),
-        })
-    }
-}
-
-struct Projector(bool);
-impl FetchProjector for Projector {
-    fn project(&mut self, _: &[u8]) -> Result<Vec<ProjectedFetch>, FetchAdaptorError> {
-        if std::mem::replace(&mut self.0, true) {
-            return Ok(Vec::new());
-        }
-        let [head, body] = [
-            HttpResponseEvent::Head {
-                dropped_non_ascii: false,
-                status: 200,
-                headers: vec![],
-            },
-            HttpResponseEvent::Body {
-                base64: "cGFpZC1vdXRwdXQ=".into(),
-            },
-        ]
-        .map(|event| {
-            hellas_rpc::fetch::encode_fetch_event_payload(&OutputEvent::Adaptor(
-                AdaptorEvent::Http(event),
-            ))
-            .map_err(|_| FetchAdaptorError::failed("event encodes"))
-        });
-        let terminal =
-            hellas_rpc::fetch::encode_http_terminal(hellas_rpc::output::HttpFraming::Length)
-                .map_err(|_| FetchAdaptorError::failed("terminal encodes"))?;
-        Ok(vec![
-            ProjectedFetch::Event(head?),
-            ProjectedFetch::Event(body?),
-            ProjectedFetch::Terminal(terminal),
-        ])
-    }
-    fn finish(&mut self) -> Result<Vec<ProjectedFetch>, FetchAdaptorError> {
-        Ok(Vec::new())
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -2040,7 +1977,7 @@ async fn paid_finish(case: PaidScenario) {
         settled_provider_payout, PRICE,
         "the settled close paid the provider the price",
     );
-    assert_eq!(upstream.calls("openai", "responses", BODY), 1);
+    assert_eq!(upstream.calls(), 1);
 
     assert_eq!(
         approvals.0.lock().unwrap().len(),

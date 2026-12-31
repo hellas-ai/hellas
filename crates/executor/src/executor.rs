@@ -2,19 +2,24 @@
 use crate::ExecutorMetrics;
 #[cfg(feature = "compute")]
 use crate::catena;
-use crate::{ExecutorError, FetchCall, FetchRoute, FetchRouteRegistry, ProjectedFetch};
-use commonware_runtime::Clock as _;
-use futures_util::StreamExt;
+use crate::{
+    BoundHttpRoute, ExecutorError,
+    http_route::{AdmittedFetch, Projected},
+};
+use commonware_runtime::Clock;
+use futures_util::future::BoxFuture;
 use hellas_auth::ProducerSigningKey;
 use hellas_channel::work::{
     Admitted, BackendFault, PaidProgress, WorkBackend,
-    admission::{AdmissionError, CapacityDomain, PreparedDispatch, RunningWork, WorkPermit},
+    admission::{
+        AdmissionError, BackendKey, CapacityDomain, PreparedDispatch, RunningWork, WorkPermit,
+    },
 };
 use hellas_rpc::{
     OutputEventEnvelope,
     protocol::invocation::{
-        InvocationPolicy, Limits, PreparedInvocation, fetch,
-        output::{FailureReason, OutputStream},
+        PreparedInvocation, fetch,
+        output::{FailureReason, MAX_CHUNK_BYTES, OutputStream},
     },
 };
 use std::{
@@ -52,11 +57,13 @@ impl GpuConfig {
 }
 #[derive(Clone)]
 pub struct ExecutorSpawnConfig {
+    #[cfg(feature = "compute")]
     pub queue_capacity: usize,
     #[cfg(feature = "otel")]
     pub metrics: Arc<ExecutorMetrics>,
     pub producer_key: Arc<ProducerSigningKey>,
-    pub fetch_routes: FetchRouteRegistry,
+    /// The Fetch this executor serves; without one, Compute only.
+    pub fetch_route: Option<BoundHttpRoute>,
     pub fetch_max_in_flight: usize,
     pub fetch_queue_capacity: usize,
     /// The GPU this executor runs Compute on; without one, Fetch only.
@@ -73,13 +80,14 @@ impl ExecutorSpawnConfig {
             .ok_or_else(|| ExecutorError::ResourceExhausted("executor capacity overflow".into()))
     }
 
-    pub fn new(producer_key: Arc<ProducerSigningKey>, fetch_routes: FetchRouteRegistry) -> Self {
+    pub fn new(producer_key: Arc<ProducerSigningKey>, fetch_route: Option<BoundHttpRoute>) -> Self {
         Self {
+            #[cfg(feature = "compute")]
             queue_capacity: hellas_rpc::DEFAULT_EXECUTION_QUEUE_CAPACITY,
             #[cfg(feature = "otel")]
             metrics: Arc::new(ExecutorMetrics::default()),
             producer_key,
-            fetch_routes,
+            fetch_route,
             fetch_max_in_flight: hellas_rpc::DEFAULT_FETCH_MAX_IN_FLIGHT,
             fetch_queue_capacity: hellas_rpc::DEFAULT_FETCH_QUEUE_CAPACITY,
             #[cfg(feature = "compute")]
@@ -89,15 +97,18 @@ impl ExecutorSpawnConfig {
         }
     }
 }
+struct Capacity {
+    admitted: Arc<Semaphore>,
+    active: Arc<Semaphore>,
+}
+
 pub struct Executor {
     config: ExecutorSpawnConfig,
     /// Arms each execution's deadline.
-    clock: ExecutorClock,
-    fetch_capacity: Arc<Semaphore>,
+    clock: Arc<dyn ExecutorClock>,
+    fetch_capacity: Capacity,
     #[cfg(feature = "compute")]
-    gpu_capacity: Arc<Semaphore>,
-    fetch_active: Arc<Semaphore>,
-    gpu_active: Arc<Semaphore>,
+    gpu_capacity: Capacity,
     #[cfg(feature = "compute")]
     compute: Option<Arc<Compute>>,
 }
@@ -112,31 +123,30 @@ struct Compute {
 pub struct ExecutorHandle {
     inner: Arc<Executor>,
 }
-pub(crate) struct FetchProviderFailure {
-    pub position: u64,
-    pub error: crate::FetchProviderError,
-}
 
 impl Executor {
     pub async fn spawn_configured(
         config: ExecutorSpawnConfig,
         context: commonware_runtime::tokio::Context,
     ) -> Result<ExecutorHandle, ExecutorError> {
-        Self::spawn_configured_with_clock(config, ExecutorClock::Runtime(Arc::new(context))).await
+        Self::spawn_configured_with_clock(config, Arc::new(context)).await
     }
 
-    async fn spawn_configured_with_clock(
+    pub(crate) async fn spawn_configured_with_clock(
         config: ExecutorSpawnConfig,
-        clock: ExecutorClock,
+        clock: Arc<dyn ExecutorClock>,
     ) -> Result<ExecutorHandle, ExecutorError> {
         if config.fetch_max_in_flight == 0 {
             return Err(ExecutorError::ResourceExhausted(
                 "Fetch concurrency must be positive".into(),
             ));
         }
-        let capacity = |active: usize, queued: usize| -> Result<Arc<Semaphore>, ExecutorError> {
+        let capacity = |active, queued| -> Result<Capacity, ExecutorError> {
             let total = ExecutorSpawnConfig::capacity_total(active, queued)?;
-            Ok(Arc::new(Semaphore::new(total)))
+            Ok(Capacity {
+                admitted: Arc::new(Semaphore::new(total)),
+                active: Arc::new(Semaphore::new(active)),
+            })
         };
         #[cfg(feature = "compute")]
         let compute = match &config.gpu_config {
@@ -154,8 +164,6 @@ impl Executor {
                 fetch_capacity: capacity(config.fetch_max_in_flight, config.fetch_queue_capacity)?,
                 #[cfg(feature = "compute")]
                 gpu_capacity: capacity(1, config.queue_capacity)?,
-                fetch_active: Arc::new(Semaphore::new(config.fetch_max_in_flight)),
-                gpu_active: Arc::new(Semaphore::new(1)),
                 #[cfg(feature = "compute")]
                 compute,
                 config,
@@ -165,21 +173,28 @@ impl Executor {
     }
 }
 impl ExecutorHandle {
-    pub async fn reserve(
-        &self,
-        backend: &hellas_channel::work::admission::BackendKey,
-    ) -> Result<WorkPermit, BackendFault> {
+    pub async fn reserve(&self, backend: &BackendKey) -> Result<WorkPermit, BackendFault> {
         let domain = backend.domain();
         let permit = self
-            .capacity(domain)?
+            .serving(backend)?
             .acquire_owned()
             .await
             .map_err(|_| AdmissionError::Closed)?;
         Ok(WorkPermit::new(domain, permit))
     }
-    fn capacity(&self, domain: CapacityDomain) -> Result<Arc<Semaphore>, BackendFault> {
+    /// The capacity for `backend`, if this executor serves it.
+    fn serving(&self, backend: &BackendKey) -> Result<Arc<Semaphore>, BackendFault> {
+        if let BackendKey::Fetch { service, method } = backend
+            && !(self.inner.config.fetch_route.as_ref())
+                .is_some_and(|route| route.serves(service, method))
+        {
+            return Err(AdmissionError::Unsupported(CapacityDomain::Fetch).into());
+        }
+        Ok(self.capacity(backend.domain())?.admitted.clone())
+    }
+    fn capacity(&self, domain: CapacityDomain) -> Result<&Capacity, BackendFault> {
         match domain {
-            CapacityDomain::Fetch => Ok(self.inner.fetch_capacity.clone()),
+            CapacityDomain::Fetch => Ok(&self.inner.fetch_capacity),
             #[cfg(feature = "compute")]
             CapacityDomain::Gpu
                 if self
@@ -188,7 +203,7 @@ impl ExecutorHandle {
                     .as_ref()
                     .is_some_and(|compute| compute.pool.available()) =>
             {
-                Ok(self.inner.gpu_capacity.clone())
+                Ok(&self.inner.gpu_capacity)
             }
             _ => Err(AdmissionError::Unsupported(domain).into()),
         }
@@ -219,10 +234,21 @@ impl ExecutorHandle {
         progress: Option<PaidProgress>,
     ) -> Result<Vec<OutputEventEnvelope>, BackendFault> {
         let domain = input.capacity_domain();
+        // Bind a Fetch to its route before it waits for a permit or charges a grant.
+        let fetch = match domain {
+            CapacityDomain::Gpu => None,
+            CapacityDomain::Fetch => {
+                let route = self.inner.config.fetch_route.as_ref();
+                let route = route.ok_or(AdmissionError::Unsupported(domain))?;
+                Some(route.admit(&input)?)
+            }
+        };
         let capacity = self.capacity(domain)?;
         let input = input
             .reserve(async {
                 capacity
+                    .admitted
+                    .clone()
                     .acquire_owned()
                     .await
                     .map(|permit| WorkPermit::new(domain, permit))
@@ -231,23 +257,19 @@ impl ExecutorHandle {
             .await?;
         #[cfg(feature = "compute")]
         let setup_entries = input.pure_setup_entries().clone();
-        let facts = input.facts();
         let (prepared, limits, content, admission) = input.into_parts_and_admission();
         #[cfg(not(feature = "compute"))]
         let _content = content;
         if prepared.request.runner_public_key != self.inner.config.producer_key.public_key() {
-            return Err(BackendFault::caused_by(ExecutorError::PolicyDenied(
+            return Err(ExecutorError::PolicyDenied(
                 "invocation names a different provider".into(),
-            )));
+            )
+            .into());
         }
-        let active = match domain {
-            CapacityDomain::Gpu => self.inner.gpu_active.clone(),
-            CapacityDomain::Fetch => self.inner.fetch_active.clone(),
-        };
-        let clock = &self.inner.clock;
+        let clock = &*self.inner.clock;
         let expired = sleep_until(clock, admission.deadline());
         let active = tokio::select! {
-            permit = active.acquire_owned() => permit.map_err(|_| AdmissionError::Closed)?,
+            permit = capacity.active.clone().acquire_owned() => permit.map_err(|_| AdmissionError::Closed)?,
             () = admission.cancelled() => return Err(AdmissionError::Cancelled.into()),
             () = expired => return Err(AdmissionError::Deadline.into()),
         };
@@ -332,7 +354,7 @@ impl ExecutorHandle {
                 let (phase, load_started) =
                     PreparationPhase::new(preparation_deadline, grant, timeout, cancel.clone());
                 let worker_phase = phase.clone();
-                let worker_clock = clock.clone();
+                let worker_clock = self.inner.clock.clone();
                 let task = tokio::spawn(async move {
                     let opened = {
                         let opening = async {
@@ -441,257 +463,122 @@ impl ExecutorHandle {
                 let _active = active;
                 let deadline =
                     execution_deadline(clock.current(), grant, timeout).ok_or_else(|| {
-                        BackendFault::caused_by(ExecutorError::InvalidInput(
-                            "execution deadline overflow".into(),
-                        ))
+                        ExecutorError::InvalidInput("execution deadline overflow".into())
                     })?;
-                self.run_fetch(
-                    prepared,
-                    limits,
-                    facts.ok_or_else(|| {
-                        BackendFault::caused_by(ExecutorError::InvalidInput(
-                            "missing Fetch admission".into(),
-                        ))
-                    })?,
-                    running,
-                    deadline,
-                    progress,
-                )
-                .await
+                let fetch = fetch.ok_or(AdmissionError::Unsupported(domain))?;
+                Ok(self
+                    .run_fetch(prepared, fetch, running, deadline, progress)
+                    .await?)
             }
         }
     }
     async fn run_fetch(
         &self,
         prepared: PreparedInvocation,
-        limits: Limits,
-        bounds: hellas_rpc::protocol::invocation::AdmissionFacts,
+        fetch: AdmittedFetch,
         running: Arc<RunningWork>,
         deadline: SystemTime,
         progress: Option<PaidProgress>,
-    ) -> Result<Vec<OutputEventEnvelope>, BackendFault> {
-        let invalid = |e: &dyn std::fmt::Display| {
-            BackendFault::caused_by(ExecutorError::InvalidInput(e.to_string()))
-        };
-        let policy = InvocationPolicy::from_canonical_bytes(prepared.application_policy.as_bytes())
-            .map_err(|e| invalid(&e))?;
-        let artifact = prepared
-            .input
-            .artifacts
-            .first()
-            .ok_or_else(|| invalid(&"missing Fetch request"))?;
-        let events: Vec<hellas_rpc::InputEventEnvelope> =
-            hellas_rpc::value::decode_canonical_dag_cbor(artifact.bytes.as_bytes())
-                .map_err(|e| invalid(&e))?;
-        let request = hellas_rpc::fetch::verify_input_events(&events).map_err(|e| invalid(&e))?;
-        let selection = bounds
-            .fetch()
-            .filter(|s| s.input == prepared.request.input)
-            .ok_or_else(|| invalid(&"missing accepted Fetch selection"))?;
-        let (admission, credentials) = selection.dispatch(&policy).map_err(|e| invalid(&e))?;
-        let route = FetchRoute::new(&request.service, &request.method);
-        let entry = self
-            .inner
-            .config
-            .fetch_routes
-            .entry_for(&route, prepared.request.execution_environment)
-            .ok_or_else(|| {
-                if self.inner.config.fetch_routes.has_route(&route) {
-                    invalid(&"Fetch route manifest mismatch")
-                } else {
-                    invalid(&"Fetch route unavailable")
-                }
-            })?;
-        let call = FetchCall::new(
-            request.service,
-            request.method,
-            request.body,
-            request.input_commitment,
-        )
-        .with_credentials(credentials);
-        let session = entry
-            .adaptor_factory
-            .create(&call)
-            .map_err(|e| invalid(&e))?;
-        let projected = crate::fetch_execution::project_fetch(
-            entry.provider.clone(),
-            session.provider_request,
-            session.projector,
-        );
-        tokio::pin!(projected);
+    ) -> Result<Vec<OutputEventEnvelope>, ExecutorError> {
+        let AdmittedFetch {
+            mut response,
+            admission,
+            budget,
+            max_output_bytes,
+        } = fetch;
         let key = &self.inner.config.producer_key;
-        let budget = bounds.max_transcript_payload_bytes as usize;
-        let mut stream =
-            OutputStream::new(&prepared.request, key, budget).map_err(|e| invalid(&e))?;
-        // Size a real largest failure envelope; eight bytes cover sequence growth.
-        // Fixed-width digests, keys and signatures keep their encoded widths.
-        let (_, failure) = OutputStream::new(&prepared.request, key, budget)
-            .map_err(|e| invalid(&e))?
-            .fail(FailureReason::ExecutionTimeout)
-            .map_err(|e| invalid(&e))?;
-        prepared
-            .verify_admitted_output(&policy, bounds, &key.public_key(), &failure)
-            .map_err(|e| invalid(&e))?;
-        let failure_frame = hellas_rpc::canonical_dag_cbor(&failure[0])
-            .map_err(|e| invalid(&e))?
-            .len() as u64
-            + 8;
-        let retained = |event: &OutputEventEnvelope| {
-            event
-                .retained_heap_bytes()
-                .and_then(|n| n.checked_add(4 * std::mem::size_of::<OutputEventEnvelope>()))
-                .map(|n| n as u64)
-                .unwrap_or(u64::MAX)
-        };
-        let failure_heap = retained(&failure[0]);
-        let fits = |logical: u64, envelopes: u64, frame: u64, encoded: u64, heap: u64| {
-            logical <= u64::from(admission.limits.max_output_events)
-                && envelopes <= bounds.max_output_events
-                && frame.max(failure_frame) <= u64::from(bounds.max_encoded_result_frame)
-                && encoded.saturating_add(failure_frame) <= bounds.max_spool_bytes
-                && heap.saturating_add(failure_heap) <= bounds.max_spool_bytes
-        };
-        if !fits(1, 1, 0, 9, 0) {
-            return Err(invalid(&"Fetch bounds cannot hold a signed failure"));
-        }
-        let mut published = Vec::new();
-        // Nine bytes is the largest CBOR array header, independent of event count.
-        let mut encoded = 9u64;
-        let mut heap = 0u64;
-        let mut largest_frame = 0u64;
-        let mut payload_bytes = 0u64;
+        let mut stream = OutputStream::admitted(&prepared.request, key, budget)?;
         let expired = self.inner.clock.sleep_until(deadline);
         tokio::pin!(expired);
-        let mut payloads = Vec::new();
-        let mut offset = 0;
+        let (mut events, mut payload_bytes, mut offset) = (0u32, 0u64, 0u64);
         let terminal = 'response: loop {
             // Biased: a terminal ready only once the deadline has passed is late.
             let next = tokio::select! {
                 biased;
                 () = running.cancelled() => break Err(FailureReason::Cancelled),
                 () = &mut expired => break Err(FailureReason::ExecutionTimeout),
-                event = projected.next() => event,
+                payload = response.next() => payload,
             };
             match next {
-                Some(Ok(ProjectedFetch::Event(payload))) => {
-                    let frame = fetch::frame_event(&payload).map_err(|e| invalid(&e))?;
-                    if payload_bytes.saturating_add(payload.len() as u64) > limits.max_output_bytes
+                Ok(Projected::Event(payload)) => {
+                    let frame = fetch::frame_event(&payload)?;
+                    events += 1;
+                    payload_bytes += payload.len() as u64;
+                    // The last admitted event is the terminal's.
+                    if events >= admission.limits.max_output_events
+                        || payload_bytes > max_output_bytes
                     {
                         break Err(FailureReason::OutputLimit);
                     }
-                    payload_bytes += payload.len() as u64;
-                    for chunk in frame.chunks(64 * 1024) {
-                        let event = match stream.push(
+                    for chunk in frame.chunks(MAX_CHUNK_BYTES) {
+                        let Ok(event) = stream.push(
                             fetch::RESPONSE_EVENTS,
                             fetch::RESPONSE_EVENTS_FORMAT,
                             offset,
                             chunk,
-                        ) {
-                            Ok(event) => event,
-                            Err(_) => break 'response Err(FailureReason::OutputLimit),
-                        };
-                        let frame_bytes = hellas_rpc::canonical_dag_cbor(&event)
-                            .map_err(|e| invalid(&e))?
-                            .len() as u64;
-                        let event_heap = retained(&event);
-                        if !fits(
-                            payloads.len() as u64 + 2,
-                            published.len() as u64 + 2,
-                            largest_frame.max(frame_bytes),
-                            encoded.saturating_add(frame_bytes),
-                            heap.saturating_add(event_heap),
-                        ) {
-                            // Discard this signed but unpublished candidate before failing.
-                            stream = OutputStream::resume(
-                                &prepared.request,
-                                key,
-                                published.clone(),
-                                budget,
-                            )
-                            .map_err(|e| invalid(&e))?;
+                        ) else {
                             break 'response Err(FailureReason::OutputLimit);
-                        }
-                        largest_frame = largest_frame.max(frame_bytes);
-                        encoded += frame_bytes;
-                        heap += event_heap;
-                        if let Some(progress) = &progress {
-                            progress(event.clone())?;
-                        }
-                        published.push(event);
+                        };
                         offset += chunk.len() as u64;
+                        if let Some(progress) = &progress {
+                            progress(event)?;
+                        }
                     }
-                    payloads.push(payload);
                 }
-                Some(Ok(ProjectedFetch::Terminal(terminal))) => break Ok(terminal),
-                Some(Err(error)) => {
-                    tracing::warn!(position = error.position, error = %error.error, "Fetch provider failed");
-                    break Err(match error.error.kind() {
+                Ok(Projected::Terminal(terminal)) => break Ok(terminal),
+                Err(error) => {
+                    tracing::warn!(position = payload_bytes, %error, "Fetch provider failed");
+                    break Err(match error.kind() {
                         crate::FetchProviderErrorKind::CallerLimit => FailureReason::CallerLimit,
                         crate::FetchProviderErrorKind::Rejected => FailureReason::UpstreamRejected,
                         crate::FetchProviderErrorKind::Unavailable => FailureReason::Unavailable,
                         crate::FetchProviderErrorKind::Failed => FailureReason::Execution,
                     });
                 }
-                None => break Err(FailureReason::Execution),
             }
         };
-        let output = match terminal {
+        let (_, events) = match terminal {
             Ok(terminal) => {
-                let output = fetch::output(&payloads, &terminal).map_err(|e| invalid(&e))?;
-                stream.finish_or_fail(output, 64 * 1024)
+                let mut output = fetch::output(&[], &terminal)?;
+                output.artifacts = stream.artifacts();
+                // Nothing is signed as a success that its admission would refuse.
+                let refused = fetch::validate_output(
+                    &prepared,
+                    &admission,
+                    response.response_headers(),
+                    max_output_bytes,
+                    &key.public_key(),
+                    &output,
+                )
+                .err()
+                .map(|_| FailureReason::OutputLimit);
+                stream.finish_or_fail_checked(output, MAX_CHUNK_BYTES, || {
+                    if running.is_cancelled() {
+                        Some(FailureReason::Cancelled)
+                    } else if self.inner.clock.current() >= deadline {
+                        Some(FailureReason::ExecutionTimeout)
+                    } else {
+                        refused
+                    }
+                })?
             }
-            Err(reason) => stream.fail(reason),
+            Err(reason) => stream.fail(reason)?,
         };
-        let (_, events) = output.map_err(|e| invalid(&e))?;
-        if prepared
-            .verify_admitted_output(&policy, bounds, &key.public_key(), &events)
-            .is_err()
-        {
-            return OutputStream::resume(&prepared.request, key, published, budget)
-                .map_err(|e| invalid(&e))?
-                .fail(FailureReason::OutputLimit)
-                .map(|(_, events)| events)
-                .map_err(|e| invalid(&e));
-        }
         Ok(events)
     }
 }
-#[derive(Clone)]
-enum ExecutorClock {
-    Runtime(Arc<commonware_runtime::tokio::Context>),
-    #[cfg(all(test, feature = "compute"))]
-    Manual(ManualClock),
+/// The time an executor measures its deadlines by.
+pub(crate) trait ExecutorClock: Send + Sync {
+    fn current(&self) -> SystemTime;
+    fn sleep_until(&self, deadline: SystemTime) -> BoxFuture<'static, ()>;
 }
 
-impl ExecutorClock {
+impl ExecutorClock for commonware_runtime::tokio::Context {
     fn current(&self) -> SystemTime {
-        match self {
-            Self::Runtime(context) => context.current(),
-            #[cfg(all(test, feature = "compute"))]
-            Self::Manual(clock) => clock.current(),
-        }
+        Clock::current(self)
     }
-
-    fn sleep_until(&self, deadline: SystemTime) -> impl Future<Output = ()> + Send + 'static {
-        let runtime = match self {
-            Self::Runtime(context) => Some(context.sleep_until(deadline)),
-            #[cfg(all(test, feature = "compute"))]
-            Self::Manual(_) => None,
-        };
-        #[cfg(all(test, feature = "compute"))]
-        let manual = match self {
-            Self::Manual(clock) => Some(clock.sleep_until(deadline)),
-            Self::Runtime(_) => None,
-        };
-        async move {
-            if let Some(sleep) = runtime {
-                sleep.await;
-            }
-            #[cfg(all(test, feature = "compute"))]
-            if let Some(sleep) = manual {
-                sleep.await;
-            }
-        }
+    fn sleep_until(&self, deadline: SystemTime) -> BoxFuture<'static, ()> {
+        Box::pin(Clock::sleep_until(self, deadline))
     }
 }
 
@@ -821,7 +708,7 @@ impl PreparationPhase {
 
 #[cfg(feature = "compute")]
 async fn supervise_compute<T>(
-    clock: &ExecutorClock,
+    clock: &dyn ExecutorClock,
     phase: &PreparationPhase,
     load_started: tokio::sync::oneshot::Receiver<Option<SystemTime>>,
     cancelled: impl Future<Output = ()>,
@@ -848,23 +735,6 @@ async fn supervise_compute<T>(
     }
 }
 
-#[cfg(all(test, feature = "compute"))]
-#[derive(Clone)]
-struct ManualClock(tokio::sync::watch::Sender<SystemTime>);
-
-#[cfg(all(test, feature = "compute"))]
-impl ManualClock {
-    fn current(&self) -> SystemTime {
-        *self.0.borrow()
-    }
-    fn sleep_until(&self, dl: SystemTime) -> impl Future<Output = ()> + Send + 'static {
-        let mut rx = self.0.subscribe();
-        async move {
-            let _ = rx.wait_for(|now| *now >= dl).await;
-        }
-    }
-}
-
 /// One execution's deadline: the grant's, or `timeout` from `now`, whichever
 /// comes first. `None` when `now + timeout` is not a representable time.
 fn execution_deadline(
@@ -878,7 +748,7 @@ fn execution_deadline(
 
 /// Waits until `deadline`; forever without one.
 fn sleep_until(
-    clock: &ExecutorClock,
+    clock: &dyn ExecutorClock,
     deadline: Option<SystemTime>,
 ) -> impl Future<Output = ()> + Send + 'static {
     let expired = deadline.map(|deadline| clock.sleep_until(deadline));
@@ -893,12 +763,12 @@ fn sleep_until(
 impl WorkBackend for ExecutorHandle {
     fn try_admit(
         &self,
-        backend: &hellas_channel::work::admission::BackendKey,
+        backend: &BackendKey,
         _caller: hellas_auth::PublicKey,
     ) -> Result<WorkPermit, BackendFault> {
         let domain = backend.domain();
         let permit = self
-            .capacity(domain)?
+            .serving(backend)?
             .try_acquire_owned()
             .map_err(|_| AdmissionError::Capacity)?;
         Ok(WorkPermit::new(domain, permit))
@@ -915,6 +785,29 @@ impl WorkBackend for ExecutorHandle {
         progress: PaidProgress,
     ) -> Result<Vec<OutputEventEnvelope>, BackendFault> {
         self.invoke(input, Some(progress)).await
+    }
+}
+
+#[cfg(test)]
+pub(crate) use manual_clock::ManualClock;
+#[cfg(test)]
+mod manual_clock {
+    use super::*;
+
+    /// Time a test moves by hand.
+    #[derive(Clone)]
+    pub(crate) struct ManualClock(pub(crate) tokio::sync::watch::Sender<SystemTime>);
+
+    impl ExecutorClock for ManualClock {
+        fn current(&self) -> SystemTime {
+            *self.0.borrow()
+        }
+        fn sleep_until(&self, deadline: SystemTime) -> BoxFuture<'static, ()> {
+            let mut now = self.0.subscribe();
+            Box::pin(async move {
+                let _ = now.wait_for(|now| *now >= deadline).await;
+            })
+        }
     }
 }
 
@@ -963,7 +856,7 @@ mod content_tests {
         .await
         .unwrap();
         let key = Arc::new(ProducerSigningKey::generate());
-        let mut config = ExecutorSpawnConfig::new(key.clone(), FetchRouteRegistry::new());
+        let mut config = ExecutorSpawnConfig::new(key.clone(), None);
         config.queue_capacity = 0;
         config.gpu_config = Some(GpuConfig::new(catena::Gpu {
             dialect: crate::GpuDialect::Hip,
@@ -1015,20 +908,20 @@ mod content_tests {
         blocked.await.unwrap();
         executing.abort();
         assert!(executing.await.unwrap_err().is_cancelled());
-        assert_eq!(executor.inner.gpu_active.available_permits(), 0);
-        assert_eq!(executor.inner.gpu_capacity.available_permits(), 0);
+        assert_eq!(executor.inner.gpu_capacity.active.available_permits(), 0);
+        assert_eq!(executor.inner.gpu_capacity.admitted.available_permits(), 0);
         release.send(()).unwrap();
         // The first blocked Core read completed; later checks must not block.
         drop(release);
         async {
-            while executor.inner.gpu_capacity.available_permits() == 0
-                || executor.inner.gpu_active.available_permits() == 0
+            while executor.inner.gpu_capacity.admitted.available_permits() == 0
+                || executor.inner.gpu_capacity.active.available_permits() == 0
             {
                 tokio::task::yield_now().await;
             }
         }
         .await;
-        assert_eq!(executor.inner.gpu_active.available_permits(), 1);
+        assert_eq!(executor.inner.gpu_capacity.active.available_permits(), 1);
     }
 
     #[tokio::test]
@@ -1037,7 +930,7 @@ mod content_tests {
         let ms = Duration::from_millis;
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(9);
         let clock = ManualClock(tokio::sync::watch::channel(t0).0);
-        let clk = ExecutorClock::Manual(clock.clone());
+        let clk = clock.clone();
         let cancel = catena::Cancellation::default();
         let (p0, g0) = (Some(t0 + ms(100)), Some(t0 + ms(250)));
         let (ph, rx) = PreparationPhase::new(p0, g0, ms(200), cancel.clone());

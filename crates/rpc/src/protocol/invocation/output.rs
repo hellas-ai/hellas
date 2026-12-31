@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use super::{
-    Artifact, InvocationRequest, bound, domain_is, encode, error, label, validate_artifacts,
+    AdmissionFacts, Artifact, InvocationRequest, bound, domain_is, encode, error, label,
+    validate_artifacts,
 };
 use crate::protocol::value::{CanonicalDecodeError, decode_canonical_dag_cbor};
 use crate::{
@@ -17,7 +18,7 @@ pub const TERMINAL: &str = "invocation.terminal.v1";
 pub const FAILURE: &str = "invocation.failed.v1";
 // Largest v1 failure payload: [FAILURE, "execution-timeout"] (or "upstream-rejected"). Live prefixes
 // leave this room so an exhausted output budget can still terminate as failed.
-const FAILURE_PAYLOAD_BYTES: usize = 40;
+const LARGEST_FAILURE: [u8; 40] = [0xff; 40];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -172,34 +173,43 @@ pub(crate) fn fetch_bounds(
     )
 }
 
-fn envelope_bounds(
-    events: u64,
-    payload: u64,
-    maximum_payload: u64,
-) -> Result<OutputBounds, CanonicalDecodeError> {
+/// The exact size of a signed envelope before it is signed: signature, key and
+/// digest contents do not affect their byte-string widths. No signature is
+/// produced or trusted here.
+fn unsigned_envelope(
+    kind: &str,
+    sequence: u64,
+    payload: &[u8],
+) -> Result<OutputEventEnvelope, CanonicalDecodeError> {
     use crate::{
         EventCommitment, InputCommitment, OutputEventBody, OutputEventBodyParts, SignedOutputEvent,
         StreamId,
     };
     use hellas_auth::{Digest, ProducerId, Signature};
-    // Size the real envelope type. Signature/key contents do not affect their
-    // byte-string widths; no signature is produced or trusted here.
     let key = PublicKey::Secp256k1([0; 33]);
     let digest = Digest::from_bytes([0; 32]);
     let body = OutputEventBody::from_parts(OutputEventBodyParts {
         scheme: scheme_id(Operation::Invoke, crate::Assurance::ProducerSigned),
         input: InputCommitment::from_digest(digest),
         stream_id: StreamId::from_digest(digest),
-        sequence: u64::MAX,
+        sequence,
         previous_event: EventCommitment::from_digest(digest),
-        kind: ARTIFACT_CHUNK.into(),
-        payload: Digest::hash(&[]),
+        kind: kind.into(),
+        payload: Digest::hash(payload),
         signer: ProducerId::from_public_key(&key),
         canonicalization: canonicalization(),
     });
     let event = SignedOutputEvent::from_parts(body, Signature::Secp256k1([0; 64]), key)
         .map_err(|e| error(e.to_string()))?;
-    let envelope = OutputEventEnvelope::new(event, vec![]).map_err(|e| error(e.to_string()))?;
+    OutputEventEnvelope::new(event, payload.to_vec()).map_err(|e| error(e.to_string()))
+}
+
+fn envelope_bounds(
+    events: u64,
+    payload: u64,
+    maximum_payload: u64,
+) -> Result<OutputBounds, CanonicalDecodeError> {
+    let envelope = unsigned_envelope(ARTIFACT_CHUNK, u64::MAX, &[])?;
     let envelope_framing = encode(&envelope)?.len() as u64 + cbor_header(maximum_payload) - 1;
     // The envelope's Vec<u8> serializes as a CBOR integer array (at most two
     // bytes per byte). Reserve both that wire form and the retained-memory
@@ -346,6 +356,83 @@ pub struct OutputStream<'a> {
     artifacts: BTreeMap<String, Artifact>,
     payload_bytes: usize,
     maximum_payload_bytes: usize,
+    transport: Option<Transport>,
+}
+
+/// Work supplies the size of a framed prefix or terminal, and any additional
+/// per-event charge enforced by its delivery cache. Check a failure before
+/// reserving a worker, even if the upstream never produces a response.
+#[derive(Clone, Copy)]
+pub struct OutputBudget {
+    bounds: AdmissionFacts,
+    frame_len: fn(usize, bool) -> usize,
+    cache_charge: Option<fn(usize) -> usize>,
+}
+
+impl OutputBudget {
+    pub fn new(
+        bounds: AdmissionFacts,
+        frame_len: fn(usize, bool) -> usize,
+        cache_charge: Option<fn(usize) -> usize>,
+    ) -> Result<Self, OutputError> {
+        let budget = Self {
+            bounds,
+            frame_len,
+            cache_charge,
+        };
+        if bounds.max_transcript_payload_bytes < LARGEST_FAILURE.len() as u64 {
+            return Err(OutputError::Limit);
+        }
+        Transport::new(budget).charged(FAILURE, &LARGEST_FAILURE)?;
+        Ok(budget)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Transport {
+    budget: OutputBudget,
+    events: u64,
+    encoded: u64,
+    retained: u64,
+    cached: u64,
+}
+
+impl Transport {
+    fn new(budget: OutputBudget) -> Self {
+        Self {
+            budget,
+            events: 0,
+            encoded: 0,
+            retained: 0,
+            cached: 0,
+        }
+    }
+
+    /// The use after one more event, sized before it is signed.
+    fn charged(mut self, kind: &str, payload: &[u8]) -> Result<Self, OutputError> {
+        let event = unsigned_envelope(kind, self.events, payload)?;
+        let bytes = encode(&event)?.len();
+        let frame = (self.budget.frame_len)(bytes, kind != ARTIFACT_CHUNK);
+        let charge = self
+            .budget
+            .cache_charge
+            .map_or(0, |cost| cost(payload.len()));
+        let retained = kind.len() + payload.len() + 4 * std::mem::size_of::<OutputEventEnvelope>();
+        self.events += 1;
+        self.encoded += bytes as u64;
+        self.retained += retained as u64;
+        self.cached += charge as u64;
+        let bounds = self.budget.bounds;
+        if self.events > bounds.max_output_events
+            || frame.max(charge) > bounds.max_encoded_result_frame as usize
+            || frame > hellas_wire::frame::MAX_FRAME_BYTES
+            || self.encoded + cbor_header(self.events) > bounds.max_spool_bytes
+            || self.retained.max(self.cached) > bounds.max_spool_bytes
+        {
+            return Err(OutputError::Limit);
+        }
+        Ok(self)
+    }
 }
 
 impl<'a> OutputStream<'a> {
@@ -374,7 +461,27 @@ impl<'a> OutputStream<'a> {
             artifacts: BTreeMap::new(),
             payload_bytes: 0,
             maximum_payload_bytes,
+            transport: None,
         })
+    }
+
+    /// Like [`Self::new`], but no event is signed unless the transcript still
+    /// fits every bound of its preflighted delivery budget.
+    pub fn admitted(
+        request: &InvocationRequest,
+        key: &'a ProducerSigningKey,
+        budget: OutputBudget,
+    ) -> Result<Self, OutputError> {
+        let maximum =
+            usize::try_from(budget.bounds.max_transcript_payload_bytes).unwrap_or(usize::MAX);
+        let mut stream = Self::new(request, key, maximum)?;
+        stream.transport = Some(Transport::new(budget));
+        Ok(stream)
+    }
+
+    /// The artifact bytes signed so far.
+    pub fn artifacts(&self) -> Vec<Artifact> {
+        self.artifacts.values().cloned().collect()
     }
 
     /// Resume only a delivered artifact prefix, using the shared signature and
@@ -385,19 +492,16 @@ impl<'a> OutputStream<'a> {
         events: Vec<OutputEventEnvelope>,
         maximum_payload_bytes: usize,
     ) -> Result<Self, OutputError> {
-        let mut stream = Self::new(request, key, maximum_payload_bytes)?;
+        Self::new(request, key, maximum_payload_bytes)?.replay(events)
+    }
+
+    fn replay(mut self, events: Vec<OutputEventEnvelope>) -> Result<Self, OutputError> {
         let mut prefix = ArtifactPrefix::default();
         for event in &events {
             let chunk = prefix.push(event)?;
-            stream.payload_bytes = stream
-                .payload_bytes
-                .checked_add(event.payload().len())
-                .ok_or_else(|| stream_error("invocation transcript size overflow"))?;
-            if stream.payload_bytes > maximum_payload_bytes {
-                return Err(OutputError::Limit);
-            }
-            stream
-                .artifacts
+            self.transport = self.reserve(ARTIFACT_CHUNK, event.payload(), false)?;
+            self.payload_bytes += event.payload().len();
+            self.artifacts
                 .entry(chunk.name.clone())
                 .or_insert_with(|| Artifact::new(chunk.name, chunk.format, Vec::new()))
                 .bytes
@@ -405,16 +509,16 @@ impl<'a> OutputStream<'a> {
                 .extend_from_slice(chunk.bytes.as_bytes());
         }
         if !events.is_empty() {
-            stream.inner = OutputTranscriptBuilder::resume_verified(
-                scheme_id(Operation::Invoke, request.assurance),
-                request.input_commitment()?,
-                key,
+            self.inner = OutputTranscriptBuilder::resume_verified(
+                scheme_id(Operation::Invoke, self.request.assurance),
+                self.request.input_commitment()?,
+                self.key,
                 canonicalization(),
                 events,
             )
             .map_err(|e| stream_error(e.to_string()))?;
         }
-        Ok(stream)
+        Ok(self)
     }
 
     pub fn fail(
@@ -422,7 +526,7 @@ impl<'a> OutputStream<'a> {
         reason: FailureReason,
     ) -> Result<(InvocationOutput, Vec<OutputEventEnvelope>), OutputError> {
         let payload = encode(&(FAILURE, reason))?;
-        self.reserve(payload.len())?;
+        self.reserve(FAILURE, &payload, false)?;
         self.inner
             .push(FAILURE, payload)
             .map_err(|e| stream_error(e.to_string()))?;
@@ -480,20 +584,12 @@ impl<'a> OutputStream<'a> {
             bytes: JsonBytes(bytes.to_vec()),
         };
         let payload = encode(&(ARTIFACT_CHUNK, chunk))?;
-        self.reserve(
-            payload
-                .len()
-                .checked_add(if reserve_failure {
-                    FAILURE_PAYLOAD_BYTES
-                } else {
-                    0
-                })
-                .ok_or_else(|| stream_error("invocation transcript size overflow"))?,
-        )?;
+        let transport = self.reserve(ARTIFACT_CHUNK, &payload, reserve_failure)?;
         let event = self
             .inner
             .push_envelope(ARTIFACT_CHUNK, payload)
             .map_err(|e| stream_error(e.to_string()))?;
+        self.transport = transport;
         self.payload_bytes += event.payload().len();
         self.artifacts
             .entry(name.into())
@@ -504,15 +600,34 @@ impl<'a> OutputStream<'a> {
         Ok(event)
     }
 
-    fn reserve(&self, bytes: usize) -> Result<(), OutputError> {
+    /// Check that one more event fits, with a failure after it if asked, and
+    /// return the transport use to record once it is signed.
+    fn reserve(
+        &self,
+        kind: &str,
+        payload: &[u8],
+        then_failure: bool,
+    ) -> Result<Option<Transport>, OutputError> {
+        let failure = if then_failure {
+            LARGEST_FAILURE.len()
+        } else {
+            0
+        };
         if self
             .payload_bytes
-            .checked_add(bytes)
+            .checked_add(payload.len() + failure)
             .is_none_or(|n| n > self.maximum_payload_bytes)
         {
             return Err(OutputError::Limit);
         }
-        Ok(())
+        let Some(transport) = self.transport else {
+            return Ok(None);
+        };
+        let transport = transport.charged(kind, payload)?;
+        if then_failure {
+            transport.charged(FAILURE, &LARGEST_FAILURE)?;
+        }
+        Ok(Some(transport))
     }
 
     /// Complete the signed transcript, after checking already published prefixes
@@ -571,7 +686,9 @@ impl<'a> OutputStream<'a> {
             Err(e) => return Err(stream_error(e.to_string())),
         };
         events.truncate(published);
-        Self::resume(&self.request, self.key, events, self.maximum_payload_bytes)?.fail(reason)
+        let mut published = Self::new(&self.request, self.key, self.maximum_payload_bytes)?;
+        published.transport = self.transport.map(|used| Transport::new(used.budget));
+        published.replay(events)?.fail(reason)
     }
 
     fn append_completion(
@@ -622,7 +739,7 @@ impl<'a> OutputStream<'a> {
             }
         }
         let payload = encode(&(TERMINAL, terminal))?;
-        self.reserve(payload.len())?;
+        self.reserve(TERMINAL, &payload, false)?;
         if let Some(reason) = before_terminal() {
             return Ok(Some(reason));
         }
@@ -858,7 +975,7 @@ pub fn verify(
                 if index + 1 != events.len() {
                     return Err(error("event after invocation failure"));
                 }
-                bound(event.payload(), FAILURE_PAYLOAD_BYTES)?;
+                bound(event.payload(), LARGEST_FAILURE.len())?;
                 let (domain, reason): (String, FailureReason) =
                     decode_canonical_dag_cbor(event.payload())?;
                 domain_is(&domain, FAILURE)?;

@@ -251,7 +251,7 @@ fn paid_attempt_reopens_after_input_is_purged() {
                 (nonce, 0)
             );
             assert_eq!(case.approvals.0.lock().unwrap().len(), 1);
-            assert_eq!(upstream.calls("openai", "responses", BODY), 1);
+            assert_eq!(upstream.calls(), 1);
             let setup_id = session.setup_id();
             session.shutdown().await;
             drop(session);
@@ -278,7 +278,7 @@ fn paid_attempt_reopens_after_input_is_purged() {
             assert_eq!(facts.payment, Payment::Unpaid);
             assert!(!facts.result_available);
             assert_eq!(case.approvals.0.lock().unwrap().len(), 1);
-            assert_eq!(upstream.calls("openai", "responses", BODY), 1);
+            assert_eq!(upstream.calls(), 1);
             drop(attempt);
             let mut attempt = ExecutionAttempt::reopen_paid(&path, job, input, price).unwrap();
             assert_eq!(
@@ -1074,7 +1074,7 @@ fn tracked_recovery_requires_attempt_and_request_bindings() {
                     .unwrap(),
                 (nonce, 0)
             );
-            assert_eq!(upstream.calls("openai", "responses", BODY), 1);
+            assert_eq!(upstream.calls(), 1);
             assert_eq!(case.approvals.0.lock().unwrap().len(), 1);
             let setup_id = session.setup_id();
             session.shutdown().await;
@@ -1133,7 +1133,7 @@ fn tracked_recovery_requires_attempt_and_request_bindings() {
                     .unwrap(),
                 (nonce + 1, 0)
             );
-            assert_eq!(upstream.calls("openai", "responses", BODY), 1);
+            assert_eq!(upstream.calls(), 1);
             assert_eq!(case.approvals.0.lock().unwrap().len(), 1);
             upstream
                 .pause
@@ -1460,7 +1460,7 @@ fn reused_nonce_scenario(
                 .unwrap(),
             (1, 0)
         );
-        assert_eq!(upstream.calls("openai", "responses", BODY), 1);
+        assert_eq!(upstream.calls(), 1);
         assert_eq!(case.approvals.0.lock().unwrap().len(), 1);
         upstream
             .pause

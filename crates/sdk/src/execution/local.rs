@@ -166,7 +166,7 @@ pub async fn spawn(
     bounds: &crate::daemon_config::Execution,
     context: commonware_runtime::tokio::Context,
 ) -> std::result::Result<hellas_executor::ExecutorHandle, hellas_executor::ExecutorError> {
-    let mut config = hellas_executor::ExecutorSpawnConfig::new(signer, Default::default());
+    let mut config = hellas_executor::ExecutorSpawnConfig::new(signer, None);
     if let Some(value) = bounds.queue_capacity {
         config.queue_capacity = value;
     }

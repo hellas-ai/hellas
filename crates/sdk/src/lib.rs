@@ -41,8 +41,6 @@ mod remote;
 pub use hellas_gateway as gateway;
 #[cfg(feature = "gateway")]
 mod provider;
-#[cfg(feature = "executor")]
-pub use hellas_executor::{FetchRoute, FetchRouteEntry, FetchRouteRegistry};
 pub use hellas_kernel as kernel;
 #[cfg(feature = "providers")]
 pub use hellas_providers::HttpProviderConfig;

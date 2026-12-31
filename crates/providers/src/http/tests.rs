@@ -1,39 +1,42 @@
 use super::*;
-use hellas_auth::Digest;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hellas_channel::test_support::context;
-use hellas_fetch::{HttpTls, HttpTrustRoots};
-use hellas_rpc::{InputCommitment, JsonBytes};
+use hellas_executor::HttpTransport;
+use hellas_fetch::{HttpTls, HttpTrustRoots, http::HttpResponseEvent};
 use rcgen::generate_simple_self_signed;
 use sha2::{Digest as _, Sha256};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use x509_cert::der::{Decode as _, Encode as _};
 
-async fn server(
-    status: u16,
-    bytes: Vec<u8>,
-    location: Option<String>,
-) -> (
-    HttpFetchRequest,
-    Arc<AtomicUsize>,
-    Arc<AtomicUsize>,
-    tokio::task::JoinHandle<()>,
+fn test_tls() -> (
+    tokio_rustls::TlsAcceptor,
+    rustls::pki_types::CertificateDer<'static>,
 ) {
-    server_with_pause(status, bytes, location, None).await
+    let key = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert = key.cert.der().clone();
+    let private = rustls::pki_types::PrivatePkcs8KeyDer::from(key.signing_key.serialize_der());
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert.clone()], private.into())
+    .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    (acceptor, cert)
 }
 
-async fn server_with_pause(
-    status: u16,
-    bytes: Vec<u8>,
-    location: Option<String>,
-    pause: Option<Arc<tokio::sync::Notify>>,
-) -> (
+type Server = (
     HttpFetchRequest,
     Arc<AtomicUsize>,
     Arc<AtomicUsize>,
     tokio::task::JoinHandle<()>,
-) {
-    server_fixture(status, bytes, location, pause, None, None).await
+);
+
+async fn server(status: u16, bytes: Vec<u8>, location: Option<String>) -> Server {
+    server_fixture(status, bytes, location, None, None, None).await
 }
 
 async fn server_fixture(
@@ -43,14 +46,8 @@ async fn server_fixture(
     pause: Option<Arc<tokio::sync::Notify>>,
     capture: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
     wire_response: Option<(Vec<u8>, bool)>,
-) -> (
-    HttpFetchRequest,
-    Arc<AtomicUsize>,
-    Arc<AtomicUsize>,
-    tokio::task::JoinHandle<()>,
-) {
-    let key = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let cert = key.cert.der().clone();
+) -> Server {
+    let (acceptor, cert) = test_tls();
     let parsed = x509_cert::Certificate::from_der(cert.as_ref()).unwrap();
     let pin = Sha256::digest(
         parsed
@@ -62,16 +59,6 @@ async fn server_fixture(
     .iter()
     .map(|b| format!("{b:02x}"))
     .collect();
-    let private = rustls::pki_types::PrivatePkcs8KeyDer::from(key.signing_key.serialize_der());
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![cert.clone()], private.into())
-    .unwrap();
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!(
         "https://localhost:{}/resource",
@@ -169,19 +156,15 @@ async fn server_fixture(
 async fn rate_limit_is_returned_with_its_body_and_delay_without_retrying() {
     let body = br#"{"error":{"type":"rate_limit"}}"#.to_vec();
     let (request, calls, _, task) = server(429, body.clone(), None).await;
-    let mut response = provider().run(prepared(&request)).await.unwrap();
-    let head = response.head.http.unwrap();
+    let response = send(&provider(), &request, &[]).await.unwrap();
+    let head = &response.head;
     assert_eq!(head.status, 429);
     assert!(
         head.headers
             .contains(&("x-public-marker".into(), "visible".into()))
     );
     assert!(head.headers.contains(&("retry-after".into(), "7".into())));
-    let mut received = Vec::new();
-    while let Some(chunk) = response.stream.next().await {
-        received.extend(chunk.unwrap());
-    }
-    assert_eq!(received, body);
+    assert_eq!(collect(response).await, body);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     task.abort();
 }
@@ -191,14 +174,8 @@ async fn coding_response_can_exceed_the_old_half_megabyte_ceiling() {
     let body = vec![b'x'; 1024 * 1024];
     let (mut request, calls, _, task) = server(200, body.clone(), None).await;
     request.max_response_bytes = hellas_fetch::http::MAX_HTTP_RESPONSE_BYTES;
-    let mut response = provider().run(prepared(&request)).await.unwrap();
-    let mut received = Vec::new();
-    while let Some(chunk) = response.stream.next().await {
-        let chunk = chunk.unwrap();
-        assert!(chunk.len() <= CHUNK_BYTES);
-        received.extend(chunk);
-    }
-    assert_eq!(received, body);
+    let response = send(&provider(), &request, &[]).await.unwrap();
+    assert_eq!(collect(response).await, body);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     task.abort();
 }
@@ -207,9 +184,9 @@ async fn coding_response_can_exceed_the_old_half_megabyte_ceiling() {
 async fn small_stream_delivery_does_not_wait_for_record_capacity_or_eof() {
     let resume = Arc::new(tokio::sync::Notify::new());
     let (request, _, _, server) =
-        server_with_pause(200, b"ab".to_vec(), None, Some(resume.clone())).await;
+        server_fixture(200, b"ab".to_vec(), None, Some(resume.clone()), None, None).await;
     let provider = provider();
-    let mut response = provider.run(prepared(&request)).await.unwrap();
+    let mut response = send(&provider, &request, &[]).await.unwrap();
     let first = response.stream.next().await.unwrap().unwrap();
     assert_eq!(first, b"a");
     resume.notify_one();
@@ -264,7 +241,7 @@ async fn plaintext_requires_both_host_and_address_permission_and_never_injects_c
             context(),
         )
         .unwrap();
-        assert!(provider.run(prepared(&request)).await.is_err());
+        assert!(send(&provider, &request, &[]).await.is_err());
     }
     let policy = HttpEgressPolicy {
         plain_http_hosts: vec!["127.0.0.1".into()],
@@ -296,73 +273,56 @@ async fn plaintext_requires_both_host_and_address_permission_and_never_injects_c
     });
     // An authorised credential header is refused over plaintext before any
     // connection; without one, nothing is resolved.
-    assert!(
-        provider
-            .run(authorised(&request, &["authorization"]))
-            .await
-            .is_err()
-    );
-    let response = provider.run(prepared(&request)).await.unwrap();
+    let replace = ["authorization".to_owned()];
+    let url = request.parsed_url().unwrap();
+    assert!(provider.credentials(&replace, &request, &url).is_err());
+    let response = send(&provider, &request, &[]).await.unwrap();
     // The vendor account's cookies never reach the signed head.
-    let headers = &response.head.http.as_ref().unwrap().headers;
+    let headers = &response.head.headers;
     assert!(headers.contains(&("x-request-id".into(), "7".into())));
     assert!(headers.iter().all(|(name, _)| name != "set-cookie"));
     assert_eq!(collect(response).await, b"ok");
     server.await.unwrap();
 }
 
-fn authority(
-    names: &[&str],
-) -> Option<hellas_rpc::protocol::invocation::fetch::CredentialSelection> {
-    (!names.is_empty()).then(|| {
-        let replace: Vec<String> = names.iter().map(|s| (*s).to_owned()).collect();
-        hellas_rpc::protocol::invocation::fetch::CredentialSelection {
-            resource: hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(
-                b"test-resource",
-            )),
-            operation: 0,
-            private: replace.clone(),
-            response_headers: hellas_fetch::http::PUBLIC_RESPONSE_HEADERS
-                .iter()
-                .map(|s| (*s).into())
-                .chain(["x-public-marker".into(), "x-vendor-account".into()])
-                .collect(),
-            replace,
-        }
-    })
+/// Runs the provider in its bound executor and keeps the raw response, which
+/// the executor would otherwise project.
+struct Tap {
+    provider: HttpFetchProvider,
+    response: std::sync::Mutex<Option<Result<FetchProviderResponse, FetchProviderError>>>,
+}
+impl HttpTransport for Tap {
+    fn run(&self, request: CheckedHttpRequest) -> FetchProviderFuture<'_> {
+        Box::pin(async move {
+            let response = self.provider.run(request).await;
+            *self.response.lock().unwrap() = Some(response);
+            Err(FetchProviderError::failed("kept by the test"))
+        })
+    }
 }
 
-fn prepared(request: &HttpFetchRequest) -> PreparedFetchRequest {
-    authorised(request, &[])
-}
-
-/// A request whose admission authorised the provider to fill `replace`.
-fn authorised(request: &HttpFetchRequest, replace: &[&str]) -> PreparedFetchRequest {
-    let call = FetchCall::new(
-        "http",
-        "request",
-        JsonBytes::new(serde_json::to_vec(request).unwrap()),
-        InputCommitment::from_digest(Digest::from_bytes([1; 32])),
-    )
-    .with_credentials(authority(replace));
-    HttpFetchAdaptorFactory::new()
-        .unwrap()
-        .create(&call)
-        .unwrap()
-        .provider_request
+/// Send one signed request whose admission lets the provider fill `replace`.
+async fn send(
+    provider: &HttpFetchProvider,
+    request: &HttpFetchRequest,
+    replace: &[&str],
+) -> Result<FetchProviderResponse, FetchProviderError> {
+    let tap = Arc::new(Tap {
+        provider: provider.clone(),
+        response: Default::default(),
+    });
+    exchange(tap.clone(), request, replace).await.unwrap();
+    let response = tap.response.lock().unwrap().take();
+    response.expect("the request reached its provider")
 }
 
 #[tokio::test]
 async fn custom_roots_and_spki_deliver_exact_binary_bytes() {
     let bytes = vec![0, 255, 1, 13, 10, 128];
     let (request, calls, _, task) = server(200, bytes.clone(), None).await;
-    let mut response = provider().run(prepared(&request)).await.unwrap();
-    assert_eq!(response.head.http.as_ref().unwrap().status, 200);
-    let mut body = Vec::new();
-    while let Some(chunk) = response.stream.next().await {
-        body.extend(chunk.unwrap());
-    }
-    assert_eq!(body, bytes);
+    let response = send(&provider(), &request, &[]).await.unwrap();
+    assert_eq!(response.head.status, 200);
+    assert_eq!(collect(response).await, bytes);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     task.abort();
 }
@@ -386,7 +346,7 @@ async fn wrong_pin_wrong_roots_and_wrong_hostname_send_no_http_request() {
         context(),
     )
     .unwrap();
-    let response = configured.run(prepared(&valid)).await.unwrap();
+    let response = send(&configured, &valid, &[]).await.unwrap();
     assert_eq!(collect(response).await, b"ok");
     let verification = "TLS certificate verification failed";
     for (request, reason) in [
@@ -397,7 +357,7 @@ async fn wrong_pin_wrong_roots_and_wrong_hostname_send_no_http_request() {
         (wrong_root, verification),
         (wrong_name, verification),
     ] {
-        let error = configured.run(prepared(&request)).await.err().unwrap();
+        let error = send(&configured, &request, &[]).await.err().unwrap();
         assert_eq!(
             error.to_string(),
             format!("fetch provider failed: HTTP upstream: {reason}")
@@ -414,7 +374,9 @@ async fn wrong_pin_wrong_roots_and_wrong_hostname_send_no_http_request() {
 async fn collect(mut response: FetchProviderResponse) -> Vec<u8> {
     let mut body = Vec::new();
     while let Some(chunk) = response.stream.next().await {
-        body.extend(chunk.unwrap());
+        let chunk = chunk.unwrap();
+        assert!(chunk.len() <= CHUNK_BYTES);
+        body.extend(chunk);
     }
     body
 }
@@ -425,7 +387,7 @@ async fn repeated_requests_reuse_https_but_still_validate_each_request() {
     let provider = provider();
     for _ in 0..3 {
         assert_eq!(
-            collect(provider.run(prepared(&request)).await.unwrap()).await,
+            collect(send(&provider, &request, &[]).await.unwrap()).await,
             b"ok"
         );
     }
@@ -433,10 +395,10 @@ async fn repeated_requests_reuse_https_but_still_validate_each_request() {
     assert_eq!(connections.load(Ordering::SeqCst), 1);
     let mut forbidden = request.clone();
     forbidden.url = forbidden.url.replace("localhost", "127.0.0.1");
-    assert!(provider.run(prepared(&forbidden)).await.is_err());
+    assert!(send(&provider, &forbidden, &[]).await.is_err());
     forbidden.url = request.url.clone();
     forbidden.max_response_bytes = 1;
-    let mut capped = provider.run(prepared(&forbidden)).await.unwrap();
+    let mut capped = send(&provider, &forbidden, &[]).await.unwrap();
     let error = capped.stream.next().await.unwrap().unwrap_err();
     assert_eq!(
         error.kind(),
@@ -451,8 +413,8 @@ async fn a_known_oversized_response_signs_its_head_then_stops() {
     use hellas_executor::FetchProviderErrorKind;
     let (mut request, _, _, task) = server(429, b"ok".to_vec(), None).await;
     request.max_response_bytes = 1;
-    let mut response = provider().run(prepared(&request)).await.unwrap();
-    assert_eq!(response.head.http.as_ref().unwrap().status, 429);
+    let mut response = send(&provider(), &request, &[]).await.unwrap();
+    assert_eq!(response.head.status, 429);
     let error = response.stream.next().await.unwrap().unwrap_err();
     assert_eq!(error.kind(), FetchProviderErrorKind::CallerLimit);
     task.abort();
@@ -460,6 +422,14 @@ async fn a_known_oversized_response_signs_its_head_then_stops() {
 
 #[tokio::test]
 async fn client_pools_separate_dns_answers_and_tls_settings_and_evict() {
+    async fn get_ok(client: clients::Client, url: &str) {
+        let response = client.get(url.parse().unwrap()).await.unwrap();
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            "ok"
+        );
+    }
+
     let (mut request, calls, connections, task) = server(200, b"ok".to_vec(), None).await;
     let valid_tls = request.tls.clone();
     let url = request.parsed_url().unwrap();
@@ -468,18 +438,7 @@ async fn client_pools_separate_dns_answers_and_tls_settings_and_evict() {
     let clients = clients::Clients::default();
     for addresses in [vec![address, other], vec![other, address, address]] {
         let client = clients.get(&request, &url, addresses).unwrap();
-        assert_eq!(
-            client
-                .get(url.as_str().parse().unwrap())
-                .await
-                .unwrap()
-                .into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes(),
-            "ok"
-        );
+        get_ok(client, url.as_str()).await;
     }
     assert_eq!(
         connections.load(Ordering::SeqCst),
@@ -510,18 +469,7 @@ async fn client_pools_separate_dns_answers_and_tls_settings_and_evict() {
     let before = connections.load(Ordering::SeqCst);
     request.tls = valid_tls;
     let client = clients.get(&request, &url, vec![address, other]).unwrap();
-    assert_eq!(
-        client
-            .get(url.as_str().parse().unwrap())
-            .await
-            .unwrap()
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes(),
-        "ok"
-    );
+    get_ok(client, url.as_str()).await;
     assert_eq!(connections.load(Ordering::SeqCst), before + 1);
     task.abort();
 }
@@ -530,8 +478,8 @@ async fn client_pools_separate_dns_answers_and_tls_settings_and_evict() {
 async fn redirects_are_returned_without_following_them() {
     let (target, target_calls, _, target_task) = server(200, b"private".to_vec(), None).await;
     let (origin, origin_calls, _, origin_task) = server(302, vec![], Some(target.url)).await;
-    let response = provider().run(prepared(&origin)).await.unwrap();
-    assert_eq!(response.head.http.unwrap().status, 302);
+    let response = send(&provider(), &origin, &[]).await.unwrap();
+    assert_eq!(response.head.status, 302);
     assert_eq!(origin_calls.load(Ordering::SeqCst), 1);
     assert_eq!(target_calls.load(Ordering::SeqCst), 0);
     origin_task.abort();
@@ -549,40 +497,15 @@ async fn generic_signed_heads_keep_end_to_end_fields() {
     let (not_modified, _, _, not_modified_task) = server(304, vec![], None).await;
     let (get, _, _, get_task) = server(200, b"representation".to_vec(), None).await;
     for (request, expected) in [(not_modified, Some("0")), (get, None)] {
-        let head = provider()
-            .run(prepared(&request))
-            .await
-            .unwrap()
-            .head
-            .http
-            .unwrap();
+        let head = send(&provider(), &request, &[]).await.unwrap().head;
         assert_eq!(content_length(&head.headers), expected);
     }
     // A HEAD response reaches the signed events with its length intact.
     let (mut head_request, _, _, head_task) =
         server(302, b"representation".to_vec(), Some("/next".into())).await;
     head_request.method = "HEAD".into();
-    let call = FetchCall::new(
-        "http",
-        "request",
-        JsonBytes::new(serde_json::to_vec(&head_request).unwrap()),
-        InputCommitment::from_digest(Digest::from_bytes([1; 32])),
-    );
-    let session = HttpFetchAdaptorFactory::new()
-        .unwrap()
-        .create(&call)
-        .unwrap();
-    let mut projector = session.projector;
-    let response = provider().run(session.provider_request).await.unwrap();
-    let projected = projector.begin(response.head).unwrap();
-    let ProjectedFetch::Event(bytes) = &projected[0] else {
-        panic!("expected a signed head event");
-    };
-    let OutputEvent::Adaptor(AdaptorEvent::Http(HttpResponseEvent::Head { headers, .. })) =
-        hellas_rpc::fetch::decode_fetch_event_payload(bytes).unwrap()
-    else {
-        panic!("expected an HTTP head event");
-    };
+    let exchange = signed_exchange(&provider(), &head_request, &[]).await;
+    let headers = exchange.unwrap().delivered(&head_request).headers;
     assert_eq!(content_length(&headers), Some("14"));
     for (name, value) in [
         ("location", "/next"),
@@ -620,11 +543,11 @@ async fn generic_signed_heads_keep_end_to_end_fields() {
 async fn signed_response_size_and_default_private_address_denial_are_enforced() {
     let (mut request, calls, _, task) = server(200, vec![42; 100], None).await;
     let public = HttpFetchProvider::new(HttpEgressPolicy::default(), vec![], context()).unwrap();
-    assert!(public.run(prepared(&request)).await.is_err());
+    assert!(send(&public, &request, &[]).await.is_err());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     request.max_response_bytes = 16;
-    let mut response = provider().run(prepared(&request)).await.unwrap();
-    let head = response.head.http.unwrap();
+    let mut response = send(&provider(), &request, &[]).await.unwrap();
+    let head = response.head;
     assert_eq!(head.status, 200);
     assert!(
         !head
@@ -734,11 +657,17 @@ async fn signed_exchange(
     request: &HttpFetchRequest,
     replace: &[&str],
 ) -> Result<SignedExchange, Box<dyn std::error::Error>> {
+    exchange(Arc::new(provider.clone()), request, replace).await
+}
+
+async fn exchange(
+    transport: Arc<dyn HttpTransport>,
+    request: &HttpFetchRequest,
+    replace: &[&str],
+) -> Result<SignedExchange, Box<dyn std::error::Error>> {
     use hellas_auth::ProducerSigningKey;
     use hellas_channel::work::{Admitted, WorkBackend, admission::WorkAdmission};
-    use hellas_executor::{
-        Executor, ExecutorSpawnConfig, FetchRoute, FetchRouteEntry, FetchRouteRegistry,
-    };
+    use hellas_executor::{BoundHttpRoute, Executor, ExecutorSpawnConfig};
     use hellas_rpc::fetch::{FetchTarget, build_input_events_with_retention};
     use hellas_rpc::protocol::invocation::{Admission, fetch};
     use hellas_rpc::{Assurance, Retention};
@@ -750,15 +679,25 @@ async fn signed_exchange(
     let [Admission::Fetch { admission }] = policy.admissions.as_mut_slice() else {
         panic!("Fetch fixture")
     };
-    let target = if let Some(selection) = authority(replace) {
-        let url = request.parsed_url()?;
+    (admission.limits, policy.limits.max_output_bytes) = hellas_rpc::http_fetch::response_bounds()?;
+    // Longer than any of the provider's own time limits.
+    policy.limits.execution_timeout_ms = 3_600_000;
+    let url = request.parsed_url()?;
+    let target = if !replace.is_empty() {
         let mut op = hellas_fetch::resource::Operation::plain(&request.method, url.path(), 0, &[]);
         op.max_response_bytes = request.max_response_bytes;
-        op.replace = selection.replace;
-        op.response_headers = selection.response_headers;
+        op.replace = replace.iter().map(|name| (*name).into()).collect();
+        op.response_headers = hellas_fetch::http::PUBLIC_RESPONSE_HEADERS
+            .iter()
+            .copied()
+            .chain(["x-public-marker", "x-vendor-account"])
+            .map(Into::into)
+            .collect();
+        let resource =
+            hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"test-resource"));
         admission.route = fetch::FetchRoutePolicy::sealed_route("http", "request")?;
         admission.resource = Some(Box::new(fetch::SharedResource {
-            resource: selection.resource,
+            resource,
             terms: hellas_fetch::HttpResource {
                 origin: url.origin().ascii_serialization(),
                 tls: request.tls.clone(),
@@ -766,12 +705,12 @@ async fn signed_exchange(
             },
         }));
         FetchTarget::Resource {
-            resource: selection.resource,
+            resource,
             operation: 0,
         }
     } else {
-        admission.route =
-            fetch::FetchRoutePolicy::open_fetch(request.tls.is_some(), vec!["localhost".into()]);
+        let host = url.host_str().ok_or("missing host")?.to_owned();
+        admission.route = fetch::FetchRoutePolicy::open_fetch(false, vec![host]);
         FetchTarget::Generic
     };
     let contract = admission.contract.clone();
@@ -793,18 +732,15 @@ async fn signed_exchange(
         [7; 32],
     )?;
     let facts = policy.admit(&prepared, &buyer.public_key())?;
-    let mut routes = FetchRouteRegistry::new();
-    routes.register(
-        FetchRoute::new("http", "request"),
-        FetchRouteEntry::new(
-            Arc::new(provider.clone()),
-            Arc::new(HttpFetchAdaptorFactory::new()?),
-        )?,
-    )?;
     let seller = Arc::new(seller);
-    let executor =
-        Executor::spawn_configured(ExecutorSpawnConfig::new(seller.clone(), routes), context())
-            .await?;
+    let executor = Executor::spawn_configured(
+        ExecutorSpawnConfig::new(
+            seller.clone(),
+            Some(BoundHttpRoute::new("http", "request", transport)?),
+        ),
+        context(),
+    )
+    .await?;
     let admitted = Admitted::checked(
         prepared.clone(),
         &policy,
@@ -829,23 +765,9 @@ async fn signed_exchange(
 
 #[tokio::test]
 async fn signed_204_accepts_an_origin_length_without_a_body() {
-    let (mut request, _, _, server) = server_fixture(
-        204,
-        vec![],
-        None,
-        None,
-        None,
-        Some((
-            b"HTTP/1.1 204 No Content\r\nContent-Length: 100\r\n\r\n".to_vec(),
-            true,
-        )),
-    )
-    .await;
-    request.max_response_bytes = 2;
-    let delivered = signed_exchange(&provider(), &request, &[])
-        .await
-        .unwrap()
-        .delivered(&request);
+    let reply = b"HTTP/1.1 204 No Content\r\nContent-Length: 100\r\n\r\n";
+    let (request, exchange, server) = signed_reply_for("GET", 2, reply, true).await;
+    let delivered = exchange.delivered(&request);
     assert_eq!(delivered.status, 204);
     assert!(delivered.body.is_empty());
     assert!(delivered.headers.is_empty());
@@ -872,14 +794,8 @@ async fn only_head_and_not_modified_sign_a_representation_length() {
             false,
         ),
     ] {
-        let (mut request, _, _, task) =
-            server_fixture(200, vec![], None, None, None, Some((reply.to_vec(), true))).await;
-        request.method = method.into();
-        request.max_response_bytes = 1;
-        let response = signed_exchange(&provider(), &request, &[])
-            .await
-            .unwrap()
-            .delivered(&request);
+        let (request, exchange, task) = signed_reply_for(method, 1, reply, true).await;
+        let response = exchange.delivered(&request);
         assert!(response.body.is_empty());
         assert_eq!(
             response
@@ -910,17 +826,8 @@ async fn representation_lengths_are_normalized_or_fail_before_the_head_is_signed
             ("Content-Length: ", None),
         ] {
             let reply = format!("HTTP/1.1 {status} Test\r\n{fields}\r\n\r\n");
-            let (mut request, _, _, task) = server_fixture(
-                200,
-                vec![],
-                None,
-                None,
-                None,
-                Some((reply.into_bytes(), true)),
-            )
-            .await;
-            request.method = method.into();
-            let exchange = signed_exchange(&provider(), &request, &[]).await.unwrap();
+            let (request, exchange, task) =
+                signed_reply_for(method, 4096, reply.as_bytes(), true).await;
             if let Some(expected) = expected {
                 assert_eq!(
                     exchange.delivered(&request).headers,
@@ -942,13 +849,8 @@ async fn representation_lengths_are_normalized_or_fail_before_the_head_is_signed
 #[tokio::test]
 async fn signed_chunked_response_uses_the_decoded_bytes_and_omits_the_overridden_length() {
     let reply = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 100\r\n\r\n1\r\no\r\n1\r\nk\r\n0\r\n\r\n";
-    let (mut request, _, _, server) =
-        server_fixture(200, vec![], None, None, None, Some((reply.to_vec(), true))).await;
-    request.max_response_bytes = 2;
-    let delivered = signed_exchange(&provider(), &request, &[])
-        .await
-        .unwrap()
-        .delivered(&request);
+    let (request, exchange, server) = signed_reply_for("GET", 2, reply, true).await;
+    let delivered = exchange.delivered(&request);
     assert_eq!(delivered.status, 200);
     assert_eq!(delivered.body, b"ok");
     assert_eq!(delivered.framing, HttpFraming::ChunkedTerminator);
@@ -962,7 +864,22 @@ async fn signed_chunked_response_uses_the_decoded_bytes_and_omits_the_overridden
 }
 
 async fn signed_reply(reply: &[u8], close_notify: bool) -> (HttpFetchRequest, SignedExchange) {
-    let (request, calls, _, task) = server_fixture(
+    let (request, exchange, task) = signed_reply_for("GET", 4096, reply, close_notify).await;
+    task.abort();
+    (request, exchange)
+}
+
+async fn signed_reply_for(
+    method: &str,
+    cap: u32,
+    reply: &[u8],
+    close_notify: bool,
+) -> (
+    HttpFetchRequest,
+    SignedExchange,
+    tokio::task::JoinHandle<()>,
+) {
+    let (mut request, calls, _, task) = server_fixture(
         200,
         vec![],
         None,
@@ -971,10 +888,11 @@ async fn signed_reply(reply: &[u8], close_notify: bool) -> (HttpFetchRequest, Si
         Some((reply.to_vec(), close_notify)),
     )
     .await;
+    request.method = method.into();
+    request.max_response_bytes = cap;
     let exchange = signed_exchange(&provider(), &request, &[]).await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    task.abort();
-    (request, exchange)
+    (request, exchange, task)
 }
 
 #[tokio::test]
@@ -1054,8 +972,8 @@ async fn dropping_the_response_stream_aborts_the_upstream_request() {
         let mut byte = [0_u8; 1];
         socket.read(&mut byte).await
     });
-    let response = provider.run(prepared(&request)).await.unwrap();
-    assert_eq!(response.head.http.as_ref().unwrap().status, 200);
+    let response = send(&provider, &request, &[]).await.unwrap();
+    assert_eq!(response.head.status, 200);
     assert!(!upstream.is_finished());
     drop(response);
     let read = tokio::select! {
@@ -1070,9 +988,13 @@ async fn dropping_the_response_stream_aborts_the_upstream_request() {
 #[tokio::test]
 async fn a_refused_plaintext_connection_reports_the_socket_error() {
     let (listener, provider, mut request) = plaintext_origin().await;
+    // Bound without listening: it refuses, and no other test can take the port.
+    let address = listener.local_addr().unwrap();
     drop(listener);
+    let refusing = tokio::net::TcpSocket::new_v4().unwrap();
+    refusing.bind(address).unwrap();
     request.url.push_str("?token=private");
-    let error = provider.run(prepared(&request)).await.err().unwrap();
+    let error = send(&provider, &request, &[]).await.err().unwrap();
     assert_eq!(
         error.kind(),
         hellas_executor::FetchProviderErrorKind::Unavailable
@@ -1093,7 +1015,7 @@ async fn a_malformed_head_is_a_provider_fault() {
             .await
             .unwrap();
     };
-    let (_, response) = tokio::join!(upstream, provider.run(prepared(&request)));
+    let (_, response) = tokio::join!(upstream, send(&provider, &request, &[]));
     let error = response.err().unwrap();
     assert_eq!(
         error.kind(),
@@ -1133,7 +1055,7 @@ async fn an_upstream_that_never_sends_a_head_fails_at_the_head_limit() {
         received.send(()).unwrap();
         std::future::pending::<()>().await;
     });
-    let call = tokio::spawn(async move { provider.run(prepared(&request)).await.map(|_| ()) });
+    let call = tokio::spawn(async move { send(&provider, &request, &[]).await.map(|_| ()) });
     request_read.await.unwrap();
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(599)).await;
@@ -1172,7 +1094,7 @@ async fn configured_silence_timeout_applies_between_body_chunks() {
             .unwrap();
         socket
     });
-    let mut response = provider.run(prepared(&request)).await.unwrap();
+    let mut response = send(&provider, &request, &[]).await.unwrap();
     let _socket = upstream.await.unwrap();
     assert_eq!(response.stream.next().await.unwrap().unwrap().len(), 1);
     tokio::time::pause();
@@ -1512,8 +1434,7 @@ async fn provider_injects_secret_without_disclosing_it_to_the_buyer() {
     let mut substituted = request.clone();
     substituted.tls.as_mut().unwrap().roots = HttpTrustRoots::WebPki;
     assert!(
-        provider
-            .run(authorised(&substituted, &["authorization"]))
+        send(&provider, &substituted, &["authorization"])
             .await
             .is_err()
     );
@@ -1567,8 +1488,7 @@ async fn provider_injects_secret_without_disclosing_it_to_the_buyer() {
     let mut forbidden = request.clone();
     forbidden.headers = vec![("authorization".into(), "buyer override".into())];
     assert!(
-        provider
-            .run(authorised(&forbidden, &["authorization"]))
+        signed_exchange(&provider, &forbidden, &["authorization"])
             .await
             .is_err()
     );
@@ -1601,7 +1521,7 @@ async fn authorised_headers(replace: &[&str]) -> String {
     )
     .unwrap();
     assert_eq!(
-        collect(provider.run(authorised(&request, replace)).await.unwrap()).await,
+        collect(send(&provider, &request, replace).await.unwrap()).await,
         b"ok"
     );
     let headers = String::from_utf8(captured.recv().await.unwrap()).unwrap();
@@ -1656,8 +1576,8 @@ async fn an_unknown_oversized_response_ends_with_typed_caller_limit() {
     )
     .await;
     request.max_response_bytes = 1;
-    let mut response = provider().run(prepared(&request)).await.unwrap();
-    assert_eq!(response.head.http.unwrap().status, 200);
+    let mut response = send(&provider(), &request, &[]).await.unwrap();
+    assert_eq!(response.head.status, 200);
     let error = response.stream.next().await.unwrap().unwrap_err();
     assert_eq!(
         error.kind(),
@@ -1690,7 +1610,7 @@ async fn the_signed_byte_limit_admits_its_own_size_and_cuts_one_more() {
         for size in [LIMIT - 1, LIMIT] {
             let (mut request, _, _, task) = fixture(size, chunked).await;
             request.max_response_bytes = LIMIT;
-            let response = provider().run(prepared(&request)).await.unwrap();
+            let response = send(&provider(), &request, &[]).await.unwrap();
             assert_eq!(
                 collect(response).await,
                 body(size),
@@ -1700,8 +1620,8 @@ async fn the_signed_byte_limit_admits_its_own_size_and_cuts_one_more() {
         }
         let (mut request, _, _, task) = fixture(LIMIT + 1, chunked).await;
         request.max_response_bytes = LIMIT;
-        let mut response = provider().run(prepared(&request)).await.unwrap();
-        assert_eq!(response.head.http.as_ref().unwrap().status, 200);
+        let mut response = send(&provider(), &request, &[]).await.unwrap();
+        assert_eq!(response.head.status, 200);
         let mut delivered = 0;
         let error = loop {
             match response.stream.next().await {
@@ -1744,18 +1664,7 @@ async fn held_token_endpoint(
     tokio::sync::mpsc::UnboundedReceiver<String>,
     tokio::task::JoinHandle<()>,
 ) {
-    let key = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let cert = key.cert.der().clone();
-    let private = rustls::pki_types::PrivatePkcs8KeyDer::from(key.signing_key.serialize_der());
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![cert.clone()], private.into())
-    .unwrap();
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let (acceptor, cert) = test_tls();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!(
         "https://localhost:{}",
@@ -1905,13 +1814,7 @@ async fn oauth_refreshes_ahead_of_expiry_and_writes_rotation_back_to_the_store()
     .unwrap();
     let mut sent = Vec::new();
     for _ in 0..3 {
-        collect(
-            provider
-                .run(authorised(&request, &["authorization"]))
-                .await
-                .unwrap(),
-        )
-        .await;
+        collect(send(&provider, &request, &["authorization"]).await.unwrap()).await;
         let headers = String::from_utf8(captured.recv().await.unwrap()).unwrap();
         let header = headers
             .lines()

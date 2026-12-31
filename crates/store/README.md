@@ -29,13 +29,12 @@ hellas store --content-config content.toml index
 
 Local lower files stay in place. Walks exclude cache debris and symlinks; indexing refuses FIFOs and devices. Require mode refuses missing or stale records without hashing.
 Resume mode hashes changed identities; `index --recheck` forces verification.
-The owner-only index lives at `upper/fastresume.bin`. It caches verified work;
-trusted file identity and the opened descriptor still determine validity. A
-damaged index is ignored. One written before the index had a checksum is
-replaced on the first start or partial `store index`, carrying any not-yet-rehashed
-identities forward as unverified pending entries under the new checksum so each
-file is hashed once more, in require mode too. Stored objects are never deleted
-because the index disagrees with them, only after their bytes have been hashed again.
+The owner-only index at `upper/fastresume.bin` caches verified work. Only
+checksummed version 2 indexes are accepted. After upgrading from an older
+index, run `hellas store --content-config <file> index` before starting with
+`index = "require"`. Each record must still match the identity of the opened
+file. A mismatch alone never deletes a stored object. The store hashes its
+bytes again before deciding whether to delete it.
 Keep the upper and its ancestors private and stable. Lower files are assumed
 immutable: an independent writer holding the same inode can change its bytes.
 

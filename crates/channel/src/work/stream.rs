@@ -46,14 +46,51 @@ impl TranscriptSize {
     }
 
     fn encoded_len(self) -> Result<usize, PaidWorkError> {
-        let mut header = hellas_rpc::value::DagCborEncoder::new();
-        header.array(self.events);
         self.members
-            .checked_add(header.into_bytes().len())
+            .checked_add(transcript_header(self.events))
             .ok_or(PaidWorkError::Overflow {
                 field: "transcript length",
             })
     }
+}
+
+fn transcript_header(events: u64) -> usize {
+    let mut header = hellas_rpc::value::DagCborEncoder::new();
+    header.array(events);
+    header.into_bytes().len()
+}
+
+/// The size of the frame that carries one event as its whole transcript.
+fn frame_len(envelope: usize, terminal: bool) -> usize {
+    let transcript = vec![0; transcript_header(1) + envelope];
+    let outcome = if terminal {
+        work_stream_event::Outcome::Terminal(hellas_rpc::pb::work::WorkStreamTerminal {
+            result: vec![0; WorkResult::ENCODED_SIZE],
+            provider_signature: vec![0; Sig::LENGTH],
+            terminal_transcript: transcript,
+        })
+    } else {
+        work_stream_event::Outcome::Prefix(transcript)
+    };
+    WorkStreamEvent {
+        outcome: Some(outcome),
+    }
+    .encoded_len()
+}
+
+/// What a grant's delivery cache reserves for one event: its payload as a CBOR
+/// integer array, at most two bytes per byte, and its envelope.
+pub fn grant_event_bytes(payload: usize) -> usize {
+    payload.saturating_mul(2).saturating_add(1024)
+}
+
+/// Bounds a result by the frames that deliver it, and by what `cache_charge`
+/// reserves for each event where a grant retains them.
+pub fn output_budget(
+    facts: AdmissionFacts,
+    cache_charge: Option<fn(usize) -> usize>,
+) -> Result<output::OutputBudget, output::OutputError> {
+    output::OutputBudget::new(facts, frame_len, cache_charge)
 }
 
 // The terminal authenticates the complete stream without repeating it in one frame.
