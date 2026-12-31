@@ -13,7 +13,6 @@ use hellas_channel::{
     },
 };
 use hellas_fetch::{
-    HttpAdaptorVersion::{V0_0_3 as V3, V0_0_4 as V4},
     HttpResource, HttpTls, HttpTrustRoots,
     outcome::{Payment, Tokens},
     profile::Profile,
@@ -163,7 +162,7 @@ fn request(max_response_bytes: u32) -> HttpFetchRequest {
 }
 
 /// A signed job: open egress, or one sealed operation whose `authorization`
-/// the seller fills. Its policy admits the same terms under both contracts.
+/// the seller fills. Its policy admits the same terms under a second contract.
 struct Job {
     policy: InvocationPolicy,
     commitment: String,
@@ -171,12 +170,12 @@ struct Job {
 }
 fn job(
     sealed: bool,
-    version: HttpAdaptorVersion,
     nonce: u8,
     http: &HttpFetchRequest,
     edit: impl FnOnce(&mut FetchAdmission, &mut Limits),
 ) -> Job {
-    let contract = FetchContract::http_for(version).unwrap();
+    let contract = FetchContract::http().unwrap();
+    let other = FetchContract::new(contract.adaptor(), "another-driver").unwrap();
     let (limits, max_output_bytes) = hellas_rpc::http_fetch::response_bounds().unwrap();
     let (target, route, resource) = if sealed {
         let mut operation = Operation::plain("POST", "/v1", 1024, &[]);
@@ -216,10 +215,10 @@ fn job(
     };
     edit(&mut admission, &mut limits);
     let policy = InvocationPolicy {
-        admissions: [HttpAdaptorVersion::V0_0_4, HttpAdaptorVersion::V0_0_3]
-            .map(|version| Admission::Fetch {
+        admissions: [contract.clone(), other]
+            .map(|contract| Admission::Fetch {
                 admission: FetchAdmission {
-                    contract: FetchContract::http_for(version).unwrap(),
+                    contract,
                     ..admission.clone()
                 },
             })
@@ -260,17 +259,11 @@ fn open_job() -> Job {
     bounded_job(|_, _| {})
 }
 fn bounded_job(edit: impl FnOnce(&mut FetchAdmission, &mut Limits)) -> Job {
-    job(
-        false,
-        HttpAdaptorVersion::CURRENT,
-        1,
-        &request(4096),
-        |fetch, limits| {
-            // A sealed route admits bounds an open one must refuse.
-            fetch.route = FetchRoutePolicy::sealed_route("http", "fetch").unwrap();
-            edit(fetch, limits);
-        },
-    )
+    job(false, 1, &request(4096), |fetch, limits| {
+        // A sealed route admits bounds an open one must refuse.
+        fetch.route = FetchRoutePolicy::sealed_route("http", "fetch").unwrap();
+        edit(fetch, limits);
+    })
 }
 
 fn config(route: Option<BoundHttpRoute>) -> ExecutorSpawnConfig {
@@ -367,7 +360,7 @@ async fn bound_http_route_preserves_caps_cancellation_and_one_terminal() {
     type Case<'a> = (Upstream, u32, Outcome, Option<&'a [u8]>);
     let usage = br#"{"usage":{"prompt_tokens":3,"completion_tokens":2}}"#;
     let mut keys = std::collections::HashSet::new();
-    for (sealed, version) in [(false, V3), (false, V4), (true, V3), (true, V4)] {
+    for sealed in [false, true] {
         // A sealed operation signs only the response headers it lists.
         let tag = labelled("x-request-id", "7");
         let label = if sealed {
@@ -394,7 +387,7 @@ async fn bound_http_route_preserves_caps_cancellation_and_one_terminal() {
         ];
         for (index, (upstream, limit, outcome, expected)) in cases.into_iter().enumerate() {
             let http = request(limit);
-            let job = job(sealed, version, keys.len() as u8, &http, |_, _| {});
+            let job = job(sealed, keys.len() as u8, &http, |_, _| {});
             let upstream = Arc::new(upstream);
             let executor = executor(Some(route(&upstream))).await;
             let published = Arc::new(AtomicUsize::new(0));
@@ -406,7 +399,7 @@ async fn bound_http_route_preserves_caps_cancellation_and_one_terminal() {
             });
             let events = execute(&executor, &job, paid(), progress).await.unwrap();
             let output = job.completed_once(&events);
-            let case = format!("sealed={sealed} {version:?} case {index}");
+            let case = format!("sealed={sealed} case {index}");
             assert_eq!(output.outcome, outcome, "{case}");
             assert_eq!(body(&output).as_deref(), expected, "{case}");
             assert_eq!(published.load(SeqCst), events.len() - 1, "{case}");
@@ -414,8 +407,7 @@ async fn bound_http_route_preserves_caps_cancellation_and_one_terminal() {
                 let profile = Profile::OpenaiChatV1 {
                     max_output_tokens: 8,
                 };
-                let read = ExchangeReader::verified_for(
-                    version,
+                let read = ExchangeReader::verified(
                     Some(&profile),
                     sealed,
                     http_events(&output).unwrap(),
@@ -527,7 +519,7 @@ async fn an_unserved_fetch_is_refused_before_its_grant_is_charged() {
     let serving = executor(Some(route(&idle))).await;
     let bind = |service, method| BoundHttpRoute::new(service, method, idle.clone()).unwrap();
     let mut unsupported = route(&idle);
-    unsupported.environments = [ContentId::from_bytes([9; 32]); 2];
+    unsupported.environment = ContentId::from_bytes([9; 32]);
     let job = open_job();
     let key = BackendKey::of(&job.prepared).unwrap();
     for (route, reservable) in [
@@ -551,34 +543,30 @@ async fn an_unserved_fetch_is_refused_before_its_grant_is_charged() {
 async fn dispatch_is_bound_to_the_signed_contract_operation_and_header_policy() {
     let upstream = Arc::new(labelled("x-request-id", "7"));
     let executor = executor(Some(route(&upstream))).await;
-    let sealed = |version, label: Option<&str>| {
-        job(true, version, 1, &request(4096), |fetch, _| {
+    let sealed = |label: Option<&str>| {
+        job(true, 1, &request(4096), |fetch, _| {
             let terms = &mut fetch.resource.as_mut().unwrap().terms;
             let headers = &mut terms.operations[0].response_headers;
             headers.extend(label.map(Into::into));
         })
     };
-    let v3 = sealed(HttpAdaptorVersion::V0_0_3, None);
-    let v4 = sealed(HttpAdaptorVersion::V0_0_4, None);
+    let plain = sealed(None);
     let selected = |job: &Job, edit: fn(&mut FetchSelection)| {
         let mut selection = job.facts().fetch().unwrap();
         edit(&mut selection);
         (job.policy.accepted_fetch(&job.prepared, selection)).unwrap()
     };
-    // The route supports both contracts, but not one signed as the other.
-    for job in [&v3, &v4] {
-        let other_contract = selected(job, |selection| selection.admission ^= 1);
-        refused(&executor, &executor, job, other_contract).await;
-        let other_operation = selected(job, |selection| {
-            let FetchProduct::Resource { operation, .. } = &mut selection.product else {
-                panic!("a sealed operation")
-            };
-            *operation = 1;
-        });
-        refused(&executor, &executor, job, other_operation).await;
-    }
+    let other_contract = selected(&plain, |selection| selection.admission = 1);
+    refused(&executor, &executor, &plain, other_contract).await;
+    let other_operation = selected(&plain, |selection| {
+        let FetchProduct::Resource { operation, .. } = &mut selection.product else {
+            panic!("a sealed operation")
+        };
+        *operation = 1;
+    });
+    refused(&executor, &executor, &plain, other_operation).await;
     // Only the sealed route differs between the two admissions.
-    let mut routes = sealed(HttpAdaptorVersion::V0_0_4, None);
+    let mut routes = sealed(None);
     for (service, method) in [("other", "fetch"), ("http", "other")] {
         let Admission::Fetch { mut admission } = routes.policy.admissions[0].clone() else {
             unreachable!()
@@ -591,11 +579,11 @@ async fn dispatch_is_bound_to_the_signed_contract_operation_and_header_policy() 
         refused(&executor, &executor, &routes, other_route).await;
     }
     // The same operation under another header policy is another admission.
-    let labels = sealed(HttpAdaptorVersion::V0_0_4, Some("x-request-id"));
-    refused(&executor, &executor, &labels, v4.facts()).await;
+    let labels = sealed(Some("x-request-id"));
+    refused(&executor, &executor, &labels, plain.facts()).await;
     assert!(upstream.sent.lock().unwrap().is_empty());
     for (job, outcome) in [
-        (&v4, Outcome::Failed(FailureReason::Execution)),
+        (&plain, Outcome::Failed(FailureReason::Execution)),
         (&labels, Outcome::Succeeded),
     ] {
         let events = execute(&executor, job, paid(), unread()).await.unwrap();

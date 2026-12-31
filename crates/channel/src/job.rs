@@ -410,19 +410,13 @@ fn payable(
     if facts.capacity_domain == CapacityDomain::Gpu {
         return output.is_success();
     }
-    let Some(Ok((admission, operation))) = facts.fetch().map(|selection| selection.resolve(policy))
-    else {
-        return false;
-    };
-    let Some(version) = hellas_fetch::HttpAdaptorVersion::parse(admission.contract.adaptor())
-    else {
+    let Some(Ok((_, operation))) = facts.fetch().map(|selection| selection.resolve(policy)) else {
         return false;
     };
     http_events(output)
         .ok()
         .and_then(|events| {
-            hellas_fetch::usage::ExchangeReader::verified_for(
-                version,
+            hellas_fetch::usage::ExchangeReader::verified(
                 operation.and_then(|op| op.profile.as_ref()),
                 operation.is_some_and(|op| !op.replace.is_empty()),
                 events,

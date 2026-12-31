@@ -13,24 +13,8 @@ pub const FETCH_EVALUATOR: &str = "hellas/fetch-0.0.2";
 const DOMAIN: &str = "hellas.fetch.contract.v1";
 pub const MAX_FETCH_CONTRACT_BYTES: usize = 8 * 1024;
 
-const HTTP_SCHEMA_V2: &str = "hellas.fetch.schema.http.v2";
-const HTTP_SCHEMA_V3: &str = "hellas.fetch.schema.http.v3";
-const JSON_SCHEMA_V2: &str = "http_v2";
-const JSON_SCHEMA_V3: &str = "http_v3";
-
-/// Exact `(cbor_schema, json_schema)` pair bound to a Fetch adaptor version.
-///
-/// `http-0.0.4` (`HTTP_ADAPTOR`) uses `http_v3` / `hellas.fetch.schema.http.v3`
-/// so pre-upgrade `http_v2`-only nodes (`66528a61`) fail closed decoding a v4
-/// contract or offer before funding, while `http-0.0.3` retains `http_v2` /
-/// `hellas.fetch.schema.http.v2` byte-for-byte.
-fn schema_for_adaptor(adaptor: &str) -> (&'static str, &'static str) {
-    if adaptor == hellas_fetch::HTTP_ADAPTOR {
-        (HTTP_SCHEMA_V3, JSON_SCHEMA_V3)
-    } else {
-        (HTTP_SCHEMA_V2, JSON_SCHEMA_V2)
-    }
-}
+const CBOR_SCHEMA: &str = "hellas.fetch.schema.http.v3";
+const JSON_SCHEMA: &str = "http_v3";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FetchContract {
@@ -55,17 +39,19 @@ impl FetchContract {
         })
     }
 
-    /// The HTTP contract for the current adaptor version ([`hellas_fetch::HTTP_ADAPTOR`]).
+    /// The HTTP contract this build speaks ([`hellas_fetch::HTTP_ADAPTOR`]).
     /// Its adaptor version covers the outcome table, the vendor profiles' error
     /// codes, the wire rules, and raw exchange-usage parsing, so buyer and
     /// seller classify an exchange alike exactly when their manifest ids match.
     pub fn http() -> Result<Self, CanonicalDecodeError> {
-        Self::http_for(hellas_fetch::HttpAdaptorVersion::CURRENT)
+        Self::new(
+            hellas_fetch::HTTP_ADAPTOR,
+            "https-request-roots-and-spki-no-redirect-0.0.2",
+        )
     }
 
-    /// Returns the first Fetch adaptor in `policy` whose contract is not this
-    /// release's current HTTP Fetch contract ([`Self::http`]).
-    pub fn legacy_in_policy(
+    /// The first adaptor in `policy` whose contract this build does not speak.
+    pub fn unsupported_in(
         policy: &super::invocation::InvocationPolicy,
     ) -> Result<Option<&str>, CanonicalDecodeError> {
         let current = Self::http()?.manifest_id();
@@ -77,18 +63,6 @@ impl FetchContract {
             }
             _ => None,
         }))
-    }
-
-    /// The HTTP contract for a specific supported adaptor version (e.g., to
-    /// reproduce or verify legacy `"http-0.0.3"` contracts alongside current
-    /// `"http-0.0.4"` ones).
-    pub fn http_for(
-        version: hellas_fetch::HttpAdaptorVersion,
-    ) -> Result<Self, CanonicalDecodeError> {
-        Self::new(
-            version.as_str(),
-            "https-request-roots-and-spki-no-redirect-0.0.2",
-        )
     }
 
     pub fn adaptor(&self) -> &str {
@@ -105,7 +79,7 @@ impl FetchContract {
         encoder.array(6);
         encoder.str(DOMAIN);
         encoder.str(self.adaptor());
-        encoder.str(schema_for_adaptor(self.adaptor()).0);
+        encoder.str(CBOR_SCHEMA);
         encoder.str(&self.driver);
         encoder.u64(0);
         encoder.str("");
@@ -121,7 +95,7 @@ impl FetchContract {
         decoder.expect_str(DOMAIN)?;
         let adaptor = decoder.str()?;
         let schema = decoder.str()?;
-        if schema != schema_for_adaptor(adaptor).0 {
+        if schema != CBOR_SCHEMA {
             return Err(invalid("unknown Fetch contract schema"));
         }
         let driver = decoder.str()?;
@@ -158,7 +132,7 @@ impl Serialize for FetchContract {
         use serde::ser::SerializeStruct as _;
         let mut value = serializer.serialize_struct("FetchContract", 4)?;
         value.serialize_field("adaptor", self.adaptor())?;
-        value.serialize_field("schema", schema_for_adaptor(self.adaptor()).1)?;
+        value.serialize_field("schema", JSON_SCHEMA)?;
         value.serialize_field("driver", &self.driver)?;
         value.serialize_field("egress", "request_url")?;
         value.end()
@@ -176,7 +150,7 @@ impl<'de> Deserialize<'de> for FetchContract {
             driver: String,
         }
         let value = Fields::deserialize(deserializer)?;
-        if value.schema != schema_for_adaptor(&value.adaptor).1 || value.egress != "request_url" {
+        if value.schema != JSON_SCHEMA || value.egress != "request_url" {
             return Err(D::Error::custom("unknown Fetch contract"));
         }
         Self::new(value.adaptor, value.driver).map_err(D::Error::custom)
@@ -193,7 +167,7 @@ mod tests {
 
     #[test]
     fn generic_http_contract_has_fixed_bytes_and_manifest() {
-        let contract = FetchContract::http_for(hellas_fetch::HttpAdaptorVersion::V0_0_3).unwrap();
+        let contract = FetchContract::http().unwrap();
         let hex: String = contract
             .canonical_bytes()
             .iter()
@@ -201,37 +175,12 @@ mod tests {
             .collect();
         assert_eq!(
             hex,
-            "86781868656c6c61732e66657463682e636f6e74726163742e76316a687474702d302e302e33781b68656c6c61732e66657463682e736368656d612e687474702e7632782e68747470732d726571756573742d726f6f74732d616e642d73706b692d6e6f2d72656469726563742d302e302e320060"
+            "86781868656c6c61732e66657463682e636f6e74726163742e76316a687474702d302e302e34781b68656c6c61732e66657463682e736368656d612e687474702e7633782e68747470732d726571756573742d726f6f74732d616e642d73706b692d6e6f2d72656469726563742d302e302e320060"
         );
         assert_eq!(
             contract.manifest_id().to_string(),
-            "4363a7e16070be0ec6bc893074d8b84bfc17cdc1f430c6fc7d5392df69f8cae8"
+            "312d77b5e4372541589255ec1a1a2d25b137fc7bcfe5ca661921399b8324ba40"
         );
-        let v4 = FetchContract::http().unwrap();
-        let m4 = "312d77b5e4372541589255ec1a1a2d25b137fc7bcfe5ca661921399b8324ba40";
-        assert_eq!(v4.manifest_id().to_string(), m4);
-        let (b4, cb4) = (
-            v4.canonical_bytes(),
-            crate::canonical_dag_cbor(&v4).unwrap(),
-        );
-        assert!(
-            !b4.windows(HTTP_SCHEMA_V2.len())
-                .any(|w| w == HTTP_SCHEMA_V2.as_bytes())
-        );
-        assert!(!cb4.windows(7).any(|w| w == b"http_v2"));
-        let mut e = DagCborEncoder::new();
-        e.array(6);
-        for f in [
-            DOMAIN,
-            hellas_fetch::HTTP_ADAPTOR,
-            HTTP_SCHEMA_V2,
-            v4.driver(),
-        ] {
-            e.str(f);
-        }
-        e.u64(0);
-        e.str("");
-        assert!(FetchContract::from_canonical_bytes(&e.into_bytes()).is_err());
     }
 
     #[test]
