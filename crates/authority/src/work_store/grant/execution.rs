@@ -93,13 +93,13 @@ impl ActiveExecution {
             .job_book();
         let id = crate::model::grant::grant_work_id(store.state().network(), a);
         let phase = if let Some(job) = book.job_by_id(id) {
-            expires = expires.min(a.terminal_deadline_ms);
+            expires = expires.min(a.terminal_deadline_ms.just_after());
             Some(job.phase())
         } else if book
             .terminal_by_id(id)
             .is_some_and(|t| &t.outcome.authorization == a)
         {
-            expires = expires.min(UnixMillis(a.delivery_deadline_ms.0.saturating_add(1)));
+            expires = expires.min(a.delivery_deadline_ms.just_after());
             None
         } else {
             return Err(GrantError::Unauthorized.into());

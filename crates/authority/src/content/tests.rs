@@ -464,7 +464,7 @@ async fn idle_work_upload_ends_on_its_proposal_cancellation_or_deadline() {
             node.writer()
                 .await
                 .unwrap()
-                .refresh_deliveries(authorization.acceptance_deadline_ms);
+                .refresh_deliveries(authorization.acceptance_deadline_ms.just_after());
         } else {
             cancellation.cancel();
         }
@@ -735,7 +735,7 @@ async fn accepted_work_reads_past_the_proposal_deadline_and_stops_at_terminal() 
     node.writer()
         .await
         .unwrap()
-        .refresh_deliveries(UnixMillis(authorization.acceptance_deadline_ms.0 + 1));
+        .refresh_deliveries(authorization.acceptance_deadline_ms.just_after());
     assert!(store.stat(&scope, &at("input")).await.unwrap().is_some());
     let mut read = store
         .read(&scope, &at("input"), 0..input_bytes.len() as u64)

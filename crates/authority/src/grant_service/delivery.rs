@@ -72,7 +72,7 @@ impl Delivery {
         if retained != Some(a) {
             return Err(refused(GrantRefusalCode::OutputUnavailable));
         }
-        let expires = expires.min(UnixMillis(a.delivery_deadline_ms.0.saturating_add(1)));
+        let expires = expires.min(a.delivery_deadline_ms.just_after());
         if now >= expires {
             return Err(refused(GrantRefusalCode::Expired));
         }

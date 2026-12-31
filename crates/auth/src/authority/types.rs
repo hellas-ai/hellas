@@ -128,6 +128,15 @@ pub struct GrantId(pub [u8; 16]);
 )]
 pub struct UnixMillis(pub u64);
 
+impl UnixMillis {
+    /// The first moment past this one: when a right whose last moment is
+    /// `self` has expired.
+    #[must_use]
+    pub const fn just_after(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+}
+
 /// Whole milliseconds since the Unix epoch, rounded down and saturated at `u64::MAX`.
 ///
 /// # Panics
