@@ -2,7 +2,7 @@
 use super::funding::{Clock, JobAuthorization, JobOutcome};
 use super::*;
 
-/// Job lifecycle shared by the channel and authority journals. Each journal
+/// Job lifecycle shared by the channel and authority stores. Each store
 /// checks signatures and funding before it can publish a transition.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobBook<F: Funding> {
@@ -75,22 +75,6 @@ impl<F: Funding> JobBook<F> {
         }
         self.pending_proposal = next;
         Ok(Applied::Changed)
-    }
-
-    pub fn revalidate_exchange(&self, role: Role) -> Result<(), ChannelStateError> {
-        if let Some(id) = self.pending_proposal {
-            if role != Role::Client {
-                return Err(ChannelStateError::WrongRole {
-                    step: "pending proposal",
-                    expected: "client",
-                });
-            }
-            let job = self.open_job(id, "replaying pending proposal")?;
-            if job.stage != JobStage::HalfSigned {
-                return Err(job.wrong_phase("replaying pending proposal"));
-            }
-        }
-        Ok(())
     }
 
     pub(in crate::work_store) fn open_job(

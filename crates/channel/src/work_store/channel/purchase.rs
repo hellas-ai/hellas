@@ -1,106 +1,73 @@
-//! Hand off a tracked purchase's terminal before the channel drops its evidence.
+//! The jobs this side buys, and what became of them.
 use super::*;
-use hellas_private::StoreLocation;
-use serde::{Deserialize, Serialize};
-use std::{io, path::PathBuf};
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub enum PurchaseDisposition {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PurchaseState {
+    Proposed,
+    Accepted,
+    /// The proposal ended without an answer from the provider. It can no longer
+    /// be paid for.
     NotAccepted,
     Unpaid,
     Paid,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PurchaseTerminal {
-    pub channel: [u8; 32],
-    pub request: [u8; 32],
-    pub work: [u8; 32],
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoughtJob {
     pub nonce: u64,
-    pub price: u64,
-    pub disposition: PurchaseDisposition,
+    pub work: Digest,
+    /// The commitment to the request the job was proposed for.
+    pub request: Digest,
+    pub state: PurchaseState,
 }
 
-impl PurchaseTerminal {
-    pub fn from_terminal(terminal: &JobTerminal) -> Option<Self> {
-        let auth = &terminal.proposal.authorization;
-        let disposition = match (&terminal.phase, &terminal.outcome) {
-            (JobPhase::HalfSigned, TerminalOutcome::Expired { .. }) => {
-                PurchaseDisposition::NotAccepted
-            }
-            (_, TerminalOutcome::Certified { .. }) => PurchaseDisposition::Paid,
-            (JobPhase::HalfSigned, _) => return None,
-            _ => PurchaseDisposition::Unpaid,
+impl BoughtJob {
+    /// `None` for a job this side sells.
+    pub(super) fn of(channel: &Channel, work: &Digest) -> Option<Self> {
+        let (authorization, state) = if let Some(job) = channel.book.jobs.get(work) {
+            let state = match job.phase() {
+                JobPhase::HalfSigned => PurchaseState::Proposed,
+                _ => PurchaseState::Accepted,
+            };
+            (&job.authorization, state)
+        } else {
+            let ended = channel.book.terminals.get(work)?;
+            let state = match (ended.phase, &ended.outcome) {
+                (JobPhase::HalfSigned, _) => PurchaseState::NotAccepted,
+                (_, TerminalOutcome::Certified { .. }) => PurchaseState::Paid,
+                _ => PurchaseState::Unpaid,
+            };
+            (&ended.proposal.authorization, state)
         };
-        Some(Self {
-            channel: *auth.channel_id.as_bytes(),
-            request: *auth.request_commitment.as_bytes(),
-            work: *terminal.work_id.as_bytes(),
-            nonce: auth.proposal_nonce,
-            price: auth.price,
-            disposition,
+        (authorization.worker != channel.side).then_some(Self {
+            nonce: authorization.proposal_nonce,
+            work: *work,
+            request: authorization.request_commitment,
+            state,
         })
     }
 }
 
-/// One unresolved request, registered by its buyer before the proposal can leave.
-pub struct PurchaseTracking {
-    directory: PathBuf,
-    durability: hellas_private::Durability,
-}
-
-impl PurchaseTracking {
-    pub fn new(root: &StoreLocation, channel: Digest, request: Digest) -> Self {
-        Self {
-            directory: root
-                .join("tracked-purchases")
-                .join(channel.to_string())
-                .join(request.to_string()),
-            durability: root.durability(),
+impl PurchaseState {
+    pub(super) const fn name(self) -> &'static str {
+        match self {
+            Self::Proposed => "proposed",
+            Self::Accepted => "accepted",
+            Self::NotAccepted => "not accepted",
+            Self::Unpaid => "unpaid",
+            Self::Paid => "paid",
         }
     }
 
-    pub fn register(&self) -> io::Result<()> {
-        self.durability.create_dir_all(&self.directory)
-    }
-
-    pub fn read(&self) -> io::Result<Option<PurchaseTerminal>> {
-        let bytes =
-            match hellas_private::read_bounded_regular_file(&self.directory.join("terminal"), 1024)
-            {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-                result => result?,
-            };
-        Ok(Some(serde_json::from_slice(&bytes)?))
-    }
-
-    // Called only for a terminal that is already in the durable channel journal.
-    pub(super) fn publish(&self, terminal: PurchaseTerminal) -> io::Result<()> {
-        if self.directory.try_exists()? {
-            match self.durability.write_atomically(
-                &self.directory.join("terminal"),
-                ".writing",
-                &serde_json::to_vec(&terminal)?,
-            ) {
-                Err(error)
-                    if error.kind() == io::ErrorKind::NotFound
-                        && !self.directory.try_exists()? => {}
-                result => result?,
-            }
-        }
-        Ok(())
-    }
-
-    /// The caller's own purchase marker has durably recorded its outcome.
-    pub fn finish(&self) -> io::Result<()> {
-        match std::fs::remove_dir_all(&self.directory) {
-            Ok(()) => {
-                let channel = self.directory.parent().ok_or(io::ErrorKind::InvalidInput)?;
-                self.durability.sync_directory(channel)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        }
+    pub(super) fn from_name(name: &str) -> Option<Self> {
+        [
+            Self::Proposed,
+            Self::Accepted,
+            Self::NotAccepted,
+            Self::Unpaid,
+            Self::Paid,
+        ]
+        .into_iter()
+        .find(|state| state.name() == name)
     }
 }

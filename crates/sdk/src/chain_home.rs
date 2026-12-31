@@ -185,17 +185,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_client_roots_close_content_after_refusing_recovery() {
+    async fn a_refused_recovery_closes_the_content_store() {
         let directory = tempfile::tempdir().unwrap();
         let home = StoreLocation::for_test(directory.path());
         let profile =
             hellas_chain::genesis::ChainProfile::known(hellas_chain::genesis::Chain::Devnet);
         let config = crate::work_config::WorkConfig::for_chain(profile, &home).unwrap();
-        let root = config.chain.client_journals("not-a-directory");
-        std::fs::create_dir_all(root.parent().unwrap()).unwrap();
-        std::fs::write(&root, b"bad root").unwrap();
+        let blocked = home.join("hellas.sqlite");
+        std::fs::create_dir(&blocked).unwrap();
         assert!(open_client_content(&config).await.is_err());
-        std::fs::remove_file(&root).unwrap();
+        std::fs::remove_dir(&blocked).unwrap();
         let content = open_client_content(&config).await.unwrap();
         content.close().await;
     }

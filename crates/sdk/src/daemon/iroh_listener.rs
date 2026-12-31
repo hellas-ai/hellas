@@ -180,7 +180,7 @@ impl Bound {
         Ok(())
     }
 
-    /// The published snapshot must be visible before journal recovery can admit work.
+    /// The published snapshot must be visible before channel recovery can admit work.
     pub fn start(&self) {
         let mut watcher = self.paid.watcher.lock().unwrap();
         if let Some(runner) = self.runner.lock().unwrap().take() {

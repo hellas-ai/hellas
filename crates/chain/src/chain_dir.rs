@@ -4,7 +4,7 @@ use hellas_private::StoreLocation;
 use std::{io, path::Path};
 
 /// Commonware always flushes chain data at its durability barriers, even
-/// when Hellas journals and content use process-crash durability.
+/// when the Hellas database and content use process-crash durability.
 #[cfg(any(feature = "indexer", feature = "validator"))]
 pub fn runtime_config(location: &StoreLocation) -> commonware_runtime::tokio::Config {
     commonware_runtime::tokio::Config::new().with_storage_directory(location.as_path())
@@ -91,11 +91,6 @@ impl ChainDir {
             .collect()
     }
 
-    /// All provider roots sharing this chain's client content store.
-    pub fn client_journal_roots(&self) -> io::Result<Vec<StoreLocation>> {
-        directories(&self.client().child("channels"))
-    }
-
     pub fn as_path(&self) -> &Path {
         &self.root
     }
@@ -118,15 +113,8 @@ impl ChainDir {
     pub fn client(&self) -> StoreLocation {
         self.root.child("client")
     }
-    /// `provider` is the canonical display form of a typed ProviderAddress.
-    pub fn client_journals(&self, provider: &str) -> StoreLocation {
-        self.client().child("channels").child(provider)
-    }
     pub fn provider(&self) -> StoreLocation {
         self.root.child("provider")
-    }
-    pub fn provider_journals(&self) -> StoreLocation {
-        self.provider().child("channels")
     }
     pub fn indexer(&self) -> StoreLocation {
         self.root.child("indexer")
@@ -194,7 +182,6 @@ mod tests {
             serde_json::to_vec(&found[0].to_file()).unwrap(),
             serde_json::to_vec(&profile.to_file()).unwrap()
         );
-        assert!(chain.client_journal_roots().unwrap().is_empty());
         assert!(!chain.client().exists());
         std::fs::remove_file(&file).unwrap();
         let error = ChainDir::discover(&home).unwrap_err().to_string();
@@ -230,8 +217,8 @@ mod tests {
             for location in [
                 chain.home().clone(),
                 chain.node(),
-                chain.client_journals("client"),
-                chain.provider_journals(),
+                chain.client(),
+                chain.provider(),
                 chain.indexer(),
                 chain.validator(),
             ] {

@@ -45,7 +45,7 @@ async fn pay_over_wire(
 }
 
 /// One job, all the way through: checked and paid for. The provider's
-/// journal holds one client-signed certificate at `PRICE`.
+/// store holds one client-signed certificate at `PRICE`.
 async fn paid_job() -> Checked {
     let mut fixture = checked_job().await;
     let id = fixture.id;

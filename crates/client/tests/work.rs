@@ -2,7 +2,7 @@
 //! computed by a real provider endpoint, delivered, authenticated, and
 //! paid for.
 //!
-//! Both endpoints are real and hold real journals, and the exchange runs
+//! Both endpoints are real and hold real channels, and the exchange runs
 //! over a real multiplexed transport, framed and routed by method id.
 
 #![cfg(feature = "work")]
@@ -111,7 +111,7 @@ async fn ordinary_collection_refuses_a_stale_payment_boundary() {
 
     // The client's own certified cursor has passed the payment deadline:
     // the job is over, and its answer is not collected for payment.
-    let mut store = endpoint.store().await.expect("the client journal");
+    let mut store = endpoint.store().await.expect("the client channel");
     let payment = ready.channel().deadlines(&authorization).unwrap().payment;
     advance(&mut store, payment.get() + 1).await;
     drop(store);
@@ -130,7 +130,7 @@ async fn ordinary_collection_refuses_a_stale_payment_boundary() {
 /// once.
 ///
 /// The client dies between fsyncing its certificate and sending it —
-/// the one window where its journal holds a payment no provider has
+/// the one window where its channel holds a payment no provider has
 /// seen. What comes back is not a second signature: it is the same
 /// bytes, off the disk of a process that never made them.
 #[tokio::test]
@@ -239,9 +239,7 @@ async fn model_job_restart_inner(provider_held: bool) {
     use hellas_channel::model::work::{PrivateRecord as _, WorkAuthorization, work_id};
     use hellas_channel::test_support::channel::{advance, origin};
     use hellas_channel::work::{ClientChannel, JobProposal, propose_work, resume_work_proposal};
-    use hellas_channel::work_store::ChannelStore;
     use hellas_client::model::{ModelPackage, ModelRequest};
-    use hellas_kernel::Secp256k1Verifier;
     use hellas_rpc::protocol::invocation::{
         InvocationInput, InvocationRequest, PreparedInvocation,
     };
@@ -300,16 +298,15 @@ async fn model_job_restart_inner(provider_held: bool) {
     )
     .await
     .unwrap();
-    let mut provider_store = ChannelStore::open(
+    let mut provider_store = hellas_channel::test_support::channel::open_channel(
         &location,
         ready.channel().clone(),
         Side::B,
         origin(),
         weights_store.clone(),
-        &Secp256k1Verifier::new(),
     )
     .await
-    .expect("the provider journal opens");
+    .expect("the provider channel opens");
     weights_store.finish_recovery().await.unwrap();
     if provider_held {
         hellas_channel::content::upload_bytes(
@@ -359,7 +356,7 @@ async fn model_job_restart_inner(provider_held: bool) {
             .unwrap();
     }
 
-    // The provider accepts the upload and journals its co-signature, but
+    // The provider accepts the upload and commits its co-signature, but
     // the reply never reaches the client: the client keeps a half-signed
     // job with a complete upload, which is exactly the state a restart
     // must resume.
@@ -558,7 +555,7 @@ async fn model_job_restart_inner(provider_held: bool) {
         .state()
         .jobs()
         .next()
-        .expect("the proposal is journaled")
+        .expect("the proposal is committed")
         .work_id();
     assert_eq!(
         ClientChannel::client(&mut endpoint)
@@ -593,7 +590,7 @@ async fn model_job_restart_inner(provider_held: bool) {
 
     // The unaccepted provider's carrier has ended, so its private staging is
     // abandoned. The signed client's exact retained share must survive this.
-    // The reopened journal rebuilds the client's share from its own store.
+    // The reopened channel rebuilds the client's share from its own store.
     let store = store_at(client_root.path(), &ready, Side::A, CURSOR).await;
     let recovered = store
         .recoverable_content(id)
@@ -634,16 +631,15 @@ async fn model_job_restart_inner(provider_held: bool) {
     )
     .await
     .unwrap();
-    let mut provider_store = ChannelStore::open(
+    let mut provider_store = hellas_channel::test_support::channel::open_channel(
         &location,
         ready.channel().clone(),
         Side::B,
         origin(),
         weights_store.clone(),
-        &Secp256k1Verifier::new(),
     )
     .await
-    .expect("the provider journal reopens");
+    .expect("the provider channel reopens");
     weights_store.finish_recovery().await.unwrap();
     if !provider_held {
         assert_eq!(

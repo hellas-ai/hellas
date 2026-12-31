@@ -128,15 +128,12 @@ async fn accept(store: &mut ChannelStore, nonce: u8) -> Digest {
     commit(
         store,
         ChannelRecord::JobProposed {
-            selection: None,
             authorization,
             client_signature: client().sign(hellas_channel::test_support::channel::job_consent(
                 id,
                 hellas_kernel::Side::A,
             )),
             prepared_input: bundle_bytes(nonce).into(),
-
-            retained_tree: None,
         },
     )
     .await;
@@ -147,8 +144,6 @@ async fn accept(store: &mut ChannelStore, nonce: u8) -> Digest {
             provider_signature: provider().sign(
                 hellas_channel::test_support::channel::job_consent(id, hellas_kernel::Side::B),
             ),
-
-            retained_tree: None,
         },
     )
     .await;
@@ -384,7 +379,7 @@ async fn admitted_progress_sees_only_the_signed_output_prefix() {
 ///
 /// Three calls, one invocation. The second is the retry a caller makes
 /// when its answer was lost; the third is made by a process that has
-/// reopened the journal over the same files and knows nothing else.
+/// reopened the channel from the same database and knows nothing else.
 #[tokio::test]
 async fn one_accepted_job_reaches_the_backend_once() {
     let dir = temp();
@@ -413,7 +408,7 @@ async fn one_accepted_job_reaches_the_backend_once() {
         id
     };
 
-    // Replay in a new endpoint over the same files.
+    // Reopen in a new endpoint.
     let service = serving(store_at(dir.path(), CURSOR).await);
     let recovered = expect_outcome(run_accepted_work(&service, &ready(), &backend, id, None).await);
     assert!(
@@ -425,8 +420,8 @@ async fn one_accepted_job_reaches_the_backend_once() {
 
 /// The result the caller is handed is one the disk already holds.
 ///
-/// The ordering rule, checked from the outside: the journal is reopened
-/// over its own files by a process that never saw the return value, and
+/// The ordering rule, checked from the outside: the channel is reopened
+/// by a process that never saw the return value, and
 /// what it finds is the same result and the same signature.
 #[tokio::test]
 async fn a_result_is_on_the_disk_before_its_signature_is_returned() {
@@ -505,7 +500,7 @@ async fn a_marker_a_process_did_not_come_back_from_is_indeterminate() {
         "unexpected answer: {refused:?}",
     );
 
-    // The control: the same transcript on a journal whose marker this
+    // The control: the same transcript on a store whose marker this
     // process wrote is recorded.
     let other = temp();
     let mut store = store_at(other.path(), CURSOR).await;
@@ -532,7 +527,7 @@ async fn a_job_this_process_is_running_is_not_started_again() {
     else {
         panic!("the first call may invoke");
     };
-    // Both bodies come out of the journal, not out of a quote: these are
+    // Both bodies come out of the store, not out of a quote: these are
     // the exact canonical values both parties signed the digest of.
     assert_eq!(&input.invocation().request, &invocation_request(1));
     assert_eq!(
@@ -550,7 +545,7 @@ async fn a_job_this_process_is_running_is_not_started_again() {
 }
 
 /// A restart executes the job that was accepted, from the bundle the
-/// journal kept.
+/// store kept.
 ///
 /// The transient quote store this bundle came from is gone by
 /// construction — this process never had one — so the request handed to
@@ -589,7 +584,7 @@ async fn the_last_height_the_margins_fit_is_the_last_that_may_run() {
     for (height, may_run) in [(LAST_DISPATCH, true), (LAST_DISPATCH + 1, false)] {
         let dir = temp();
         // Acceptance happened at the earlier phase boundary. Only after
-        // that durable signature exists does the watcher catch the journal
+        // that durable signature exists does the watcher catch the store
         // up to the dispatch boundary under test.
         let mut store = store_at(dir.path(), CURSOR).await;
         let id = accept(&mut store, 1).await;
@@ -631,15 +626,12 @@ async fn a_job_that_was_never_co_signed_does_not_run() {
     commit(
         &mut store,
         ChannelRecord::JobProposed {
-            selection: None,
             authorization,
             client_signature: client().sign(hellas_channel::test_support::channel::job_consent(
                 id,
                 hellas_kernel::Side::A,
             )),
             prepared_input: bundle_bytes(1).into(),
-
-            retained_tree: None,
         },
     )
     .await;
@@ -676,8 +668,6 @@ async fn a_job_that_was_never_co_signed_does_not_run() {
             provider_signature: provider().sign(
                 hellas_channel::test_support::channel::job_consent(id, hellas_kernel::Side::B),
             ),
-
-            retained_tree: None,
         },
     )
     .await;

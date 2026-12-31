@@ -127,6 +127,7 @@ async fn a_home_contact_receives_access_and_executes_a_compute_job() {
     let run = async |job: &Job| {
         target
             .executor(job, None, false)
+            .await
             .unwrap()
             .run(
                 &home.context,

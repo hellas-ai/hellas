@@ -1,7 +1,6 @@
 //! Reusable paid-work sessions: provider authentication, admission, verified delivery,
-//! journal recovery, payment, and finalized settlement. Journals are client-owned.
+//! recovery, payment, and finalized settlement.
 use commonware_runtime::{Clock as _, Supervisor as _};
-use hellas_private::StoreLocation;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,7 +12,7 @@ mod error;
 mod funding;
 mod observers;
 use observers::ChannelState;
-pub(crate) use observers::{DaemonObserver, ObserverJournal, PayerChannels, ProviderChannels};
+pub(crate) use observers::{DaemonObserver, ObserverTarget, PayerChannels, ProviderChannels};
 pub(crate) mod offer;
 mod settlement;
 pub use content::recover_content;
@@ -210,12 +209,6 @@ impl PaidWorkOptions {
         caller.map_or(own, |at| at.min(own))
     }
 
-    pub fn journal_root(&self) -> StoreLocation {
-        self.config
-            .chain
-            .client_journals(&self.provider.to_string())
-    }
-
     /// The openings with exactly this provider enrollment and node.
     pub(crate) async fn openings(&self) -> Result<Vec<SetupState>> {
         openings(&self.config, self.provider).await
@@ -229,7 +222,6 @@ impl PaidWorkOptions {
     fn setup_resources(&self, signer: &Secp256k1Signer) -> SetupResources {
         SetupResources {
             signer: signer.clone(),
-            journals: self.journal_root(),
             content: self.content.clone(),
         }
     }
@@ -261,12 +253,6 @@ pub(crate) async fn openings(
         }
     }
     Ok(openings)
-}
-
-/// Where the journal of an opening's channel is.
-pub(crate) fn journal_root(config: &WorkConfig, opening: &SetupState) -> Result<StoreLocation> {
-    let provider = hellas_client::ProviderAddress::of(&opening.offer().offer().provider)?;
-    Ok(config.chain.client_journals(&provider.to_string()))
 }
 
 /// The store-free limit checks used by [`PaidWorkOptions::validate`].
@@ -334,7 +320,7 @@ pub struct PaidWorkResult {
 }
 
 /// A funded channel. Its owner serializes proposal and payment exchanges;
-/// accepted jobs collect concurrently through the shared journal.
+/// accepted jobs collect concurrently through the shared channel.
 /// Cancellation retains recovery state; call `run(None, true, None)` to resume it.
 pub struct PaidWorkSession {
     provider_assurance: hellas_rpc::Assurance,
@@ -486,7 +472,7 @@ async fn observer_read<T>(
 
 async fn run_observer(
     context: commonware_runtime::tokio::Context,
-    mut journal: ObserverJournal,
+    mut target: ObserverTarget,
     descriptor: WorkChannelDescriptor,
     mut config: WorkConfig,
     remote: Option<RemoteLightClient>,
@@ -503,7 +489,7 @@ async fn run_observer(
     let mut history = None;
     let mut history_source = None;
     loop {
-        if let ObserverJournal::Channel(client) = &journal
+        if let ObserverTarget::Channel(client) = &target
             && let Ok(Some(floor)) = client
                 .with_state(|s| s.is_settled().then(|| s.cursor().0))
                 .await
@@ -517,8 +503,8 @@ async fn run_observer(
             Some(owner) => Some(owner.permit().await),
             None => None,
         };
-        let step: Result<()> = match (&journal, &chain) {
-            (ObserverJournal::Setup(setup), Some(source)) => {
+        let step: Result<()> = match (&target, &chain) {
+            (ObserverTarget::Setup(setup), Some(source)) => {
                 let owner = daemon.as_ref().expect("armed setups have a daemon owner");
                 let woke = context.current();
                 let read = observe_setup(setup, source, None, Some(&mut health), &context);
@@ -534,7 +520,7 @@ async fn run_observer(
                                 break;
                             }
                         };
-                        journal = ObserverJournal::Channel(client.observer());
+                        target = ObserverTarget::Channel(client.observer());
                         owner
                             .state
                             .send_replace(ChannelState::Funded(client, admission, false));
@@ -548,7 +534,7 @@ async fn run_observer(
                     Err(error) => Err(error),
                 }
             }
-            (ObserverJournal::Channel(client), Some(source)) => {
+            (ObserverTarget::Channel(client), Some(source)) => {
                 let step = observe_client(
                     client,
                     &descriptor,
@@ -579,13 +565,13 @@ async fn run_observer(
             (_, None) => Ok(()),
         };
         if let Err(error) = &step {
-            if let ObserverJournal::Channel(client) = &journal {
+            if let ObserverTarget::Channel(client) = &target {
                 let _ = client.suspend().await;
             }
             tracing::debug!(%error, "paid client observation unavailable");
         }
         if chain.is_none() || step.is_err() {
-            let cursor = match journal.cursor().await {
+            let cursor = match target.cursor().await {
                 Ok(cursor) => cursor,
                 Err(error) => {
                     if let Some(owner) = &daemon {
@@ -613,9 +599,9 @@ async fn run_observer(
         }
         drop(permit);
         // Poll before the last locally observed advance ages out.
-        let client = match &journal {
-            ObserverJournal::Channel(client) => Some(client),
-            ObserverJournal::Setup(_) => None,
+        let client = match &target {
+            ObserverTarget::Channel(client) => Some(client),
+            ObserverTarget::Setup(_) => None,
         };
         let left = match client {
             Some(client) => client.freshness().await.unwrap_or_default(),
@@ -703,8 +689,8 @@ impl PaidWorkSession {
         self.with_state(PaidChannelAdmission::of).await
     }
 
-    pub(crate) fn state_key(&self) -> String {
-        self.args.config.chain.state_key()
+    pub(crate) fn config(&self) -> &WorkConfig {
+        &self.args.config
     }
 
     pub(crate) fn execution_target(&self) -> crate::execution::ExecutionTarget {
@@ -950,8 +936,8 @@ impl PaidWorkSession {
         self.setup_id
     }
 
-    /// After draining jobs, join a standalone observer and release its journal.
-    /// Daemon sessions borrow the journal from their channel observer.
+    /// After draining jobs, join a standalone observer and release its channel.
+    /// Daemon sessions borrow the channel from its observer.
     pub async fn shutdown(&mut self) {
         if self.managed_channel().is_some() {
             return;
@@ -963,7 +949,7 @@ impl PaidWorkSession {
         // The observer can no longer renew readiness after suspension.
         let _ = self.client.observer().suspend().await;
         if let Err(error) = self.client.close().await {
-            tracing::warn!(%error, "paid client journal did not close cleanly");
+            tracing::warn!(%error, "paid client channel did not close cleanly");
         }
     }
 
@@ -1009,9 +995,6 @@ impl PaidWorkSession {
         proposed: &Arc<AtomicBool>,
         purchase: Option<&mut crate::transact::Purchase>,
     ) -> std::result::Result<PaidDelivery, crate::transact::TransactError> {
-        if let Some(purchase) = purchase.as_deref() {
-            purchase.ensure_chain(self)?;
-        }
         let quoted = self.descriptor.fixed_price();
         if quoted != job.price() {
             return Err(crate::transact::TransactError::Price {
@@ -1080,7 +1063,7 @@ impl PaidWorkSession {
         Ok(result)
     }
 
-    /// Reads local journal state under a short lock.
+    /// Reads local channel state under a short lock.
     pub async fn with_state<R>(
         &self,
         read: impl FnOnce(&hellas_channel::work_store::Channel) -> R,
@@ -1088,13 +1071,13 @@ impl PaidWorkSession {
         Ok(self.client.with_state(read).await?)
     }
 
-    /// True after reopening a journal or an interrupted request.
+    /// True after reopening a channel or an interrupted request.
     pub fn needs_recovery(&self) -> bool {
         self.needs_recovery
     }
 
     /// Runs a request and pays only after verifying its complete result.
-    /// With `recover`, resume payable journaled work first and admit this as a new
+    /// With `recover`, resume payable retained work first and admit this as a new
     /// job; otherwise reuse a still-active job matching the input. `None` only
     /// performs recovery. Prefixes are authenticated before incremental delivery.
     pub async fn run(
@@ -1111,16 +1094,12 @@ impl PaidWorkSession {
             recover,
             progress,
             None,
-            None,
-            None,
         )
         .await
     }
 
-    /// Like `run`, also marking `proposed` before a proposal can leave the process,
-    /// and reporting the provider's acceptance of `prepared` to `accepted`.
-    /// A caller using cancellation must continue payment/recovery once it is set.
-    #[allow(clippy::too_many_arguments)]
+    /// Like `run`, also reporting the provider's acceptance of `prepared` to
+    /// `accepted`.
     pub(crate) async fn run_prepared(
         &mut self,
         prepared: Option<(PreparedInvocation, &hellas_store::content::SourceHints)>,
@@ -1128,8 +1107,6 @@ impl PaidWorkSession {
         recover: bool,
         progress: Option<hellas_channel::work::PaidProgress>,
         accepted: Option<crate::transact::Accepted>,
-        proposed: Option<&Arc<AtomicBool>>,
-        purchase: Option<&mut crate::transact::Purchase>,
     ) -> Result<Option<PaidWorkResult>> {
         let Self {
             provider_assurance,
@@ -1182,7 +1159,7 @@ impl PaidWorkSession {
             enum RecoveredJob {
                 /// The result was delivered, verified and committed before the
                 /// restart; only its payment is outstanding, and settling it
-                /// needs none of the payload a Fetch journal strips.
+                /// needs none of the payload a Fetch job strips.
                 Delivered(hellas_auth::Digest),
                 Failed(hellas_auth::Digest, hellas_auth::Digest),
                 /// No payload and no result: the job can neither execute nor
@@ -1201,7 +1178,7 @@ impl PaidWorkSession {
                     state
                         .jobs_paid_by(state.side())
                         .filter(|job| {
-                            // The journal forbids signing payment after this height.
+                            // The channel forbids signing payment after this height.
                             // Keep the evidence, but do not let an unpayable old job
                             // prevent this channel from serving a new request. Retained
                             // certificates are re-sent separately above.
@@ -1259,7 +1236,7 @@ impl PaidWorkSession {
                                 result.transcript_content.id,
                             ));
                         }
-                        // Fetch journals retain accounting only. A restart cannot
+                        // Fetch jobs retain accounting only. A restart cannot
                         // reconstruct a lost request or authorize another
                         // execution, but an already delivered result still
                         // settles: signing payment needs no payload.
@@ -1354,8 +1331,6 @@ impl PaidWorkSession {
                     None,
                     None,
                     JobLookup::Retained(work_id),
-                    None,
-                    None,
                 )
                 .await;
                 if let Err(error) = &result
@@ -1404,8 +1379,6 @@ impl PaidWorkSession {
                     } else {
                         JobLookup::PreparedInput
                     },
-                    proposed,
-                    purchase,
                 )
                 .await
                 .map(Some)
@@ -1449,39 +1422,6 @@ fn permanently_refused_delivery(error: &PaidClientError) -> bool {
     matches!(delivery, Some(DeliverError::Refused { refusal, .. }) if !refusal.is_retryable())
 }
 
-/// One exchange; an ambiguous proposal or certificate is recovered when the
-/// session next opens, before any new work is admitted.
-async fn propose_on(
-    dialer: &ProviderDialer,
-    client: &mut ClientService,
-    proposal: &JobProposal,
-    content: &(LocalStore, Scope),
-    retained: Option<hellas_auth::Digest>,
-    hints: &hellas_store::content::SourceHints,
-    proposed: Option<&Arc<AtomicBool>>,
-) -> Result<hellas_auth::Digest> {
-    let transport = dialer.work().await?;
-    Ok(match retained {
-        Some(work_id) => {
-            if let Some(proposed) = proposed {
-                proposed.store(true, Ordering::Release);
-            }
-            resume_work_proposal(transport, client, work_id, content, hints).await?
-        }
-        None => {
-            propose_work(
-                transport,
-                client,
-                proposal,
-                content,
-                hints,
-                proposed.cloned(),
-            )
-            .await?
-        }
-    })
-}
-
 async fn pay_on(
     dialer: &ProviderDialer,
     client: &mut ClientService,
@@ -1509,26 +1449,19 @@ async fn execute_paid_job(
     progress: Option<&hellas_channel::work::PaidProgress>,
     accepted: Option<&crate::transact::Accepted>,
     lookup: JobLookup,
-    proposed: Option<&Arc<AtomicBool>>,
-    purchase: Option<&mut crate::transact::Purchase>,
 ) -> Result<PaidWorkResult> {
     let delivery = propose_paid_job(
-        setup_id, prepared, content, dialer, args, client, ready, lookup, proposed, hints,
+        setup_id, prepared, content, dialer, args, client, ready, lookup, None, hints,
     )
     .await?;
-    let mut purchase = purchase;
-    let mut result = delivery
-        .collect(progress, accepted, None, purchase.as_deref_mut())
-        .await?;
+    let mut result = delivery.collect(progress, accepted, None).await?;
     if result.payable {
         result.credited_cumulative = pay_on(dialer, client, result.work_id).await?;
-        if let Some(purchase) = purchase {
-            purchase.paid(result.work_id)?;
-        }
     }
     Ok(result)
 }
 
+/// `proposed` is set before a new proposal can leave the process.
 #[allow(clippy::too_many_arguments)]
 async fn propose_paid_job(
     setup_id: SetupId,
@@ -1575,11 +1508,6 @@ async fn propose_paid_job(
     if existing.len() > 1 {
         return Err(PaidClientError::AmbiguousRecovery);
     }
-    if !existing.is_empty()
-        && let Some(proposed) = proposed
-    {
-        proposed.store(true, Ordering::Release);
-    }
     if let Some((work_id, _, _)) = existing.first() {
         client
             .restore_input(*work_id, ready, &proposal.prepared_input)
@@ -1588,16 +1516,7 @@ async fn propose_paid_job(
     }
     let (work_id, collected) = match existing.first().copied() {
         Some((work_id, hellas_channel::work_store::JobPhase::HalfSigned, _)) => (
-            propose_on(
-                dialer,
-                client,
-                &proposal,
-                content,
-                Some(work_id),
-                hints,
-                proposed,
-            )
-            .await?,
+            resume_work_proposal(dialer.work().await?, client, work_id, content, hints).await?,
             None,
         ),
         Some((work_id, hellas_channel::work_store::JobPhase::Ready, _))
@@ -1615,7 +1534,15 @@ async fn propose_paid_job(
         }
         Some((work_id, _, _)) => (work_id, None),
         None => (
-            propose_on(dialer, client, &proposal, content, None, hints, proposed).await?,
+            propose_work(
+                dialer.work().await?,
+                client,
+                &proposal,
+                content,
+                hints,
+                proposed.cloned(),
+            )
+            .await?,
             None,
         ),
     };
@@ -1660,7 +1587,6 @@ impl PaidDelivery {
         progress: Option<&hellas_channel::work::PaidProgress>,
         accepted: Option<&crate::transact::Accepted>,
         observe: Option<&crate::execution::VerifiedExecution>,
-        mut purchase: Option<&mut crate::transact::Purchase>,
     ) -> Result<PaidWorkResult> {
         let Self {
             setup_id,
@@ -1676,11 +1602,6 @@ impl PaidDelivery {
         } = self;
         let client = &mut client;
         let ready = &ready;
-        if let Some(purchase) = purchase.as_deref_mut() {
-            client
-                .with_state(|state| purchase.accepted_work(state))
-                .await??;
-        }
         if let Some(accepted) = accepted {
             accepted(hellas_rpc::provenance::ExecutionProvenance {
                 commitment_id: *work_id.as_bytes(),
@@ -1755,7 +1676,7 @@ impl PaidDelivery {
             observe(policy, facts, &verified.output);
         }
         let output = verified.output;
-        // The journal checked the signed result against this transcript, so
+        // The channel checked the signed result against this transcript, so
         // its outcome is the classifier's payment decision.
         let (payable, job_price) = client
             .with_state(|state| {
@@ -1776,9 +1697,6 @@ impl PaidDelivery {
                 .await?
                 .rejected(work_id, verified.transcript.id().digest())
                 .await?;
-            if let Some(purchase) = purchase {
-                purchase.unpaid(work_id)?;
-            }
             if let hellas_rpc::protocol::invocation::output::Outcome::Failed(reason) =
                 output.outcome
             {
@@ -1914,16 +1832,15 @@ impl OpenIntent<'_> {
         Box::pin(async move {
             let config = &args.config;
             let context = &*args.context;
-            // Retained channels can already depend on a height a fast validator
-            // has not reached. Establish that floor before a source is chosen;
-            // recovery reads below it would only be refused by the same guard.
+            // A fast validator can be behind the last block a retained channel
+            // was read at, and the channel refuses a read below that block.
+            // Establish that floor before a source is chosen.
             let setups = offer::RetainedSetups::discover(args).await?;
             setups.retire_settled(args, owner).await?;
-            let floor = setups
-                .floor()
-                .map(|height| height.max(self.channels.map_or(0, |channels| channels.floor())));
-            let retained = match floor {
-                Some(floor) => {
+            let ended = self.channels.map_or(0, |channels| channels.floor());
+            let floor = setups.floor.unwrap_or(0).max(ended);
+            let retained = match setups.floor {
+                Some(_) => {
                     let remote =
                         crate::client_chain::connect_at(config, context, open.at, floor).await?;
                     open.chain = Some(remote.clone());
@@ -1942,15 +1859,11 @@ impl OpenIntent<'_> {
                 }
                 None => {
                     // Funding decisions rest on a recent certified tip at or
-                    // above the journal floor; the quote's own height is waited
+                    // above the retained floor; the quote's own height is waited
                     // for at each tip below.
-                    let (remote, _) = crate::client_chain::connect_recent(
-                        config,
-                        context,
-                        open.at,
-                        floor.unwrap_or(0),
-                    )
-                    .await?;
+                    let (remote, _) =
+                        crate::client_chain::connect_recent(config, context, open.at, floor)
+                            .await?;
                     open.chain = Some(remote.clone());
                     // A quote the caller kept is used only if it can still fund a
                     // channel; one of a setup that has since ended, or one past its
@@ -2002,7 +1915,7 @@ impl OpenIntent<'_> {
                     (remote, None, signed)
                 }
             };
-            let chain = WorkBlocks::new(remote).with_min_height(floor.unwrap_or(0));
+            let chain = WorkBlocks::new(remote).with_min_height(floor);
             Ok((Box::new(SelectedSetup { setup, chain }), signed))
         })
     }
@@ -2021,24 +1934,8 @@ fn observe_standalone<'a>(
         let context = &*args.context;
         let deadline = open.at;
         let mounted = drive_setup(&setup, &chain, context).await?;
-        // An opening stops at the height that finished it, while the channel
-        // journal it mounted keeps advancing.
-        // The source chosen for the setup floor can therefore be behind the
-        // channel's own cursor by the time the channel is mounted. Reselect
-        // at that cursor before the readiness read: a source below it is
-        // refused by the journal's own height guard, and waiting for the
-        // same fast source to catch up would never mount.
-        // Recheck the applied checkpoint on the selected source. Its archive
-        // can already contain blocks the executor has yet to apply.
-        let channel_floor = mounted.state().cursor().0;
         let mut remote = chain.client().clone();
-        let applied = crate::client_chain::applied_height(&remote).await;
-        if !matches!(applied, Ok(height) if height >= channel_floor) {
-            let floor = channel_floor.max(remote.verified_height());
-            remote = crate::client_chain::connect_at(config, context, deadline, floor).await?;
-        }
-        let chain = WorkBlocks::new(remote.clone()).with_min_height(channel_floor);
-        open.chain = Some(remote.clone());
+        let chain = chain.with_min_height(mounted.state().cursor().0);
         let mut blocks = remote.watch_finalized();
         let snapshot = crate::client_chain::read_applied(&mut blocks, || {
             chain.work_channel_snapshot(WorkChannelQuery {
@@ -2060,7 +1957,7 @@ fn observe_standalone<'a>(
                 .advance_close(&snapshot.observed_channel(), &chain)
                 .await?;
         } else {
-            // The observer recovers the Close from the blocks this journal missed.
+            // The observer recovers the Close from the blocks this side missed.
             client
                 .observer()
                 .observe_absence(snapshot.query().edge, &snapshot.observed_channel())
@@ -2075,7 +1972,7 @@ fn observe_standalone<'a>(
         }
         if initially_ready {
             // Keep initial observation in the opening future. Cancellation must
-            // release this journal before a caller can immediately reopen it.
+            // release the channel before a caller can immediately reopen it.
             let mut source_config = config.clone();
             async {
                 // Readiness changes only with a read of a newer block, so a
@@ -2114,7 +2011,7 @@ fn observe_standalone<'a>(
         }
         let observer = tokio::spawn(run_observer(
             args.context.child("paid_observer"),
-            ObserverJournal::Channel(client.observer()),
+            ObserverTarget::Channel(client.observer()),
             descriptor.clone(),
             config.clone(),
             Some(remote),
@@ -2170,7 +2067,7 @@ async fn observe_setup(
 ) -> Result<Option<hellas_channel::work_store::ChannelStore>> {
     let read = read_setup(chain, blocks, setup.query()).await?;
     let advance = setup.advance(&read, chain, context.current()).await?;
-    if let SetupAdvance::Mounted { channel, .. } = advance {
+    if let SetupAdvance::Mounted(channel) = advance {
         return Ok(Some(*channel));
     }
     if let Some(health) = health

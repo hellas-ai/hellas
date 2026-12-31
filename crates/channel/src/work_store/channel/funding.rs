@@ -145,7 +145,7 @@ impl Funding for GrantFunding {
     type Clock = hellas_auth::authority::UnixMillis;
     type Endpoint = crate::work_store::Role;
     type State = crate::work_store::grant::GrantChannelState;
-    // Shared ancestor accounting is owned once by the provider journal.
+    // Shared ancestor accounting is owned once by the provider's store.
     type Ledger = ();
     type Result = WorkResult;
     type Signature = hellas_auth::Signature;

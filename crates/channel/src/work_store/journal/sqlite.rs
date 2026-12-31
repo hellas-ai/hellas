@@ -85,8 +85,7 @@ impl TryFrom<(HeaderRow, &Path)> for Head {
 
     fn try_from((row, path): (HeaderRow, &Path)) -> Result<Self, Self::Error> {
         let not_a_journal = || JournalError::NotAJournal { path: path.into() };
-        use JournalKind::*;
-        let kind = [Channel, Grant].into_iter().find(|k| *k as i64 == row.kind);
+        let kind = (row.kind == JournalKind::Grant as i64).then_some(JournalKind::Grant);
         let side = hellas_kernel::Side::ALL
             .into_iter()
             .find(|r| *r as i64 == row.role);

@@ -134,27 +134,8 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
             // Exhaustion does not allocate a replacement. Persist a close, interrupt
             // before any block finalizes it, and reopen that same closing channel.
             let setup_id = setup_id.expect("ten jobs used one retained payment channel");
-            let verifier = hellas_kernel::Secp256k1Verifier::new();
-            let opening = case
-                .options
-                .config
-                .setups(hellas_kernel::Side::A)
-                .get(setup_id)
-                .await
-                .unwrap();
-            let opening = opening.unwrap();
-            let descriptor = opening.descriptor().clone();
-            let origin = opening.origin().unwrap();
-            let channel = hellas_channel::work_store::ChannelStore::open_existing(
-                &case.options.journal_root(),
-                descriptor.channel().clone(),
-                hellas_kernel::Side::A,
-                origin,
-                case.options.content.clone(),
-                &verifier,
-            )
-            .await
-            .unwrap();
+            let channel = claim(&case.options, setup_id).await.unwrap();
+            let edge = channel.state().channel().edge();
             let mut endpoint =
                 hellas_channel::work::PaidEndpoint::recover(channel, client_settlement()).unwrap();
             endpoint.prepare_close().await.unwrap();
@@ -223,7 +204,7 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                     finalized.borrow_and_update();
                     let snapshot = chain
                         .work_channel_snapshot(hellas_chain::work_view::WorkChannelQuery {
-                            edge: descriptor.channel().edge(),
+                            edge,
                             funding: Default::default(),
                         })
                         .await;

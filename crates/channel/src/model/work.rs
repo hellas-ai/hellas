@@ -182,7 +182,7 @@ pub enum PaidWorkError {
 
 // ── Records ───────────────────────────────────────────────────────────
 
-/// A fixed-width record used by the channel journal and wire messages.
+/// A fixed-width record used by the channel store and wire messages.
 pub trait PrivateRecord: Sized {
     const ENCODED_SIZE: usize;
 
@@ -811,7 +811,7 @@ pub fn check_result(
 /// It builds a payment for whatever `previous_signed` it is given, and
 /// will therefore build a second payment for a job that already has one.
 /// Nothing here can tell the two apart, and nothing here tries: the
-/// channel journal, which holds one terminal per job, is where a job is
+/// channel store, which holds one terminal per job, is where a job is
 /// paid for at most once.
 ///
 /// The payer's cap is committed in the channel terms.
@@ -918,7 +918,7 @@ impl CreditLedger {
 /// payer's previous signed cumulative plus exactly one job's authorized
 /// price, for a result the provider signed against exactly that job.
 /// Whether finalized state covers the certificate is a separate
-/// question, answered by the journal.
+/// question, answered by the store.
 ///
 /// It reads bodies, never signatures: the caller verifies the client's
 /// signatures over the binding and over the certificate.

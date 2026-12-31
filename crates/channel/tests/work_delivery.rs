@@ -31,7 +31,7 @@ use prost::Message as _;
 use std::{sync::Arc, time::Duration};
 mod support;
 use support::temp;
-// In-process replay closes both SQLite writers before opening the same paths.
+// Both channels are released before the same process opens them again.
 async fn close_service(service: &WorkService) {
     use hellas_channel::work_close::CloseChannel as _;
     let mut driver = service.drive().unwrap();
@@ -94,14 +94,11 @@ async fn accept_input(
         commit(
             store,
             ChannelRecord::JobProposed {
-                selection: None,
                 authorization: a,
                 client_signature: client().sign(
                     hellas_channel::test_support::channel::job_consent(id, hellas_kernel::Side::A),
                 ),
                 prepared_input: input.canonical_bytes().unwrap().into(),
-
-                retained_tree: None,
             },
         )
         .await;
@@ -112,8 +109,6 @@ async fn accept_input(
                 provider_signature: provider().sign(
                     hellas_channel::test_support::channel::job_consent(id, hellas_kernel::Side::B),
                 ),
-
-                retained_tree: None,
             },
         )
         .await;
@@ -225,19 +220,19 @@ async fn one_answer_crosses_the_wire_and_is_debited_once() {
         endpoint.state().job_by_id(id).unwrap().phase(),
         JobPhase::Ready
     );
-    let checkpoint = service.with_state(|s| s.checkpoint()).await.unwrap();
+    let before = service.with_state(|s| s.clone()).await.unwrap();
     let again = fetch_result_stream(transport, &mut endpoint, &ready, id, |_| Ok(()))
         .await
         .unwrap();
     assert_eq!(again, delivered, "the same answer came back");
     assert_eq!(
-        service.with_state(|s| s.checkpoint()).await.unwrap(),
-        checkpoint,
+        service.with_state(|s| s.clone()).await.unwrap(),
+        before,
         "retry does not debit again"
     );
     assert!(
         endpoint.pay(id, current()).await.is_err(),
-        "authenticated verification must be journaled before payment"
+        "authenticated verification must be committed before payment"
     );
     serving.abort();
     let _ = serving.await;
@@ -409,7 +404,7 @@ async fn a_failed_job_returns_its_terminal_after_authentication() {
         context(),
         CloseEndpoint::new(recovered, provider()).unwrap(),
     );
-    let checkpoint = service.with_state(|s| s.checkpoint()).await.unwrap();
+    let before = service.with_state(|s| s.clone()).await.unwrap();
     for authenticated in [false, true] {
         let mut request = delivery_request(ready.channel(), id);
         if !authenticated {
@@ -435,10 +430,7 @@ async fn a_failed_job_returns_its_terminal_after_authentication() {
             assert_eq!(refusal(&frames).0, "the job ended permanently as failed");
         }
     }
-    assert_eq!(
-        service.with_state(|s| s.checkpoint()).await.unwrap(),
-        checkpoint
-    );
+    assert_eq!(service.with_state(|s| s.clone()).await.unwrap(), before);
 }
 
 /// A job whose signed result is a failure — an execution timeout — can never

@@ -535,7 +535,6 @@ async fn grant_and_paid_openings_share_the_node_ram_reservation_and_close_releas
         model::work::{PrivateRecord as _, work_id},
         test_support::channel as paid,
         work::WorkService,
-        work_store::ChannelStore,
     };
     let descriptor = paid::descriptor_with(paid::fetch_policy());
     let ready = paid::ready_of(&descriptor, paid::CURSOR);
@@ -575,13 +574,12 @@ async fn grant_and_paid_openings_share_the_node_ram_reservation_and_close_releas
     probe.node.close().await;
     drop(probe);
     let f = Fixture::with_ram_capacity(capacity).await;
-    let mut store = ChannelStore::open(
+    let mut store = paid::open_channel(
         &hellas_private::StoreLocation::for_test(&f.root.path().join("paid")),
         ready.channel().clone(),
         hellas_kernel::Side::B,
         paid::origin(),
         f.node.clone(),
-        &hellas_kernel::Secp256k1Verifier::new(),
     )
     .await
     .unwrap();

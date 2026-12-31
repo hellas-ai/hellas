@@ -102,7 +102,7 @@ policy itself under `[paid_policy]`, without the command wrapper or
 startup compares against journaled terms under the writer lock. Identical terms
 retain their salt and revision. Removing the section disables the policy: no
 new automatic offers, one revision increment, and a close of every open
-channel; channel journals and signed terms are kept. Restarting with the section still absent is a no-op.
+channel; channels and signed terms are kept. Restarting with the section still absent is a no-op.
 This never funds or delegates coins. See [the shared TOML schema](http-gateway.md#shared-toml-configuration)
 and [NixOS settings](nix.md).
 
@@ -123,7 +123,7 @@ then builds and signs the job at exactly the quoted price. `transcribe`,
 `transact --job DIR` keeps its own signed price. The first job opens a channel
 and later jobs reuse it; `transact --settle` closes it and returns the unspent
 part. This saves the rendered job before submission, uses the existing
-transaction and payment journals, and prints decoded text.
+transaction and payment records, and prints decoded text.
 
 Each paid job derives its acceptance, dispatch, delivery and payment deadlines
 from its finalized proposal height and the channel's signed timing margins.
@@ -188,13 +188,13 @@ one-sided close. It funds a new channel to that provider only after the chain sh
 the old one consumed, and it keeps watching every funded channel across restarts,
 whether or not the provider still answers or is still configured.
 
-A request without funding coins returns a quote and writes no paid journal.
+A request without funding coins returns a quote and records nothing.
 The quote previews both lane policies, the horizon, all timing windows and exact buyer funding. The provider signs the funded offer, and the buyer checks that its terms match the quote. A funded request proves live coins owned by the client's
 principal and delegated to its settlement key. Their sum must match the quote.
 The provider records one live offer per client principal and key, subject to
 `max_open_offers`. The original signed offer, policy and authenticated peer
 are durable together. Repeated requests return that offer until its channel
-opens; a buyer resumes an open channel from its own journal, so a later request
+opens; a buyer resumes an open channel from its own database, so a later request
 gets a new offer. An unanswered offer expires once no job could finish before its
 horizon.
 
@@ -329,7 +329,7 @@ lives in the shared `hellas-presentation` adapter, usable by clients and the
 gateway.
 
 The provider reserves delivery credit before streaming signed output prefixes.
-The gateway verifies each prefix as it arrives, then authenticates and journals
+The gateway verifies each prefix as it arrives, then authenticates and records
 the complete result and obtains the provider's durable payment acknowledgement
 before reporting completion. One open subscription replaces repeated result
 polls. Payment is an accumulating channel certificate. A paid Fetch result is
@@ -337,18 +337,18 @@ payable when its row in the outcome table (`crates/fetch/src/outcome.md`) pays
 usage or a request fee; it then pays the job's fixed price. A row that pays
 zero (a credential refusal, a 429, a 5xx, an exhausted account) retires the
 job unpaid. The caller still receives the provider-signed response. Both ends
-and journal replay derive this from the signed exchange, never from the HTTP
+derive this from the signed exchange, never from the HTTP
 status alone. The classifier never decodes a body, so a profiled response in
 another encoding than identity pays nothing. An established, healthy
 channel performs no validator RPCs on its request or streaming paths. Requests
-use local credit checks, signatures and journal commits. Channels settle through
+use local credit checks, signatures and database commits. Channels settle through
 the existing close protocol; nothing refills them automatically.
 
 Each channel observes finalized history independently of its requests. The client
 has one request owner and a separate observer handle, so a slow response cannot
 block close monitoring or reorder payment exchanges. The provider also drives
 channels independently: one stalled channel cannot block another's recovery.
-Applying a close and crediting a certificate use the same short journal lock.
+Applying a close and crediting a certificate use the same short channel lock.
 Jobs within a channel still finish in order, including collection and payment
 after an HTTP client disconnects. A server that keeps an HTTP response open after
 an application completion event therefore holds that channel until EOF. The
@@ -368,7 +368,7 @@ turn.
 Keep the gateway's and the provider's homes across service restarts,
 including when the operating system's store is ephemeral. Startup recovers
 retained Compute jobs and re-sends payment certificates idempotently. Fetch
-journals omit bodies. A verified delivery recorded before a crash is paid from
+channels keep no bodies. A verified delivery recorded before a crash is paid from
 its retained evidence, even when the payload is gone. Jobs without either payload
 or verified delivery retain their credit reservation until the payment deadline;
 recovery skips them and never submits them anew. Disconnecting an
@@ -377,7 +377,7 @@ may have reached a provider, collection and payment continue despite disconnects
 Each backend bounds its queued and running requests with `max_in_flight`.
 A full backend refuses new work; other eligible backends can take an unproposed request. SIGTERM and wrapped-command failures drain
 outstanding operations. An operation that reaches its deadline retains its
-journal for recovery, as does abrupt process termination.
+channel for recovery, as does abrupt process termination.
 
 A killed, out-of-memory or hung buyer closes nothing. Its funding stays in the
 channel until the admission horizon, `channel_lifetime_blocks` after the open,

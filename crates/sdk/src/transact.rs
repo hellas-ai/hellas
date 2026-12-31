@@ -6,11 +6,11 @@ use crate::{
 };
 use hellas_auth::ProducerSigningKey;
 use hellas_channel::work::PaidProgress;
+pub(crate) use hellas_channel::work_store::channel::purchase::PurchaseState;
 use hellas_rpc::ContentRef;
 use hellas_rpc::protocol::invocation::PreparedInvocation;
 pub(crate) use purchase::PurchaseTarget;
 pub use purchase::{PaidAttemptPath, Purchase, PurchaseError};
-use std::sync::atomic::AtomicBool;
 
 #[derive(Debug, thiserror::Error)]
 pub enum TransactError {
@@ -20,8 +20,6 @@ pub enum TransactError {
         "provider charges {quoted} per job; this job says {requested}. Nothing was signed or paid."
     )]
     Price { quoted: u64, requested: u64 },
-    #[error("job application is not admitted by this provider. Nothing was signed or paid.")]
-    Application,
     #[error(transparent)]
     Job(#[from] JobError),
     #[error(transparent)]
@@ -36,18 +34,16 @@ type Result<T> = std::result::Result<T, TransactError>;
 pub use hellas_client::work::Accepted;
 
 #[derive(Default)]
-pub struct TransactionOptions<'a> {
-    pub purchase: Option<&'a mut Purchase>,
+pub struct TransactionOptions {
     /// Gateways start a new purchase for each HTTP request. Folder commands
     /// instead resume an unpaid matching authorization after interruption.
     pub new_purchase: bool,
     pub progress: Option<PaidProgress>,
     pub accepted: Option<Accepted>,
-    pub proposed: Option<&'a std::sync::Arc<AtomicBool>>,
 }
 
 /// Selects a retained purchase by its signed content commitment. This works for
-/// metadata-only Fetch journals: the caller supplies the original job folder,
+/// Fetch jobs, whose input is not kept: the caller supplies the original job folder,
 /// and the existing authorization supplies the durable purchase counter.
 pub(crate) async fn prepare(
     session: &PaidWorkSession,
@@ -84,65 +80,45 @@ pub(crate) async fn prepare(
             session.assurance(),
         )
     };
-    let (next, retained) = session
+    // The jobs a resumed job may be one of.
+    let (next, open) = session
         .with_state(|state| {
             (
                 state.proposal_nonce_high_water(state.side()).checked_add(1),
                 state
                     .jobs()
                     .filter(|entry| {
-                        state
-                            .channel()
-                            .deadlines(entry.authorization())
-                            .is_ok_and(|d| {
-                                d.payment.get() >= state.cursor().0
-                                    && (entry.phase()
-                                        != hellas_channel::work_store::JobPhase::HalfSigned
-                                        || d.acceptance.get() >= state.cursor().0)
-                            })
+                        resume
+                            && state
+                                .channel()
+                                .deadlines(entry.authorization())
+                                .is_ok_and(|d| {
+                                    d.payment.get() >= state.cursor().0
+                                        && (entry.phase()
+                                            != hellas_channel::work_store::JobPhase::HalfSigned
+                                            || d.acceptance.get() >= state.cursor().0)
+                                })
                     })
                     .map(|entry| *entry.authorization())
                     .collect::<Vec<_>>(),
             )
         })
         .await?;
-    if let Some(nonce) = purchase
-        .map(|purchase| purchase.nonce(channel))
-        .transpose()?
-        .flatten()
-    {
-        let prepared = prepare(nonce)?;
-        let content = ContentRef::for_bytes(&prepared.canonical_bytes()?);
-        if retained.iter().any(|auth| {
-            auth.proposal_nonce == nonce
-                && auth.input_content == hellas_channel::model::work::work_content(content)
-        }) || next == Some(nonce)
+    let mut found = None;
+    for authorization in open {
+        let prepared = prepare(authorization.proposal_nonce)?;
+        if hellas_channel::model::work::work_content(ContentRef::for_bytes(
+            &prepared.canonical_bytes()?,
+        )) == authorization.input_content
         {
-            return Ok((nonce, prepared));
-        }
-        return Err(PurchaseError::Unfinished {
-            work: "retained purchase".into(),
-            reason: "its original authorization is unavailable",
-        }
-        .into());
-    }
-    if resume {
-        let mut found = None;
-        for authorization in retained {
-            let prepared = prepare(authorization.proposal_nonce)?;
-            if hellas_channel::model::work::work_content(ContentRef::for_bytes(
-                &prepared.canonical_bytes()?,
-            )) == authorization.input_content
-            {
-                if found.is_some() {
-                    return Err(PaidClientError::AmbiguousRecovery.into());
-                }
-                found = Some((authorization.proposal_nonce, prepared));
+            if found.is_some() {
+                return Err(PaidClientError::AmbiguousRecovery.into());
             }
+            found = Some((authorization.proposal_nonce, prepared));
         }
-        if let Some(prepared) = found {
-            return Ok(prepared);
-        }
+    }
+    if let Some(prepared) = found {
+        return Ok(prepared);
     }
     let nonce = next.ok_or(TransactError::NonceOverflow)?;
     Ok((nonce, prepare(nonce)?))
@@ -154,7 +130,7 @@ pub fn transact(
     session: &mut PaidWorkSession,
     job: &Job,
     key: &ProducerSigningKey,
-    options: TransactionOptions<'_>,
+    options: TransactionOptions,
 ) -> impl Future<Output = Result<PaidWorkResult>> {
     Box::pin(transact_inner(session, job, key, options))
 }
@@ -163,11 +139,8 @@ async fn transact_inner(
     session: &mut PaidWorkSession,
     job: &Job,
     key: &ProducerSigningKey,
-    mut options: TransactionOptions<'_>,
+    options: TransactionOptions,
 ) -> Result<PaidWorkResult> {
-    if let Some(purchase) = options.purchase.as_deref() {
-        purchase.ensure_chain(session)?;
-    }
     let quoted = session.descriptor().fixed_price();
     if quoted != job.price() {
         return Err(TransactError::Price {
@@ -175,16 +148,7 @@ async fn transact_inner(
             requested: job.price(),
         });
     }
-    let resume = !options.new_purchase;
-    let (nonce, prepared) = prepare(session, job, key, resume, options.purchase.as_deref()).await?;
-    if let Some(purchase) = options.purchase.as_deref_mut() {
-        purchase.begin(
-            session.descriptor().channel().id(),
-            session.setup_id(),
-            nonce,
-            prepared.request.commitment()?.digest(),
-        )?;
-    }
+    let (_, prepared) = prepare(session, job, key, !options.new_purchase, None).await?;
     let content = job.content();
     let result = session
         .run_prepared(
@@ -193,8 +157,6 @@ async fn transact_inner(
             false,
             options.progress,
             options.accepted,
-            options.proposed,
-            options.purchase,
         )
         .await?
         .ok_or(PaidClientError::MissingState("transaction result"))?;

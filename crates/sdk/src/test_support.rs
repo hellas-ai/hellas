@@ -62,7 +62,7 @@ use hellas_channel::work::{ClientService, JobProposal, WorkService};
 use hellas_channel::work_store::{ChannelStore, Role, SetupOrigin};
 use hellas_kernel::{
     BlockHeight, Decode as _, Edge, Key, List, NetworkId, Parties, PartyKeys, Secp256k1Signer,
-    Secp256k1Verifier, Side, TermsHash,
+    Side, TermsHash,
 };
 use hellas_rpc::protocol::invocation::fetch::{FetchAdmission, FetchLimits, FetchRoutePolicy};
 use hellas_rpc::protocol::invocation::{Admission, InvocationPolicy, Limits};
@@ -179,7 +179,7 @@ impl PaidFixture {
         let root = self.root.path().join(name);
         let location = StoreLocation::for_test(&root);
         let content = hellas_channel::test_support::channel::content_store(&root).await;
-        let store = ChannelStore::open(
+        let store = hellas_channel::test_support::channel::open_channel(
             &location,
             self.descriptor.channel().clone(),
             if role == Role::Client {
@@ -193,7 +193,6 @@ impl PaidFixture {
                 payload: hellas_channel::test_support::channel::payload_at(1),
             },
             content.clone(),
-            &Secp256k1Verifier::new(),
         )
         .await
         .unwrap();
@@ -229,7 +228,7 @@ impl PaidFixture {
             .unwrap()
     }
 
-    /// Open both journals before either side samples the first certified observation.
+    /// Open both channels before either side samples the first certified observation.
     pub async fn services(&self) -> (ClientService, WorkService) {
         let store = self.store(Role::Client).await;
         let provider = self.provider().await;

@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n    work,\n    request,\n    state\nFROM paid_purchase\nWHERE chain = ? AND side = ? AND setup = ? AND nonce = ?\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "work",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_purchase",
+            "name": "work"
+          }
+        }
+      },
+      {
+        "name": "request",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_purchase",
+            "name": "request"
+          }
+        }
+      },
+      {
+        "name": "state",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "paid_purchase",
+            "name": "state"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "ecce36bc4409c1cc526921107be24a848b9dde33d68f4c4f38aff534e23928d8"
+}

@@ -96,7 +96,7 @@ impl Home {
     }
 }
 
-pub fn select_attempt(
+pub async fn select_attempt(
     path: &PaidAttemptPath,
     job: &Job,
     buy_again: bool,
@@ -128,7 +128,7 @@ pub fn select_attempt(
             .map_err(|_| anyhow::anyhow!("invalid purchase attempt pointer"))?;
         let attempt_path = path.with_nonce(nonce);
         let previous =
-            ExecutionAttempt::open_existing_paid(&attempt_path, job.input(), job.price())?;
+            ExecutionAttempt::open_existing_paid(&attempt_path, job.input(), job.price()).await?;
         if !previous.expired_before_acceptance() {
             return Ok(previous);
         }
@@ -156,7 +156,7 @@ pub fn select_attempt(
         !attempt_path.as_path().try_exists()?,
         "purchase attempt identity already exists"
     );
-    let attempt = ExecutionAttempt::open_paid(&attempt_path, job.input(), job.price())?;
+    let attempt = ExecutionAttempt::open_paid(&attempt_path, job.input(), job.price()).await?;
     path.durability()
         .write_atomically(&pointer, ".writing", id.as_bytes())?;
     Ok(attempt)
@@ -345,8 +345,8 @@ pub(crate) fn access_target(
 }
 
 impl Target {
-    /// Construct a job executor using the existing journals and attempt format.
-    pub fn executor(
+    /// Construct a job executor using the home database and attempt format.
+    pub async fn executor(
         &self,
         job: &Job,
         attempt: Option<&Path>,
@@ -361,7 +361,7 @@ impl Target {
             BackendState::Unavailable(error) => bail!("{error}"),
             BackendState::Paid(paid) => {
                 let path = PaidAttemptPath::new(
-                    &paid.options.config.chain,
+                    &paid.options.config,
                     paid.options.provider,
                     paid.owner.principal(),
                     job.digest(),
@@ -370,7 +370,7 @@ impl Target {
                     attempt.is_none(),
                     "explicit attempt paths are for grant work"
                 );
-                executor.attempt = Some(select_attempt(&path, job, buy_again)?);
+                executor.attempt = Some(select_attempt(&path, job, buy_again).await?);
             }
             BackendState::Grant(grant) => {
                 let crate::GrantBackend {

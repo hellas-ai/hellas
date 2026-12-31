@@ -252,7 +252,7 @@ fn other_provider(options: &PaidWorkOptions) -> PaidWorkOptions {
 }
 
 /// A buyer addressing another enrollment of this node is refused before it
-/// signs a request, approves funding or writes a channel journal.
+/// signs a request or approves funding.
 async fn check_other_enrollment_refused(
     options: &PaidWorkOptions,
     endpoint: &iroh::Endpoint,
@@ -446,6 +446,23 @@ fn on_chain(chain: hellas_chain::chain_dir::ChainDir) -> WorkConfig {
 async fn openings(options: &PaidWorkOptions) -> Vec<hellas_channel::work_store::SetupState> {
     let setups = options.config.setups(hellas_kernel::Side::A);
     setups.all().await.unwrap()
+}
+
+/// The buyer's side of a channel, as another process of this home would claim it.
+async fn claim(
+    options: &PaidWorkOptions,
+    setup_id: hellas_channel::model::bundle::SetupId,
+) -> Result<hellas_channel::work_store::ChannelStore, hellas_channel::work_store::WorkStoreError> {
+    let setups = options.config.setups(hellas_kernel::Side::A);
+    let opening = setups.get(setup_id).await.unwrap().unwrap();
+    hellas_channel::work_store::ChannelStore::open(
+        &setups,
+        opening.descriptor().channel().clone(),
+        opening.origin().unwrap(),
+        options.content.clone(),
+        &hellas_kernel::Secp256k1Verifier::new(),
+    )
+    .await
 }
 
 fn paid_policy() -> hellas_channel::model::paid_policy::PaidPolicy {
@@ -1260,7 +1277,7 @@ async fn paid_fixture_with<Q>(
         .await
         .unwrap();
     drop(store);
-    let config = work_config(&devnet, root.path().join("provider-journal"));
+    let config = work_config(&devnet, root.path().join("provider-chain"));
     let relays = remote::Relays::start(&devnet).await;
     let (provider, upstream, provider_content) =
         start_provider_for(root.path(), config.clone(), &identity, http.clone(), None).await;
@@ -1377,7 +1394,6 @@ async fn paid_fixture_with<Q>(
         .unwrap(),
     );
     let endpoint = bind_paid_endpoint(client_transport.clone()).await.unwrap();
-    assert!(!options.journal_root().exists());
     let quote = discover(&options, &endpoint, owner.clone(), &approvals).await;
     PaidScenario {
         identity,
@@ -1632,7 +1648,7 @@ async fn paid_finish(case: PaidScenario) {
             .load(std::sync::atomic::Ordering::SeqCst)
             > connections
     );
-    // This client resumes its open channel from its own journal. A later
+    // This client resumes its open channel from its own database. A later
     // quote offers a new channel, as it would to a client that lost it.
     let later_quote = hellas_sdk::paid_client::request_paid_quote(
         &options,
@@ -1700,7 +1716,7 @@ async fn paid_finish(case: PaidScenario) {
     )
     .await
     .err()
-    .expect("a source below the journal floor cannot reopen the channel");
+    .expect("a source below the channel's last block cannot reopen it");
     assert!(
         matches!(
             &error,
@@ -1746,11 +1762,9 @@ async fn paid_finish(case: PaidScenario) {
     );
     recovered.shutdown().await;
     drop(recovered);
-    // A different enrollment has a separate derived journal directory.
-    let other = other_provider(&options);
-    assert_ne!(other.journal_root(), options.journal_root());
+    // Another enrollment of the same node has no channel with this buyer.
     let error = PaidWorkSession::open(
-        other,
+        other_provider(&options),
         endpoint.clone(),
         client_settlement(),
         owner.clone(),
@@ -1907,7 +1921,7 @@ async fn paid_finish(case: PaidScenario) {
         .with_state(|state| {
             assert!(
                 state.jobs().all(|job| job.prepared_input().is_empty()),
-                "reopened Fetch journals retain metadata only"
+                "reopened Fetch jobs retain metadata only"
             );
         })
         .await
@@ -2201,18 +2215,16 @@ fn remote_object_reads_verify_current_state_and_reject_forged_witnesses() {
 }
 
 #[test]
-fn a_responsive_source_below_the_journal_height_is_not_selected() {
+fn a_responsive_source_below_the_channel_height_is_not_selected() {
     run(remote::stale_source_selection);
 }
 
 #[test]
-fn paid_startup_selects_a_source_at_the_retained_journal_floor() {
+fn paid_startup_never_asks_a_source_behind_the_retained_channel() {
     run(remote::paid_startup_uses_the_retained_floor);
 }
 
 #[test]
-fn cancelled_initial_observation_releases_its_journal_before_a_retry() {
-    run(|runtime| {
-        Box::pin(remote::opening_cancellation_releases_the_mounted_client_journal(runtime))
-    });
+fn a_cancelled_opening_releases_the_channel_it_claimed() {
+    run(|runtime| Box::pin(remote::a_cancelled_opening_releases_its_channel(runtime)));
 }

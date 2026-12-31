@@ -25,6 +25,15 @@ pub enum DatabaseError {
 #[derive(Clone, Debug)]
 pub struct HomeDatabase(Arc<Shared>);
 
+/// Handles are equal when they open the same home's database.
+impl PartialEq for HomeDatabase {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.home == other.0.home
+    }
+}
+
+impl Eq for HomeDatabase {}
+
 #[derive(Debug)]
 struct Shared {
     home: StoreLocation,

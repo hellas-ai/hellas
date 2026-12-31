@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM paid_job\nWHERE chain = ? AND side = ? AND setup = ? AND work = ?\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "c2d75a037a07626529c8295ba83d1e3ca088c97d9129f743fa782221e53b4429"
+}

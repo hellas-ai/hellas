@@ -203,7 +203,7 @@ pub struct SettlementEvidence {
 pub enum Settlement {
     /// The recovered Close: its lanes and payouts.
     Verified(SettlementEvidence),
-    /// Every source has pruned the blocks between the journal's last live
+    /// Every source has pruned the blocks between the channel's last live
     /// read and the read that found the edge consumed. The Close's payouts
     /// are on chain; its lanes cannot be recovered here.
     Unverifiable,

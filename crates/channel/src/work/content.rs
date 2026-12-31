@@ -30,7 +30,7 @@ struct ContentWrite {
     waiting: Option<
         futures::future::BoxFuture<
             'static,
-            Result<crate::endpoint_lock::OwnedEndpointGuard<PaidEndpoint>, ()>,
+            Result<OwnedEndpointGuard<PaidEndpoint>, EndpointError>,
         >,
     >,
 }
@@ -87,12 +87,12 @@ impl hellas_wire::WriteAuthorization for ContentWrite {
         }
         let waiting = self.waiting.get_or_insert_with(|| {
             let endpoint = self.endpoint.clone();
-            Box::pin(async move { endpoint.lock_owned().await })
+            Box::pin(async move { endpoint.settled_owned().await })
         });
         let held = match waiting.as_mut().poll(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Ok(held)) => held,
-            Poll::Ready(Err(())) => {
+            Poll::Ready(Err(_)) => {
                 self.denied = true;
                 self.waiting = None;
                 return Poll::Ready(Err(denied()));
@@ -432,7 +432,7 @@ impl WorkService {
             let context = check_context.clone();
             let connection = check_connection.clone();
             async move {
-                let held = endpoint.lock_owned().await.map_err(|_| Error::Denied)?;
+                let held = endpoint.settled_owned().await.map_err(|_| Error::Denied)?;
                 Ok(move || {
                     if connection.as_ref().is_some_and(admission::Cancellation::is_cancelled) { return Err(Error::Denied); }
                     if held.state().channel().id() != channel || work_id(held.state().channel(), &authorization) != work || !held.store.has_content_scope(work, reservation) { return Err(Error::Denied); }
@@ -543,7 +543,7 @@ impl WorkService {
         let (opening, request, exporter, hints, requests) = upload.into_parts();
         let mut endpoint = self
             .endpoint
-            .lock_owned()
+            .settled_owned()
             .await
             .map_err(|_| status(Error::Denied))?;
         let (authorization, _, work) = endpoint
@@ -589,7 +589,7 @@ impl WorkService {
             }
             endpoint = self
                 .endpoint
-                .lock_owned()
+                .settled_owned()
                 .await
                 .map_err(|_| status(Error::Denied))?;
         }

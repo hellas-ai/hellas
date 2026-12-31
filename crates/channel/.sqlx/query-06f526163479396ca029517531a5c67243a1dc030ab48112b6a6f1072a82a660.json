@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO paid_purchase (\n    chain,\n    side,\n    setup,\n    nonce,\n    work,\n    request,\n    state\n)\nVALUES (?, ?, ?, ?, ?, ?, ?)\nON CONFLICT DO UPDATE SET state = excluded.state\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 7
+    },
+    "nullable": []
+  },
+  "hash": "06f526163479396ca029517531a5c67243a1dc030ab48112b6a6f1072a82a660"
+}

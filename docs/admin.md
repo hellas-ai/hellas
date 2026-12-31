@@ -877,8 +877,8 @@ before retrying. Invalid authority records and invalid Work limits return
 
 ## Node durability
 
-`hellas --durability crash <command>` (the default) commits journals, including
-payment and authority journals, using SQLite WAL with `synchronous=NORMAL`.
+`hellas --durability crash <command>` (the default) commits the home database and
+the authority journal using SQLite WAL with `synchronous=NORMAL`.
 Committed work survives a **process crash**. An OS crash or power loss may roll
 back recent commits with **no time bound**. Content publication skips file and
 directory fsync. The setting applies to every command, including serve, gateway,
@@ -888,4 +888,5 @@ barriers in both modes.
 Use `--durability power` (Nix: `services.hellas.serve.durability = "power"`)
 for WAL with `synchronous=FULL`, macOS `fullfsync=ON`, and flushed content
 publication. Identity, key, profile and configuration writes always keep their
-durable writes. A journal already owned by another process is refused immediately.
+durable writes. A journal or channel already owned by another process is refused
+immediately.

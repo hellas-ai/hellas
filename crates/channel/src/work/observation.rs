@@ -75,7 +75,7 @@ impl SourceHealth {
     }
 
     /// Lowest height a replacement source must have reached: past any
-    /// stalled tip, and at the journal's cursor. A consumed edge has moved
+    /// stalled tip, and at the store's cursor. A consumed edge has moved
     /// the cursor to the read that first proved it absent.
     pub fn reconnect_floor(&self, cursor: u64) -> u64 {
         self.reconnect_floor.max(cursor)

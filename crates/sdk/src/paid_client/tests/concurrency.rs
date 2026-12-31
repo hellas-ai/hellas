@@ -213,7 +213,6 @@ async fn paid_concurrency(cancel: bool) {
                             Some(&requester.progress()),
                             Some(&requester.accepted()),
                             None,
-                            None,
                         )
                         .await
                         .unwrap();
@@ -279,7 +278,7 @@ async fn paid_concurrency(cancel: bool) {
         assert_eq!(starts.recv().await.unwrap(), 2);
         gates[2].add_permits(1);
         assert!(matches!(
-            delivery.collect(None, None, None, None).await,
+            delivery.collect(None, None, None).await,
             Err(PaidClientError::InvocationFailed { .. })
         ));
         session
@@ -559,7 +558,7 @@ async fn a_provider_serving_another_channel_cannot_replace_the_funded_edge() {
 }
 
 #[tokio::test]
-async fn a_channel_observer_stopped_by_its_journal_refuses_work_with_the_reason() {
+async fn a_channel_observer_stopped_by_its_store_refuses_work_with_the_reason() {
     use hellas_channel::model::offer::{PaidOffer, SignedPaidOffer};
     use hellas_gateway::{WorkExecutionBackend as _, WorkGatewayError};
     let (fixture, backend, endpoint, _validator) = cached_paid_backend().await;
@@ -567,11 +566,11 @@ async fn a_channel_observer_stopped_by_its_journal_refuses_work_with_the_reason(
         unreachable!()
     };
     let client = paid.session.lock().await.take().unwrap().client.clone();
-    // A panic under the endpoint lock poisons the journal, as a failed write does.
+    // A panic under the endpoint lock poisons the channel, as a failed write does.
     let poisoned = client.clone();
     tokio::spawn(async move {
         poisoned
-            .with_state(|_| panic!("journal write failed"))
+            .with_state(|_| panic!("channel write failed"))
             .await
     })
     .await

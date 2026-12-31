@@ -25,7 +25,7 @@ fn stale_reason(config: &WorkConfig) -> String {
 /// Connects to a verified source that can serve state at or above `min_height`.
 ///
 /// Authentication alone does not make a source usable. A peer that answers
-/// fastest may be behind the caller's retained journal, and the caller's own
+/// fastest may be behind the caller's retained channel, and the caller's own
 /// height guard then rejects its state — so a reconnect policy that keeps
 /// choosing it never recovers while healthy peers sit configured beside it.
 /// Requiring the height here makes the selection agree with that guard instead
@@ -48,7 +48,7 @@ pub async fn connect_at(
             let height = applied_height(&client).await?;
             if height < min_height {
                 return Err(QueryError::StateUnavailable(format!(
-                    "applied state is at height {height} but the journal requires {min_height}"
+                    "applied state is at height {height} but the channel requires {min_height}"
                 )));
             }
             Ok((client, ()))
@@ -100,7 +100,7 @@ pub(crate) async fn connect_recent(
     .await
 }
 
-pub(crate) async fn applied_height(client: &RemoteLightClient) -> Result<u64, QueryError> {
+async fn applied_height(client: &RemoteLightClient) -> Result<u64, QueryError> {
     client
         .get_applied_finalized_block(hellas_chain::FinalizedBlockQuery::Latest)
         .await?

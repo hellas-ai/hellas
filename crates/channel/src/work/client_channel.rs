@@ -1,8 +1,8 @@
-//! Shared client state. Network waits never hold the journal lock.
+//! Shared client state. Network waits never hold the endpoint lock.
 
 use super::*;
 
-/// Borrows a client endpoint for local state and journal operations.
+/// Borrows a client endpoint for local state and store operations.
 /// Release the guard before waiting on a transport or a chain read.
 pub trait ClientChannel: Send {
     /// # Errors
@@ -20,32 +20,32 @@ impl ClientChannel for PaidEndpoint {
     }
 }
 
-/// Shared journal access. The session owner serializes proposal and payment
-/// exchanges; result collectors and the observer take only short journal locks.
+/// Shared store access. The session owner serializes proposal and payment
+/// exchanges; result collectors and the observer take only short endpoint locks.
 #[derive(Clone)]
 pub struct ClientService {
     pub(super) worker: WorkService,
 }
 
 impl ClientService {
-    /// Release the journal once the request owner has joined its observer.
+    /// Release the channel once the request owner has joined its observer.
     pub async fn close(&mut self) -> Result<(), WorkStoreError> {
         self.worker.close().await
     }
 
-    /// Starts sharing an already opened journal with its observer.
+    /// Starts sharing an already opened channel with its observer.
     #[must_use]
     pub fn new(context: commonware_runtime::tokio::Context, mut endpoint: PaidEndpoint) -> Self {
         endpoint.require_observer();
         WorkService::new(context, endpoint).payer()
     }
 
-    /// Serve jobs for the opposite payment lane using this session's journal.
+    /// Serve jobs for the opposite payment lane using this session's channel.
     pub fn worker(&self) -> WorkService {
         self.worker.clone()
     }
 
-    /// Own preparation and its journal decision even if the requesting future ends.
+    /// Own preparation and its durable decision even if the requesting future ends.
     pub async fn propose(
         &mut self,
         proposal: &JobProposal,
@@ -55,12 +55,7 @@ impl ClientService {
         ),
         proposed: Option<Arc<AtomicBool>>,
     ) -> Result<AcceptWorkRequest, ProposeError> {
-        let mut endpoint = self
-            .worker
-            .endpoint
-            .lock_owned()
-            .await
-            .map_err(|_| EndpointError::Poisoned)?;
+        let mut endpoint = self.worker.endpoint.settled_owned().await?;
         let cancellation = admission::Cancellation::new();
         let mut guard = admission::CancelOnFailure(vec![cancellation.clone()]);
         let proposal = proposal.clone();
@@ -91,7 +86,7 @@ impl ClientService {
         self.worker.with_state(read).await
     }
 
-    /// Supply the original caller input when replay retained only accounting.
+    /// Supply the original caller input when the store retained only accounting.
     /// Policy and the existing signed authorization are checked before it is
     /// restored in memory. This neither accepts work nor writes payloads.
     pub async fn restore_input(
@@ -155,7 +150,7 @@ impl ClientService {
                 return Ok((work_id, endpoint.pay(work_id, now).await?));
             }
             // Result verification can outlast a confirmation. Let the observer
-            // renew it before signing, without holding its journal lock.
+            // renew it before signing, without holding its endpoint lock.
             drop(endpoint);
             changed.await;
         }
@@ -183,7 +178,7 @@ impl ClientChannel for ClientService {
     }
 }
 
-/// Raw journal access that wakes the channel's waiters when released.
+/// Raw store access that wakes the channel's waiters when released.
 /// Fields drop in order: the lock is released before the wake.
 struct Announced<'a> {
     endpoint: crate::endpoint_lock::EndpointGuard<'a, PaidEndpoint>,
@@ -259,13 +254,12 @@ mod proposal_tests {
         )
         .await
         .unwrap();
-        let mut store = ChannelStore::open(
+        let mut store = fixture::open_channel(
             &location,
             ready.channel().clone(),
             hellas_kernel::Side::A,
             fixture::origin(),
             content.clone(),
-            &Secp256k1Verifier::new(),
         )
         .await
         .unwrap();

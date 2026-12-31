@@ -7,13 +7,14 @@ mod ownership;
 
 const fn id() -> JournalId {
     JournalId {
-        kind: JournalKind::Channel,
+        kind: JournalKind::Grant,
         side: hellas_kernel::Side::A,
         key: [0x5a; 32],
     }
 }
 const PREDECESSOR: [&[u8]; 3] = [b"one", b"two", b"three"];
 const CHECKPOINT: &[u8] = b"the state the predecessor reached";
+const DUTY_RESERVE_FRAMES: u64 = 16;
 
 #[tokio::test]
 async fn the_durability_configuration_is_pinned() {
@@ -128,7 +129,7 @@ async fn the_reserve_outlives_a_rotation_that_cannot_complete() {
     for _ in 0..MAX_ACTIVE_FRAMES - DUTY_RESERVE_FRAMES {
         journal.append(b"x").await.unwrap();
     }
-    assert!(journal.at_soft_limit());
+    assert!(journal.at_soft_limit(DUTY_RESERVE_FRAMES));
     assert_err!(
         journal.rotate(&vec![0; MAX_CHECKPOINT_BYTES + 1]).await,
         JournalError::CheckpointTooLarge { .. }

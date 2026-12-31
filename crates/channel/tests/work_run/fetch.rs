@@ -25,7 +25,7 @@ const RESPONSE: &str = "private-provider-response-never-on-provider-disk";
 use hellas_channel::test_support::transport;
 
 #[tokio::test]
-async fn fetch_streams_before_terminal_then_pays_once_with_metadata_only_journals() {
+async fn fetch_streams_before_terminal_then_pays_once_with_metadata_only_stores() {
     use hellas_channel::work::{PaidProgress, admit_payment, fetch_result_stream};
     use hellas_rpc::services::work::{WorkClientImpl, WorkServer};
     use hellas_wire::{Dispatcher, StreamTransport, mux::MuxTransport};
@@ -375,13 +375,12 @@ async fn store_for(
 ) -> ChannelStore {
     let content = hellas_channel::test_support::channel::content_store(root).await;
     let location = StoreLocation::for_test(root);
-    let mut store = ChannelStore::open(
+    let mut store = fixture::open_channel(
         &location,
         ready.channel().clone(),
         role,
         origin(),
         content.clone(),
-        &Secp256k1Verifier::new(),
     )
     .await
     .unwrap();
@@ -884,8 +883,8 @@ async fn restarting_an_accepted_fetch_never_reinvokes_from_a_missing_payload() {
 }
 
 #[tokio::test]
-async fn fetch_refuses_payload_journals_and_retention_requests() {
-    // Every journal is metadata-only; a signed request cannot opt Fetch into retention.
+async fn fetch_refuses_payload_stores_and_retention_requests() {
+    // Every store is metadata-only; a signed request cannot opt Fetch into retention.
     let client_dir = temp();
     let mut client = client_endpoint(client_dir.path()).await;
     let retained = JobProposal {

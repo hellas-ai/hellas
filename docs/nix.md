@@ -121,7 +121,7 @@ services.hellas = {
 `settings` becomes TOML passed to `serve --config`. The first start approves
 ownership with the provisioned software passkey without a pairing prompt.
 Subsequent starts reconcile the complete routing document, retaining identity,
-credentials, payment journals, budgets and outstanding duties. Identical
+credentials, payment channels, budgets and outstanding duties. Identical
 configuration does not advance its revision. Removed routes and listeners are
 removed. Execution bounds apply on restart; live control edits cannot change
 them. Several model routes share the same serialized local GPU executor.

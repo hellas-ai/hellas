@@ -2,7 +2,7 @@
 use super::*;
 use crate::work_open::SetupQuery;
 use hellas_kernel::Secp256k1Signer;
-use hellas_private::{FileLock, StoreLocation};
+use hellas_private::FileLock;
 use hellas_storage::{Transaction as _, home::HomeDatabase};
 use hellas_store::content::DiskStore;
 use hellas_wire::peers::PeerId;
@@ -10,7 +10,7 @@ use sqlx::{SqliteConnection, query_file, query_file_as, query_file_scalar};
 use std::sync::Arc;
 
 /// The openings of one side on one chain.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Setups {
     database: HomeDatabase,
     chain: [u8; 32],
@@ -21,8 +21,6 @@ pub struct Setups {
 #[derive(Clone, Debug)]
 pub struct SetupResources {
     pub signer: Secp256k1Signer,
-    /// Where the channel's journal goes.
-    pub journals: StoreLocation,
     /// Where the channel keeps its jobs' data.
     pub content: DiskStore,
 }
@@ -43,6 +41,19 @@ impl Setups {
             Side::A => "client",
             Side::B => "provider",
         }
+    }
+
+    pub(in crate::work_store) const fn side(&self) -> Side {
+        self.side
+    }
+
+    pub(crate) const fn database(&self) -> &HomeDatabase {
+        &self.database
+    }
+
+    /// The key of everything this side keeps of the channel `id` opens.
+    pub(crate) fn key<'a>(&'a self, id: &'a SetupId) -> (&'a [u8], &'static str, &'a [u8]) {
+        (&self.chain, self.side_name(), id.as_bytes())
     }
 
     /// Every opening, whoever drives it.
@@ -87,7 +98,7 @@ impl Setups {
         resources: SetupResources,
     ) -> Result<(SetupDriver, SetupState), WorkStoreError> {
         let state = SetupState::new(self.side, peer, offer)?;
-        let lease = self.lease(state.setup_id())?;
+        let lease = self.lease("setup", state.setup_id())?;
         let mut tx = self.database.write().await?;
         let state = match self.load(tx.connection(), state.setup_id()).await? {
             None => {
@@ -108,7 +119,7 @@ impl Setups {
         id: SetupId,
         resources: SetupResources,
     ) -> Result<(SetupDriver, SetupState), WorkStoreError> {
-        let lease = self.lease(id)?;
+        let lease = self.lease("setup", id)?;
         // A write transaction waits for a commit the last holder left in
         // flight. A snapshot could miss it.
         let mut tx = self.database.write().await?;
@@ -117,9 +128,13 @@ impl Setups {
         Ok((self.driver(lease, &state, resources), state))
     }
 
-    fn lease(&self, id: SetupId) -> Result<FileLock, WorkStoreError> {
+    pub(in crate::work_store) fn lease(
+        &self,
+        what: &str,
+        id: SetupId,
+    ) -> Result<FileLock, WorkStoreError> {
         Ok(self.database.lease(&format!(
-            "setup-{}-{}-{}",
+            "{what}-{}-{}-{}",
             self.side_name(),
             hex::encode(self.chain),
             hex::encode(id.as_bytes())
@@ -141,11 +156,7 @@ impl Setups {
         db: &mut SqliteConnection,
         id: SetupId,
     ) -> Result<Option<SetupState>, WorkStoreError> {
-        let (chain, side, id) = (
-            self.chain.as_slice(),
-            self.side_name(),
-            id.as_bytes().as_slice(),
-        );
+        let (chain, side, id) = self.key(&id);
         let row = query_file_as!(Row, "queries/paid_setup.sql", chain, side, id)
             .fetch_optional(db)
             .await?;
@@ -157,9 +168,8 @@ impl Setups {
         db: &mut SqliteConnection,
         state: &SetupState,
     ) -> Result<(), WorkStoreError> {
-        let (chain, side) = (self.chain.as_slice(), self.side_name());
         let (id, peer) = (state.setup_id(), state.peer());
-        let (id, peer) = (id.as_bytes().as_slice(), peer.as_bytes().as_slice());
+        let ((chain, side, id), peer) = (self.key(&id), peer.as_bytes().as_slice());
         let offer = state.offer().encode().map_err(SetupStateError::from)?;
         let bundle = state.bundle().encode();
         let origin = state.origin();
@@ -245,6 +255,10 @@ impl SetupDriver {
     #[must_use]
     pub fn query(&self) -> &SetupQuery {
         &self.0.query
+    }
+
+    pub(crate) fn setups(&self) -> &Setups {
+        &self.0.setups
     }
 
     pub(crate) fn resources(&self) -> &SetupResources {

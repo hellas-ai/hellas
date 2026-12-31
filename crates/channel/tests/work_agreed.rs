@@ -1,4 +1,4 @@
-//! The payer's drain survives journal rotation, including jobs retired without payment.
+//! The payer's drain survives reopening, including jobs retired without payment.
 use hellas_channel::test_support::current;
 use hellas_channel::{
     test_support::channel as fixture,
@@ -41,7 +41,6 @@ async fn both_sides_sign_the_same_body_after_the_payers_last_deadline() {
     assert!(a.state().is_closing());
     fixture::advance(&mut a, deadlines.payment.get()).await;
     assert!(a.state().terminal_by_id(id).is_some());
-    a.rotate().await.unwrap();
     a.content_store().close().await;
     drop(a);
     let mut a = fixture::store_at(a_root.path(), &ready, Side::A, deadlines.payment.get()).await;
@@ -132,7 +131,6 @@ async fn a_late_signed_result_can_prove_a_precontest_job_after_restart() {
     observe(&mut store, &read, &Secp256k1Verifier::new(), current())
         .await
         .unwrap();
-    store.rotate().await.unwrap();
     store.content_store().close().await;
     drop(store);
     drop(held.client);
@@ -184,7 +182,7 @@ async fn an_old_agreement_prevents_a_new_receipt_being_acknowledged_as_banked() 
 }
 
 #[tokio::test]
-async fn after_the_raise_window_a_reopened_journal_can_still_settle_the_receipt_by_agreement() {
+async fn after_the_raise_window_a_reopened_channel_can_still_settle_the_receipt_by_agreement() {
     use hellas_channel::test_support::transport::transport_pair;
     use hellas_channel::work_close::CloseChannel as _;
     use hellas_channel::{test_support::channel::admit_payment, work::PaymentError};
@@ -209,7 +207,6 @@ async fn after_the_raise_window_a_reopened_journal_can_still_settle_the_receipt_
     {
         let mut driver = job.service.drive().unwrap();
         let mut store = driver.store().await.unwrap();
-        store.rotate().await.unwrap();
         let content = store.content_store();
         store.close().await.unwrap();
         content.close().await;

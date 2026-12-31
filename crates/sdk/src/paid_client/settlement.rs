@@ -309,7 +309,7 @@ pub async fn retained_settlement_channels(
     Ok(channels)
 }
 
-/// Whether this retained channel has a certified, journaled close. Spending
+/// Whether this retained channel has a certified, recorded close. Spending
 /// either payout coin does not change this status or require closing it again.
 /// Stop/drop any session owning this channel before calling this function.
 pub fn channel_is_settled(
@@ -322,14 +322,14 @@ pub fn channel_is_settled(
         let deadline = args.timeout.map(|timeout| args.context.current() + timeout);
         let mut recovery = open_settlement(args, setup_id, owner, delegate).await?;
         let result = observe_settlement(args, &mut recovery, deadline).await;
-        let closed = recovery.journal.close().await;
+        let closed = recovery.store.close().await;
         result?;
         closed?;
-        Ok(recovery.journal.state().is_settled())
+        Ok(recovery.store.state().is_settled())
     })
 }
 
-/// Recover a specific channel's settlement from its signed journals, one
+/// Recover a specific channel's settlement from its retained state, one
 /// certified read of the channel, and the included close. Its outputs remain
 /// verifiable after the payout coins are spent.
 /// Stop/drop any session owning this channel before calling this function.
@@ -357,13 +357,13 @@ async fn finalized_channel_settlement_inner(
         settlement_receipt(&recovery)
     }
     .await;
-    let closed = recovery.journal.close().await;
+    let closed = recovery.store.close().await;
     let value = result?;
     closed?;
     Ok(value)
 }
 
-/// Close exactly this retained funded channel using its signed journal and
+/// Close exactly this retained funded channel using its retained state and
 /// certified reads of the channel. This requires no provider connection,
 /// owner funding authority, or new purchase. Callers bound its
 /// lifetime; cancellation preserves the close intent for the next attempt.
@@ -386,7 +386,7 @@ async fn settle_channel_inner(
     signer: &Secp256k1Signer,
 ) -> Result<FinalizedChannelSettlement> {
     let recovery = open_settlement(args, setup_id, owner, signer.party_key()).await?;
-    let mut endpoint = PaidEndpoint::recover(recovery.journal, signer.clone())?;
+    let mut endpoint = PaidEndpoint::recover(recovery.store, signer.clone())?;
     let result = async {
         settle_close(&mut endpoint, &args.config, &args.context).await?;
         // The receipt is read the same way after a crash. No requested or
@@ -420,16 +420,15 @@ pub(crate) async fn settle_attempt(
         return Ok(());
     };
     let recovery = open_settlement(args, setup_id, owner, signer.party_key()).await?;
-    let mut endpoint = PaidEndpoint::recover(recovery.journal, signer.clone())?;
+    let mut endpoint = PaidEndpoint::recover(recovery.store, signer.clone())?;
     let result: Result<()> = async {
         if endpoint.state().channel().id() != channel {
             return Err(PaidClientError::InputMismatch("attempt channel"));
         }
-        // Persist the signed acceptance before closing can archive its active job.
-        purchase.reconcile(endpoint.state())?;
-        if purchase.outcome().is_none() {
+        purchase.refresh().await?;
+        if !purchase.ended() {
             settle_close(&mut endpoint, &args.config, &args.context).await?;
-            purchase.reconcile(endpoint.state())?;
+            purchase.refresh().await?;
         }
         Ok(())
     }
@@ -441,7 +440,7 @@ pub(crate) async fn settle_attempt(
 }
 
 struct SettlementRecovery {
-    journal: ChannelStore,
+    store: ChannelStore,
     chain: WorkBlocks<RemoteLightClient>,
     setup_id: SetupId,
     funding_value: u64,
@@ -530,17 +529,16 @@ async fn open_settlement(
     let origin = check_opened(&setup, owner, delegate)?;
     let channel = setup.descriptor().channel().clone();
     let funding_value = funded_value(&setup, origin)?;
-    let mut journal = ChannelStore::open_existing(
-        &args.journal_root(),
+    let mut store = ChannelStore::open(
+        &args.config.setups(hellas_kernel::Side::A),
         channel.clone(),
-        hellas_kernel::Side::A,
         origin,
         args.content.clone(),
         &Secp256k1Verifier::new(),
     )
     .await?;
     let chain = async {
-        let floor = journal.state().cursor().0;
+        let floor = store.state().cursor().0;
         let deadline = args.context.current() + OBSERVATION_MAX_AGE;
         let remote =
             crate::client_chain::connect_at(&args.config, &args.context, deadline, floor).await?;
@@ -551,12 +549,12 @@ async fn open_settlement(
         Ok(chain) => chain,
         Err(error) => {
             // The read failure is the cause; a close failure is secondary.
-            let _ = journal.close().await;
+            let _ = store.close().await;
             return Err(error);
         }
     };
     Ok(SettlementRecovery {
-        journal,
+        store,
         chain,
         setup_id,
         funding_value,
@@ -578,13 +576,13 @@ async fn observe_settlement(
     let mut history = None;
     let mut history_source = None;
     within(&args.context, deadline, "settlement recovery", async {
-        while !recovery.journal.state().is_settled() {
+        while !recovery.store.state().is_settled() {
             let step = async {
                 let mut snapshot =
-                    channel_read(&recovery.chain, recovery.journal.state().channel()).await?;
+                    channel_read(&recovery.chain, recovery.store.state().channel()).await?;
                 if snapshot.edge().is_none() {
                     let consumed = hellas_channel::work_close::observe_absence(
-                        &mut recovery.journal,
+                        &mut recovery.store,
                         snapshot.query().edge,
                         &snapshot.observed_channel(),
                         &verifier,
@@ -606,7 +604,7 @@ async fn observe_settlement(
                     }
                 }
                 hellas_channel::work_close::observe(
-                    &mut recovery.journal,
+                    &mut recovery.store,
                     &snapshot.observed_channel(),
                     &verifier,
                     args.context.current(),
@@ -622,7 +620,7 @@ async fn observe_settlement(
                     tracing::debug!(%error, "settlement recovery is asking another source");
                     config.chain.rotate_validators();
                     let floor = recovery
-                        .journal
+                        .store
                         .state()
                         .cursor()
                         .0
@@ -642,7 +640,7 @@ async fn observe_settlement(
 }
 
 fn settlement_receipt(recovery: &SettlementRecovery) -> Result<Option<FinalizedChannelSettlement>> {
-    let state = recovery.journal.state();
+    let state = recovery.store.state();
     if !state.is_settled() {
         return Ok(None);
     }

@@ -1,4 +1,4 @@
-//! Job folders and helpers share the SDK transaction and its existing journals.
+//! Job folders and helpers share the SDK transaction and its home database.
 use crate::stdio::{Sink, line, note, show};
 use anyhow::{Context as _, bail, ensure};
 use clap::Args;
@@ -748,7 +748,8 @@ impl ResolvedBackend {
     ) -> super::CliResult<(Executor, String)> {
         let mut executor = self
             .backend
-            .executor(job, self.attempt.as_deref(), client.buy_again)?;
+            .executor(job, self.attempt.as_deref(), client.buy_again)
+            .await?;
         executor.settle = client.settle;
         let displayed = self.displayed_quote;
         executor.funding.on_quote = Some(Arc::new(move |actual| {

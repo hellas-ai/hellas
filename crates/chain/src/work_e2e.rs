@@ -25,7 +25,7 @@ use hellas_channel::{
     },
     work_close::{CloseProgress, TxSink},
     work_open::SetupAdvance,
-    work_store::{ReceiptSettlement, TerminalOutcome},
+    work_store::ReceiptSettlement,
 };
 use hellas_client::work::{
     CollectResultOutcome, CollectedResult, collect_result, payment::pay_for_result,
@@ -99,7 +99,7 @@ async fn open_channel(
     assert_eq!(other, opened);
     let mut mounted = Vec::new();
     for (opening, read) in [(&a, &other), (&b, &opened)] {
-        let SetupAdvance::Mounted { channel, .. } =
+        let SetupAdvance::Mounted(channel) =
             opening.advance(read, &blocks, current()).await.unwrap()
         else {
             panic!("the live channel is mounted")
@@ -403,7 +403,7 @@ fn paid_job_settles_at_the_durable_certificate_on_both_full_nodes() {
                     assert_eq!(coins[0].1.delegation, hellas_kernel::CoinDelegation::None);
                 }
             }
-            // The payer last read the edge live before the close. Its journal
+            // The payer last read the edge live before the close. Its store
             // bounds the walk to the blocks it missed; with the tip moved on,
             // each wake resumes at the last authenticated parent, on either node.
             for _ in 0..32 {
@@ -461,10 +461,7 @@ fn paid_job_settles_at_the_durable_certificate_on_both_full_nodes() {
                         state.settlement().cloned(),
                         state
                             .terminals()
-                            .filter_map(|job| match &job.outcome {
-                                TerminalOutcome::Certified { settlement, .. } => Some(*settlement),
-                                _ => None,
-                            })
+                            .map(|job| state.receipt_settlement(job.work_id))
                             .collect::<Vec<_>>(),
                     )
                 })

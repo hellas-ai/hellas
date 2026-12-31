@@ -47,11 +47,8 @@ pub enum SetupAdvance {
     Waiting,
     /// The signed Open was sent to consensus. A later read shows whether it landed.
     Submitted(hellas_rpc::SubmitTxOutcome),
-    /// The channel is live, and its journal is open at `origin`.
-    Mounted {
-        origin: SetupOrigin,
-        channel: Box<ChannelStore>,
-    },
+    /// The channel is live, and claimed.
+    Mounted(Box<ChannelStore>),
     /// The opening ended without a channel.
     Expired,
 }
@@ -85,15 +82,15 @@ impl SetupDriver {
         Ok(match decision {
             SetupDecision::Wait => SetupAdvance::Waiting,
             SetupDecision::SubmitOpen(open) => SetupAdvance::Submitted(sink.submit(*open).await?),
-            SetupDecision::Complete(origin) => SetupAdvance::Mounted {
-                origin,
-                channel: Box::new(Box::pin(self.mount(&state, origin, read, now)).await?),
-            },
+            SetupDecision::Complete(origin) => {
+                let channel = Box::pin(self.mount(&state, origin, read, now)).await?;
+                SetupAdvance::Mounted(Box::new(channel))
+            }
             SetupDecision::Expired => SetupAdvance::Expired,
         })
     }
 
-    /// Opens the channel's journal and applies `read` as its first observation: a
+    /// Claims the channel and applies `read` as its first observation: a
     /// contest started before this endpoint first looked is already in that read.
     async fn mount(
         &self,
@@ -105,9 +102,8 @@ impl SetupDriver {
         let verifier = Secp256k1Verifier::new();
         let resources = self.resources();
         let mut channel = ChannelStore::open(
-            &resources.journals,
+            self.setups(),
             state.descriptor().channel().clone(),
-            state.side(),
             origin,
             resources.content.clone(),
             &verifier,

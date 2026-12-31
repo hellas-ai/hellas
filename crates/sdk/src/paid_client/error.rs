@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 /// Errors retain the admission/payment stage and the original typed cause.
 #[derive(Debug, thiserror::Error)]
 pub enum PaidClientError {
@@ -11,9 +9,7 @@ pub enum PaidClientError {
     NoRetainedChannel,
     #[error("funded channel {0} is no longer admitting work; waiting for settlement")]
     AwaitingSettlement(hellas_auth::Digest),
-    #[error(
-        "funded channel {channel} is no longer observed: {reason}. Repair the payer journal and restart the daemon"
-    )]
+    #[error("funded channel {channel} is no longer observed: {reason}. Restart the daemon")]
     ChannelUnobserved {
         channel: hellas_auth::Digest,
         reason: std::sync::Arc<str>,
@@ -42,13 +38,6 @@ pub enum PaidClientError {
     InputMismatch(&'static str),
     #[error("paid-work state is missing: {0}")]
     MissingState(&'static str),
-    /// Another handle, in this process or another, holds the journal at
-    /// `path`, so what it records cannot be read. Nothing was changed; the
-    /// same call succeeds once that holder releases the journal.
-    #[error("the journal at {path} is held by another session; retry once it ends")]
-    JournalBusy { path: PathBuf },
-    #[error("initialized client channel has no matching signed setup at {path}")]
-    UnmatchedChannel { path: PathBuf },
     #[error("more than one retained job or channel matches")]
     AmbiguousRecovery,
     #[error(
@@ -63,13 +52,13 @@ pub enum PaidClientError {
         work_id: hellas_auth::Digest,
         reason: hellas_rpc::protocol::invocation::output::FailureReason,
     },
-    #[error("{stage} timed out; journals retain payment state")]
+    #[error("{stage} timed out; the payment state is saved")]
     Timeout { stage: &'static str },
     #[error(
         "The open timed out waiting for the provider to see the required funding of {required}."
     )]
     FundingTimeout { required: u64 },
-    #[error("offer availability timed out: {source}; journals retain payment state")]
+    #[error("offer availability timed out: {source}; the payment state is saved")]
     OfferUnavailable {
         #[source]
         source: hellas_wire::WireStatus,

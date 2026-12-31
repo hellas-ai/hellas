@@ -254,7 +254,7 @@ impl AdmittedWork {
     }
     /// Separate a grant's admission permit from its durable dispatch future so
     /// capacity can be released immediately if execution is ruled out while
-    /// keeping sole ownership of an in-flight journal commit.
+    /// keeping sole ownership of an in-flight commit.
     pub fn prepare_dispatch(self, now: SystemTime) -> Result<PreparedDispatch, BackendFault> {
         if self
             .permit

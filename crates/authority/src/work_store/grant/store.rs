@@ -559,7 +559,7 @@ impl NodeStore {
         self.refresh_executions(frame.now);
         self.refresh_deliveries(frame.now);
         let mut cancellation = self.cancel_on_failure();
-        if self.journal.at_soft_limit_with_frames(DUTY_FRAMES) {
+        if self.journal.at_soft_limit(DUTY_FRAMES) {
             let result = self.rotate().await;
             if new_obligation {
                 result?;

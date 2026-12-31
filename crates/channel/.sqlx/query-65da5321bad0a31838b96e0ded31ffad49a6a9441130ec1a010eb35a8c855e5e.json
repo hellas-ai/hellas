@@ -1,0 +1,254 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n    cursor_height,\n    cursor_payload,\n    client_signed,\n    client_banked,\n    client_unpaid,\n    client_nonce,\n    provider_signed,\n    provider_banked,\n    provider_unpaid,\n    provider_nonce,\n    pending_proposal,\n    contest,\n    close_intent,\n    agreed_consent,\n    close_prepared,\n    close_responded,\n    edge_consumed,\n    settlement,\n    client_violation,\n    provider_violation\nFROM paid_channel\nWHERE chain = ? AND side = ? AND setup = ?\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "cursor_height",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "paid_channel",
+            "name": "cursor_height"
+          }
+        }
+      },
+      {
+        "name": "cursor_payload",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_channel",
+            "name": "cursor_payload"
+          }
+        }
+      },
+      {
+        "name": "client_signed",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "paid_channel",
+            "name": "client_signed"
+          }
+        }
+      },
+      {
+        "name": "client_banked",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "paid_channel",
+            "name": "client_banked"
+          }
+        }
+      },
+      {
+        "name": "client_unpaid",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "paid_channel",
+            "name": "client_unpaid"
+          }
+        }
+      },
+      {
+        "name": "client_nonce",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "paid_channel",
+            "name": "client_nonce"
+          }
+        }
+      },
+      {
+        "name": "provider_signed",
+        "ordinal": 6,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "paid_channel",
+            "name": "provider_signed"
+          }
+        }
+      },
+      {
+        "name": "provider_banked",
+        "ordinal": 7,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "paid_channel",
+            "name": "provider_banked"
+          }
+        }
+      },
+      {
+        "name": "provider_unpaid",
+        "ordinal": 8,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "paid_channel",
+            "name": "provider_unpaid"
+          }
+        }
+      },
+      {
+        "name": "provider_nonce",
+        "ordinal": 9,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "paid_channel",
+            "name": "provider_nonce"
+          }
+        }
+      },
+      {
+        "name": "pending_proposal",
+        "ordinal": 10,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_channel",
+            "name": "pending_proposal"
+          }
+        }
+      },
+      {
+        "name": "contest",
+        "ordinal": 11,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_channel",
+            "name": "contest"
+          }
+        }
+      },
+      {
+        "name": "close_intent",
+        "ordinal": 12,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_channel",
+            "name": "close_intent"
+          }
+        }
+      },
+      {
+        "name": "agreed_consent",
+        "ordinal": 13,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_channel",
+            "name": "agreed_consent"
+          }
+        }
+      },
+      {
+        "name": "close_prepared",
+        "ordinal": 14,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_channel",
+            "name": "close_prepared"
+          }
+        }
+      },
+      {
+        "name": "close_responded",
+        "ordinal": 15,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_channel",
+            "name": "close_responded"
+          }
+        }
+      },
+      {
+        "name": "edge_consumed",
+        "ordinal": 16,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_channel",
+            "name": "edge_consumed"
+          }
+        }
+      },
+      {
+        "name": "settlement",
+        "ordinal": 17,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_channel",
+            "name": "settlement"
+          }
+        }
+      },
+      {
+        "name": "client_violation",
+        "ordinal": 18,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_channel",
+            "name": "client_violation"
+          }
+        }
+      },
+      {
+        "name": "provider_violation",
+        "ordinal": 19,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_channel",
+            "name": "provider_violation"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "65da5321bad0a31838b96e0ded31ffad49a6a9441130ec1a010eb35a8c855e5e"
+}

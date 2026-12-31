@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DROP TRIGGER IF EXISTS refuse_cosign\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "6dfdd2b0cb54e45b5d353556261a1e7ece80327bf23e640811ac077cf9a62479"
+}
