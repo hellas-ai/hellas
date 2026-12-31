@@ -116,13 +116,8 @@ fn payer_daemon_restarts_past_horizon_and_releases_a_silent_providers_channel() 
             let _response = include_submissions(&mut case.devnet, result.try_collect::<Vec<_>>())
                 .await
                 .unwrap();
-            let found = hellas_channel::work_store::discover_setups(
-                &case.options.journal_root(),
-                case.options.config.network(),
-            )
-            .await
-            .unwrap();
-            assert!(found.setups.iter().any(|entry| entry.setup_id != old));
+            let opened = openings(&case.options).await;
+            assert!(opened.iter().any(|opening| opening.setup_id() != old));
             core.shutdown().await.unwrap();
             provider.shutdown().await.unwrap();
             case.endpoint.close().await;
@@ -241,8 +236,7 @@ fn paid_settlement_finishes_after_full_provider_shutdown() {
             session.shutdown().await;
             drop(session);
             let discovered = hellas_sdk::paid_client::retained_settlement_channels(
-                &case.options.journal_root(),
-                case.options.config.network(),
+                &case.options.config,
                 case.options.provider,
                 case.owner.principal(),
                 case.owner.delegate(),
@@ -255,8 +249,7 @@ fn paid_settlement_finishes_after_full_provider_shutdown() {
             assert_eq!(discovered[0].assurance, Assurance::ProducerSigned);
             assert!(
                 hellas_sdk::paid_client::retained_settlement_channels(
-                    &case.options.journal_root(),
-                    case.options.config.network(),
+                    &case.options.config,
                     case.options.provider,
                     ROOT.principal(),
                     case.owner.delegate(),
@@ -266,8 +259,7 @@ fn paid_settlement_finishes_after_full_provider_shutdown() {
             );
             assert!(
                 hellas_sdk::paid_client::retained_settlement_channels(
-                    &case.options.journal_root(),
-                    case.options.config.network(),
+                    &case.options.config,
                     case.options.provider,
                     case.owner.principal(),
                     provider_settlement().party_key(),
@@ -277,59 +269,14 @@ fn paid_settlement_finishes_after_full_provider_shutdown() {
             );
             assert!(
                 hellas_sdk::paid_client::retained_settlement_channels(
-                    &case.options.journal_root(),
-                    case.options.config.network(),
+                    &case.options.config,
                     other_provider(&case.options).provider,
-                    case.owner.principal(),
-                    case.owner.delegate(),
-                )
-                .await
-                .is_err()
-            );
-            let location = StoreLocation::for_test(&case.root.path().join("no-journals"));
-            assert!(
-                hellas_sdk::paid_client::retained_settlement_channels(
-                    &location,
-                    case.options.config.network(),
-                    case.options.provider,
                     case.owner.principal(),
                     case.owner.delegate(),
                 )
                 .await
                 .unwrap()
                 .is_empty()
-            );
-            assert!(
-                hellas_sdk::paid_client::retained_settlement_channels(
-                    &case.options.journal_root(),
-                    hellas_kernel::NetworkId::new("wrong-network").unwrap(),
-                    case.options.provider,
-                    case.owner.principal(),
-                    case.owner.delegate(),
-                )
-                .await
-                .is_err()
-            );
-            let corrupt = case.root.path().join("corrupt");
-            std::fs::create_dir_all(corrupt.join("journals")).unwrap();
-            std::fs::write(
-                corrupt
-                    .join("journals")
-                    .join(format!("setup-{}.sqlite", "00".repeat(32))),
-                b"not a journal",
-            )
-            .unwrap();
-            let other_location = StoreLocation::for_test(&corrupt);
-            assert!(
-                hellas_sdk::paid_client::retained_settlement_channels(
-                    &other_location,
-                    case.options.config.network(),
-                    case.options.provider,
-                    case.owner.principal(),
-                    case.owner.delegate(),
-                )
-                .await
-                .is_err()
             );
             case.provider.shutdown().await.unwrap();
             // Use fresh RPC listeners so provider polling and queued requests from
@@ -984,11 +931,12 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
                 .is_err()
             );
             let mut missing = case.options.clone();
-            missing.config.chain = hellas_chain::chain_dir::ChainDir::open(
-                &StoreLocation::from_home(&case.root.path().join("missing-journals"), Crash),
+            let elsewhere = hellas_chain::chain_dir::ChainDir::open(
+                &StoreLocation::from_home(&case.root.path().join("another-home"), Crash),
                 &missing.config.chain,
             )
             .unwrap();
+            missing.config = on_chain(elsewhere);
             assert!(
                 hellas_sdk::paid_client::finalized_channel_settlement(
                     &missing,
@@ -1102,18 +1050,7 @@ fn cli_settles_paid_channel_without_provider() {
             assert_eq!(result.credited_cumulative, PRICE);
             session.shutdown().await;
             drop(session);
-            let root = case.root.path();
-            let state = root.join("cli-state");
-            let cli_chain = hellas_chain::chain_dir::ChainDir::open(
-                &StoreLocation::from_home(&state, Crash),
-                &case.options.config.chain,
-            )
-            .unwrap();
-            let journals = cli_chain.client_journals(&case.options.provider.to_string());
-            std::fs::create_dir_all(journals.parent().unwrap()).unwrap();
-            std::fs::rename(case.options.journal_root(), &journals).unwrap();
-            case.options.config.chain = cli_chain;
-
+            let state = case.client_home.clone();
             let (passkey, chain_path) = write_cli_home(&case, &state);
             case.provider.shutdown().await.unwrap();
             // Drain execution-phase RPCs before counting settlement proof reads.
@@ -1205,7 +1142,7 @@ fn cli_settles_paid_channel_without_provider() {
             );
             // A different owner must not close this channel, even when the
             // journal is present and the provider cannot be contacted.
-            let wrong_passkey = root.join("wrong-passkey");
+            let wrong_passkey = case.root.path().join("wrong-passkey");
             hellas_private::write_atomically(&wrong_passkey, ".writing", &[0x11; 32]).unwrap();
             let mut wrong = tokio::process::Command::new(&binary);
             wrong
@@ -1226,7 +1163,7 @@ fn cli_settles_paid_channel_without_provider() {
             }
             let wrong = wrong.output().await.unwrap();
             assert!(!wrong.status.success());
-            assert!(String::from_utf8_lossy(&wrong.stderr).contains("settlement client identity"));
+            assert!(String::from_utf8_lossy(&wrong.stderr).contains("client coin owner"));
             let receipt = hellas_sdk::paid_client::finalized_channel_settlement(
                 &case.options,
                 setup_id,
@@ -1986,11 +1923,12 @@ fn a_buyer_that_lost_its_journal_is_served_while_its_old_channel_settles() {
             let old = Box::pin(buyer_dies_after_one_job(&mut case)).await;
             let mut options = case.options.clone();
             options.content = fresh_client_content(&case.root.path().join("fresh-store")).await;
-            options.config.chain = case
+            let chain = case
                 .devnet
                 .chain_dir(&case.root.path().join("fresh-home"), 0)
                 .with_validators(case.relays.urls.clone())
                 .unwrap();
+            options.config = on_chain(chain);
             let owner = Arc::new(
                 hellas_sdk::client_owner::ClientOwner::new(
                     case.approvals.clone(),

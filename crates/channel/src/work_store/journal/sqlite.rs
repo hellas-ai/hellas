@@ -22,7 +22,6 @@ pub(super) async fn open(
         .map_err(|error| JournalError::from_sqlx(error, path))?;
     {
         let mut writer = db.writer().await?;
-        check_schema(&mut writer, path, create).await?;
         // Avoid the generic Acquire bound in run() so the open future stays Send.
         sqlx::migrate!()
             .run_direct(None, &mut *writer, false)
@@ -31,25 +30,7 @@ pub(super) async fn open(
     Ok(db)
 }
 
-pub(super) async fn check_schema(
-    conn: &mut SqliteConnection,
-    path: &Path,
-    create: bool,
-) -> Result<(), JournalError> {
-    let schema = sqlx::query_file!("queries/schema.sql")
-        .fetch_one(conn)
-        .await
-        .map_err(|error| JournalError::from_sqlx(error, path))?;
-    if schema.managed == 0 && (!create || schema.tables > 0) {
-        return Err(JournalError::Legacy { path: path.into() });
-    }
-    Ok(())
-}
-
-pub(super) async fn inspect(
-    directory: &StoreLocation,
-    path: &Path,
-) -> Result<(JournalId, Replay), JournalError> {
+pub(super) async fn inspect(path: &Path) -> Result<(JournalId, Replay), JournalError> {
     let options = SqliteConnectOptions::new()
         .filename(path)
         .read_only(true)
@@ -58,8 +39,7 @@ pub(super) async fn inspect(
         .await
         .map_err(|error| JournalError::from_sqlx(error, path))?;
     let result: Result<_, JournalError> = async {
-        check_schema(&mut conn, path, false).await?;
-        let head = read_head(&mut conn, directory, path)
+        let head = read_head(&mut conn, path)
             .await?
             .ok_or_else(|| JournalError::NotAJournal { path: path.into() })?;
         Ok((
@@ -100,38 +80,20 @@ struct HeaderRow {
     checkpoint: Option<Vec<u8>>,
 }
 
-impl TryFrom<(HeaderRow, &StoreLocation, &Path)> for Head {
+impl TryFrom<(HeaderRow, &Path)> for Head {
     type Error = JournalError;
 
-    fn try_from(
-        (row, directory, path): (HeaderRow, &StoreLocation, &Path),
-    ) -> Result<Self, Self::Error> {
+    fn try_from((row, path): (HeaderRow, &Path)) -> Result<Self, Self::Error> {
         let not_a_journal = || JournalError::NotAJournal { path: path.into() };
         use JournalKind::*;
-        let Some(kind) = [Setup, Channel, Grant]
-            .into_iter()
-            .find(|k| *k as i64 == row.kind)
-        else {
-            if let Some((_, kind)) = RETIRED.iter().find(|(code, _)| *code == row.kind) {
-                return Err(JournalError::Retired {
-                    path: path.into(),
-                    store: directory.to_path_buf(),
-                    kind: *kind,
-                    found: row.kind,
-                    expected: *kind as i64,
-                });
-            }
-            return Err(JournalError::UnknownKind {
-                path: path.into(),
-                kind: row.kind,
-            });
-        };
+        let kind = [Channel, Grant].into_iter().find(|k| *k as i64 == row.kind);
         let side = hellas_kernel::Side::ALL
             .into_iter()
             .find(|r| *r as i64 == row.role);
         let key = <[u8; 32]>::try_from(row.key).ok();
         let generation = u64::try_from(row.generation).ok();
-        let (Some(side), Some(key), Some(generation)) = (side, key, generation) else {
+        let (Some(kind), Some(side), Some(key), Some(generation)) = (kind, side, key, generation)
+        else {
             return Err(not_a_journal());
         };
         Ok(Self {
@@ -142,11 +104,7 @@ impl TryFrom<(HeaderRow, &StoreLocation, &Path)> for Head {
     }
 }
 
-async fn read_head(
-    conn: &mut SqliteConnection,
-    directory: &StoreLocation,
-    path: &Path,
-) -> Result<Option<Head>, JournalError> {
+async fn read_head(conn: &mut SqliteConnection, path: &Path) -> Result<Option<Head>, JournalError> {
     sqlx::query_file_as!(HeaderRow, "queries/head.sql")
         .fetch_optional(conn)
         .await
@@ -156,7 +114,7 @@ async fn read_head(
             }
             error => error,
         })?
-        .map(|row| Head::try_from((row, directory, path)))
+        .map(|row| Head::try_from((row, path)))
         .transpose()
 }
 
@@ -170,12 +128,8 @@ pub(super) async fn read_records(
 }
 
 impl Read for Reader {
-    async fn head(
-        &mut self,
-        directory: &StoreLocation,
-        path: &Path,
-    ) -> Result<Option<Head>, JournalError> {
-        read_head(self, directory, path).await
+    async fn head(&mut self, path: &Path) -> Result<Option<Head>, JournalError> {
+        read_head(self, path).await
     }
     async fn records(&mut self) -> Result<Vec<Vec<u8>>, JournalError> {
         read_records(self).await

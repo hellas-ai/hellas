@@ -3,9 +3,8 @@
 use super::*;
 use hellas_auth::{Digest, authority::PrincipalId};
 use hellas_channel::work::ClientChannel;
-use hellas_channel::work_store::ChannelStore;
+use hellas_channel::work_store::{ChannelStore, SetupState};
 use hellas_kernel::{Key, NetworkId};
-use hellas_private::StoreLocation;
 
 /// The certified read of one client channel a close step decides from.
 // Proof reads are also reached from deeply nested gateway request futures.
@@ -277,7 +276,7 @@ pub struct FinalizedChannelSettlement {
     pub provider_payout: u64,
 }
 
-/// A retained client channel identified from its signed setup journal.
+/// A retained client channel identified from its opening.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RetainedSettlementChannel {
     pub setup_id: SetupId,
@@ -285,65 +284,26 @@ pub struct RetainedSettlementChannel {
     pub assurance: hellas_rpc::Assurance,
 }
 
-/// Enumerate exact retained channels without contacting a provider or reading
-/// live object proofs. Unidentified, incomplete or mismatched journals fail
-/// closed so an existing obligation is never silently ignored.
+/// Every channel this home opened with `provider`, without contacting the
+/// provider or reading the chain. One that has not finished opening is an
+/// error, so its funding is never silently ignored.
 pub async fn retained_settlement_channels(
-    root: &StoreLocation,
-    network: NetworkId,
+    config: &WorkConfig,
     provider: hellas_client::ProviderAddress,
     owner: PrincipalId,
     delegate: Key,
 ) -> Result<Vec<RetainedSettlementChannel>> {
-    let found = hellas_channel::work_store::discover_setups(root, network).await?;
-    if !found.unidentified.is_empty() {
-        return Err(PaidClientError::MissingState("unidentified client journal"));
-    }
-    let verifier = Secp256k1Verifier::new();
     let mut channels = Vec::new();
-    for entry in found
-        .setups
-        .into_iter()
-        .filter(|s| s.side == hellas_kernel::Side::A)
-    {
-        let setup = SetupStore::open_existing(
-            root,
-            network,
-            entry.setup_id,
-            hellas_kernel::Side::A,
-            &verifier,
-        )
-        .await?;
-        let setup = setup.into_state().await;
-        let (_, signed) = setup
-            .offer()
-            .ok_or(PaidClientError::MissingState("settlement signed offer"))?;
-        signed.check()?;
-        let actual = hellas_client::ProviderAddress::of(&signed.offer().provider)?;
-        if actual.node != provider.node {
+    for opening in openings(config, provider).await? {
+        if opening.expired() {
             continue;
         }
-        if actual != provider {
-            return Err(PaidClientError::RetainedEnrollment(provider));
-        }
-        if matches!(
-            setup.end(),
-            Some(hellas_channel::work_store::SetupEnd::Aborted(_))
-        ) {
-            continue;
-        }
-        checked_descriptor(&setup, entry.setup_id, owner, delegate)?;
-        let assurance = signed
-            .offer()
-            .provider
-            .genesis
-            .statement
-            .root_kind
-            .assurance();
+        check_opened(&opening, owner, delegate)?;
+        let offer = opening.offer().offer();
         channels.push(RetainedSettlementChannel {
-            setup_id: entry.setup_id,
-            price: signed.offer().policy.fixed_price,
-            assurance,
+            setup_id: opening.setup_id(),
+            price: offer.policy.fixed_price,
+            assurance: offer.provider.genesis.statement.root_kind.assurance(),
         });
     }
     Ok(channels)
@@ -487,33 +447,16 @@ struct SettlementRecovery {
     funding_value: u64,
 }
 
-fn checked_descriptor(
-    setup: &hellas_channel::work_store::SetupState,
-    setup_id: SetupId,
+/// Where the channel opened, if it did and with this client's keys.
+fn check_opened(
+    opening: &SetupState,
     owner: PrincipalId,
     delegate: Key,
-) -> Result<&hellas_channel::model::setup::WorkChannelDescriptor> {
-    let descriptor = setup
-        .close_descriptor()
-        .ok_or(PaidClientError::MissingState(
-            "settlement channel descriptor",
-        ))?;
-    let client = descriptor
-        .channel()
-        .payment_terms()
-        .parties
-        .get(hellas_kernel::Side::A);
-    if client.owner().to_bytes() != *owner.as_bytes()
-        || client.signer() != delegate
-        || client.payout_delegation().key() != Some(delegate)
-        || setup.setup_id() != setup_id
-    {
-        return Err(PaidClientError::InputMismatch("settlement client identity"));
-    }
-    if setup.origin().is_none() {
-        return Err(PaidClientError::MissingState("settlement channel origin"));
-    }
-    Ok(descriptor)
+) -> Result<hellas_channel::work_store::SetupOrigin> {
+    check_client_party(opening.bundle(), owner, delegate)?;
+    opening
+        .origin()
+        .ok_or(PaidClientError::MissingState("settlement channel origin"))
 }
 
 #[cfg(test)]
@@ -523,34 +466,25 @@ tokio::task_local! {
     pub(crate) static RECORDED_ENROLLMENT: hellas_rpc::ProviderEnrollmentBundle;
 }
 
-async fn retained_setup(
-    args: &PaidWorkOptions,
-    setup_id: SetupId,
-) -> Result<hellas_channel::work_store::SetupState> {
-    let verifier = Secp256k1Verifier::new();
-    let setup = SetupStore::open_existing(
-        &args.journal_root(),
-        args.config.network(),
-        setup_id,
-        hellas_kernel::Side::A,
-        &verifier,
-    )
-    .await?;
-    let setup = setup.into_state().await;
-    let (_, signed) = setup
-        .offer()
-        .ok_or(PaidClientError::MissingState("settlement signed offer"))?;
-    signed.check()?;
-    let provider = &signed.offer().provider;
+async fn retained_setup(args: &PaidWorkOptions, setup_id: SetupId) -> Result<SetupState> {
+    let opening = args
+        .config
+        .setups(hellas_kernel::Side::A)
+        .get(setup_id)
+        .await?;
+    let opening = opening.ok_or(PaidClientError::MissingState("settlement channel opening"))?;
+    let provider = &opening.offer().offer().provider;
     #[cfg(test)]
     let recorded = RECORDED_ENROLLMENT.try_with(Clone::clone).ok();
     #[cfg(test)]
     let provider = recorded.as_ref().unwrap_or(provider);
     args.trust().verify_enrollment(provider)?;
     if hellas_client::ProviderAddress::of(provider)? != args.provider {
-        return Err(PaidClientError::RetainedEnrollment(args.provider));
+        return Err(PaidClientError::InputMismatch(
+            "settlement channel provider",
+        ));
     }
-    Ok(setup)
+    Ok(opening)
 }
 
 impl PaidWorkOptions {
@@ -571,7 +505,8 @@ impl PaidWorkOptions {
             .paid
             .ok_or(PaidClientError::MissingState("paid receipt"))?;
         let setup = retained_setup(self, paid.setup_id).await?;
-        let channel = checked_descriptor(&setup, paid.setup_id, owner, delegate)?.channel();
+        check_opened(&setup, owner, delegate)?;
+        let channel = setup.descriptor().channel();
         if channel.id() != paid.channel_id
             || hellas_auth::PublicKey::Secp256k1(channel.signer(hellas_kernel::Side::B).to_bytes())
                 != completed.provider_key
@@ -591,42 +526,17 @@ async fn open_settlement(
     delegate: Key,
 ) -> Result<SettlementRecovery> {
     args.validate()?;
-    let found =
-        hellas_channel::work_store::discover_setups(&args.journal_root(), args.config.network())
-            .await?;
-    if !found.unidentified.is_empty()
-        || !found
-            .setups
-            .iter()
-            .any(|s| s.side == hellas_kernel::Side::A && s.setup_id == setup_id)
-    {
-        return Err(PaidClientError::MissingState("settlement setup journal"));
-    }
-    let verifier = Secp256k1Verifier::new();
     let setup = retained_setup(args, setup_id).await?;
-    let (_, signed) = setup.offer().expect("checked retained offer");
-    let descriptor = checked_descriptor(&setup, setup_id, owner, delegate)?;
-    let channel = descriptor.channel().clone();
-    let origin = setup
-        .origin()
-        .ok_or(PaidClientError::MissingState("settlement channel origin"))?;
-    let inputs = signed.offer().proposal.funding();
-    let funding_value = channel
-        .payment_terms()
-        .funding_value(
-            hellas_kernel::Side::A,
-            hellas_kernel::BlockHeight::new(origin.height),
-            inputs.get(hellas_kernel::Side::A).len() + inputs.get(hellas_kernel::Side::B).len(),
-            hellas_chain::domain::KERNEL_FEES,
-        )
-        .map_err(|_| PaidClientError::InputMismatch("settlement funding value"))?;
+    let origin = check_opened(&setup, owner, delegate)?;
+    let channel = setup.descriptor().channel().clone();
+    let funding_value = funded_value(&setup, origin)?;
     let mut journal = ChannelStore::open_existing(
         &args.journal_root(),
         channel.clone(),
         hellas_kernel::Side::A,
         origin,
         args.content.clone(),
-        &verifier,
+        &Secp256k1Verifier::new(),
     )
     .await?;
     let chain = async {

@@ -647,7 +647,7 @@ fn runtime(
             &hellas_chain::genesis::ChainProfile::known(hellas_chain::genesis::Chain::Devnet),
         )
         .unwrap(),
-        home,
+        database: hellas_storage::home::HomeDatabase::at(&home),
         signer: Arc::new(id.node_key().clone()),
         transport: id.transport_key(),
         settlement: hellas_kernel::Secp256k1Signer::from_secret_scalar(id.node_secret_bytes())

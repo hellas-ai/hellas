@@ -4,10 +4,9 @@ use crate::paid_client::{PaidClientError, PaidWorkOptions, RECORDED_ENROLLMENT};
 use crate::test_support::{BODY, PRICE, PaidFixture, signer};
 use hellas_auth::Digest;
 use hellas_channel::model::{bundle::ChannelSetup, offer::*};
-use hellas_channel::work_store::{JournalError, SetupRecord, SetupStore, WorkStoreError};
-use hellas_kernel::{
-    Auth, Authority, CoinDelegation, Key, Parties, PartyAuth, PartyKeys, Secp256k1Verifier, Side,
-};
+use hellas_channel::work_open::FinalizedSetup;
+use hellas_channel::work_store::{JournalError, WorkStoreError};
+use hellas_kernel::{CoinDelegation, Key, Parties, PartyKeys, Side};
 use std::sync::Arc;
 #[path = "../../../../attestation/tests/fixtures/apple.rs"]
 mod device;
@@ -69,45 +68,33 @@ async fn replay_and_settlement_share_the_jobs_apple_app() {
     let setup_id = proposal.setup_id();
     let descriptor = fixture.policy.admit(proposal.edge(), terms).unwrap();
     let channel_id = descriptor.channel().id();
-    let consent = signer(1).sign(proposal.consent(Side::A, Authority::Signer));
-    let armed = proposal
-        .clone()
-        .sign(Side::A, PartyAuth::signer(Auth::native(consent)))
-        .unwrap();
     let offer = PaidOffer {
         provider: crate::test_support::enrollment(endpoint.id()).0,
         proposal: proposal.clone(),
         policy: fixture.policy.clone(),
         addresses: vec![],
     };
-    let verifier = Secp256k1Verifier::new();
-    let mut setup = SetupStore::open(
-        &options.journal_root(),
-        network,
-        setup_id,
-        Side::A,
-        &verifier,
-    )
-    .await
-    .unwrap();
-    for record in [
-        SetupRecord::Offer {
-            peer: [7; 32],
-            offer: Box::new(SignedPaidOffer::sign(offer, &signer(2)).unwrap()),
-        },
-        SetupRecord::ArmedBundle {
-            bundle: armed.encode(),
-            close_descriptor: Box::new(descriptor),
-        },
-        SetupRecord::Complete {
-            edge: proposal.edge(),
-            origin_height: 1,
-            origin_payload: hellas_channel::test_support::channel::payload_at(1),
-        },
-    ] {
-        setup.commit(record, &verifier).await.unwrap();
-    }
-    setup.close().await;
+    let resources = hellas_channel::work_store::SetupResources {
+        signer: signer(1),
+        journals: options.journal_root(),
+        content: options.content.clone(),
+    };
+    let peer = hellas_wire::peers::PeerId::from_bytes([7; 32]);
+    let offer = SignedPaidOffer::sign(offer, &signer(2)).unwrap();
+    let setups = options.config.setups(Side::A);
+    let (opening, _) = setups.create(peer, offer, resources).await.unwrap();
+    opening.sign().await.unwrap();
+    let live = FinalizedSetup {
+        query: opening.query().clone(),
+        height: 1,
+        certified_at_ms: 0,
+        payload: hellas_channel::test_support::channel::payload_at(1),
+        payment: Some(fixture.payment),
+        record: None,
+        funded: false,
+    };
+    opening.observe(&live).await.unwrap();
+    drop(opening);
 
     let job = Job::fetch(
         hellas_rpc::fetch::FetchTarget::Generic,

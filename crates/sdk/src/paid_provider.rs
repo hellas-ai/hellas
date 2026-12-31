@@ -11,7 +11,7 @@ use hellas_chain::work_blocks::advance_paid_work_clock;
 use hellas_chain::work_view::ChannelHistory;
 use hellas_chain::{FinalizedWorkView, WorkBlocks, WorkChannelQuery, WorkChannelSnapshot};
 use hellas_channel::model::bundle::SetupId;
-use hellas_channel::model::setup::{ProviderChannelPolicy, ReadyChannel, WorkChannelDescriptor};
+use hellas_channel::model::setup::{ReadyChannel, WorkChannelDescriptor};
 use hellas_channel::work::admission::{BackendKey, WorkPermit};
 use hellas_channel::work::{AcceptExecution, BackendFault};
 use hellas_channel::work::{
@@ -19,10 +19,8 @@ use hellas_channel::work::{
     RunOutcome, WorkBackend, WorkService, run_accepted_work,
 };
 use hellas_channel::work_close::{CloseProgress, TxSink};
-use hellas_channel::work_handshake::{PaymentAdmission, SetupEndpoint, SetupService};
-use hellas_channel::work_open::{SetupAdvance, SetupDriveError, SetupProgress, SetupQuery};
-use hellas_channel::work_store::setup::SetupEnd;
-use hellas_channel::work_store::{ChannelStore, SetupStore, discover_setups};
+use hellas_channel::work_open::{SetupAdvance, SetupDriveError};
+use hellas_channel::work_store::{ChannelStore, SetupDriver, SetupResources, SetupState, Setups};
 use hellas_kernel::{NetworkId, Secp256k1Signer, Secp256k1Verifier};
 use hellas_rpc::call::{WithTrailer, with_trailer as wt};
 use hellas_rpc::pb::work::{
@@ -32,6 +30,7 @@ use hellas_rpc::pb::work::{
 };
 use hellas_rpc::services::work::WorkHandler;
 use hellas_rpc::services::work_setup::WorkSetupHandler;
+use hellas_store::content::DiskStore;
 use hellas_wire::peers::PeerId;
 use hellas_wire::{TransportContext, WireStatus};
 use offers::{AutomaticOffers, OfferAllocator};
@@ -49,45 +48,28 @@ pub enum PaidProviderError {
     ContentBinding(#[from] std::io::Error),
     #[error(transparent)]
     Store(#[from] hellas_channel::work_store::WorkStoreError),
-    #[error("provider setup has no durable offer or its signing identity differs")]
+    #[error("the opening was offered with another settlement key")]
     InvalidOffer,
-    #[error("channel journal has no recovered setup binding: {}", path.display())]
+    #[error("no opening names this channel journal: {}", path.display())]
     UnmatchedChannel { path: PathBuf },
     #[error("paid-work observer task failed")]
     Task(#[from] tokio::task::JoinError),
     #[error(transparent)]
     Mount(#[from] MountError),
-    #[error("channel has no admission descriptor")]
-    NoDescriptor,
-    #[error("no finalized channel snapshot is available")]
-    NoSnapshot,
     #[error("finalized snapshot names another channel")]
     WrongSnapshot,
     #[error("accepted work has no execution backend")]
     NoBackend,
     #[error(transparent)]
-    BlockSource(#[from] hellas_channel::work_close::BlockSourceError),
-    #[error(transparent)]
     Endpoint(#[from] hellas_channel::work::EndpointError),
     #[error(transparent)]
     Setup(#[from] hellas_channel::model::setup::WorkSetupError),
-    #[error(transparent)]
-    SetupDrive(#[from] SetupDriveError),
-    #[error(transparent)]
-    Query(#[from] hellas_chain::QueryError),
-    #[error(transparent)]
-    CatchUp(#[from] hellas_channel::work_close::CatchUpError),
-    #[error("cannot discover work journals under {}: {source}", path.display())]
-    Discover {
-        path: PathBuf,
-        source: hellas_channel::work_store::WorkStoreError,
-    },
 }
 
-/// Validated configuration for driving provider journals.
+/// What this provider's channels on one chain are driven with.
 #[derive(Clone)]
 pub struct WorkRunnerConfig {
-    pub chain: hellas_chain::chain_dir::ChainDir,
+    pub work: crate::work_config::WorkConfig,
     /// The key every settlement this node signs is signed with.
     pub settlement_key: Secp256k1Signer,
     /// The runtime the journals' channels, setups and offers are timed on.
@@ -96,10 +78,21 @@ pub struct WorkRunnerConfig {
 
 impl WorkRunnerConfig {
     pub fn network(&self) -> NetworkId {
-        self.chain.network()
+        self.work.network()
     }
     pub fn journal_root(&self) -> StoreLocation {
-        self.chain.provider_journals()
+        self.work.chain.provider_journals()
+    }
+    /// The openings of the channels this home sells work on.
+    pub fn setups(&self) -> Setups {
+        self.work.setups(hellas_kernel::Side::B)
+    }
+    pub(crate) fn setup_resources(&self, content: DiskStore) -> SetupResources {
+        SetupResources {
+            signer: self.settlement_key.clone(),
+            journals: self.journal_root(),
+            content,
+        }
     }
 }
 
@@ -143,16 +136,12 @@ impl Drop for WorkWatcher {
 pub enum MountError {
     #[error(transparent)]
     Store(#[from] hellas_channel::work_store::WorkStoreError),
-    #[error("offer allocation requires journal recovery: {0}")]
-    OfferAllocation(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("offer worker failed")]
     OfferWorker(#[source] tokio::task::JoinError),
     #[error("payment mount lock is poisoned")]
     Poisoned,
     #[error("channel {0:?} is already mounted")]
     DuplicateChannel(Digest),
-    #[error("setup for peer {peer:?} and setup {setup_id:?} is already mounted")]
-    DuplicateSetup { peer: PeerId, setup_id: SetupId },
     #[error("missing work route")]
     MissingRoute,
     #[error("invalid funding kind")]
@@ -170,7 +159,10 @@ impl From<MountError> for WireStatus {
             MountError::MissingRoute | MountError::FundingKind | MountError::ChannelId => {
                 Self::new(WireCode::InvalidArgument, error.to_string())
             }
-            _ => Self::new(WireCode::Unavailable, "payment mounts are unavailable"),
+            _ => {
+                warn!(%error, "a paid request could not be routed");
+                Self::new(WireCode::Unavailable, "payment mounts are unavailable")
+            }
         }
     }
 }
@@ -184,7 +176,7 @@ pub struct MountedWork {
     mounted: Arc<Mutex<MountedChannels>>,
     changes: Arc<tokio::sync::Mutex<()>>,
     driver: Option<AcceptedWorkDriver>,
-    setups: Arc<std::sync::OnceLock<MountedSetup>>,
+    openings: Arc<std::sync::OnceLock<Openings>>,
     anchors: Arc<std::sync::OnceLock<Arc<offers::OfferChain>>>,
     mounted_changed: tokio::sync::watch::Sender<bool>,
     close: CloseRequests,
@@ -193,10 +185,10 @@ pub struct MountedWork {
 impl Default for MountedWork {
     fn default() -> Self {
         Self {
-            mounted: Arc::new(Mutex::new(BTreeMap::new())),
-            changes: Arc::new(tokio::sync::Mutex::new(())),
+            mounted: Default::default(),
+            changes: Default::default(),
             driver: None,
-            setups: Default::default(),
+            openings: Default::default(),
             anchors: Default::default(),
             mounted_changed: tokio::sync::watch::channel(true).0,
             close: Default::default(),
@@ -461,8 +453,7 @@ impl MountedWork {
         };
         let service = self
             .wait_handler(&context, upload.request().route.as_ref())
-            .await
-            .map_err(|_| denied())?
+            .await?
             .ok_or_else(denied)?;
         service
             .service
@@ -476,8 +467,6 @@ impl MountedWork {
         B: WorkBackend + Send + Sync + 'static,
     {
         Self {
-            mounted: Arc::new(Mutex::new(BTreeMap::new())),
-            changes: Arc::new(tokio::sync::Mutex::new(())),
             driver: Some(AcceptedWorkDriver::new(backend)),
             ..Self::default()
         }
@@ -542,44 +531,43 @@ impl MountedWork {
             if !*changed.borrow_and_update() {
                 return Ok(None);
             }
-            let mounted = self.handler(context, route)?;
-            let pending = match (self.setups.get(), context.vouched_peer(), route) {
-                (Some(setups), Some(peer), Some(route)) => {
-                    let peer = PeerId::from_bytes(peer.0);
-                    let services: Vec<_> = setups
-                        .0
-                        .lock()
-                        .map_err(|_| MountError::Poisoned)?
-                        .iter()
-                        .filter(|((owner, _), _)| *owner == peer)
-                        .map(|(_, service)| service.clone())
-                        .collect();
-                    let mut pending = false;
-                    for service in services {
-                        if let Ok(state) = service.state().await {
-                            pending |= matches!(
-                                state.end(),
-                                None | Some(hellas_channel::work_store::setup::SetupEnd::Complete)
-                            ) && state.close_descriptor().is_some_and(|descriptor| {
-                                descriptor.channel().id().as_bytes() == route.channel_id.as_slice()
-                            });
-                        }
-                    }
-                    pending
-                }
-                _ => false,
-            };
-            if !pending {
-                // Mounting can have completed while the setup was read.
-                return self.handler(context, route);
-            }
-            if let Some(service) = mounted
-                && service.service.readiness().await.is_ok()
-            {
+            if let Some(service) = self.handler(context, route)? {
                 return Ok(Some(service));
+            }
+            if !self.is_opening(context, route).await? {
+                // Mounting can have completed while the opening was read.
+                return self.handler(context, route);
             }
             changed.changed().await.map_err(|_| MountError::Poisoned)?;
         }
+    }
+
+    /// Whether the peer's own opening, once signed by this provider, is of
+    /// the channel `route` names.
+    async fn is_opening(
+        &self,
+        context: &TransportContext,
+        route: Option<&WorkRoute>,
+    ) -> Result<bool, MountError> {
+        let (Some(openings), Some(peer), Some(route)) =
+            (self.openings.get(), context.vouched_peer(), route)
+        else {
+            return Ok(false);
+        };
+        for opening in openings.all()? {
+            if opening.peer().as_bytes() != &peer.0 {
+                continue;
+            }
+            let state = opening.state().await?;
+            let channel = state.descriptor().channel().id();
+            if state.signed()
+                && !state.expired()
+                && channel.as_bytes() == route.channel_id.as_slice()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub(crate) fn stop_pending(&self) {
@@ -652,83 +640,75 @@ impl MountedWork {
     }
 }
 
-/// Setups indexed by authenticated peer. Serving and driving share each journal.
+/// Every opening this provider drives, until it ends or its channel settles.
+/// A buyer's exchange is answered from it, and its coins are not offered again.
 #[derive(Clone, Debug, Default)]
-pub struct MountedSetup(
-    Arc<Mutex<BTreeMap<(PeerId, SetupId), SetupService>>>,
-    Arc<std::sync::OnceLock<AutomaticOffers>>,
-    Option<hellas_store::content::DiskStore>,
-);
+struct Openings(Arc<Mutex<BTreeMap<SetupId, SetupDriver>>>);
+
+impl Openings {
+    fn held(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, BTreeMap<SetupId, SetupDriver>>, MountError> {
+        self.0.lock().map_err(|_| MountError::Poisoned)
+    }
+
+    fn all(&self) -> Result<Vec<SetupDriver>, MountError> {
+        Ok(self.held()?.values().cloned().collect())
+    }
+
+    /// Serves an opening to its buyer and starts its clock.
+    fn adopt(&self, opening: SetupDriver, state: &SetupState) -> Result<SetupClock, MountError> {
+        self.held()?.insert(opening.setup_id(), opening.clone());
+        Ok(SetupClock {
+            history: None,
+            history_source: None,
+            busy: false,
+            driven: Driven::Setup(Box::new(state.descriptor().clone())),
+            opening,
+        })
+    }
+}
+
+/// The setup service: offers for new channels, and the openings of offered ones.
+#[derive(Clone, Debug)]
+pub struct MountedSetup {
+    openings: Openings,
+    offers: Arc<std::sync::OnceLock<AutomaticOffers>>,
+    content: DiskStore,
+}
 
 impl MountedSetup {
-    /// Share the host store before discovering journals or mounting automatic offers.
-    pub fn with_content_store(content: hellas_store::content::DiskStore) -> Self {
-        Self(Default::default(), Default::default(), Some(content))
+    #[must_use]
+    pub fn new(content: DiskStore) -> Self {
+        Self {
+            openings: Openings::default(),
+            offers: Arc::default(),
+            content,
+        }
     }
-    /// Mounts a distinct setup under its authenticated transport peer.
-    pub fn mount(
-        &self,
-        peer: PeerId,
-        setup_id: SetupId,
-        service: &SetupService,
-    ) -> Result<(), MountError> {
-        let mut held = self.0.lock().map_err(|_| MountError::Poisoned)?;
-        let std::collections::btree_map::Entry::Vacant(entry) = held.entry((peer, setup_id)) else {
-            return Err(MountError::DuplicateSetup { peer, setup_id });
-        };
-        entry.insert(service.clone());
-        Ok(())
-    }
-    /// Selects a setup using both the authenticated peer and explicit setup.
-    pub fn service(
+
+    /// The opening `setup_id` names, if the authenticated peer is its buyer.
+    pub fn opening(
         &self,
         context: &TransportContext,
         setup_id: SetupId,
-    ) -> Result<Option<SetupService>, MountError> {
-        let Some(peer) = context
-            .vouched_peer()
-            .map(|peer| PeerId::from_bytes(peer.0))
-        else {
-            return Ok(None);
-        };
-        Ok(self
-            .0
-            .lock()
-            .map_err(|_| MountError::Poisoned)?
-            .get(&(peer, setup_id))
-            .cloned())
+    ) -> Result<Option<SetupDriver>, MountError> {
+        let held = self.openings.held()?.get(&setup_id).cloned();
+        let peer = context.vouched_peer();
+        Ok(held.filter(|opening| peer.is_some_and(|peer| &peer.0 == opening.peer().as_bytes())))
     }
-    async fn clear(&self, peer: PeerId, setup_id: SetupId) -> Result<(), MountError> {
-        let setup = self
-            .0
-            .lock()
-            .map_err(|_| MountError::Poisoned)?
-            .remove(&(peer, setup_id));
-        if let Some(setup) = setup {
-            setup.close().await;
-        }
-        Ok(())
-    }
+
     pub(crate) async fn offers_stopped(&self) {
-        match self.1.get() {
+        match self.offers.get() {
             Some(offers) => offers.stopped().await,
             None => std::future::pending().await,
         }
     }
 
-    /// Releases every setup, including after a poisoned mount lock.
-    pub async fn clear_all(&self) -> Result<(), MountError> {
-        let (setups, result) = match self.0.lock() {
-            Ok(mut held) => (std::mem::take(&mut *held), Ok(())),
-            Err(error) => (
-                std::mem::take(&mut *error.into_inner()),
-                Err(MountError::Poisoned),
-            ),
-        };
-        for setup in setups.into_values() {
-            setup.close().await;
-        }
-        result
+    /// Releases every opening.
+    pub fn clear_all(&self) -> Result<(), MountError> {
+        self.openings.held()?.clear();
+        Ok(())
     }
 }
 
@@ -739,7 +719,7 @@ impl WorkSetupHandler for MountedSetup {
         context: TransportContext,
     ) -> Result<impl Into<WithTrailer<hellas_rpc::pb::work::RequestOfferResponse>> + Send, WireStatus>
     {
-        let offers = self.1.get().ok_or_else(|| {
+        let offers = self.offers.get().ok_or_else(|| {
             WireStatus::new(
                 hellas_wire::WireCode::Unavailable,
                 "paid offers unavailable",
@@ -756,13 +736,10 @@ impl WorkSetupHandler for MountedSetup {
         let setup_id = <[u8; 32]>::try_from(request.setup_id.as_slice())
             .map(SetupId::from_bytes)
             .map_err(|_| {
-                WireStatus::new(
-                    hellas_wire::WireCode::InvalidArgument,
-                    "invalid setup setup",
-                )
+                WireStatus::new(hellas_wire::WireCode::InvalidArgument, "invalid setup id")
             })?;
-        match self.service(&context, setup_id)? {
-            Some(service) => wt(service.exchange_setup(request, context)).await,
+        match self.opening(&context, setup_id)? {
+            Some(opening) => Ok(opening.exchange(&request).await.into()),
             None => wt(UnmountedWork.exchange_setup(request, context)).await,
         }
     }
@@ -836,23 +813,14 @@ impl WorkHandler for MountedWork {
     }
 }
 
-/// A journal transitions from setup to channel when `advance_setup` returns its
-/// mounted store. The store is transferred without reopening its exclusive file.
+/// An opening becomes a channel when its step returns the mounted store. The
+/// store is transferred without reopening its exclusive file.
 enum Driven {
-    /// The journal is driven behind the setup service that answers for
-    /// it. The policy is retained beside the service: it is the provider
-    /// authority from which the full channel descriptor is rebuilt after
-    /// the setup reveals its actual terms.
-    Setup {
-        /// The endpoint this journal is both driven and served behind.
-        service: SetupService,
-        /// Boxed to keep the other enum variants small.
-        policy: Box<ProviderChannelPolicy>,
-    },
+    /// Boxed to keep the other enum variants small.
+    Setup(Box<WorkChannelDescriptor>),
     /// The channel this setup mounted, including the recovery authority
     /// needed to finish a job accepted before a process restart.
     Channel(Box<DrivenChannel>),
-    /// The setup ended without a funded channel.
     Done,
 }
 
@@ -861,19 +829,43 @@ enum Driven {
 struct DrivenChannel {
     service: WorkService,
     mounted: bool,
-    descriptor: Option<WorkChannelDescriptor>,
+    descriptor: WorkChannelDescriptor,
     driver: Option<AcceptedWorkDriver>,
     /// The operator, or a disabled paid policy, asked this provider to close.
     close_requested: bool,
 }
 
 impl DrivenChannel {
+    /// Transfers the store the opening mounted, preserving its exclusive lock.
+    async fn new(
+        store: ChannelStore,
+        config: &WorkRunnerConfig,
+        descriptor: WorkChannelDescriptor,
+        mount: &MountedWork,
+        origin: hellas_channel::work_store::SetupOrigin,
+    ) -> Result<Self, PaidProviderError> {
+        debug!(
+            channel = ?descriptor.channel().id(),
+            height = origin.height,
+            "the channel journal starts at its first sighting"
+        );
+        let service = WorkService::close_only(
+            config.context.child("paid_channel"),
+            CloseEndpoint::new(store, config.settlement_key.clone())?,
+        );
+        service.require_observer().await?;
+        Ok(Self {
+            service,
+            mounted: false,
+            descriptor,
+            driver: mount.driver.clone(),
+            close_requested: false,
+        })
+    }
+
     /// Renews admission from the read the close drive just applied.
     async fn refresh(&self, snapshot: &WorkChannelSnapshot) -> Result<(), PaidProviderError> {
-        let descriptor = self
-            .descriptor
-            .as_ref()
-            .ok_or(PaidProviderError::NoDescriptor)?;
+        let descriptor = &self.descriptor;
         if snapshot.query().edge != descriptor.channel().edge() {
             return Err(PaidProviderError::WrongSnapshot);
         }
@@ -988,142 +980,76 @@ async fn start_close<T: TxSink + Sync>(
     }
 }
 
-/// One setup journal on a clock.
+/// One opening, and then its channel, on a clock.
 struct SetupClock {
     history: Option<hellas_chain::work_view::CloseHistory>,
     /// The validator a missing close history is being read from.
     history_source: Option<hellas_chain::client::RemoteLightClient>,
-    /// The setup this journal stakes, so a log line names which one.
-    setup_id: SetupId,
-    /// The authenticated peer whose configured route names this setup.
-    /// Together with `setup_id`, this is the journal's route identity;
-    /// `None` keeps an unconfigured owned journal on its close clock
-    /// without making it a fallback service.
-    route_peer: Option<PeerId>,
+    opening: SetupDriver,
     /// What is being driven for it.
     driven: Driven,
     /// The last step left a contest live or a transaction in flight.
     busy: bool,
 }
 
-/// What one tick of one journal asks the chain.
-enum Asked {
-    Setup(SetupQuery),
-    Channel(WorkChannelQuery),
-}
-
-impl Asked {
-    fn query(&self) -> WorkChannelQuery {
-        match self {
-            Self::Setup(query) => WorkChannelQuery {
-                edge: query.edge,
-                funding: query.funding.clone(),
-            },
-            Self::Channel(query) => query.clone(),
-        }
-    }
-}
-
 impl SetupClock {
-    /// The read this journal needs next, or `None` while it waits on its
-    /// counterparty or has ended.
-    async fn asked(&self) -> Option<Asked> {
-        match &self.driven {
-            Driven::Setup { service, .. } => service.query().await.ok().flatten().map(Asked::Setup),
-            // From the journal, not the admission descriptor: a channel its
-            // policy no longer admits still owes its close.
-            Driven::Channel(channel) => channel
-                .service
-                .with_state(|state| {
-                    (!state.is_settled()).then(|| {
-                        Asked::Channel(WorkChannelQuery {
-                            edge: state.channel().edge(),
-                            funding: Default::default(),
-                        })
-                    })
-                })
-                .await
-                .ok()
-                .flatten(),
-            Driven::Done => None,
+    /// The read this clock needs next.
+    fn query(&self) -> WorkChannelQuery {
+        let mut query = WorkChannelQuery::from(self.opening.query());
+        if matches!(self.driven, Driven::Channel(_)) {
+            query.funding.clear();
         }
+        query
     }
 
     /// Advances the journal from one certified read of it; returns false
     /// when the read or a submission failed, so the caller redials.
     async fn tick<T>(
         &mut self,
-        asked: &Asked,
         snapshot: &WorkChannelSnapshot,
         sink: &T,
         config: &WorkRunnerConfig,
         work_mount: &MountedWork,
-        setup_mount: &MountedSetup,
     ) -> bool
     where
         T: TxSink + Sync,
     {
-        let setup = hex::encode(self.setup_id.to_bytes());
-        match (&mut self.driven, asked) {
-            (Driven::Setup { service, policy }, Asked::Setup(query)) => {
-                let Some(read) = snapshot.finalized_setup(query) else {
+        let setup = hex::encode(self.opening.setup_id().to_bytes());
+        match &mut self.driven {
+            Driven::Setup(descriptor) => {
+                let Some(read) = snapshot.finalized_setup(self.opening.query()) else {
                     return false;
                 };
-                let policy = policy.clone();
-                match service
-                    .advance_setup(&read, sink, config.context.current())
-                    .await
-                {
-                    Ok(SetupAdvance {
-                        progress,
-                        mounted: Some(store),
-                    }) => {
-                        let origin = match progress {
-                            SetupProgress::Complete(origin) => origin,
-                            _ => {
-                                warn!(setup, "mounted channel has no verified setup origin");
+                let descriptor = (**descriptor).clone();
+                let now = config.context.current();
+                match self.opening.advance(&read, sink, now).await {
+                    Ok(SetupAdvance::Mounted { origin, channel }) => {
+                        let channel = Box::pin(DrivenChannel::new(
+                            *channel, config, descriptor, work_mount, origin,
+                        ));
+                        let channel = match channel.await {
+                            Ok(channel) => channel,
+                            Err(error) => {
+                                warn!(setup, %error, "the mounted channel could not be bound");
                                 return true;
                             }
                         };
-                        if let Err(error) = self
-                            .take_mount(store, config, &policy, work_mount, origin)
-                            .await
-                        {
-                            warn!(setup, %error, "the mounted channel could not be bound");
-                            return true;
-                        }
-                        // Service close duties at the mounted cursor. New work
-                        // waits for a certified advance beyond this height.
-                        let answered = match &self.driven {
-                            Driven::Channel(channel) => {
-                                let (answered, busy) =
-                                    drive_channel(channel, snapshot, sink, &setup).await;
-                                self.busy = busy;
-                                answered
-                            }
-                            _ => true,
-                        };
-                        if let Some(peer) = self.route_peer
-                            && let Err(error) = setup_mount.clear(peer, self.setup_id).await
-                        {
-                            warn!(%error, "setup could not be unmounted");
-                        }
+                        // Service close duties at the mounted cursor before the
+                        // route admits work, which waits for a certified advance
+                        // beyond this height.
+                        let (answered, busy) =
+                            drive_channel(&channel, snapshot, sink, &setup).await;
+                        self.busy = busy;
+                        self.route(channel, work_mount).await;
                         answered
                     }
-                    Ok(SetupAdvance { progress, .. }) => {
-                        if matches!(
-                            progress,
-                            SetupProgress::Aborted(_) | SetupProgress::Faulted(_)
-                        ) {
-                            warn!(
-                                setup,
-                                ?progress,
-                                "this setup ended with no channel to drive"
-                            );
-                            self.driven = Driven::Done;
-                        } else {
-                            debug!(setup, ?progress, "the setup advanced");
-                        }
+                    Ok(SetupAdvance::Expired) => {
+                        warn!(setup, "the channel did not open");
+                        self.driven = Driven::Done;
+                        true
+                    }
+                    Ok(progress) => {
+                        debug!(setup, ?progress, "the setup advanced");
                         true
                     }
                     Err(error) => {
@@ -1132,23 +1058,16 @@ impl SetupClock {
                     }
                 }
             }
-            (Driven::Channel(channel), Asked::Channel(_)) => {
+            Driven::Channel(channel) => {
                 let (answered, busy) = drive_channel(channel, snapshot, sink, &setup).await;
                 self.busy = busy;
                 answered
             }
-            // The journal moved on between asking and answering; the next
-            // tick asks again.
-            _ => true,
+            Driven::Done => true,
         }
     }
 
-    async fn retire_if_ended(
-        &mut self,
-        work_mount: &MountedWork,
-        setup_mount: &MountedSetup,
-        registry: &OfferRegistry,
-    ) {
+    async fn retire_if_ended(&mut self, work_mount: &MountedWork, openings: &Openings) {
         if let Driven::Channel(channel) = &self.driven
             && let Ok(Some(id)) = channel
                 .service
@@ -1168,68 +1087,23 @@ impl SetupClock {
             self.driven = Driven::Done;
         }
         if matches!(self.driven, Driven::Done) {
-            registry.lock().await.remove(&self.setup_id);
-            if let Some(peer) = self.route_peer
-                && let Err(error) = setup_mount.clear(peer, self.setup_id).await
-            {
-                warn!(%error, "ended setup could not be unmounted");
+            match openings.held() {
+                Ok(mut held) => drop(held.remove(&self.opening.setup_id())),
+                Err(error) => warn!(%error, "ended setup could not be unmounted"),
             }
         }
     }
 
-    /// Transfers the mounted store returned by setup, preserving its exclusive lock.
-    async fn take_mount(
-        &mut self,
-        store: ChannelStore,
-        config: &WorkRunnerConfig,
-        policy: &ProviderChannelPolicy,
-        mount: &MountedWork,
-        origin: hellas_channel::work_store::SetupOrigin,
-    ) -> Result<(), PaidProviderError> {
-        let setup = hex::encode(self.setup_id.to_bytes());
-        // Rebuild the descriptor from the retained policy and signed payment terms.
-        let descriptor = {
-            let channel = store.state().channel();
-            match policy.admit(channel.edge(), *channel.payment_terms()) {
-                Ok(descriptor) => Some(descriptor),
-                Err(error) => {
-                    warn!(setup, %error, "the mounted channel no longer satisfies its admission policy");
-                    None
-                }
-            }
-        };
-        debug!(
-            setup,
-            height = origin.height,
-            "the channel journal starts at its first sighting"
-        );
-        let service = WorkService::close_only(
-            config.context.child("paid_channel"),
-            CloseEndpoint::new(store, config.settlement_key.clone())?,
-        );
-        service.require_observer().await?;
-        let mounted = match self.route_peer {
-            Some(peer) => match mount.mount(peer, &service).await {
-                Ok(()) => true,
-                Err(error) => {
-                    warn!(setup, %error, "driving channel without its peer route");
-                    false
-                }
-            },
-            None => false,
-        };
-        self.driven = Driven::Channel(Box::new(DrivenChannel {
-            service,
-            mounted,
-            descriptor,
-            driver: mount.driver.clone(),
-            close_requested: false,
-        }));
-        Ok(())
+    /// Serves the channel to its buyer. One that cannot be routed is still
+    /// driven to its close.
+    async fn route(&mut self, mut channel: DrivenChannel, mount: &MountedWork) {
+        match mount.mount(self.opening.peer(), &channel.service).await {
+            Ok(()) => channel.mounted = true,
+            Err(error) => warn!(%error, "driving channel without its peer route"),
+        }
+        self.driven = Driven::Channel(Box::new(channel));
     }
 }
-
-type OfferRegistry = Arc<tokio::sync::Mutex<BTreeMap<SetupId, SetupService>>>;
 
 /// The clock, over every paid-work journal this node owns.
 pub struct WorkRunner {
@@ -1243,17 +1117,18 @@ pub struct WorkRunner {
     config: WorkRunnerConfig,
     adopt: tokio::sync::mpsc::Receiver<SetupClock>,
     sender: tokio::sync::mpsc::Sender<SetupClock>,
-    registry: OfferRegistry,
     clocks: Vec<SetupClock>,
     work_mount: MountedWork,
     setup_mount: MountedSetup,
 }
 
 impl WorkRunner {
-    pub fn journal_count(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn clock_count(&self) -> usize {
         self.clocks.len()
     }
-    pub fn channel_count(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn channel_count(&self) -> usize {
         self.clocks
             .iter()
             .filter(|c| matches!(c.driven, Driven::Channel(_)))
@@ -1262,26 +1137,15 @@ impl WorkRunner {
 }
 
 impl WorkRunner {
-    /// Discovers provider journals and mounts configured routes. Unrouted journals
-    /// are still driven through close. Unreadable or unbound journals fail
-    /// startup before content recovery can permit collection.
+    /// Takes up every opening and channel this provider has on the chain. An
+    /// unreadable channel, or one no opening names, fails startup before
+    /// content recovery can permit collection.
     pub async fn discover(
         config: WorkRunnerConfig,
         work_mount: MountedWork,
         setup_mount: MountedSetup,
     ) -> Result<Self, PaidProviderError> {
-        if let Some(content) = &setup_mount.2 {
-            crate::chain_home::bind_provider_content(&config.chain, content)?;
-        }
-        let found = discover_setups(&config.journal_root(), config.network())
-            .await
-            .map_err(|source| PaidProviderError::Discover {
-                path: config.journal_root().into_path_buf(),
-                source,
-            })?;
-        if !found.unidentified.is_empty() {
-            return Err(PaidProviderError::InvalidOffer);
-        }
+        crate::chain_home::bind_provider_content(&config.work.chain, &setup_mount.content)?;
         let journal_root = config.journal_root();
         // Every initialized channel must be claimed before the global disk
         // recovery barrier can permit collection or new reservations.
@@ -1308,60 +1172,42 @@ impl WorkRunner {
             }
         }
         let mut clocks = Vec::new();
-        let mut registry = BTreeMap::new();
-        for setup in found
-            .setups
-            .into_iter()
-            .filter(|s| s.side == hellas_kernel::Side::B)
-        {
-            let mut store = SetupStore::open(
-                &config.journal_root(),
-                config.network(),
-                setup.setup_id,
-                hellas_kernel::Side::B,
-                &Secp256k1Verifier::new(),
-            )
-            .await?;
-            if matches!(
-                store.state().end(),
-                Some(SetupEnd::Aborted(_) | SetupEnd::Faulted(_))
-            ) {
-                store.close().await;
+        let setups = config.setups();
+        for listed in setups.all().await? {
+            if listed.expired() {
                 continue;
             }
-            let mut recovered = match (
-                store.state().origin(),
-                store.state().close_descriptor(),
-                &setup_mount.2,
-            ) {
-                (Some(origin), Some(descriptor), Some(content)) => Box::pin(ChannelStore::recover(
+            let resources = config.setup_resources(setup_mount.content.clone());
+            let (opening, state) = setups.open(listed.setup_id(), resources).await?;
+            let provider = state.bundle().parties().get(hellas_kernel::Side::B);
+            if provider.signer() != config.settlement_key.party_key() {
+                return Err(PaidProviderError::InvalidOffer);
+            }
+            let descriptor = state.descriptor();
+            let channel = match state.origin() {
+                Some(origin) => Box::pin(ChannelStore::recover(
                     &journal_root,
                     descriptor.channel().clone(),
                     hellas_kernel::Side::B,
-                    content.clone(),
+                    setup_mount.content.clone(),
                     &Secp256k1Verifier::new(),
                 ))
                 .await?
-                .map(|store| (store, origin)),
-                _ => None,
+                .map(|channel| (channel, origin)),
+                None => None,
             };
-            if let Some((channel, _)) = &mut recovered {
+            if let Some((channel, _)) = &channel {
                 unmatched.remove(&ChannelStore::journal_key(channel.state().channel()));
                 if channel.state().is_settled() {
-                    channel.close().await?;
-                    store.close().await;
                     continue;
                 }
             }
-            let (mut clock, service, policy) = Self::adopt_setup(&config, store, &setup_mount)?;
-            registry.insert(setup.setup_id, service);
-            if let Some((store, origin)) = recovered {
-                clock
-                    .take_mount(store, &config, &policy, &work_mount, origin)
-                    .await?;
-                if let Some(peer) = clock.route_peer {
-                    setup_mount.clear(peer, clock.setup_id).await?;
-                }
+            let mut clock = setup_mount.openings.adopt(opening, &state)?;
+            if let Some((channel, origin)) = channel {
+                let descriptor = descriptor.clone();
+                let channel =
+                    DrivenChannel::new(channel, &config, descriptor, &work_mount, origin).await?;
+                clock.route(channel, &work_mount).await;
             }
             clocks.push(clock);
         }
@@ -1369,8 +1215,8 @@ impl WorkRunner {
             return Err(PaidProviderError::UnmatchedChannel { path });
         }
         work_mount
-            .setups
-            .set(setup_mount.clone())
+            .openings
+            .set(setup_mount.openings.clone())
             .map_err(|_| MountError::Poisoned)?;
         let (sender, adopt) = tokio::sync::mpsc::channel(16);
         Ok(Self {
@@ -1384,56 +1230,7 @@ impl WorkRunner {
             config,
             sender,
             adopt,
-            registry: Arc::new(tokio::sync::Mutex::new(registry)),
         })
-    }
-
-    fn adopt_setup(
-        config: &WorkRunnerConfig,
-        mut store: SetupStore,
-        setup_mount: &MountedSetup,
-    ) -> Result<(SetupClock, SetupService, Box<ProviderChannelPolicy>), PaidProviderError> {
-        let (peer, offer) = store
-            .state()
-            .offer()
-            .ok_or(PaidProviderError::InvalidOffer)?;
-        if offer
-            .offer()
-            .proposal
-            .parties()
-            .get(hellas_kernel::Side::B)
-            .signer()
-            != config.settlement_key.party_key()
-        {
-            return Err(PaidProviderError::InvalidOffer);
-        }
-        let peer = PeerId::from_bytes(*peer);
-        let setup_id = offer.offer().proposal.setup_id();
-        let policy = Box::new(offer.offer().policy.clone());
-        if let Some(content) = &setup_mount.2 {
-            store.set_content_store(content.clone());
-        }
-        let service = SetupService::new(SetupEndpoint::new(
-            store,
-            config.settlement_key.clone(),
-            PaymentAdmission::Admits(policy.clone()),
-        ));
-        setup_mount.mount(peer, setup_id, &service)?;
-        Ok((
-            SetupClock {
-                history: None,
-                history_source: None,
-                busy: false,
-                setup_id,
-                route_peer: Some(peer),
-                driven: Driven::Setup {
-                    service: service.clone(),
-                    policy: policy.clone(),
-                },
-            },
-            service,
-            policy,
-        ))
     }
 
     /// One poll: every journal's read in as few proof reads as the key
@@ -1447,21 +1244,14 @@ impl WorkRunner {
         while let Ok(clock) = self.adopt.try_recv() {
             self.clocks.push(clock);
         }
-        let mut asked = Vec::new();
-        for (index, clock) in self.clocks.iter().enumerate() {
-            if let Some(question) = clock.asked().await {
-                asked.push((index, question));
-            }
-        }
-        if asked.is_empty() {
+        if self.clocks.is_empty() {
             return true;
         }
-        let queries = asked.iter().map(|(_, question)| question.query()).collect();
+        let queries = self.clocks.iter().map(SetupClock::query).collect();
         // One deadline for the poll's read and every submission its steps
         // make: a source that answers neither in time has failed.
         let context = &*self.config.context;
-        let polled = context.current();
-        let answered_by = polled + OBSERVATION_MAX_AGE;
+        let answered_by = context.current() + OBSERVATION_MAX_AGE;
         let snapshots = tokio::select! {
             snapshots = source.work_channel_snapshots(queries) => match snapshots {
                 Ok(snapshots) => snapshots,
@@ -1475,30 +1265,25 @@ impl WorkRunner {
                 return false;
             }
         };
-        let mut complete = snapshots.len() == asked.len();
+        let mut complete = snapshots.len() == self.clocks.len();
         let tip = snapshots
             .iter()
             .flatten()
             .max_by_key(|s| s.block().height)
             .map(|s| (s.block().height, s.certified_at_ms()));
-        let mut reads = asked.into_iter().zip(snapshots).peekable();
         let mut scheduled = Vec::new();
         // The poll's walks share one deadline: a busy channel resumes next poll.
-        let walked_by = polled + OBSERVATION_SETUP_POLL;
-        for (index, clock) in self.clocks.iter_mut().enumerate() {
-            if !reads.peek().is_some_and(|((asked, _), _)| *asked == index) {
-                continue;
-            }
-            let Some(((_, question), Some(snapshot))) = reads.next() else {
+        let walked_by = context.current() + OBSERVATION_SETUP_POLL;
+        for (clock, snapshot) in self.clocks.iter_mut().zip(snapshots) {
+            let Some(snapshot) = snapshot else {
                 complete = false;
                 continue;
             };
             let sink = BoundedSink(source, context, answered_by);
             let config = &self.config;
             let work_mount = &self.work_mount;
-            let setup_mount = &self.setup_mount;
+            let openings = &self.setup_mount.openings;
             let validators = self.validators.as_ref();
-            let registry = &self.registry;
             scheduled.push(async move {
                 let mut snapshot = snapshot.into_inner();
                 if snapshot.edge().is_none()
@@ -1548,10 +1333,10 @@ impl WorkRunner {
                     }
                 }
                 let answered = clock
-                    .tick(&question, &snapshot, &sink, config, work_mount, setup_mount)
+                    .tick(&snapshot, &sink, config, work_mount)
                     .instrument(hellas_rpc::request_span!(target: "hellas_request", parent: None, "paid.channel.observe", hellas.channel.role = "provider"))
                     .await;
-                clock.retire_if_ended(work_mount, setup_mount, registry).await;
+                clock.retire_if_ended(work_mount, openings).await;
                 work_mount.mounted_changed.send_modify(|_| {});
                 answered
             });
@@ -1709,23 +1494,23 @@ impl WorkRunner {
 
     async fn unmount_all(&self) -> Result<(), MountError> {
         self.work_mount.stop_pending();
-        let offers = match self.setup_mount.1.get() {
+        let offers = match self.setup_mount.offers.get() {
             Some(offers) => offers.shutdown().await,
             None => Ok(()),
         };
         let work = self.work_mount.clear_all().await;
-        let setup = self.setup_mount.clear_all().await;
+        let setup = self.setup_mount.clear_all();
         offers.and(work).and(setup)
     }
 
-    /// Binds the clock and the automatic offers to the configured chain.
+    /// Starts the automatic offers, and drives the clock from the configured chain.
     pub fn on_chain(
         mut self,
-        chain: crate::work_config::WorkConfig,
         authority: hellas_authority::node::NodeCoordinator,
         provider: hellas_rpc::ProviderEnrollmentBundle,
         addresses: Vec<String>,
     ) -> ChainWorkRunner {
+        let chain = self.config.work.clone();
         self.validators = Some(chain.clone());
         self.authority = Some(authority.clone());
         let (settings, current) = tokio::sync::watch::channel(WorkSettings { chain, addresses });
@@ -1737,21 +1522,16 @@ impl WorkRunner {
             panic!("paid anchor source already installed");
         }
         self.setup_mount
-            .1
+            .offers
             .set(AutomaticOffers::spawn(OfferAllocator {
-                channels: self.work_mount.mounted.clone(),
                 config: self.config.clone(),
                 chain,
                 authority,
                 provider,
                 settings: current,
-                registry: self.registry.clone(),
+                openings: self.setup_mount.openings.clone(),
+                content: self.setup_mount.content.clone(),
                 adopt: self.sender.clone(),
-                mount: MountedSetup(
-                    self.setup_mount.0.clone(),
-                    Default::default(),
-                    self.setup_mount.2.clone(),
-                ),
             }))
             .unwrap_or_else(|_| panic!("offer service already installed"));
         ChainWorkRunner {
@@ -2234,7 +2014,7 @@ mod tests {
         let channel = DrivenChannel {
             service,
             mounted: false,
-            descriptor: Some(fixture.descriptor.clone()),
+            descriptor: fixture.descriptor.clone(),
             driver: Some(driver),
             close_requested: false,
         };
@@ -2296,20 +2076,5 @@ mod tests {
             Err(error) => error.into_inner().is_empty(),
             Ok(_) => panic!("lock remains poisoned"),
         });
-
-        let setups = MountedSetup::default();
-        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = setups.0.lock().unwrap();
-            panic!("inject a poisoned setup mount");
-        }));
-        assert!(poisoned.is_err());
-        assert!(matches!(
-            setups.service(&context, fixture.proposal.setup_id()),
-            Err(MountError::Poisoned)
-        ));
-        assert!(matches!(
-            setups.clear_all().await,
-            Err(MountError::Poisoned)
-        ));
     }
 }

@@ -39,19 +39,20 @@ use hellas_channel::work::{
     ChannelObserver, ClientChannel as _, ClientService, JobProposal, PaidEndpoint, propose_work,
     resume_work_proposal,
 };
-use hellas_channel::work_handshake::{
-    PaymentAdmission, SetupEndpoint, SetupService, send_setup_exchange,
-};
-use hellas_channel::work_open::{SetupAdvance, SetupProgress};
-use hellas_channel::work_store::SetupStore;
+use hellas_channel::work_handshake::SetupExchangeError;
+use hellas_channel::work_open::{FinalizedSetup, SetupAdvance, SetupQuery};
+use hellas_channel::work_store::{SetupDriver, SetupOrigin, SetupResources, SetupState};
 use hellas_client::grant::link::WorkLink as ProviderDialer;
 use hellas_client::work::payment::pay_for_result;
 use hellas_kernel::{EdgeId, Funding, Secp256k1Signer, Secp256k1Verifier};
+use hellas_rpc::pb::work::ExchangeSetupRequest;
 use hellas_rpc::protocol::invocation::PreparedInvocation;
+use hellas_rpc::services::work_setup::WorkSetupClientImpl;
 use hellas_store::content::{LocalStore, Scope};
 use hellas_wire::ServiceMarker;
 #[cfg(test)]
 use hellas_wire::iroh::IrohTransport;
+use hellas_wire::peers::PeerId;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, SecretKey};
 use std::sync::Arc;
@@ -215,9 +216,22 @@ impl PaidWorkOptions {
             .client_journals(&self.provider.to_string())
     }
 
+    /// The openings with exactly this provider enrollment and node.
+    pub(crate) async fn openings(&self) -> Result<Vec<SetupState>> {
+        openings(&self.config, self.provider).await
+    }
+
     /// Reject impossible deadlines and collateral before connecting or signing.
     pub fn validate(&self) -> Result<()> {
         validate_terms(self.expected_price, self.timeout)
+    }
+
+    fn setup_resources(&self, signer: &Secp256k1Signer) -> SetupResources {
+        SetupResources {
+            signer: signer.clone(),
+            journals: self.journal_root(),
+            content: self.content.clone(),
+        }
     }
 
     pub(crate) fn require_job(&mut self, job: &crate::job::Job) -> Result<()> {
@@ -236,6 +250,25 @@ impl PaidWorkOptions {
     }
 }
 
+pub(crate) async fn openings(
+    config: &WorkConfig,
+    provider: hellas_client::ProviderAddress,
+) -> Result<Vec<SetupState>> {
+    let mut openings = Vec::new();
+    for opening in config.setups(hellas_kernel::Side::A).all().await? {
+        if hellas_client::ProviderAddress::of(&opening.offer().offer().provider)? == provider {
+            openings.push(opening);
+        }
+    }
+    Ok(openings)
+}
+
+/// Where the journal of an opening's channel is.
+pub(crate) fn journal_root(config: &WorkConfig, opening: &SetupState) -> Result<StoreLocation> {
+    let provider = hellas_client::ProviderAddress::of(&opening.offer().offer().provider)?;
+    Ok(config.chain.client_journals(&provider.to_string()))
+}
+
 /// The store-free limit checks used by [`PaidWorkOptions::validate`].
 /// Provider identity and assurance are checked by [`hellas_client::ProviderAddress::trust`].
 pub fn validate_terms(expected_price: u64, timeout: Option<Duration>) -> Result<()> {
@@ -248,36 +281,36 @@ pub fn validate_terms(expected_price: u64, timeout: Option<Duration>) -> Result<
     Ok(())
 }
 
-async fn propose_client_payment(
-    setup: &mut SetupEndpoint,
-    owner: hellas_auth::authority::PrincipalId,
-    signer: &Secp256k1Signer,
-) -> Result<()> {
-    let bundle = setup
-        .state()
-        .bundle()
-        .ok_or(PaidClientError::MissingState("channel proposal"))?;
-    check_client_party(bundle, owner, signer)?;
-    setup.propose_payment().await?;
-    Ok(())
-}
-
 fn check_client_party(
     bundle: &hellas_channel::model::bundle::ChannelSetup,
     owner: hellas_auth::authority::PrincipalId,
-    signer: &Secp256k1Signer,
+    delegate: hellas_kernel::Key,
 ) -> Result<()> {
     let party = bundle.parties().get(hellas_kernel::Side::A);
     if party.owner().to_bytes() != *owner.as_bytes() {
         return Err(PaidClientError::InputMismatch("client coin owner"));
     }
-    if party.signer() != signer.party_key() {
+    if party.signer() != delegate {
         return Err(PaidClientError::InputMismatch("client settlement identity"));
     }
-    if party.payout_delegation().key() != Some(signer.party_key()) {
+    if party.payout_delegation().key() != Some(delegate) {
         return Err(PaidClientError::InputMismatch("client payout delegation"));
     }
     Ok(())
+}
+
+/// What the client put into a channel that opened at `origin`.
+fn funded_value(opening: &SetupState, origin: SetupOrigin) -> Result<u64> {
+    let bundle = opening.bundle();
+    bundle
+        .terms()
+        .funding_value(
+            hellas_kernel::Side::A,
+            hellas_kernel::BlockHeight::new(origin.height),
+            bundle.funding().iter().count(),
+            hellas_chain::domain::KERNEL_FEES,
+        )
+        .map_err(|_| PaidClientError::InputMismatch("channel funding value"))
 }
 
 /// A paid result authenticated against its channel and caller input.
@@ -508,11 +541,8 @@ async fn run_observer(
                         continue;
                     }
                     Ok(None) => Ok(()),
-                    Err(PaidClientError::SetupEnded(_)) => {
-                        match journal.cursor().await {
-                            Ok(floor) => owner.finish(floor).await,
-                            Err(error) => owner.fail(&error),
-                        }
+                    Err(PaidClientError::SetupExpired) => {
+                        owner.finish(0).await;
                         break;
                     }
                     Err(error) => Err(error),
@@ -805,13 +835,16 @@ impl PaidWorkSession {
                 .await?;
             (SessionSetup::Selected(setup), signed)
         };
-        signed.check()?;
         let policy = signed.offer().policy.clone();
         offer::check_offer(&args, &policy, signed.offer().proposal.terms())?;
         if let Some(job) = intent.job.as_deref() {
             job.check_policy(&policy)?;
         }
-        check_client_party(&signed.offer().proposal, owner.principal(), &settlement_key)?;
+        check_client_party(
+            &signed.offer().proposal,
+            owner.principal(),
+            settlement_key.party_key(),
+        )?;
         let setup_id = signed.offer().proposal.setup_id();
         // Fresh and retained offers alike must name the addressed enrollment.
         let trust = args.trust();
@@ -862,67 +895,38 @@ impl PaidWorkSession {
             }
             SessionSetup::Selected(setup) => setup,
         };
-        let SelectedSetup {
-            mut store,
-            remote,
-            chain,
-        } = *selected;
-        store.set_content_store(args.content.clone());
-        let mut setup = SetupEndpoint::new(
-            store,
-            settlement_key.clone(),
-            PaymentAdmission::Proposes(Box::new(policy.clone())),
-        );
-        if setup.state().revision().is_none() {
-            setup
-                .import_offer(*args.provider.node.as_bytes(), signed.clone())
-                .await?;
-        }
+        let SelectedSetup { setup, chain } = *selected;
+        let setup = match setup {
+            Some(setup) => setup,
+            None => {
+                let peer = PeerId::from_bytes(*args.provider.node.as_bytes());
+                let resources = args.setup_resources(&settlement_key);
+                let setups = config.setups(hellas_kernel::Side::A);
+                setups.create(peer, signed.clone(), resources).await?.0
+            }
+        };
         owner.claim(args.provider.node, bundle.funding()).await?;
-        if setup.state().revision() == Some(1) {
-            propose_client_payment(&mut setup, owner.principal(), &settlement_key).await?;
-        } else {
-            check_client_party(bundle, owner.principal(), &settlement_key)?;
-        }
-        let revision = setup.state().revision();
+        let state = setup.sign().await?;
+        let descriptor = state.descriptor().clone();
         if let Some(channels) = intent.channels {
-            let descriptor = setup
-                .state()
-                .close_descriptor()
-                .cloned()
-                .ok_or(PaidClientError::MissingState("signed channel descriptor"))?;
             let channel = channels.start(
                 context,
-                ChannelState::Armed(SetupService::new(setup)),
+                ChannelState::Armed(setup),
                 descriptor,
                 signed,
                 config,
                 &settlement_key,
-                Some(remote),
+                Some(chain.client().clone()),
             );
             drop(_opening);
             let client = channel.attach(context, &dialer).await?;
             return Ok(attached(client, channel));
         }
-        let setup_service = SetupService::new(setup);
-        if revision == Some(2) {
-            exchange_setup(context, &dialer, &setup_service).await?;
+        if let Some(request) = state.request() {
+            exchange_setup(context, &dialer, &setup, request).await?;
         }
-        if setup_service.state().await?.revision() != Some(3) {
-            return Err(PaidClientError::MissingState(
-                "countersigned setup revision",
-            ));
-        }
-        let (client, descriptor, observer) = observe_standalone(
-            &setup_service,
-            &policy,
-            chain,
-            remote,
-            &args,
-            settlement_key,
-            open,
-        )
-        .await?;
+        let (client, observer) =
+            observe_standalone(setup, &descriptor, chain, &args, settlement_key, open).await?;
         // No suspension between giving the observer ownership and returning it.
         Ok(Self {
             provider_assurance,
@@ -1885,8 +1889,8 @@ pub(crate) fn check_request(
 }
 
 struct SelectedSetup {
-    store: SetupStore,
-    remote: RemoteLightClient,
+    /// `None` for a new offer, recorded once the session accepts it.
+    setup: Option<SetupDriver>,
     chain: WorkBlocks<RemoteLightClient>,
 }
 
@@ -1910,15 +1914,7 @@ impl OpenIntent<'_> {
         Box::pin(async move {
             let config = &args.config;
             let context = &*args.context;
-            let journal_root = args.journal_root();
-            journal_root
-                .durability()
-                .create_dir_all(&journal_root)
-                .map_err(|source| PaidClientError::JournalDirectory {
-                    path: journal_root.clone().into_path_buf(),
-                    source,
-                })?;
-            // Retained journals can already depend on a height a fast validator
+            // Retained channels can already depend on a height a fast validator
             // has not reached. Establish that floor before a source is chosen;
             // recovery reads below it would only be refused by the same guard.
             let setups = offer::RetainedSetups::discover(args).await?;
@@ -1933,13 +1929,13 @@ impl OpenIntent<'_> {
                     open.chain = Some(remote.clone());
                     let chain = WorkBlocks::new(remote.clone()).with_min_height(floor);
                     setups
-                        .select(&chain)
+                        .select(args, settlement_key, &chain)
                         .await?
-                        .map(|(store, offer)| (remote, store, offer))
+                        .map(|(setup, state)| (remote, Some(setup), state.offer().clone()))
                 }
                 None => None,
             };
-            let (remote, store, signed) = match retained {
+            let (remote, setup, signed) = match retained {
                 Some(retained) => retained,
                 None if !self.allow_funding => {
                     return Err(PaidClientError::NoRetainedChannel);
@@ -2003,60 +1999,30 @@ impl OpenIntent<'_> {
                         open,
                     ))
                     .await?;
-                    check_client_party(
-                        &signed.offer().proposal,
-                        owner.principal(),
-                        settlement_key,
-                    )?;
-                    let store = SetupStore::open(
-                        &args.journal_root(),
-                        config.network(),
-                        signed.offer().proposal.setup_id(),
-                        hellas_kernel::Side::A,
-                        &Secp256k1Verifier::new(),
-                    )
-                    .await?;
-                    (remote, store, signed)
+                    (remote, None, signed)
                 }
             };
-            let chain = WorkBlocks::new(remote.clone()).with_min_height(floor.unwrap_or(0));
-            Ok((
-                Box::new(SelectedSetup {
-                    store,
-                    remote,
-                    chain,
-                }),
-                signed,
-            ))
+            let chain = WorkBlocks::new(remote).with_min_height(floor.unwrap_or(0));
+            Ok((Box::new(SelectedSetup { setup, chain }), signed))
         })
     }
 }
 
 fn observe_standalone<'a>(
-    setup_service: &'a SetupService,
-    policy: &'a ProviderChannelPolicy,
+    setup: SetupDriver,
+    descriptor: &'a WorkChannelDescriptor,
     chain: WorkBlocks<RemoteLightClient>,
-    remote: RemoteLightClient,
     args: &'a PaidWorkOptions,
     settlement_key: Secp256k1Signer,
     open: &'a mut Deadline,
-) -> futures::future::BoxFuture<
-    'a,
-    Result<(
-        ClientService,
-        WorkChannelDescriptor,
-        tokio::task::JoinHandle<()>,
-    )>,
-> {
+) -> futures::future::BoxFuture<'a, Result<(ClientService, tokio::task::JoinHandle<()>)>> {
     Box::pin(async move {
         let config = &args.config;
         let context = &*args.context;
         let deadline = open.at;
-        let result = drive_setup(setup_service, policy, &chain, context).await;
-        setup_service.close().await;
-        let (mounted, descriptor) = result?;
-        // A completed setup journal stops at the height that finished the
-        // handshake, while the channel journal it mounted keeps advancing.
+        let mounted = drive_setup(&setup, &chain, context).await?;
+        // An opening stops at the height that finished it, while the channel
+        // journal it mounted keeps advancing.
         // The source chosen for the setup floor can therefore be behind the
         // channel's own cursor by the time the channel is mounted. Reselect
         // at that cursor before the readiness read: a source below it is
@@ -2065,20 +2031,13 @@ fn observe_standalone<'a>(
         // Recheck the applied checkpoint on the selected source. Its archive
         // can already contain blocks the executor has yet to apply.
         let channel_floor = mounted.state().cursor().0;
+        let mut remote = chain.client().clone();
         let applied = crate::client_chain::applied_height(&remote).await;
-        let (mut remote, chain) = if !matches!(applied, Ok(height) if height >= channel_floor) {
-            let remote = crate::client_chain::connect_at(
-                config,
-                context,
-                deadline,
-                channel_floor.max(remote.verified_height()),
-            )
-            .await?;
-            let chain = WorkBlocks::new(remote.clone()).with_min_height(channel_floor);
-            (remote, chain)
-        } else {
-            (remote, chain.with_min_height(channel_floor))
-        };
+        if !matches!(applied, Ok(height) if height >= channel_floor) {
+            let floor = channel_floor.max(remote.verified_height());
+            remote = crate::client_chain::connect_at(config, context, deadline, floor).await?;
+        }
+        let chain = WorkBlocks::new(remote.clone()).with_min_height(channel_floor);
         open.chain = Some(remote.clone());
         let mut blocks = remote.watch_finalized();
         let snapshot = crate::client_chain::read_applied(&mut blocks, || {
@@ -2130,7 +2089,7 @@ fn observe_standalone<'a>(
                     let cursor = client.with_state(|state| state.cursor().0).await?;
                     let chain = WorkBlocks::new(remote.clone()).with_min_height(cursor);
                     let observer = client.observer();
-                    let observed = observe_client(&observer, &descriptor, &chain, &mut health, (&mut history, &mut history_source), Some(config), context, CloseAt::Horizon).await;
+                    let observed = observe_client(&observer, descriptor, &chain, &mut health, (&mut history, &mut history_source), Some(config), context, CloseAt::Horizon).await;
                     if observed.is_ok() && client.readiness().await.is_err() {
                         next_wake(context, Some(&mut blocks), OBSERVATION_POLL, observer.defense_requested()).await;
                     }
@@ -2161,81 +2120,70 @@ fn observe_standalone<'a>(
             Some(remote),
             None,
         ));
-        Ok((client, descriptor, observer))
+        Ok((client, observer))
     })
 }
 
 async fn drive_setup(
-    setup: &SetupService,
-    policy: &ProviderChannelPolicy,
+    setup: &SetupDriver,
     chain: &WorkBlocks<RemoteLightClient>,
     context: &commonware_runtime::tokio::Context,
-) -> Result<(
-    hellas_channel::work_store::ChannelStore,
-    WorkChannelDescriptor,
-)> {
+) -> Result<hellas_channel::work_store::ChannelStore> {
     let mut blocks = chain.client().finalized_blocks().await?;
     loop {
         if let Some(store) = observe_setup(setup, chain, Some(&mut blocks), None, context).await? {
-            let channel = store.state().channel();
-            let descriptor = policy.admit(channel.edge(), *channel.payment_terms())?;
-            return Ok((store, descriptor));
+            return Ok(store);
         }
         blocks.next().await?;
     }
 }
 
-/// One step of a setup on certified state. With `blocks`, the read waits for
-/// the source to apply the state it asks for; without, a source that cannot
-/// answer it fails the step.
-async fn observe_setup(
-    setup: &SetupService,
-    chain: &(impl hellas_chain::FinalizedWorkView + hellas_channel::work_close::TxSink),
+/// A certified read of an opening's channel. With `blocks`, it waits for the
+/// source to apply the state it asks for; without, a source that cannot
+/// answer fails it.
+async fn read_setup(
+    chain: &impl hellas_chain::FinalizedWorkView,
     blocks: Option<&mut hellas_chain::client::FinalizedBlocks>,
-    health: Option<&mut SourceHealth>,
-    context: &commonware_runtime::tokio::Context,
-) -> Result<Option<hellas_channel::work_store::ChannelStore>> {
-    let query = setup
-        .query()
-        .await?
-        .ok_or(PaidClientError::MissingState("setup names no edge"))?;
-    let read = || {
-        chain.work_channel_snapshot(WorkChannelQuery {
-            edge: query.edge,
-            funding: query.funding.clone(),
-        })
-    };
+    query: &SetupQuery,
+) -> Result<FinalizedSetup> {
+    let read = || chain.work_channel_snapshot(query.into());
     let snapshot = match blocks {
         Some(blocks) => crate::client_chain::read_applied(blocks, read).await?,
         None => read().await?.ok_or(PaidClientError::MissingState(
             "no certified setup state is available",
         ))?,
     };
-    let read = snapshot
-        .finalized_setup(&query)
+    snapshot
+        .finalized_setup(query)
         .ok_or(PaidClientError::MissingState(
             "setup read answers another query",
-        ))?;
-    let SetupAdvance { progress, mounted } =
-        setup.advance_setup(&read, chain, context.current()).await?;
-    if mounted.is_none()
-        && let Some(health) = health
-        && !health.record(
-            snapshot.block().height,
-            snapshot.certified_at_ms(),
-            context.current(),
-        )
+        ))
+}
+
+/// One step of a setup on certified state.
+async fn observe_setup(
+    setup: &SetupDriver,
+    chain: &(impl hellas_chain::FinalizedWorkView + hellas_channel::work_close::TxSink),
+    blocks: Option<&mut hellas_chain::client::FinalizedBlocks>,
+    health: Option<&mut SourceHealth>,
+    context: &commonware_runtime::tokio::Context,
+) -> Result<Option<hellas_channel::work_store::ChannelStore>> {
+    let read = read_setup(chain, blocks, setup.query()).await?;
+    let advance = setup.advance(&read, chain, context.current()).await?;
+    if let SetupAdvance::Mounted { channel, .. } = advance {
+        return Ok(Some(*channel));
+    }
+    if let Some(health) = health
+        && !health.record(read.height, read.certified_at_ms, context.current())
     {
         return Err(hellas_chain::QueryError::StateUnavailable(
             "the finalized source has not advanced to a recent block".into(),
         )
         .into());
     }
-    match progress {
-        end @ (SetupProgress::Aborted(_) | SetupProgress::Faulted(_)) => {
-            Err(PaidClientError::SetupEnded(end))
-        }
-        _ => Ok(mounted),
+    match advance {
+        SetupAdvance::Expired => Err(PaidClientError::SetupExpired),
+        _ => Ok(None),
     }
 }
 
@@ -2258,18 +2206,22 @@ pub async fn bind_paid_endpoint(secret_key: SecretKey) -> Result<Endpoint> {
 async fn exchange_setup(
     context: &commonware_runtime::tokio::Context,
     dialer: &ProviderDialer,
-    setup: &SetupService,
+    setup: &SetupDriver,
+    request: ExchangeSetupRequest,
 ) -> Result<()> {
-    let request = setup.outgoing().await?;
     loop {
-        let response = send_setup_exchange(dialer.setup().await?, request.clone()).await?;
+        let response = WorkSetupClientImpl::new(dialer.setup().await?)
+            .exchange_setup(request.clone())
+            .await
+            .map_err(SetupExchangeError::from)?;
         match setup.accept_exchange(response).await {
-            Err(hellas_channel::work_handshake::SetupExchangeError::Refused {
-                refusal, ..
-            }) if refusal.is_retryable() => {
+            Err(SetupExchangeError::Refused { refusal, .. }) if refusal.is_retryable() => {
                 context.sleep(OBSERVATION_SETUP_POLL).await;
             }
-            result => return Ok(result?),
+            result => {
+                result?;
+                return Ok(());
+            }
         }
     }
 }

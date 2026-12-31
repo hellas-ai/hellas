@@ -135,18 +135,16 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
             // before any block finalizes it, and reopen that same closing channel.
             let setup_id = setup_id.expect("ten jobs used one retained payment channel");
             let verifier = hellas_kernel::Secp256k1Verifier::new();
-            let setup = hellas_channel::work_store::SetupStore::open_existing(
-                &case.options.journal_root(),
-                case.options.config.network(),
-                setup_id,
-                hellas_kernel::Side::A,
-                &verifier,
-            )
-            .await
-            .unwrap();
-            let descriptor = setup.state().close_descriptor().unwrap().clone();
-            let origin = setup.state().origin().unwrap();
-            drop(setup);
+            let opening = case
+                .options
+                .config
+                .setups(hellas_kernel::Side::A)
+                .get(setup_id)
+                .await
+                .unwrap();
+            let opening = opening.unwrap();
+            let descriptor = opening.descriptor().clone();
+            let origin = opening.origin().unwrap();
             let channel = hellas_channel::work_store::ChannelStore::open_existing(
                 &case.options.journal_root(),
                 descriptor.channel().clone(),

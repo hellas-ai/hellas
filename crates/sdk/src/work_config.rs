@@ -1,5 +1,7 @@
 //! Process-owned paid chain configuration.
+use hellas_channel::work_store::Setups;
 use hellas_private::StoreLocation;
+use hellas_storage::home::HomeDatabase;
 use std::path::Path;
 mod error;
 #[cfg(test)]
@@ -9,12 +11,14 @@ type Result<T> = std::result::Result<T, WorkConfigError>;
 use hellas_chain::chain_dir::ChainDir;
 use hellas_chain::genesis::{ChainProfile, CustomChainFile};
 
-/// One process chain and where its journals live. How often channels are
-/// read and how old a read may be are the channel crate's, derived from
-/// the kernel's response window, not settings.
+/// One process chain, where its journals live, and the home database that
+/// keeps its channels' openings. How often channels are read and how old a
+/// read may be are the channel crate's, derived from the kernel's response
+/// window, not settings.
 #[derive(Clone, Debug)]
 pub struct WorkConfig {
     pub chain: ChainDir,
+    pub database: HomeDatabase,
 }
 
 impl WorkConfig {
@@ -22,12 +26,20 @@ impl WorkConfig {
         Self::validate_profile(&chain)?;
         Ok(Self {
             chain: ChainDir::open(root, &chain)?,
+            database: HomeDatabase::at(root),
         })
     }
 
-    pub fn from_chain_dir(chain: ChainDir) -> Result<Self> {
+    pub fn from_chain_dir(chain: ChainDir, database: HomeDatabase) -> Result<Self> {
         Self::validate_profile(&chain)?;
-        Ok(Self { chain })
+        Ok(Self { chain, database })
+    }
+
+    /// The openings of the channels this home buys work on, as side A, or
+    /// sells work on, as side B.
+    pub fn setups(&self, side: hellas_kernel::Side) -> Setups {
+        let chain = self.chain.state_key_bytes();
+        Setups::new(self.database.clone(), chain, side)
     }
 
     pub fn network(&self) -> hellas_kernel::NetworkId {

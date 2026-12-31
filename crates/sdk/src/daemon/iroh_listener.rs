@@ -54,9 +54,7 @@ impl Bound {
         profile: &Option<hellas_chain::genesis::CustomChainFile>,
     ) -> Result<Self> {
         let options = &core.runtime.options;
-        let chain = crate::work_config::WorkConfig::from_chain_dir(
-            core.runtime.options.chain_dir(profile)?,
-        )?;
+        let chain = options.work_config(options.chain_dir(profile)?)?;
         let enrollment = options
             .node
             .provider()
@@ -122,7 +120,7 @@ impl Bound {
                 .unwrap_or_else(|| {
                     Arc::new(Paid {
                         work: MountedWork::with_backend(backend),
-                        setup: MountedSetup::with_content_store(options.content.clone()),
+                        setup: MountedSetup::new(options.content.clone()),
                         watcher: Default::default(),
                     })
                 });
@@ -158,7 +156,7 @@ impl Bound {
         if !started {
             let runner = WorkRunner::discover(
                 WorkRunnerConfig {
-                    chain: self.chain.chain.clone(),
+                    work: self.chain.clone(),
                     settlement_key: core.runtime.options.settlement.clone(),
                     context: std::sync::Arc::new(
                         core.runtime.options.context.child("paid_provider"),
@@ -169,7 +167,6 @@ impl Bound {
             )
             .await?;
             *self.runner.lock().unwrap() = Some(runner.on_chain(
-                self.chain.clone(),
                 core.node().clone(),
                 self.open.enrollment().clone(),
                 addresses,
@@ -317,8 +314,8 @@ mod tests {
     async fn recovered_paid_watcher_waits_for_snapshot_publication() {
         let host = crate::test_support::Host::builder().build().await;
         let directory = tempfile::tempdir().unwrap();
-        let home = hellas_private::StoreLocation::for_test(directory.path());
-        crate::provider::tests::node::write_setup_journal(directory.path()).await;
+        let sold = crate::provider::tests::node::provider_config(directory.path()).work;
+        crate::provider::tests::node::write_setup(directory.path()).await;
         crate::provider::tests::node::write_accepted_channel(directory.path()).await;
         let content = hellas_channel::test_support::channel::content_store(directory.path()).await;
         let options = Options {
@@ -328,11 +325,8 @@ mod tests {
             request_timeouts: Default::default(),
             context: hellas_channel::test_support::context(),
             prover: None,
-            chain: crate::test_support::chain_dir(
-                directory.path(),
-                hellas_kernel::NetworkId::new("hellas-devnet-1").unwrap(),
-            ),
-            home,
+            chain: sold.chain,
+            database: sold.database,
             signer: Arc::new(PROVIDER.node_key()),
             transport: iroh::SecretKey::from_bytes(&[5; 32]),
             settlement: hellas_channel::test_support::channel::provider(),

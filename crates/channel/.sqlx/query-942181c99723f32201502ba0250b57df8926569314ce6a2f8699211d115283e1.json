@@ -1,0 +1,86 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n    peer,\n    offer,\n    bundle,\n    origin_height,\n    origin_payload,\n    expired AS \"expired: bool\"\nFROM paid_setup\nWHERE chain = ? AND side = ? AND setup = ?\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "peer",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_setup",
+            "name": "peer"
+          }
+        }
+      },
+      {
+        "name": "offer",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_setup",
+            "name": "offer"
+          }
+        }
+      },
+      {
+        "name": "bundle",
+        "ordinal": 2,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_setup",
+            "name": "bundle"
+          }
+        }
+      },
+      {
+        "name": "origin_height",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "paid_setup",
+            "name": "origin_height"
+          }
+        }
+      },
+      {
+        "name": "origin_payload",
+        "ordinal": 4,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_setup",
+            "name": "origin_payload"
+          }
+        }
+      },
+      {
+        "name": "expired: bool",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "paid_setup",
+            "name": "expired"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "942181c99723f32201502ba0250b57df8926569314ce6a2f8699211d115283e1"
+}

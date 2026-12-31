@@ -5,7 +5,7 @@ use hellas_kernel::{
     Side, SigVerifier, Terms, Tx, consent_digest, verify_party,
 };
 
-/// Stable route and journal identity assigned by the first setup revision.
+/// Stable identity of an opening, assigned by its first revision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SetupId(Digest);
 
@@ -68,13 +68,9 @@ impl ChannelSetup {
         terms: ChannelTerms,
     ) -> Result<Self, SetupBundleError> {
         let mut coins = std::collections::BTreeSet::new();
-        for coin in funding
-            .get(hellas_kernel::Side::A)
-            .iter()
-            .chain(funding.get(hellas_kernel::Side::B).iter())
-        {
-            if !coins.insert(*coin) {
-                return Err(SetupBundleError::DuplicateFunding { coin: *coin });
+        for coin in funding.iter() {
+            if !coins.insert(coin) {
+                return Err(SetupBundleError::DuplicateFunding { coin });
             }
         }
         Ok(Self {
@@ -137,6 +133,11 @@ impl ChannelSetup {
             (Stage::Complete(auth), side) => Some(&auth[side.index()]),
             _ => None,
         }
+    }
+
+    #[must_use]
+    pub fn signed_by(&self, side: Side) -> bool {
+        self.auth(side).is_some()
     }
 
     pub fn check<V: SigVerifier>(&self, verifier: &V) -> Result<(), SetupBundleError> {
@@ -210,10 +211,6 @@ impl ChannelSetup {
             return Err(SetupBundleError::Malformed);
         }
         Ok(setup)
-    }
-
-    pub fn digest(&self) -> Digest {
-        crate::model::work::xfh(b"hellas.channel.setup.v1", &[&self.encode()])
     }
 }
 

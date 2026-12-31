@@ -419,7 +419,7 @@ async fn content_daemon(
             request_timeouts: Default::default(),
             context: hellas_channel::test_support::context(),
             prover: None,
-            home,
+            database: hellas_storage::home::HomeDatabase::at(&home),
             signer,
             transport,
             settlement: hellas_kernel::Secp256k1Signer::from_secret_scalar([2; 32]).unwrap(),

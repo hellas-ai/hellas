@@ -352,7 +352,7 @@ impl ChannelStore {
         supplied: Option<&'a PreparedInvocation>,
         verifier: &V,
     ) -> impl std::future::Future<Output = Result<&'a Channel, WorkStoreError>> {
-        // Like SetupStore::commit, own the validated candidate and content I/O
+        // Own the validated candidate and content I/O
         // in this journal boundary rather than every setup/settlement poll frame.
         Box::pin(async move {
             self.check_authority()?;

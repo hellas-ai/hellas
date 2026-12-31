@@ -51,12 +51,10 @@ pub const DUTY_RESERVE_FRAMES: u64 = 16;
 /// endpoint may reach, so it is checked before a signature is exported.
 pub const MAX_CHECKPOINT_BYTES: usize = MAX_RECORD_BYTES;
 
-/// Which journal format a database holds, so a channel journal handed to
-/// the setup reader fails to open rather than replaying as the wrong kind.
+/// What a journal records, so a channel journal handed to the grant reader
+/// fails to open rather than replaying as the wrong kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JournalKind {
-    /// The signed channel Open and its setup recovery state.
-    Setup = 1,
     /// Metadata-only channel accounting, with content retained separately per
     /// job, the compute and delivery lost to unpaid jobs, and each job's Fetch
     /// selection.
@@ -65,10 +63,6 @@ pub enum JournalKind {
     /// job's Fetch selection.
     Grant = 8,
 }
-
-/// Codes of earlier formats of a kind, which this version refuses with how
-/// to reset the store.
-const RETIRED: [(i64, JournalKind); 2] = [(6, JournalKind::Channel), (4, JournalKind::Grant)];
 
 /// What an endpoint does in one job: pay for it (`Client`) or execute it
 /// (`Provider`). A paid journal derives it per job from the job's worker
@@ -102,8 +96,6 @@ pub enum JournalError {
     Io(#[from] std::io::Error),
     #[error("journal database failed: {0}")]
     Sqlx(#[from] sqlx::Error),
-    #[error("legacy journal database at {path}; move the Hellas home aside and start again")]
-    Legacy { path: PathBuf },
     #[error("journal migration failed: {0}")]
     Migration(#[from] sqlx::migrate::MigrateError),
     #[error("journal generation space exhausted")]
@@ -117,28 +109,6 @@ pub enum JournalError {
     NotAJournal { path: PathBuf },
     #[error("the file at {path} is not this endpoint's {kind:?} journal")]
     HeaderMismatch { path: PathBuf, kind: JournalKind },
-    /// A journal whose format this version does not read: one written by
-    /// another version, never migrated.
-    #[error(
-        "the journal at {path} is format {kind}, which this version does not read; \
-         it was written by another version of Hellas"
-    )]
-    UnknownKind { path: PathBuf, kind: i64 },
-    /// A journal in an earlier format of a kind this version reads. There is
-    /// no migration: the store is settled with the earlier release, then
-    /// removed.
-    #[error(
-        "the {kind:?} journal at {path} is format {found}; this version reads format \
-         {expected}. Settle or close its paid channels and grants with the earlier \
-         release, then remove the store directory {store} and start again"
-    )]
-    Retired {
-        path: PathBuf,
-        store: PathBuf,
-        kind: JournalKind,
-        found: i64,
-        expected: i64,
-    },
     #[error("journal record of {len} bytes exceeds the {MAX_RECORD_BYTES}-byte maximum")]
     RecordTooLarge { len: usize },
     /// A write failed, so the durable state is unknown to this handle.
@@ -323,7 +293,7 @@ impl Journal {
             });
         }
         let _ownership = lock_journal(&path)?;
-        sqlite::inspect(directory, &path).await
+        sqlite::inspect(&path).await
     }
 
     /// Returns how many rotations this journal has been through.

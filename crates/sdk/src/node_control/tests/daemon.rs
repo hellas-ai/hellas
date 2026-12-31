@@ -67,7 +67,7 @@ fn options(f: &Fixture) -> Options {
             home.as_ref(),
             hellas_channel::test_support::network(),
         ),
-        home,
+        database: hellas_storage::home::HomeDatabase::at(&home),
         signer: Arc::new(ROOT.node_key()),
         transport: SecretKey::from_bytes(&[63; 32]),
         settlement: hellas_kernel::Secp256k1Signer::from_secret_scalar([64; 32]).unwrap(),
@@ -458,7 +458,8 @@ async fn an_unbound_daemon_can_install_its_iroh_listener_after_owner_binding() {
         let f = fixture().await;
         let opts = options(&f);
         let profile_path = opts
-            .home
+            .database
+            .home()
             .join("chains")
             .join(
                 hellas_chain::genesis::ChainProfile::known(hellas_chain::genesis::Chain::Devnet)
@@ -577,7 +578,7 @@ async fn rejected_profile(authorized: bool) {
     let opts = options(&f);
     let path = opts.chain.as_path().join("profile.json");
     let original = std::fs::read(&path).unwrap();
-    let archive = opts.home.join("gateway-archive");
+    let archive = opts.database.home().join("gateway-archive");
     let mut profile = opts.chain.to_file();
     profile.validators = vec!["wss://changed.invalid/chain".into()];
     let core = Core::open(opts, Document::default()).await.unwrap();
@@ -919,7 +920,7 @@ async fn unavailable_paid_provider_does_not_prevent_startup() {
         },
     )
     .await;
-    options.chain = devnet.chain_dir(options.home.as_ref(), 0);
+    options.chain = devnet.chain_dir(options.database.home().as_ref(), 0);
     let provider = Endpoint::builder(::iroh::endpoint::presets::Minimal)
         .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
         .unwrap()

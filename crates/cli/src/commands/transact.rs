@@ -704,13 +704,17 @@ impl TargetArgs {
         }
         let spec = match self.access {
             Some(ref file) => self.access_spec(file.clone(), client, assurance)?,
-            None => TargetSpec::Paid(Box::new(client.options_with_config(
-                pay,
-                assurance,
-                client::config(client, context).await?,
-                hellas_sdk::chain_home::open_client_content(&context.chain).await?,
-                &context.context,
-            )?)),
+            None => {
+                let config = client::config(client, context).await?;
+                let content = hellas_sdk::chain_home::open_client_content(&config).await?;
+                TargetSpec::Paid(Box::new(client.options_with_config(
+                    pay,
+                    assurance,
+                    config,
+                    content,
+                    &context.context,
+                )?))
+            }
         };
         Ok(ResolvedBackend {
             backend: context.target(spec).await?,

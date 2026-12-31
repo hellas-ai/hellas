@@ -3,17 +3,19 @@ use crate::domain::{SettlementKey, TEST_NETWORK, genesis_object_id};
 use hellas_channel::{
     model::{
         bundle::ChannelSetup,
+        offer::SignedPaidOffer,
         paid_policy::{OneWayTerms, Stake},
-        setup::{ProviderChannelPolicy, WorkChannelDescriptor},
+        setup::ProviderChannelPolicy,
         work::PaidChannelPolicy,
     },
-    test_support::channel::{content_store, work_policy},
-    work_store::{SetupRecord, SetupStore},
+    test_support::channel::{receive_setup, setup_resources, setups, signed_offer, work_policy},
+    work_store::SetupDriver,
 };
 use hellas_kernel::{
     Authority, BlockHeight, ChannelTiming, CoinId, Funding, List, MAX_PARTY_INPUTS, Parties,
-    PartyAuth, PartyKeys, Secp256k1Signer, Secp256k1Verifier, Side,
+    PartyAuth, PartyKeys, Secp256k1Signer, Side,
 };
+use hellas_wire::peers::PeerId;
 use std::path::Path;
 
 pub(crate) const PRICE: u64 = 10;
@@ -31,7 +33,7 @@ pub(crate) fn allocations() -> [(SettlementKey, u64); 2] {
     })
 }
 
-pub(crate) fn offer(coins: &[(SettlementKey, u64)]) -> (ChannelSetup, WorkChannelDescriptor) {
+pub(crate) fn offer(coins: &[(SettlementKey, u64)]) -> SignedPaidOffer {
     let policy = ProviderChannelPolicy {
         network: TEST_NETWORK,
         policy_salt: [0x5a; 32],
@@ -77,63 +79,22 @@ pub(crate) fn offer(coins: &[(SettlementKey, u64)]) -> (ChannelSetup, WorkChanne
         List::take([coin; MAX_PARTY_INPUTS], 1)
     });
     let setup = ChannelSetup::offer(TEST_NETWORK, Funding::new(a, b), terms).unwrap();
-    let descriptor = policy.admit(setup.edge(), terms).unwrap();
-    (setup, descriptor)
+    signed_offer(setup, policy)
 }
 
-/// Stores all three revisions, with the descriptor alongside the first executable authorization.
-pub(crate) async fn journal(
-    root: &Path,
-    side: Side,
-    offered: &ChannelSetup,
-    descriptor: &WorkChannelDescriptor,
-) -> SetupStore {
-    let mut store = reopen(root, side, offered).await;
-    if store.state().revision().is_some() {
-        return store;
-    }
-    let verifier = Secp256k1Verifier::new();
-    let mut bundle = offered.clone();
-    store
-        .commit(
-            SetupRecord::Bundle {
-                bundle: bundle.encode(),
-            },
-            &verifier,
-        )
-        .await
-        .unwrap();
+/// `side`'s opening of `offer`'s channel, signed by both.
+pub(crate) async fn opening(root: &Path, side: Side, offer: &SignedPaidOffer) -> SetupDriver {
+    let resources = setup_resources(root, signer(side)).await;
+    resources.content.finish_recovery().await.unwrap();
+    let peer = PeerId::from_bytes([7; 32]);
+    let setups = setups(root, side);
+    let created = setups.create(peer, offer.clone(), resources).await;
+    let (opening, _) = created.unwrap();
+    let mut bundle = offer.offer().proposal.clone();
     for author in Side::ALL {
         let auth = PartyAuth::owner(signer(author).sign(bundle.consent(author, Authority::Owner)));
         bundle = bundle.sign(author, auth).unwrap();
-        let record = if author == side {
-            SetupRecord::ArmedBundle {
-                bundle: bundle.encode(),
-                close_descriptor: Box::new(descriptor.clone()),
-            }
-        } else {
-            SetupRecord::Bundle {
-                bundle: bundle.encode(),
-            }
-        };
-        store.commit(record, &verifier).await.unwrap();
     }
-    store
-}
-
-pub(crate) async fn reopen(root: &Path, side: Side, setup: &ChannelSetup) -> SetupStore {
-    let location = hellas_private::StoreLocation::for_test(root);
-    let mut store = SetupStore::open(
-        &location,
-        TEST_NETWORK,
-        setup.setup_id(),
-        side,
-        &Secp256k1Verifier::new(),
-    )
-    .await
-    .unwrap();
-    let content = content_store(root).await;
-    content.finish_recovery().await.unwrap();
-    store.set_content_store(content);
-    store
+    receive_setup(&opening, bundle).await;
+    opening
 }

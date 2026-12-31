@@ -66,7 +66,7 @@ impl ChainDir {
                 .map_err(|error| {
                     if error.kind() == io::ErrorKind::NotFound {
                         invalid_profile(format!(
-                            "chain directory {} predates chain profiles and must be removed",
+                            "chain directory {} has no profile",
                             root.display()
                         ))
                     } else {
@@ -199,7 +199,7 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         let error = ChainDir::discover(&home).unwrap_err().to_string();
         assert!(error.contains(&chain.as_path().display().to_string()));
-        assert!(error.contains("predates chain profiles and must be removed"));
+        assert!(error.contains("has no profile"));
         std::fs::write(&file, b"invalid").unwrap();
         assert!(ChainDir::discover(&home).is_err());
         let mut swapped = profile.to_file();

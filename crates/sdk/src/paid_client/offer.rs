@@ -3,6 +3,8 @@ use crate::client_chain::{BlockRate, CertifiedTip};
 use futures::{Stream, StreamExt as _};
 use hellas_channel::model::acceptance::AcceptanceError;
 use hellas_channel::model::offer::{OfferRefusal, SignedPaidOffer, request_digest};
+use hellas_channel::model::setup::Settlement;
+use hellas_channel::work_store::{SetupDriver, SetupState};
 use hellas_kernel::{ChannelTerms, Decode as _, Side};
 use hellas_rpc::pb::work::{Quote, RequestOfferRequest, request_offer_response::Outcome};
 use hellas_wire::{Metadata, StreamTransport};
@@ -313,7 +315,7 @@ pub(super) async fn check_quote(
     // A provider quotes a funded channel that has not opened yet under
     // that channel's signed terms: their delegation carries the deposit
     // scope expiry of the original height, and the funding they quote is
-    // already spent. Recognize them from this client's own setup journal.
+    // already spent. Recognize them from this client's own openings.
     // Like reopening it, they answer to offer integrity, not to the limits.
     let (funding, deadline_offsets) = match fresh {
         Ok(offsets) => (QuoteFunding::New(delegation), offsets),
@@ -357,7 +359,7 @@ async fn retained_setup(
     Ok(retained
         .setups
         .iter()
-        .map(|setup| setup.offer.offer())
+        .map(|setup| setup.offer().offer())
         .find(|offer| offer.proposal.terms() == terms && &offer.policy == policy)
         .map(|offer| offer.proposal.setup_id()))
 }
@@ -418,9 +420,7 @@ pub(super) fn check_offer(
         }
         .into());
     }
-    if policy.timing != terms.timing
-        || policy.payment_terms(terms.parties, terms.horizon, terms.side, terms.fee_payer) != *terms
-    {
+    if policy.payment_terms(terms.parties, terms.horizon, terms.side, terms.fee_payer) != *terms {
         return Err(PaidClientError::InputMismatch(
             "policy and channel commitment",
         ));
@@ -565,7 +565,7 @@ async fn at_tip<T, F: Future<Output = Result<T>>>(
     while let Some(tip) = tips.next().await {
         let result = match tip {
             Ok(tip) if tip.height >= required => check(tip).await,
-            Ok(tip) => Err(ChainNotReady::BehindQuote {
+            Ok(tip) => Err(ChainNotReady::Behind {
                 height: tip.height,
                 required,
             }
@@ -707,92 +707,31 @@ pub(super) async fn fund_offer(
     Ok(offer)
 }
 
-/// The certified height one retained setup journal already relies on.
-///
-/// A source below this height cannot answer the journal's own reads, so
-/// source selection has to meet the same floor before it is asked.
-fn journal_floor(store: &SetupStore) -> u64 {
-    store.state().observed_height().unwrap_or(0)
-}
-
-/// One retained client setup addressed to the requested provider, opened
-/// from its own journal.
-struct RetainedSetup {
-    store: SetupStore,
-    offer: SignedPaidOffer,
-}
-
-/// Open setup journals retained through source selection, so the floor and
-/// selected offer come from the same discovery and journal locks.
+/// This client's openings with one provider that may still have a channel.
 pub(crate) struct RetainedSetups {
-    setups: Vec<RetainedSetup>,
-    /// Setups whose channel close is verified in its journal.
-    settled: Vec<hellas_channel::work_store::SetupState>,
-    provider: hellas_client::ProviderAddress,
+    setups: Vec<SetupState>,
+    /// Openings whose channel's close is verified in its journal.
+    settled: Vec<SetupState>,
 }
 
 impl RetainedSetups {
     pub(crate) async fn discover(args: &PaidWorkOptions) -> Result<Self> {
-        let journal_root = args.journal_root();
-        let network = args.config.network();
-        let provider = args.provider;
-        let found = hellas_channel::work_store::discover_setups(&journal_root, network).await?;
-        if !found.unidentified.is_empty() {
-            return Err(PaidClientError::MissingState("unidentified client journal"));
-        }
-        let mut retained = Vec::new();
-        let mut settled = Vec::new();
-        for setup in found
-            .setups
-            .into_iter()
-            .filter(|setup| setup.side == Side::A)
-        {
-            let store = SetupStore::open_existing(
-                &journal_root,
-                network,
-                setup.setup_id,
-                Side::A,
-                &Secp256k1Verifier::new(),
-            )
-            .await?;
-            let Some((_, offer)) = store.state().offer() else {
-                return Err(PaidClientError::MissingState("client offer"));
-            };
-            if hellas_authority::model::grant::records::grant_transport(&offer.offer().provider)
-                .map_err(|_| PaidClientError::ProviderIdentityChanged)?
-                != *provider.node.as_bytes()
-            {
+        let (mut setups, mut settled) = (Vec::new(), Vec::new());
+        for setup in args.openings().await? {
+            if setup.expired() {
                 continue;
             }
-            if matches!(
-                store.state().end(),
-                Some(
-                    hellas_channel::work_store::SetupEnd::Aborted(_)
-                        | hellas_channel::work_store::SetupEnd::Faulted(_)
-                )
-            ) {
-                continue;
-            }
-            match funding::retained_settlement(&journal_root, store.state()).await {
-                Ok(Some(hellas_channel::model::setup::Settlement::Verified(_))) => {
-                    settled.push(store.state().clone());
-                    continue;
-                }
-                Ok(Some(hellas_channel::model::setup::Settlement::Unverifiable)) => continue,
+            match funding::retained_settlement(&args.journal_root(), &setup).await {
+                Ok(Some(Settlement::Verified(_))) => settled.push(setup),
+                Ok(Some(Settlement::Unverifiable)) => {}
                 // A held channel journal has a live writer, which owns its
                 // settlement: the setup stays retained, and the chain decides
                 // whether its channel is still open.
-                Ok(None) | Err(PaidClientError::JournalBusy { .. }) => {}
+                Ok(None) | Err(PaidClientError::JournalBusy { .. }) => setups.push(setup),
                 Err(error) => return Err(error),
             }
-            let offer = offer.clone();
-            retained.push(RetainedSetup { store, offer });
         }
-        Ok(Self {
-            setups: retained,
-            settled,
-            provider,
-        })
+        Ok(Self { setups, settled })
     }
 
     /// Retires the signed funding intents of the settled setups.
@@ -810,56 +749,39 @@ impl RetainedSetups {
         Ok(())
     }
 
-    /// `None` when no setup is retained.
+    /// The certified height the retained openings rely on; a source below it
+    /// cannot answer for them. `None` when no setup is retained.
     pub(crate) fn floor(&self) -> Option<u64> {
-        self.setups
-            .iter()
-            .map(|entry| journal_floor(&entry.store))
+        let origins = self.setups.iter().map(SetupState::origin);
+        origins
+            .map(|origin| origin.map_or(0, |origin| origin.height))
             .max()
     }
 
+    /// The one opening whose channel is live or can still open, claimed, with
+    /// what this read of the chain shows recorded on it.
     pub(crate) async fn select(
         self,
+        args: &PaidWorkOptions,
+        signer: &Secp256k1Signer,
         chain: &WorkBlocks<RemoteLightClient>,
-    ) -> Result<Option<(SetupStore, SignedPaidOffer)>> {
-        let provider = self.provider;
+    ) -> Result<Option<(SetupDriver, SetupState)>> {
         let mut retained = None;
         let mut blocks = chain.client().watch_finalized();
-        for RetainedSetup { store, offer } in self.setups {
-            let chain = chain.clone().with_min_height(journal_floor(&store));
-            if store.state().end() != Some(hellas_channel::work_store::SetupEnd::Complete) {
-                let snapshot = crate::client_chain::read_applied(&mut blocks, || {
-                    chain.work_channel_snapshot(WorkChannelQuery {
-                        edge: offer.offer().proposal.edge(),
-                        funding: store.state().funding_coins(),
-                    })
-                })
-                .await?;
-                if snapshot.block().height >= offer.offer().proposal.terms().horizon.get()
-                    && snapshot.edge().is_none()
-                {
-                    continue;
-                }
-            }
-            if let Some(origin) = store.state().origin() {
-                let snapshot = crate::client_chain::read_applied(&mut blocks, || {
-                    chain.work_channel_snapshot(WorkChannelQuery {
-                        edge: origin.edge,
-                        funding: Default::default(),
-                    })
-                })
-                .await?;
-                if snapshot.edge().is_none() {
-                    continue;
-                }
-            }
-            if offer.offer().provider.content_id() != provider.enrollment {
-                return Err(PaidClientError::RetainedEnrollment(provider));
-            }
-            if retained.is_some() {
+        let setups = args.config.setups(Side::A);
+        for listed in self.setups {
+            let resources = args.setup_resources(signer);
+            let (setup, state) = setups.open(listed.setup_id(), resources).await?;
+            let origin = state.origin().map_or(0, |origin| origin.height);
+            let chain = chain.clone().with_min_height(origin);
+            let read = read_setup(&chain, Some(&mut blocks), setup.query()).await?;
+            let state = setup.observe(&read).await?;
+            // Coins this read does not show rule nothing out: it may be older
+            // than they are.
+            let closed = state.origin().is_some() && read.payment.is_none();
+            if !state.expired() && !closed && retained.replace((setup, state)).is_some() {
                 return Err(PaidClientError::AmbiguousRecovery);
             }
-            retained = Some((store, offer));
         }
         Ok(retained)
     }

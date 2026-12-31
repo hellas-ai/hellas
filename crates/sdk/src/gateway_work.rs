@@ -1558,9 +1558,8 @@ fn backend_failed(error: &ExecutionError, pre_proposal: bool) -> bool {
                 | P::Query(hellas_chain::QueryError::ReadUnavailableTimeout { .. })
                 | P::OfferRefused(_)
                 | P::FundingTimeout { .. }
-                | P::SetupEnded(_)
+                | P::SetupExpired
                 | P::Endpoint(_)
-                | P::ProviderIdentityPoisoned
                 | P::Store(_)
                 | P::Client(_)
                 | P::Payment(_)

@@ -112,6 +112,11 @@ impl ChainProfile {
     }
 
     #[must_use]
+    pub const fn state_key_bytes(&self) -> [u8; 32] {
+        self.state_key
+    }
+
+    #[must_use]
     pub const fn trust(&self) -> &TrustDocument {
         &self.trust
     }

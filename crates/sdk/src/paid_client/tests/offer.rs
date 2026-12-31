@@ -411,13 +411,8 @@ async fn a_contract_this_build_does_not_speak_is_quoted_only_for_a_retained_setu
     provider: &hellas_rpc::ProviderEnrollmentBundle,
 ) {
     use crate::paid_client::offer::check_quote;
-    use hellas_channel::{
-        model::bundle::ChannelSetup,
-        work_store::{SetupRecord, SetupStore},
-    };
-    use hellas_kernel::{
-        BlockHeight, CoinDelegation, Key, Parties, PartyKeys, Secp256k1Verifier, Side,
-    };
+    use hellas_channel::model::bundle::ChannelSetup;
+    use hellas_kernel::{BlockHeight, CoinDelegation, Key, Parties, PartyKeys, Side};
     use hellas_rpc::{FetchContract, protocol::invocation::Admission};
 
     let signer_a = signer(1);
@@ -456,25 +451,22 @@ async fn a_contract_this_build_does_not_speak_is_quoted_only_for_a_retained_setu
         "{refused}"
     );
 
-    let verifier = Secp256k1Verifier::new();
     let proposal =
         ChannelSetup::offer(policy.network, fixture.proposal.funding().clone(), terms).unwrap();
     let setup = proposal.setup_id();
-    let network = policy.network;
     let offer = PaidOffer {
         provider: provider.clone(),
         proposal,
         policy,
         addresses: vec!["127.0.0.1:1".into()],
     };
-    let mut store = SetupStore::open(&args.journal_root(), network, setup, Side::A, &verifier)
-        .await
-        .unwrap();
-    let record = SetupRecord::Offer {
-        peer: [7; 32],
-        offer: Box::new(SignedPaidOffer::sign(offer, &signer(2)).unwrap()),
-    };
-    store.commit(record, &verifier).await.unwrap();
-    store.close().await;
+    let offer = SignedPaidOffer::sign(offer, &signer(2)).unwrap();
+    let setups = args.config.setups(Side::A);
+    let created = setups.create(
+        hellas_wire::peers::PeerId::from_bytes([7; 32]),
+        offer,
+        args.setup_resources(&signer_a),
+    );
+    created.await.unwrap();
     assert_eq!(check().await.unwrap().retained_setup(), Some(setup));
 }

@@ -3,7 +3,6 @@ use crate::test_support::enrollment;
 use futures::StreamExt as _;
 use hellas_channel::work_store::Role;
 use hellas_kernel::{BlockHeight, Side};
-use hellas_private::StoreLocation;
 pub(crate) mod concurrency;
 mod offer;
 mod outcome;
@@ -314,7 +313,6 @@ async fn a_quote_above_the_accepted_price_is_refused_before_funding() {
     let fixture = crate::test_support::PaidFixture::on_network(policy.network);
     let config = fixture.config.clone();
     let provider = crate::test_support::address(SecretKey::generate().public());
-    let journal_root = config.chain.client_journals(&provider.to_string());
     let args = PaidWorkOptions {
         content: hellas_authority::test_support::content_store(fixture.root.path()).await,
         config,
@@ -342,7 +340,6 @@ async fn a_quote_above_the_accepted_price_is_refused_before_funding() {
         super::offer::check_offer(&cheaper, &policy, &terms),
         Err(PaidClientError::PriceAbove { .. })
     ));
-    assert!(!journal_root.exists());
 }
 
 async fn serve_open<M>(
@@ -610,39 +607,24 @@ fn fixed_price() -> u64 {
     10
 }
 
-#[tokio::test]
-async fn client_checks_live_owner_and_own_payout_before_countersigning() {
+#[test]
+fn client_checks_live_owner_and_own_payout_before_countersigning() {
     use crate::test_support::{PaidFixture, signer};
     use hellas_auth::test_support::actors::{FRIEND, ROOT};
     use hellas_channel::model::bundle::ChannelSetup;
     use hellas_kernel::{Key, Parties, PartyKeys};
 
-    let root = tempfile::tempdir().unwrap();
-    let peer = SecretKey::from_bytes(&[71; 32]).public();
-    let authority =
-        crate::test_support::authority(&root.path().join("authority"), enrollment(peer).0).await;
     let fixture = PaidFixture::new();
     let client = signer(1);
     let provider = signer(2);
-    for (name, owner, delegate, refusal) in [
+    for (owner, delegate, refusal) in [
         (
-            "foreign-owner",
             FRIEND.principal(),
             Some(client.party_key()),
             Some("client coin owner"),
         ),
-        (
-            "provider-selected-lock",
-            ROOT.principal(),
-            None,
-            Some("client payout delegation"),
-        ),
-        (
-            "own-owner",
-            ROOT.principal(),
-            Some(client.party_key()),
-            None,
-        ),
+        (ROOT.principal(), None, Some("client payout delegation")),
+        (ROOT.principal(), Some(client.party_key()), None),
     ] {
         let mut terms = *fixture.proposal.terms();
         terms.parties = Parties::new(
@@ -659,34 +641,12 @@ async fn client_checks_live_owner_and_own_payout_before_countersigning() {
             terms,
         )
         .unwrap();
-        let location = StoreLocation::for_test(&root.path().join(name));
-        let store = SetupStore::open(
-            &location,
-            fixture.config.network(),
-            proposal.setup_id(),
-            hellas_kernel::Side::A,
-            &Secp256k1Verifier::new(),
-        )
-        .await
-        .unwrap();
-        let policy = fixture.policy.clone();
-        let mut setup = SetupEndpoint::new(
-            store,
-            client.clone(),
-            PaymentAdmission::Proposes(Box::new(policy.clone())),
-        );
-        setup.import(&proposal.encode()).await.unwrap();
-        let result =
-            propose_client_payment(&mut setup, authority.owner().await.unwrap(), &client).await;
-        if let Some(reason) = refusal {
-            assert!(
-                matches!(result, Err(PaidClientError::InputMismatch(actual)) if actual == reason)
-            );
-            assert_eq!(setup.state().revision(), Some(1));
-            assert_eq!(setup.state().bundle().unwrap(), &proposal);
-        } else {
-            result.unwrap();
-            assert_eq!(setup.state().revision(), Some(2));
+        let checked = check_client_party(&proposal, ROOT.principal(), client.party_key());
+        match refusal {
+            Some(reason) => assert!(
+                matches!(checked, Err(PaidClientError::InputMismatch(actual)) if actual == reason)
+            ),
+            None => checked.unwrap(),
         }
     }
 }

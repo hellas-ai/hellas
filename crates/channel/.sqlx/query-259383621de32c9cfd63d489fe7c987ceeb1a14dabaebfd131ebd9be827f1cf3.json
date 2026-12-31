@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO paid_setup (\n    chain,\n    side,\n    setup,\n    peer,\n    offer,\n    bundle,\n    origin_height,\n    origin_payload,\n    expired\n)\nVALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)\nON CONFLICT (chain, side, setup) DO UPDATE SET\n    bundle = excluded.bundle,\n    origin_height = excluded.origin_height,\n    origin_payload = excluded.origin_payload,\n    expired = excluded.expired\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 9
+    },
+    "nullable": []
+  },
+  "hash": "259383621de32c9cfd63d489fe7c987ceeb1a14dabaebfd131ebd9be827f1cf3"
+}

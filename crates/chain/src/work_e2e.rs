@@ -4,7 +4,7 @@ use crate::{
     test_support::devnet::{Devnet, DevnetConfig, GenesisOwner, OwnerKind, run as run_qmdb},
     work_blocks::{
         WorkBlocks, advance_paid_work_clock,
-        test_channel::{PRICE, journal, offer, signer},
+        test_channel::{PRICE, offer, opening, signer},
     },
     work_view::{CloseRecovery, FinalizedWorkView, WorkChannelQuery, WorkChannelSnapshot},
 };
@@ -12,7 +12,8 @@ use commonware_runtime::{Clock as _, Supervisor as _};
 use hellas_channel::{
     model::{
         bundle::ChannelSetup,
-        setup::{ReadyChannel, Settlement, WorkChannelDescriptor},
+        offer::SignedPaidOffer,
+        setup::{ReadyChannel, Settlement},
     },
     test_support::{
         channel::{AnsweringBackend, endpoint, serve_work as serve},
@@ -23,15 +24,14 @@ use hellas_channel::{
         run_accepted_work,
     },
     work_close::{CloseProgress, TxSink},
-    work_open::{SetupProgress, advance_setup, setup_query},
+    work_open::SetupAdvance,
     work_store::{ReceiptSettlement, TerminalOutcome},
 };
 use hellas_client::work::{
     CollectResultOutcome, CollectedResult, collect_result, payment::pay_for_result,
 };
 use hellas_kernel::{
-    ChannelAction, Move, PartyAuth, Payout, Secp256k1Verifier, Side, Terms, Tx, Validity,
-    start_digest,
+    ChannelAction, Move, PartyAuth, Payout, Side, Terms, Tx, Validity, start_digest,
 };
 use hellas_wire::{TransportContext, mux::MuxTransport};
 use std::{
@@ -60,19 +60,14 @@ async fn snapshot(devnet: &Devnet, node: usize, setup: &ChannelSetup) -> WorkCha
 
 async fn open_channel(
     devnet: &mut Devnet,
-    setup: &ChannelSetup,
-    descriptor: &WorkChannelDescriptor,
+    offer: &SignedPaidOffer,
     roots: &[tempfile::TempDir; 2],
 ) -> Opened {
-    let verifier = Secp256k1Verifier::new();
-    let mut a = journal(roots[0].path(), Side::A, setup, descriptor).await;
-    let mut b = journal(roots[1].path(), Side::B, setup, descriptor).await;
+    let a = opening(roots[0].path(), Side::A, offer).await;
+    let b = opening(roots[1].path(), Side::B, offer).await;
     let blocks = WorkBlocks::new(devnet.light_client(0));
-    let query = setup_query(b.state()).unwrap();
-    let keys = WorkChannelQuery {
-        edge: query.edge,
-        funding: query.funding.clone(),
-    };
+    let query = b.query().clone();
+    let keys = WorkChannelQuery::from(&query);
     let before = blocks
         .work_channel_snapshot(keys.clone())
         .await
@@ -80,16 +75,11 @@ async fn open_channel(
         .unwrap()
         .finalized_setup(&query)
         .unwrap();
-    assert_eq!(before.live_funding, query.funding);
-    assert_eq!(
-        advance_setup(&before, &blocks, &mut b, &verifier, current())
-            .await
-            .unwrap()
-            .progress,
-        SetupProgress::Submitted {
-            outcome: crate::SubmitTxOutcome::Enqueued
-        }
-    );
+    assert!(before.funded);
+    assert!(matches!(
+        b.advance(&before, &blocks, current()).await.unwrap(),
+        SetupAdvance::Submitted(crate::SubmitTxOutcome::Enqueued)
+    ));
     assert_eq!(devnet.seal().await.txs().len(), 1);
     let opened = blocks
         .work_channel_snapshot(keys.clone())
@@ -107,21 +97,27 @@ async fn open_channel(
         .finalized_setup(&query)
         .unwrap();
     assert_eq!(other, opened);
-    let a = advance_setup(&other, &blocks, &mut a, &verifier, current())
-        .await
+    let mut mounted = Vec::new();
+    for (opening, read) in [(&a, &other), (&b, &opened)] {
+        let SetupAdvance::Mounted { channel, .. } =
+            opening.advance(read, &blocks, current()).await.unwrap()
+        else {
+            panic!("the live channel is mounted")
+        };
+        mounted.push(*channel);
+    }
+    let state = b.state().await.unwrap();
+    let [a, b] = mounted.try_into().unwrap();
+    let ready = state
+        .descriptor()
+        .check_ready(&opened.observed_channel())
         .unwrap();
-    let b = advance_setup(&opened, &blocks, &mut b, &verifier, current())
-        .await
-        .unwrap();
-    assert_eq!(a.progress, b.progress);
-    assert!(matches!(b.progress, SetupProgress::Complete(_)));
-    let ready = descriptor.check_ready(&opened.observed_channel()).unwrap();
     let service = WorkService::new(
         hellas_channel::test_support::context(),
-        endpoint(ready.clone(), b.mounted.unwrap(), signer(Side::B)).unwrap(),
+        endpoint(ready.clone(), b, signer(Side::B)).unwrap(),
     );
     service.observe_ready(ready.clone()).await.unwrap();
-    let endpoint = endpoint(ready.clone(), a.mounted.unwrap(), signer(Side::A)).unwrap();
+    let endpoint = endpoint(ready.clone(), a, signer(Side::A)).unwrap();
     let client =
         hellas_channel::test_support::channel::client_service(endpoint, ready.clone()).await;
     Opened {
@@ -269,9 +265,10 @@ fn paid_job_settles_at_the_durable_certificate_on_both_full_nodes() {
             )
             .await;
             devnet.seal().await;
-            let (setup, descriptor) = offer(devnet.allocations());
+            let offer = offer(devnet.allocations());
+            let setup = offer.offer().proposal.clone();
             let roots = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
-            let mut opened = open_channel(&mut devnet, &setup, &descriptor, &roots).await;
+            let mut opened = open_channel(&mut devnet, &offer, &roots).await;
             assert_eq!(run_one_paid_job(&mut opened).await, PRICE);
             let worker_blocks = WorkBlocks::new(devnet.light_client(0));
             let payer_blocks = WorkBlocks::new(devnet.light_client(1));

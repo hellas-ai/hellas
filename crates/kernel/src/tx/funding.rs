@@ -37,7 +37,8 @@ impl Funding {
         a.len() + b.len()
     }
 
-    pub(super) fn iter(&self) -> impl Iterator<Item = CoinId> + '_ {
+    /// Every coin of both sides, side A's first.
+    pub fn iter(&self) -> impl Iterator<Item = CoinId> + '_ {
         self.0.iter().flat_map(|coins| coins.iter().copied())
     }
 }

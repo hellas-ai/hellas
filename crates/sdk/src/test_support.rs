@@ -56,9 +56,7 @@ pub(crate) fn chain_dir_with_variant(
     genesis.allocations[0].balance += variant;
     chain_dir_with_genesis(home, &genesis)
 }
-use hellas_channel::model::setup::{
-    ObservedChannel, ReadyChannel, WorkChannelDescriptor, payment_terms_hash,
-};
+use hellas_channel::model::setup::{ObservedChannel, ReadyChannel, WorkChannelDescriptor};
 use hellas_channel::model::work::{PaidChannelPolicy, private_policy_commitment};
 use hellas_channel::work::{ClientService, JobProposal, WorkService};
 use hellas_channel::work_store::{ChannelStore, Role, SetupOrigin};
@@ -71,22 +69,6 @@ use hellas_rpc::protocol::invocation::{Admission, InvocationPolicy, Limits};
 use hellas_rpc::{Assurance, Retention};
 
 pub(crate) use crate::test_identity::{address, enrollment};
-
-pub(crate) async fn authority(
-    root: &std::path::Path,
-    enrollment: hellas_rpc::ProviderEnrollmentBundle,
-) -> hellas_authority::node::NodeCoordinator {
-    let now = hellas_auth::authority::UnixMillis(1);
-    let store = crate::test_node::bootstrap_node(
-        root,
-        hellas_authority::model::grant::grant_network(),
-        Some(enrollment),
-        now,
-    )
-    .await
-    .unwrap();
-    hellas_authority::node::NodeCoordinator::new(store, hellas_channel::test_support::context())
-}
 
 pub(crate) const PRICE: u64 = 10;
 
@@ -171,11 +153,12 @@ impl PaidFixture {
             0,
             signer(1).party_key(),
             signer(2).party_key(),
-            payment_terms_hash(terms),
+            terms.hash(),
             0b1100,
         );
         let config = WorkConfig {
             chain: chain_dir(root.path(), network),
+            database: hellas_storage::home::HomeDatabase::at(&StoreLocation::for_test(root.path())),
         };
         Self {
             root,

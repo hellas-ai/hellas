@@ -359,7 +359,7 @@ fn paid_output_survives_settlement_identity_failure_and_replays_offline() {
                     &wrong_delegate,
                 )
                 .await,
-                Err(PaidClientError::InputMismatch("settlement client identity"))
+                Err(PaidClientError::InputMismatch("client settlement identity"))
             ));
             drop(attempt);
             case.endpoint.close().await;
@@ -1190,20 +1190,18 @@ async fn record_unsigned_proposal(
     setup_id: hellas_channel::model::bundle::SetupId,
     nonce: u64,
 ) -> (Digest, Digest) {
-    use hellas_channel::work_store::{ChannelRecord, ChannelStore, SetupStore};
+    use hellas_channel::work_store::{ChannelRecord, ChannelStore};
     let verifier = hellas_kernel::Secp256k1Verifier::new();
-    let setup = SetupStore::open_existing(
-        &case.options.journal_root(),
-        case.options.config.network(),
-        setup_id,
-        hellas_kernel::Side::A,
-        &verifier,
-    )
-    .await
-    .unwrap();
-    let descriptor = setup.state().close_descriptor().unwrap().clone();
-    let origin = setup.state().origin().unwrap();
-    drop(setup);
+    let opening = case
+        .options
+        .config
+        .setups(hellas_kernel::Side::A)
+        .get(setup_id)
+        .await
+        .unwrap();
+    let opening = opening.unwrap();
+    let descriptor = opening.descriptor().clone();
+    let origin = opening.origin().unwrap();
     let mut channel = ChannelStore::open_existing(
         &case.options.journal_root(),
         descriptor.channel().clone(),

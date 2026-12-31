@@ -940,7 +940,7 @@ async fn options(
     Ok(hellas_sdk::daemon::Options {
         discovery: true,
         chain: hellas_chain::chain_dir::ChainDir::open(&home, profile)?,
-        home,
+        database: hellas_storage::home::HomeDatabase::at(&home),
         signer: Arc::new(identity.node_key.clone()),
         transport: identity.transport_key.clone(),
         settlement,

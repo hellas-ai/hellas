@@ -200,7 +200,7 @@ impl Core {
         });
         crate::chain_home::recover_provider_chains(
             &core.runtime.options.context,
-            &core.runtime.options.home,
+            &core.runtime.options.database,
             &core.runtime.options.settlement,
             &core.runtime.options.content,
         )
@@ -679,7 +679,7 @@ impl Core {
                     router.clone(),
                     self.node().clone(),
                     hellas_gateway::ArchiveOptions {
-                        directory: self.runtime.options.home.join("gateway-archive"),
+                        directory: self.runtime.options.database.home().join("gateway-archive"),
                         zdr: *zdr,
                     },
                     self.jobs.clone(),
@@ -886,7 +886,7 @@ mod tests {
                     root.path(),
                     hellas_channel::test_support::network(),
                 ),
-                home,
+                database: hellas_storage::home::HomeDatabase::at(&home),
                 signer: Arc::new(PROVIDER.node_key()),
                 transport: iroh::SecretKey::from_bytes(&[5; 32]),
                 settlement: crate::test_support::signer(1),

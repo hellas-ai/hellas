@@ -136,9 +136,15 @@ let
           # against its own cache, so only the one being prepared has a database.
           export "''${owner^^}_DATABASE_URL=$DATABASE_URL"
           migrations=migrations
-          # Authority's tables are part of the home database.
-          if [[ $owner == authority ]]; then
-            migrations=../storage/migrations
+          # The home database's tables are in the storage crate. Channel also
+          # has the tables of its journals.
+          if [[ $owner != store ]]; then
+            migrations="$scratch/$owner"
+            mkdir "$migrations"
+            cp ../storage/migrations/*.sql "$migrations"
+          fi
+          if [[ $owner == channel ]]; then
+            cp migrations/0001_baseline.sql "$migrations/9999_journal.sql"
           fi
           sqlx database create
           sqlx migrate run --source "$migrations"
