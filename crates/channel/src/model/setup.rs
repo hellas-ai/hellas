@@ -54,19 +54,13 @@ pub enum WorkSetupError {
         /// Height the snapshot was read at.
         height: u64,
     },
-    /// The measured delivery margin no longer fits before the terminal
-    /// deadline, so plaintext released now would not arrive in time.
-    #[error(
-        "height {height} plus the delivery margin {delivery} exceeds \
-         the terminal deadline {terminal}"
-    )]
+    /// Output released now would not arrive by the terminal deadline.
+    #[error("height {height} is past {deadline}, the last one for this delivery")]
     DeliveryUnreachable {
         /// Finalized height the release would begin at.
         height: u64,
-        /// Blocks the policy allows to deliver.
-        delivery: u64,
-        /// Deadline the authorization carries.
-        terminal: u64,
+        /// Last height this frame may leave at.
+        deadline: u64,
     },
 }
 
@@ -251,54 +245,5 @@ impl ReadyChannel {
             });
         }
         Ok(())
-    }
-
-    /// A new stream reserves the full delivery margin. Once the first frame
-    /// is sent, the transfer can use that margin through the signed terminal height.
-    pub fn check_releasable(
-        &self,
-        cursor_height: u64,
-        terminal_deadline: u64,
-        frame: StreamFrame,
-    ) -> Result<(), WorkSetupError> {
-        self.check_caught_up(cursor_height)?;
-        let delivery = match frame {
-            StreamFrame::First => self.channel().payment_terms().timing.delivery,
-            StreamFrame::Continuation => 0,
-        };
-        let arrives = cursor_height
-            .checked_add(delivery)
-            .ok_or(PaidWorkError::Overflow {
-                field: "delivery margin",
-            })?;
-        if arrives > terminal_deadline {
-            return Err(WorkSetupError::DeliveryUnreachable {
-                height: cursor_height,
-                delivery,
-                terminal: terminal_deadline,
-            });
-        }
-        Ok(())
-    }
-}
-
-/// Which frame of a result stream a release check is for.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StreamFrame {
-    /// Nothing sent yet: the full delivery margin must still fit.
-    First,
-    /// A frame was sent: the stream runs through the terminal height.
-    Continuation,
-}
-
-impl StreamFrame {
-    /// The frame after `sent` frames were sent.
-    #[must_use]
-    pub const fn after(sent: bool) -> Self {
-        if sent {
-            Self::Continuation
-        } else {
-            Self::First
-        }
     }
 }

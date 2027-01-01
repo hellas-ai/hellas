@@ -304,12 +304,7 @@ impl ChannelStore {
             }
             let staged = self.prepare_tree(&record)?;
             // Applied to a copy first: a step the rules refuse must leave
-            // neither the database nor the state touched. A cheap exact check
-            // first: the stream replay path offers a redundant release per
-            // emitted frame, and the copy would clone the whole transcript.
-            if self.state.is_redundant(&record) {
-                return Ok(&self.state);
-            }
+            // neither the database nor the state touched.
             let mut next = self.state.clone();
             let applied = next.apply(&record, supplied, verifier)?;
             if applied == Applied::Redundant && staged.is_none() {

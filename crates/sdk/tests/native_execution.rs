@@ -125,6 +125,7 @@ const PROVIDER_PRINCIPAL: u64 = 12;
 const CLIENT_DEPOSIT: u64 = 101;
 /// Finalized blocks in an automatic channel's admission horizon.
 const CHANNEL_LIFETIME: u64 = 200;
+const DELIVERY_BLOCKS: u64 = 60;
 /// Prevent synthetic block production from exhausting a live job's admission window.
 const PAID_JOB_SEAL_PERIOD: Duration = Duration::from_secs(1);
 const OFFLINE_OWNER: GenesisOwner = GenesisOwner {
@@ -408,7 +409,8 @@ fn shared_resource(
         "fetch".into(),
         ResourceKind::Http { http: http.clone() },
     );
-    resource.max_job_millis = std::num::NonZeroU64::new(5000).unwrap();
+    // The delivery window at the devnet's one-second heartbeat.
+    resource.max_job_millis = std::num::NonZeroU64::new(DELIVERY_BLOCKS * 1000).unwrap();
     resource
 }
 
@@ -484,7 +486,7 @@ fn paid_policy() -> hellas_channel::model::paid_policy::PaidPolicy {
         timing: hellas_kernel::ChannelTiming {
             admission: 16,
             dispatch: 4,
-            delivery: 60,
+            delivery: DELIVERY_BLOCKS,
             grace: 32,
             response: 12,
             filing: 0,
