@@ -63,6 +63,11 @@ impl ChannelStore {
         Ok(())
     }
 
+    /// Whether the last write was cut short, so that what it saved is unknown.
+    pub(crate) const fn is_unsettled(&self) -> bool {
+        self.unsettled
+    }
+
     /// Finishes the last write if it was cut short: reads what was saved, and
     /// puts the content it names in place. No step is taken before that.
     pub(crate) async fn settle(&mut self) -> Result<(), WorkStoreError> {

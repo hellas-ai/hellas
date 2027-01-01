@@ -262,10 +262,8 @@ async fn a_cosignature_that_cannot_be_saved_pins_nothing_and_the_same_channel_ta
         .await
         .unwrap();
     database.commit().await.unwrap();
-    assert!(matches!(
-        service.accept(&request, None).await.unwrap().outcome,
-        Some(accept_work_response::Outcome::Refused(_))
-    ));
+    let unsaved = service.accept(&request, None).await.unwrap_err();
+    assert_eq!(unsaved.code(), hellas_wire::WireCode::Unavailable);
     let pins = || async {
         let pins = node.pins(&Scope::Owner, "channel/", Cursor::default());
         pins.await.unwrap().pins.len()

@@ -11,55 +11,10 @@ fn gateway_waits_for_slow_funding_finality() {
             // The request deadline only has to outlast the connection
             // allowance; size it as a hang guard so load cannot expire it.
             case.options.timeout = Some(HANG_GUARD);
-            let quote = hellas_sdk::paid_client::request_paid_quote(
-                &case.options,
-                &case.endpoint,
-                &client_settlement(),
-                case.owner.principal(),
-                None,
-            )
-            .await
-            .unwrap();
-            let gateway = hellas_sdk::ExecutorGateway::new(
-                [(
-                    "test".into(),
-                    hellas_sdk::BackendEntry {
-                        backend: hellas_sdk::Backend::paid(
-                            Some(quote.policy.invocation_policy),
-                            case.options.clone(),
-                            case.endpoint.clone(),
-                            client_settlement(),
-                            case.owner.clone(),
-                        ),
-                        evaluator: None,
-                        max_in_flight: std::num::NonZeroUsize::new(32).unwrap(),
-                    },
-                )]
-                .into(),
-                Arc::new(ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap()),
-                hellas_channel::test_support::context(),
-            );
+            let gateway = gateway(&case);
             let context = hellas_channel::test_support::context();
             let started = context.current();
-            let request = gateway
-                .fetch(
-                    "test",
-                    gateway
-                        .jobs
-                        .admit(&hellas_gateway::jobs::Request {
-                            origin: hellas_gateway::jobs::Origin::Local,
-                            method: "POST".into(),
-                            path: "/v1/responses".into(),
-                        })
-                        .unwrap(),
-                    hellas_gateway::WorkFetchRequest {
-                        service: "openai".into(),
-                        method: "responses".into(),
-                        body: BODY.to_vec(),
-                    },
-                )
-                .unwrap()
-                .try_collect::<Vec<_>>();
+            let request = fetch(&gateway);
             tokio::pin!(request);
             // Owner approval follows the authenticated quote. Leave that actual
             // funding transaction unfinalized beyond the connection allowance.
@@ -132,4 +87,284 @@ fn gateway_waits_for_slow_funding_finality() {
             );
         })
     });
+}
+
+fn gateway(case: &PaidScenario<()>) -> Arc<hellas_sdk::ExecutorGateway> {
+    hellas_sdk::ExecutorGateway::new(
+        [(
+            "test".into(),
+            hellas_sdk::BackendEntry {
+                backend: hellas_sdk::Backend::paid(
+                    Some(case.quote.policy.invocation_policy.clone()),
+                    case.options.clone(),
+                    case.endpoint.clone(),
+                    client_settlement(),
+                    case.owner.clone(),
+                ),
+                evaluator: None,
+                max_in_flight: std::num::NonZeroUsize::new(32).unwrap(),
+            },
+        )]
+        .into(),
+        Arc::new(ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap()),
+        hellas_channel::test_support::context(),
+    )
+}
+
+fn fetch(
+    gateway: &hellas_sdk::ExecutorGateway,
+) -> impl Future<Output = Result<Vec<WorkEvent<OutputEvent>>, hellas_gateway::WorkGatewayError>> + use<>
+{
+    gateway
+        .fetch(
+            "test",
+            gateway
+                .jobs
+                .admit(&hellas_gateway::jobs::Request {
+                    origin: hellas_gateway::jobs::Origin::Local,
+                    method: "POST".into(),
+                    path: "/v1/responses".into(),
+                })
+                .unwrap(),
+            hellas_gateway::WorkFetchRequest {
+                service: "openai".into(),
+                method: "responses".into(),
+                body: BODY.to_vec(),
+            },
+        )
+        .unwrap()
+        .try_collect::<Vec<_>>()
+}
+
+#[test]
+fn gateway_funds_only_once_when_open_lands_at_the_admission_cutoff() {
+    run(|runtime| {
+        Box::pin(async move {
+            let mut case = paid_fixture(runtime).await;
+            case.devnet.stop_certifying().await;
+            // Only seal the funding reshape and Open. The first block still
+            // admits a job, the second consumes its last payment margin.
+            let mut policy = paid_policy();
+            policy.offers.channel_lifetime_blocks = case.quote.deadline_offsets.payment.get() + 2;
+            let admin = case.provider.administration().unwrap();
+            let caller =
+                hellas_authority::test_support::session(&admin.node(), &case.admin_secret).await;
+            admin
+                .execute(
+                    &caller,
+                    auth::GrantId([0; 16]),
+                    hellas_authority::model::grant::admin::WorkControlCommand::SetPaidPolicy {
+                        expected_revision: hellas_admission::Revision(1),
+                        policy: Box::new(policy),
+                    },
+                )
+                .await
+                .unwrap();
+            let gateway = gateway(&case);
+            let result = include_submissions(&mut case.devnet, fetch(&gateway)).await;
+            assert!(result.is_err());
+            let [opened]: [_; 1] = openings(&case.options).await.try_into().unwrap();
+            assert_eq!(
+                opened.origin().unwrap().height + case.quote.deadline_offsets.payment.get(),
+                opened.descriptor().channel().payment_terms().horizon.get()
+            );
+            check_client_funding(&case.devnet, &case.approvals, 1).await;
+            gateway.drain().await.unwrap();
+            case.endpoint.close().await;
+            case.provider.shutdown().await.unwrap();
+            case.relays.shutdown().await;
+            case.devnet.shutdown().await;
+        })
+    });
+}
+
+#[test]
+fn gateway_turns_over_at_the_horizon_with_a_job_running() {
+    run(|runtime| Box::pin(turnover(runtime, false)));
+}
+
+#[test]
+fn gateway_turns_over_at_the_cap_with_a_job_running() {
+    run(|runtime| Box::pin(turnover(runtime, true)));
+}
+
+async fn turnover(runtime: commonware_runtime::tokio::Context, cap: bool) {
+    let mut case = paid_fixture(runtime).await;
+    let options = if cap {
+        let options = payer_daemon_options(&case).await;
+        case.endpoint.close().await;
+        case.endpoint = hellas_sdk::daemon::testing::payer_endpoint(&options).await;
+        Some(options)
+    } else {
+        None
+    };
+    let gateway = gateway(&case);
+    include_submissions(&mut case.devnet, fetch(&gateway))
+        .await
+        .unwrap();
+    let [old]: [_; 1] = openings(&case.options).await.try_into().unwrap();
+    let channel = old.descriptor().channel();
+    let terms = channel.payment_terms();
+    let timing = terms.timing;
+    let cutoff =
+        terms.horizon.get() - timing.admission - timing.dispatch - timing.delivery - timing.grace;
+    let setups = case.options.config.setups(hellas_kernel::Side::A);
+    let observed = async |height| {
+        while setups
+            .progress(old.setup_id())
+            .await
+            .unwrap()
+            .unwrap()
+            .height
+            < height
+        {
+            case.options
+                .context
+                .sleep(hellas_channel::work::OBSERVATION_SETUP_POLL)
+                .await;
+        }
+    };
+    use hellas_channel::work_store::channel::purchase::PurchaseState;
+    use hellas_sdk::daemon::testing::{hold_verified_job, interrupt_jobs};
+
+    let jobs = if cap { terms.side[0].cap / PRICE } else { 2 };
+    let job = hellas_sdk::job::Job::fetch(
+        shared_http_target(),
+        PRICE,
+        hellas_rpc::FetchContract::http().unwrap(),
+        "openai".into(),
+        "responses".into(),
+        BODY.to_vec(),
+        Assurance::ProducerSigned,
+    )
+    .unwrap();
+    let signer = ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap();
+    if cap {
+        for _ in 1..jobs - 5 {
+            fetch(&gateway).await.unwrap();
+        }
+    } else {
+        // Use the last valid anchor. The first response frame still needs the full delivery margin.
+        case.devnet.stop_certifying().await;
+        let anchor = cutoff - 1;
+        case.devnet.seal_through(anchor).await;
+        observed(anchor).await;
+    }
+
+    case.upstream.pause.store(true, SeqCst);
+    let held = fetch(&gateway);
+    tokio::pin!(held);
+    tokio::select! {
+        result = &mut held => panic!("job ended before upstream paused: {result:?}"),
+        () = case.upstream.started.notified() => {}
+    }
+    case.upstream.pause.store(false, SeqCst);
+    let unpaid = if cap {
+        // Leave one accepted job and one unanswered proposal on A. The next
+        // request must answer the proposal and finish while the first job waits.
+        interrupt_jobs(&gateway, "test", &job, &signer).await;
+        fetch(&gateway).await.unwrap();
+        for nonce in jobs - 3..jobs {
+            while setups
+                .bought(old.setup_id(), nonce)
+                .await
+                .unwrap()
+                .unwrap()
+                .state
+                != PurchaseState::Paid
+            {
+                case.options
+                    .context
+                    .sleep(hellas_channel::work::OBSERVATION_SETUP_POLL)
+                    .await;
+            }
+        }
+        Some(hold_verified_job(&gateway, "test", &job, &signer).await)
+    } else {
+        case.devnet.seal_through(cutoff).await;
+        observed(cutoff).await;
+        case.devnet.keep_certifying();
+        None
+    };
+    let next = include_submissions(&mut case.devnet, async {
+        tokio::try_join!(fetch(&gateway), fetch(&gateway))
+    });
+    let (first, second) = tokio::select! {
+        result = &mut held => panic!("old job ended before its release: {result:?}"),
+        result = next => result.unwrap(),
+    };
+    for events in [first, second] {
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, WorkEvent::Output(OutputEvent::Finished { .. })))
+        );
+    }
+    let opened = openings(&case.options).await;
+    assert_eq!(opened.len(), 2);
+    assert_eq!(case.approvals.0.lock().unwrap().len(), 2);
+    assert!(!gateway.backends()[0].down);
+    let new = opened
+        .iter()
+        .find(|s| s.setup_id() != old.setup_id())
+        .unwrap();
+    assert_eq!(
+        setups
+            .bought(new.setup_id(), 2)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        PurchaseState::Paid
+    );
+    case.upstream.release.notify_one();
+    held.await.unwrap();
+    // Crash before A's last payment. Activation alone must settle the full
+    // channel, even though B is now the only one with room.
+    let check_close = async |devnet: &mut Devnet| {
+        let closed = wait_for_channel(devnet, channel.edge(), |s| s.record().is_some()).await;
+        let record = closed.record().unwrap();
+        assert_eq!(record.lanes[0], PRICE * jobs);
+        assert!(record.start_height < terms.horizon.get());
+        devnet
+            .seal_through(record.start_height + timing.response)
+            .await;
+        wait_for_channel(devnet, channel.edge(), |s| s.edge().is_none()).await;
+    };
+    if let Some(unpaid) = unpaid {
+        gateway.drain().await.unwrap();
+        drop(unpaid);
+        drop(gateway);
+        drop(case.owner);
+        case.endpoint.close().await;
+        assert_eq!(
+            setups
+                .bought(old.setup_id(), jobs)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            PurchaseState::Accepted
+        );
+        let document = serde_json::from_value(serde_json::json!({
+            "backends": {"buyer": {"kind": "paid", "max_in_flight": 1, "max_price": PRICE,
+                "provider": case.options.provider.to_string(), "addresses": case.options.provider_addrs,
+                "acceptance": {"max_deposit": CLIENT_DEPOSIT, "min_response_wait_ms": 1}}}
+        }))
+        .unwrap();
+        let core = hellas_sdk::daemon::Core::open(options.unwrap(), document)
+            .await
+            .unwrap();
+        let backend = &core.execution().backends()[0];
+        assert!(!backend.down, "{:?}", backend.error);
+        check_close(&mut case.devnet).await;
+        core.shutdown().await.unwrap();
+    } else {
+        check_close(&mut case.devnet).await;
+        gateway.drain().await.unwrap();
+        case.endpoint.close().await;
+    }
+    case.provider.shutdown().await.unwrap();
+    case.relays.shutdown().await;
+    case.devnet.shutdown().await;
 }

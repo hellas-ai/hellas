@@ -2063,7 +2063,7 @@ impl ChannelDriver<'_> {
         advance_close(observed, sink, self, &Secp256k1Verifier::new(), now).await
     }
 
-    /// Submit a unilateral Start once no further job fits and payer obligations have drained.
+    /// Submit a unilateral Start once no further job at `price` fits and payer obligations have drained.
     /// The certified read must already have been applied by this driver.
     ///
     /// # Errors
@@ -2071,6 +2071,7 @@ impl ChannelDriver<'_> {
     /// Returns [`CatchUpError`] if the store cannot prepare the Start or the sink fails.
     pub async fn close_after_last_job<T: TxSink + ?Sized>(
         &mut self,
+        price: u64,
         sink: &T,
     ) -> Result<(), CatchUpError> {
         let start = {
@@ -2081,7 +2082,7 @@ impl ChannelDriver<'_> {
                 .map_err(|_| CatchUpError::Busy)?;
             let state = endpoint.state();
             if state.cursor().0 >= state.channel().payment_terms().horizon.get()
-                || state.has_job_window()
+                || state.admits_job(price)
                 || state.signatures_frozen()
                 || state.check_drained().is_err()
             {
@@ -2426,7 +2427,7 @@ impl WorkService {
                 let upload_generation = endpoint.store.upload_generation(proposal.2);
                 (proposal, upload_generation)
             }),
-            Err(error) => Err(Refusal::new(endpoint_refusal(error), error.to_string())),
+            Err(error) => return Err(no_answer(error)),
         };
         let (proposal, upload_generation) = match proposal {
             Ok(proposal) => proposal,
@@ -2506,39 +2507,31 @@ impl WorkService {
                 ready.map_err(|error| Refusal::new(endpoint_refusal(error), error.to_string())),
             );
         };
-        let result = match endpoint {
-            Ok(mut endpoint) => {
-                let (request, changed) = (request.clone(), self.endpoint.announce());
-                // Acceptance, publication and RAM transfer retain the writer even
-                // when the RPC drops its response after a commit started.
-                tokio::spawn(async move {
-                    let _changed = changed;
-                    // Use the readiness captured under this same writer; neither
-                    // observer suspension nor task scheduling can split admission.
-                    let work = proposal.2;
-                    let result = endpoint.decide(&request, execution, ready, proposal).await;
-                    if let Err(ref refused) = result
-                        && let Some((_, _, Some(upload))) = endpoint.store.contents.get_mut(&work)
-                        && upload_generation == Some(upload.generation)
-                        && (!upload.active || refused.code == WorkRefusal::Declined)
-                    {
-                        upload.refused = true;
-                    }
-                    acceptance_response(result)
-                })
-                .await
-                .map_err(|_| EndpointError::Poisoned)
+        let mut endpoint = endpoint.map_err(no_answer)?;
+        let (request, changed) = (request.clone(), self.endpoint.announce());
+        // Acceptance, publication and RAM transfer retain the writer even
+        // when the RPC drops its response after a commit started.
+        tokio::spawn(async move {
+            let _changed = changed;
+            // Use the readiness captured under this same writer; neither
+            // observer suspension nor task scheduling can split admission.
+            let work = proposal.2;
+            let result = endpoint.decide(&request, execution, ready, proposal).await;
+            if let Err(refused) = &result {
+                if endpoint.store.is_unsettled() || endpoint.retained_signature(work).is_some() {
+                    return Err(no_answer(&refused.reason));
+                }
+                if let Some((_, _, Some(upload))) = endpoint.store.contents.get_mut(&work)
+                    && upload_generation == Some(upload.generation)
+                    && (!upload.active || refused.code == WorkRefusal::Declined)
+                {
+                    upload.refused = true;
+                }
             }
-            Err(error) => Err(error),
-        };
-        Ok(match result {
-            Ok(response) => response,
-            Err(error) => AcceptWorkResponse::refused(WorkRefused {
-                grant: None,
-                code: endpoint_refusal(error).code() as i32,
-                reason: error.to_string(),
-            }),
+            Ok(acceptance_response(result))
         })
+        .await
+        .map_err(|_| no_answer(EndpointError::Poisoned))?
     }
 
     /// Admits one accepted job for a real invocation, and commits the
@@ -2699,6 +2692,12 @@ pub enum AnchorCertification {
     Unavailable,
     /// The source lookup exceeded its deadline.
     TimedOut,
+}
+
+/// A refusal says the job was not accepted, and its buyer forgets it. This is
+/// for a provider that cannot say: the acceptance may be saved.
+fn no_answer(reason: impl core::fmt::Display) -> WireStatus {
+    WireStatus::new(hellas_wire::WireCode::Unavailable, reason.to_string())
 }
 
 fn anchor_timeout() -> WireStatus {
@@ -2888,29 +2887,6 @@ impl PaidEndpoint {
     /// Reopens accounting and close duties without requiring an open channel.
     pub fn recover(store: ChannelStore, signer: Secp256k1Signer) -> Result<Self, EndpointError> {
         Ok(Self::close_only(CloseEndpoint::new(store, signer)?))
-    }
-
-    /// Reconstructs the upload content a retained job still needs from this
-    /// channel's durable upload store.
-    ///
-    /// `None` when the job is not retained or its upload never completed.
-    /// That is unresolved work, not an empty program: a caller must report
-    /// it rather than upload a fabricated root.
-    ///
-    /// # Errors
-    ///
-    /// Whatever [`ChannelStore::recoverable_content`] refuses.
-    pub fn retained_content(
-        &self,
-        work_id: Digest,
-    ) -> Result<
-        Option<(
-            hellas_store::content::LocalStore,
-            hellas_store::content::Scope,
-        )>,
-        WorkStoreError,
-    > {
-        self.store.recoverable_content(work_id)
     }
 
     /// Returns the request that proposes this job, making it durable
@@ -3457,19 +3433,27 @@ impl PaidEndpoint {
         Ok(())
     }
 
+    /// The latest durable certificate, if the provider has yet to acknowledge it.
+    pub fn unacknowledged_payment(&self) -> Option<Digest> {
+        let state = self.state();
+        let payer = state.side();
+        if state.highest_signed_cumulative(payer) <= self.acknowledged_cumulative {
+            return None;
+        }
+        state.last_payment(payer).map(|payment| payment.work_id)
+    }
+
     // Choose under the same lock that signs the next payment. A cancelled
     // commit can have advanced the channel even when its caller got no result.
     fn next_to_admit(&self, work_id: Digest) -> Digest {
         let state = self.state();
-        let payer = state.side();
-        if state.highest_signed_cumulative(payer) > self.acknowledged_cumulative
-            && !state.signatures_frozen()
+        if !state.signatures_frozen()
             && state
                 .job_by_id(work_id)
                 .is_some_and(|job| job.phase() == JobPhase::Verified)
-            && let Some(previous) = state.last_payment(payer)
+            && let Some(previous) = self.unacknowledged_payment()
         {
-            return previous.work_id;
+            return previous;
         }
         work_id
     }

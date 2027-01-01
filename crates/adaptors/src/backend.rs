@@ -493,12 +493,8 @@ mod tests {
 }
 
 #[derive(Clone, Copy, Debug, Error)]
-pub enum PaymentRequired {
-    #[error("paid channel has insufficient available capacity for this job")]
-    ChannelCapacity,
-    #[error("buyer has insufficient available funds to open a paid channel")]
-    BuyerFunds,
-}
+#[error("buyer has insufficient available funds to open a paid channel")]
+pub struct PaymentRequired;
 
 #[derive(Debug, Error)]
 pub enum BackendError {

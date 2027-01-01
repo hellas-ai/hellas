@@ -131,8 +131,7 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                 session.shutdown().await;
             }
             eprintln!("retained-budget: ten paid jobs used one funding allocation");
-            // Exhaustion does not allocate a replacement. Persist a close, interrupt
-            // before any block finalizes it, and reopen that same closing channel.
+            // Recovery alone can still reopen the exhausted channel after a crash.
             let setup_id = setup_id.expect("ten jobs used one retained payment channel");
             let channel = claim(&case.options, setup_id).await.unwrap();
             let edge = channel.state().channel().edge();
@@ -145,7 +144,7 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                 case.endpoint.clone(),
                 client_settlement(),
                 case.owner.clone(),
-                SessionOpenMode::Job(&job),
+                SessionOpenMode::Retained,
                 SessionFundingOptions {
                     on_quote: None,
                     approval: Some(budget.clone()),
@@ -159,15 +158,6 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                     .with_state(|state| state.is_closing())
                     .await
                     .unwrap()
-            );
-            // The caller settles a closing/exhausted channel
-            // before calling transact, which would otherwise save a new intent.
-            assert_eq!(
-                session
-                    .with_state(|state| state.jobs().len())
-                    .await
-                    .unwrap(),
-                0
             );
             assert_eq!(budget.0.lock().unwrap().calls, 1);
             let setup_id = session.setup_id();

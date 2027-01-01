@@ -87,6 +87,10 @@ pub(crate) fn not_ready() -> WorkRefused {
     }
 }
 
+fn not_mounted() -> WireStatus {
+    WireStatus::new(WireCode::Unavailable, "work authority is not mounted")
+}
+
 impl WorkSetupHandler for UnmountedWork {
     async fn request_offer(
         &self,
@@ -145,7 +149,9 @@ impl WorkHandler for UnmountedWork {
         _request: AcceptWorkRequest,
         _context: TransportContext,
     ) -> Result<impl Into<WithTrailer<AcceptWorkResponse>> + Send, WireStatus> {
-        Ok(AcceptWorkResponse::refused(not_ready()))
+        // A refusal says that the proposal was not accepted. Without the
+        // channel's state nobody can tell.
+        Err::<AcceptWorkResponse, _>(not_mounted())
     }
 
     async fn stream_result(
@@ -153,10 +159,7 @@ impl WorkHandler for UnmountedWork {
         _request: StreamResultRequest,
         _context: TransportContext,
     ) -> Result<hellas_channel::work::PaidResultStream, WireStatus> {
-        Err(WireStatus::new(
-            hellas_wire::WireCode::Unavailable,
-            "work authority is not mounted",
-        ))
+        Err(not_mounted())
     }
 
     async fn cancel_work(

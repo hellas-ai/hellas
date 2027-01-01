@@ -7,8 +7,6 @@ pub enum PaidClientError {
     Owner(#[from] crate::client_owner::ClientOwnerError),
     #[error("no retained open channel with this provider")]
     NoRetainedChannel,
-    #[error("funded channel {0} is no longer admitting work; waiting for settlement")]
-    AwaitingSettlement(hellas_auth::Digest),
     #[error("funded channel {channel} is no longer observed: {reason}. Restart the daemon")]
     ChannelUnobserved {
         channel: hellas_auth::Digest,
@@ -38,7 +36,7 @@ pub enum PaidClientError {
     InputMismatch(&'static str),
     #[error("paid-work state is missing: {0}")]
     MissingState(&'static str),
-    #[error("more than one retained job or channel matches")]
+    #[error("more than one retained job matches")]
     AmbiguousRecovery,
     #[error(
         "channel {} closed, but no validator retains its Close; what it paid is on chain under the edge's payout coins",
@@ -65,11 +63,6 @@ pub enum PaidClientError {
     },
     #[error("the channel did not open before its offer expired")]
     SetupExpired,
-    #[error("cannot connect to provider {provider}: {source}")]
-    Connect {
-        provider: iroh::EndpointId,
-        source: iroh::endpoint::ConnectError,
-    },
     #[error(transparent)]
     Bind(#[from] iroh::endpoint::BindError),
     #[error(transparent)]
@@ -88,8 +81,6 @@ pub enum PaidClientError {
     Deliver(#[from] hellas_channel::work::DeliverError),
     #[error(transparent)]
     Payment(#[from] hellas_channel::work::PaymentError),
-    #[error(transparent)]
-    Collect(#[from] hellas_client::work::CollectResultError),
     #[error(transparent)]
     Close(#[from] hellas_channel::work_close::CloseError),
     #[error(transparent)]

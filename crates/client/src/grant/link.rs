@@ -109,11 +109,9 @@ impl WorkLink {
             .endpoint
             .connect(self.provider.clone(), alpn)
             .await
-            .map_err(|source| {
-                ClientError::source(
-                    format!("cannot connect to provider {}", self.provider.id),
-                    source,
-                )
+            .map_err(|source| ClientError::Connect {
+                provider: self.provider.id,
+                source,
             })?;
         let mut pending = PendingConnection(Some(connection.clone()));
         let transport = IrohTransport::new(connection);

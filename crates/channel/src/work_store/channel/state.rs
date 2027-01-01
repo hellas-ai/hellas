@@ -369,12 +369,19 @@ impl Channel<PaymentFunding> {
         Ok(())
     }
 
-    /// Whether a new job anchored at the certified cursor can finish before the horizon.
+    /// First block where this side saw the funded channel.
+    pub const fn origin_height(&self) -> u64 {
+        self.funding.origin_height
+    }
+
+    /// A new purchase needs both time to pay and unreserved funding.
     #[must_use]
-    pub fn has_job_window(&self) -> bool {
+    pub fn admits_job(&self, price: u64) -> bool {
         let terms = self.channel().payment_terms();
         let height = hellas_kernel::BlockHeight::new(self.cursor().0);
-        terms.timing.deadlines(height, terms.horizon).is_some()
+        !self.is_closing()
+            && terms.timing.deadlines(height, terms.horizon).is_some()
+            && self.check_capacity(self.side, price).is_ok()
     }
 
     /// Refuses while the provider can still claim a job this side bought.
@@ -1725,10 +1732,11 @@ impl Channel<PaymentFunding> {
         Ok(())
     }
 
-    /// Reserves this job's price against the edge's funded
-    /// capacity. A payment moves an open job's reservation into the
-    /// credited total; an expiry releases it.
-    pub(crate) fn check_capacity(&self, payer: Side, price: u64) -> Result<(), ChannelStateError> {
+    /// Checks the payer's unreserved funding before a proposal.
+    ///
+    /// # Errors
+    /// [`ChannelStateError::OverCredit`] when another job at this price would exceed the cap.
+    pub fn check_capacity(&self, payer: Side, price: u64) -> Result<(), ChannelStateError> {
         reserve(
             "capacity",
             self.highest_signed_cumulative(payer),

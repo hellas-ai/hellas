@@ -73,7 +73,7 @@ impl Options {
     }
 
     /// Outgoing sessions share one endpoint, distinct from the enrolled listener.
-    fn consumer_key(&self) -> iroh::SecretKey {
+    pub(super) fn consumer_key(&self) -> iroh::SecretKey {
         let key = hellas_auth::hash_tuple(
             "hellas.daemon.client-transport.v1",
             &[&self.transport.to_bytes()],
@@ -216,19 +216,25 @@ impl PreparedBackend {
                 options.config.chain.persist()?;
                 let (owner, content) = runtime.client_resources(&options.config).await?;
                 options.content = content;
-                Ok(BackendEntry {
-                    backend: Backend::observed_paid(
-                        Some(
-                            runtime
-                                .observers
-                                .provider(&options.config, options.provider.node),
-                        ),
-                        None,
-                        *options,
-                        endpoint,
-                        runtime.options.settlement.clone(),
-                        owner,
+                let backend = Backend::observed_paid(
+                    Some(
+                        runtime
+                            .observers
+                            .provider(&options.config, options.provider.node),
                     ),
+                    None,
+                    *options,
+                    endpoint,
+                    runtime.options.settlement.clone(),
+                    owner,
+                );
+                if let crate::BackendState::Paid(paid) = &backend.state {
+                    for channel in paid.channels.entries() {
+                        paid.channels.recover(paid, channel);
+                    }
+                }
+                Ok(BackendEntry {
+                    backend,
                     evaluator,
                     max_in_flight: capacity,
                 })

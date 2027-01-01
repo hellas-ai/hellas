@@ -83,25 +83,26 @@ pub(crate) async fn prepare(
     // The jobs a resumed job may be one of.
     let (next, open) = session
         .with_state(|state| {
-            (
-                state.proposal_nonce_high_water(state.side()).checked_add(1),
-                state
-                    .jobs()
-                    .filter(|entry| {
-                        resume
-                            && state
-                                .channel()
-                                .deadlines(entry.authorization())
-                                .is_ok_and(|d| {
-                                    d.payment.get() >= state.cursor().0
-                                        && (entry.phase()
-                                            != hellas_channel::work_store::JobPhase::HalfSigned
-                                            || d.acceptance.get() >= state.cursor().0)
-                                })
-                    })
-                    .map(|entry| *entry.authorization())
-                    .collect::<Vec<_>>(),
-            )
+            let next = state.proposal_nonce_high_water(state.side()).checked_add(1);
+            if !resume {
+                return (next, Vec::new());
+            }
+            let open = state
+                .jobs()
+                .filter(|entry| {
+                    state
+                        .channel()
+                        .deadlines(entry.authorization())
+                        .is_ok_and(|d| {
+                            d.payment.get() >= state.cursor().0
+                                && (entry.phase()
+                                    != hellas_channel::work_store::JobPhase::HalfSigned
+                                    || d.acceptance.get() >= state.cursor().0)
+                        })
+                })
+                .map(|entry| *entry.authorization())
+                .collect();
+            (next, open)
         })
         .await?;
     let mut found = None;
@@ -152,13 +153,12 @@ async fn transact_inner(
     let content = job.content();
     let result = session
         .run_prepared(
-            Some((prepared, job.source_hints())),
+            prepared,
             &content,
-            false,
+            job.source_hints(),
             options.progress,
             options.accepted,
         )
-        .await?
-        .ok_or(PaidClientError::MissingState("transaction result"))?;
+        .await?;
     Ok(result)
 }

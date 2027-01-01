@@ -687,18 +687,17 @@ async fn completion_mounts_only_the_completing_route() {
         "the waiting peer cannot reach the completing peer's channel",
     );
 
-    let wrong = accept_mounted_route(
-        &work_mount,
-        first_route_peer(),
-        second.signed_accept_request(),
-    )
-    .await;
     assert!(
-        !matches!(
-            wrong.outcome,
-            Some(accept_work_response::Outcome::Accepted(_))
-        ),
-        "A's route accepts no authorization for B's channel",
+        work_mount
+            .handler(
+                &vouched_context(first_route_peer()),
+                Some(&hellas_rpc::pb::work::WorkRoute::payment(
+                    second.descriptor().channel().id()
+                ))
+            )
+            .unwrap()
+            .is_none(),
+        "A cannot reach B's channel",
     );
     let accepted = accept_mounted_route(
         &work_mount,
@@ -950,7 +949,7 @@ async fn one_tick_drives_every_owned_channel_without_connected_clients() {
 }
 
 #[tokio::test]
-async fn unmounted_work_refuses_every_method_as_bounded_retryable_not_ready() {
+async fn unmounted_work_answers_retryably_and_never_refuses_a_proposal() {
     let setup: WithTrailer<ExchangeSetupResponse> = UnmountedWork
         .exchange_setup(
             ExchangeSetupRequest {
@@ -967,15 +966,11 @@ async fn unmounted_work_refuses_every_method_as_bounded_retryable_not_ready() {
     };
     assert_retryable_not_ready(refusal);
 
-    let accept: WithTrailer<AcceptWorkResponse> = UnmountedWork
+    let accept = UnmountedWork
         .accept_work(AcceptWorkRequest::default(), TransportContext::default())
         .await
-        .unwrap()
-        .into();
-    let Some(accept_work_response::Outcome::Refused(refusal)) = accept.response.outcome else {
-        panic!("unmounted Work must refuse acceptance")
-    };
-    assert_retryable_not_ready(refusal);
+        .map(Into::<WithTrailer<AcceptWorkResponse>>::into);
+    assert_eq!(accept.unwrap_err().code(), WireCode::Unavailable);
 
     let payment: WithTrailer<AdmitCertificateResponse> = UnmountedWork
         .admit_certificate(
@@ -3715,21 +3710,11 @@ async fn one_peer_routes_distinct_channels_without_crossing_them() {
         response.response.outcome,
         Some(admit_certificate_response::Outcome::Refused(_))
     ));
-    let mut unmounted_grant = first.signed_accept_request();
-    unmounted_grant.route.as_mut().unwrap().funding_kind = FundingKind::Grant as i32;
-    unmounted_grant.prepared_input = hellas_rpc::protocol::content::encode_reference(
-        hellas_rpc::ContentRef::for_bytes(&unmounted_grant.prepared_input),
-    );
-    let response: WithTrailer<AcceptWorkResponse> = mounted
-        .accept_work(unmounted_grant, context.clone())
-        .await
-        .unwrap()
-        .into();
-    assert!(
-        matches!(response.response.outcome, Some(accept_work_response::Outcome::Refused(refusal))
-        if refusal.code == WorkRefusalCode::NotReady as i32)
-    );
-    for kind in [FundingKind::Unspecified as i32, 99] {
+    for kind in [
+        FundingKind::Grant as i32,
+        FundingKind::Unspecified as i32,
+        99,
+    ] {
         let mut request = first.signed_accept_request();
         request.route.as_mut().unwrap().funding_kind = kind;
         assert!(mounted.accept_work(request, context.clone()).await.is_err());

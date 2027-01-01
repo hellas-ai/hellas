@@ -3,11 +3,10 @@ use crate::client_chain::{BlockRate, CertifiedTip};
 use futures::{Stream, StreamExt as _};
 use hellas_channel::model::acceptance::AcceptanceError;
 use hellas_channel::model::offer::{OfferRefusal, SignedPaidOffer, request_digest};
-use hellas_channel::work_store::{SetupDriver, SetupState};
+use hellas_channel::work_store::SetupState;
 use hellas_kernel::{ChannelTerms, Decode as _, Side};
 use hellas_rpc::pb::work::{Quote, RequestOfferRequest, request_offer_response::Outcome};
 use hellas_wire::{Metadata, StreamTransport};
-use iroh::{EndpointAddr, TransportAddr};
 
 #[derive(Clone, Debug)]
 pub struct PaidQuote {
@@ -136,95 +135,75 @@ pub(super) struct FundableQuote {
     delegation: hellas_kernel::CoinDelegation,
 }
 
-struct OfferConnection {
-    transport: hellas_wire::iroh::IrohTransport,
-}
-
-impl OfferConnection {
-    /// Dials the addressed node and refuses any enrollment other than the
-    /// addressed one before a request is signed or disclosed.
-    async fn open(args: &PaidWorkOptions, endpoint: &Endpoint) -> Result<Self> {
-        let trust = args.trust();
-        let address = EndpointAddr::from_parts(
-            args.provider.node,
-            args.provider_addrs.iter().copied().map(TransportAddr::Ip),
-        );
-        let connection = endpoint
-            .connect(
-                address,
-                hellas_rpc::services::work_setup::WorkSetup::ALPN.as_bytes(),
+/// Asks until the provider answers; the open's deadline ends the asking.
+async fn request(
+    args: &PaidWorkOptions,
+    dialer: &ProviderDialer,
+    signer: &Secp256k1Signer,
+    owner: hellas_auth::authority::PrincipalId,
+    delegation: hellas_kernel::CoinDelegation,
+    accepted: Option<(&Funding, &ChannelTerms)>,
+    deadline: &mut Deadline,
+) -> Result<Outcome> {
+    let unsigned = RequestOfferRequest {
+        client_principal: owner.as_bytes().to_vec(),
+        client_key: signer.party_key().to_bytes().to_vec(),
+        client_delegation: hellas_channel::model::work::encode_kernel(&delegation),
+        quoted_terms: accepted
+            .map(|(_, terms)| hellas_channel::model::work::encode_kernel(terms))
+            .unwrap_or_default(),
+        funding_coins: accepted
+            .map(|(funding, _)| funding)
+            .map(|funding| {
+                funding
+                    .get(hellas_kernel::Side::A)
+                    .iter()
+                    .map(|coin| coin.to_bytes().to_vec())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        signature: vec![],
+    };
+    retry_offer(
+        &args.context,
+        deadline,
+        hellas_channel::work::OBSERVATION_SETUP_POLL,
+        || async {
+            let transport = dialer.setup().await?;
+            // The signature names the connection that carries the request.
+            let exporter = transport.context().open_exporter.ok_or_else(|| {
+                hellas_client::ClientError::protocol("offer connection has no exporter")
+            })?;
+            let digest = request_digest(
+                args.config.network(),
+                args.provider.enrollment,
+                &unsigned,
+                &exporter,
+            );
+            let signature = signer.sign(hellas_kernel::PayloadHash::from_bytes(*digest.as_bytes()));
+            let request = RequestOfferRequest {
+                signature: signature.as_bytes().to_vec(),
+                ..unsigned.clone()
+            };
+            hellas_rpc::call::unary::<_, hellas_rpc::services::work_setup::RequestOffer>(
+                &transport,
+                request,
+                Metadata::new(),
             )
             .await
-            .map_err(|source| PaidClientError::Connect {
-                provider: args.provider.node,
-                source,
-            })?;
-        let transport = hellas_wire::iroh::IrohTransport::new(connection);
-        hellas_client::confidential_open::<hellas_rpc::services::work_setup::Open>(
-            &transport, &trust,
-        )
-        .await?;
-        Ok(Self { transport })
-    }
-
-    /// Asks until the provider answers; the open's deadline ends the asking.
-    async fn request(
-        &self,
-        args: &PaidWorkOptions,
-        signer: &Secp256k1Signer,
-        owner: hellas_auth::authority::PrincipalId,
-        delegation: hellas_kernel::CoinDelegation,
-        accepted: Option<(&Funding, &ChannelTerms)>,
-        deadline: &mut Deadline,
-    ) -> Result<Outcome> {
-        let mut request = RequestOfferRequest {
-            client_principal: owner.as_bytes().to_vec(),
-            client_key: signer.party_key().to_bytes().to_vec(),
-            client_delegation: hellas_channel::model::work::encode_kernel(&delegation),
-            quoted_terms: accepted
-                .map(|(_, terms)| hellas_channel::model::work::encode_kernel(terms))
-                .unwrap_or_default(),
-            funding_coins: accepted
-                .map(|(funding, _)| funding)
-                .map(|funding| {
-                    funding
-                        .get(hellas_kernel::Side::A)
-                        .iter()
-                        .map(|coin| coin.to_bytes().to_vec())
-                        .collect()
-                })
-                .unwrap_or_default(),
-            signature: vec![],
-        };
-        let exporter = self
-            .transport
-            .context()
-            .open_exporter
-            .ok_or(PaidClientError::MissingState("offer exporter"))?;
-        let digest = request_digest(
-            args.config.network(),
-            args.provider.enrollment,
-            &request,
-            &exporter,
-        );
-        request.signature = signer
-            .sign(hellas_kernel::PayloadHash::from_bytes(*digest.as_bytes()))
-            .as_bytes()
-            .to_vec();
-        retry_offer(
-            &args.context,
-            deadline,
-            hellas_channel::work::OBSERVATION_SETUP_POLL,
-            || {
-                hellas_rpc::call::unary::<_, hellas_rpc::services::work_setup::RequestOffer>(
-                    &self.transport,
-                    request.clone(),
-                    Metadata::new(),
-                )
-            },
-        )
-        .await
-    }
+            .map_err(|mut status| {
+                // A lost connection is not the provider's answer.
+                if transport.connection().close_reason().is_some() {
+                    status = hellas_wire::WireStatus::new(
+                        hellas_wire::WireCode::Unavailable,
+                        status.to_string(),
+                    );
+                }
+                hellas_client::ClientError::wire("offer request failed", status)
+            })
+        },
+    )
+    .await
 }
 
 /// Asks again every `poll` while the provider is unavailable, keeping its
@@ -237,13 +216,16 @@ async fn retry_offer<F, R>(
 ) -> Result<Outcome>
 where
     F: FnMut() -> R,
-    R: Future<Output = Result<hellas_rpc::pb::work::RequestOfferResponse, hellas_wire::WireStatus>>,
+    R: Future<Output = hellas_client::ClientResult<hellas_rpc::pb::work::RequestOfferResponse>>,
 {
     loop {
         match request().await {
             // A block may advance between the provider's coherent proof
-            // reads. Retrying this signed request reuses its retained offer.
-            Err(status) if status.code() == hellas_wire::WireCode::Unavailable => {
+            // reads, or its connection may end. The same request gets the
+            // offer the provider kept for it.
+            Err(hellas_client::ClientError::Wire { source: status, .. })
+                if status.code() == hellas_wire::WireCode::Unavailable =>
+            {
                 tracing::debug!(%status, "provider offer temporarily unavailable");
                 deadline.waiting = Some(match ChainNotReady::from_status(&status) {
                     Some(reason) => reason.into(),
@@ -253,10 +235,7 @@ where
             }
             response => {
                 deadline.waiting = None;
-                return response
-                    .map_err(|status| {
-                        hellas_client::ClientError::wire("offer request failed", status)
-                    })?
+                return response?
                     .outcome
                     .ok_or(PaidClientError::MissingState("offer response"));
             }
@@ -465,6 +444,18 @@ pub async fn request_paid_quote(
     owner: hellas_auth::authority::PrincipalId,
     caller_deadline: Option<std::time::SystemTime>,
 ) -> Result<PaidQuote> {
+    let dialer = args.dialer(endpoint.clone());
+    request_quote(args, &dialer, signer, owner, caller_deadline).await
+}
+
+/// [`request_paid_quote`] on a connection that others may share.
+pub(crate) async fn request_quote(
+    args: &PaidWorkOptions,
+    dialer: &ProviderDialer,
+    signer: &Secp256k1Signer,
+    owner: hellas_auth::authority::PrincipalId,
+    caller_deadline: Option<std::time::SystemTime>,
+) -> Result<PaidQuote> {
     let deadline = args.deadline(caller_deadline, OBSERVATION_MAX_AGE);
     let mut open = Deadline::new(deadline);
     let result = within(&args.context, Some(deadline), "paid quote", async {
@@ -482,7 +473,7 @@ pub async fn request_paid_quote(
         open.chain = chain.clone();
         Box::pin(quote(
             args,
-            endpoint,
+            dialer,
             signer,
             owner,
             chain.as_ref(),
@@ -584,7 +575,7 @@ async fn at_tip<T, F: Future<Output = Result<T>>>(
 
 pub(super) async fn quote(
     args: &PaidWorkOptions,
-    endpoint: &Endpoint,
+    dialer: &ProviderDialer,
     signer: &Secp256k1Signer,
     owner: hellas_auth::authority::PrincipalId,
     chain: Option<&RemoteLightClient>,
@@ -609,11 +600,7 @@ pub(super) async fn quote(
         .ok_or(PaidClientError::MissingState(
             "a certified height to bound the deposit scope",
         ))?;
-    let connection = OfferConnection::open(args, endpoint).await?;
-    match connection
-        .request(args, signer, owner, delegation, None, deadline)
-        .await?
-    {
+    match request(args, dialer, signer, owner, delegation, None, deadline).await? {
         Outcome::Quote(quote) => {
             if let Some(chain) = chain {
                 let quote = &quote;
@@ -638,7 +625,7 @@ pub(super) async fn quote(
 #[expect(clippy::too_many_arguments, reason = "the one funding boundary")]
 pub(super) async fn fund_offer(
     args: &PaidWorkOptions,
-    endpoint: &Endpoint,
+    dialer: &ProviderDialer,
     signer: &Secp256k1Signer,
     owner: &crate::client_owner::ClientOwner,
     chain: &RemoteLightClient,
@@ -658,23 +645,22 @@ pub(super) async fn fund_offer(
         .await?)
     })
     .await?;
-    let connection = OfferConnection::open(args, endpoint).await?;
     // A verified funding coin can be visible to this client's validators
     // before the provider's finalized view reaches it, so a funding refusal
-    // asks again at each new block. The exact signed request is reused; this
-    // cannot create another funding signature or a work proposal.
+    // asks again at each new block. This cannot create another funding
+    // signature or a work proposal.
     let mut blocks = chain.finalized_blocks().await?;
     let offer = loop {
-        match connection
-            .request(
-                args,
-                signer,
-                principal,
-                delegation,
-                Some((&funding, &quote.terms)),
-                deadline,
-            )
-            .await?
+        match request(
+            args,
+            dialer,
+            signer,
+            principal,
+            delegation,
+            Some((&funding, &quote.terms)),
+            deadline,
+        )
+        .await?
         {
             Outcome::Granted(granted) => break SignedPaidOffer::decode(&granted.offer)?,
             Outcome::Refused(refused) => match refusal(&refused) {
@@ -734,33 +720,66 @@ impl RetainedSetups {
         Ok(Self { setups, floor })
     }
 
-    /// The one opening whose channel is live or can still open, claimed, with
-    /// what this read of the chain shows recorded on it.
-    pub(crate) async fn select(
+    /// Claim unobserved openings at the certified floor. Only recovery can
+    /// use a channel that has no room for a fresh job.
+    pub(super) async fn select(
         self,
         args: &PaidWorkOptions,
         signer: &Secp256k1Signer,
         chain: &WorkBlocks<RemoteLightClient>,
-    ) -> Result<Option<(SetupDriver, SetupState)>> {
-        let mut retained = None;
+        intent: &mut OpenIntent<'_>,
+    ) -> Result<Option<RetainedSetup>> {
+        let mut funded = None;
+        let mut armed = None;
         let mut blocks = chain.client().watch_finalized();
         let setups = args.config.setups(Side::A);
         for listed in self.setups {
-            let resources = args.setup_resources(signer);
-            let (setup, state) = setups.open(listed.setup_id(), resources).await?;
-            // The opening can have finished since it was listed.
+            let id = listed.setup_id();
+            if intent.bound.is_some_and(|bound| bound != id)
+                || intent
+                    .channels
+                    .is_some_and(|channels| channels.observed(id).is_some())
+            {
+                continue;
+            }
+            let (setup, state) = setups.open(id, args.setup_resources(signer)).await?;
             let origin = state.origin().map_or(0, |origin| origin.height);
             let chain = chain.clone().with_min_height(origin);
             let read = read_setup(&chain, Some(&mut blocks), setup.query()).await?;
-            let state = setup.observe(&read).await?;
-            // Coins this read does not show rule nothing out: it may be older
-            // than they are.
-            let closed = state.origin().is_some() && read.payment.is_none();
-            if !state.expired() && !closed && retained.replace((setup, state)).is_some() {
-                return Err(PaidClientError::AmbiguousRecovery);
+            if read.payment.is_none() {
+                let state = setup.observe(&read).await?;
+                if !state.expired() && state.origin().is_none() {
+                    armed = Some(RetainedSetup {
+                        setup,
+                        state,
+                        mounted: None,
+                    });
+                }
+                continue;
+            }
+            if let SetupAdvance::Mounted(store) =
+                setup.advance(&read, &chain, args.context.current()).await?
+            {
+                let admits = store.state().admits_job(state.descriptor().fixed_price());
+                let key = (admits, store.state().origin_height());
+                if (admits || !intent.allow_funding)
+                    && funded.as_ref().is_none_or(|(best, _)| key >= *best)
+                {
+                    funded = Some((
+                        key,
+                        RetainedSetup {
+                            setup,
+                            state,
+                            mounted: Some(store),
+                        },
+                    ));
+                }
             }
         }
-        Ok(retained)
+        Ok(match funded {
+            Some(((true, _), setup)) => Some(setup),
+            other => armed.or_else(|| other.map(|(_, setup)| setup)),
+        })
     }
 }
 
@@ -798,6 +817,11 @@ mod retry_tests {
         );
     }
 
+    fn unavailable(reason: &str) -> hellas_client::ClientError {
+        let status = WireStatus::new(WireCode::Unavailable, reason);
+        hellas_client::ClientError::wire("offer request failed", status)
+    }
+
     #[tokio::test]
     async fn unavailable_deadline_preserves_the_last_provider_cause() {
         let context = hellas_channel::test_support::context();
@@ -811,10 +835,7 @@ mod retry_tests {
             "paid quote",
             retry_offer(&context, &mut open, Duration::from_secs(3600), || {
                 calls += 1;
-                std::future::ready(Err(WireStatus::new(
-                    WireCode::Unavailable,
-                    "chain node is catching up",
-                )))
+                std::future::ready(Err(unavailable("chain node is catching up")))
             }),
         )
         .await;
@@ -838,7 +859,7 @@ mod retry_tests {
             || {
                 calls += 1;
                 std::future::ready(if calls == 1 {
-                    Err(WireStatus::new(WireCode::Unavailable, "initializing"))
+                    Err(unavailable("initializing"))
                 } else {
                     Ok(RequestOfferResponse {
                         outcome: Some(Outcome::Refused(
@@ -855,37 +876,6 @@ mod retry_tests {
         assert_eq!(calls, 2);
         assert!(
             matches!(outcome, Outcome::Refused(refused) if refused.code == OfferRefusalCode::NeedsFunding as i32)
-        );
-    }
-
-    #[tokio::test]
-    async fn retry_returns_a_response_when_the_provider_becomes_available() {
-        let mut calls = 0;
-        let context = hellas_channel::test_support::context();
-        let response = retry_offer(
-            &context,
-            &mut Deadline::new(context.current() + Duration::from_secs(3600)),
-            Duration::ZERO,
-            || {
-                calls += 1;
-                std::future::ready(if calls == 1 {
-                    Err(WireStatus::new(WireCode::Unavailable, "initializing"))
-                } else {
-                    Ok(RequestOfferResponse {
-                        outcome: Some(Outcome::Refused(
-                            OfferRefusal::NoFundingAvailable { required: 0 }
-                                .to_wire()
-                                .unwrap(),
-                        )),
-                    })
-                })
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(calls, 2);
-        assert!(
-            matches!(response, Outcome::Refused(refused) if refused.code == OfferRefusalCode::NoFundingAvailable as i32)
         );
     }
 

@@ -56,35 +56,12 @@ fn payer_daemon_restarts_past_horizon_and_releases_a_silent_providers_channel() 
                 .await
                 .unwrap();
             let gateway = core.execution();
-            let (mut closing, mut events) = gateway.jobs.watch(|_| gateway.backends()[0].down);
-            sealing_while(&mut case.devnet, Duration::from_millis(100), async {
-                loop {
-                    if let hellas_gateway::jobs::Event::Backend { id, down, .. } =
-                        events.recv().await.unwrap()
-                        && id == "buyer"
-                    {
-                        if closing && !down {
-                            break;
-                        }
-                        closing |= down;
-                    }
-                }
+            assert!(!gateway.backends()[0].down);
+            wait_for_channel(&mut case.devnet, channel.edge(), |read| {
+                read.edge().is_none()
             })
             .await;
             assert!(!gateway.backends()[0].down);
-            let chain = hellas_chain::WorkBlocks::new(case.devnet.validator_light_client(0));
-            let read = chain
-                .work_channel_snapshot(hellas_chain::WorkChannelQuery {
-                    edge: channel.edge(),
-                    funding: Default::default(),
-                })
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(
-                read.edge().is_none(),
-                "the observer released the route after certified consumption"
-            );
 
             let (provider, _, _) = start_provider_for(
                 case.root.path(),
@@ -151,14 +128,8 @@ fn an_operator_closes_a_paid_channel_from_the_provider_side() {
             .unwrap();
             let setup_id = session.setup_id();
             let result = session
-                .run(
-                    Some(case.prepared_input.clone()),
-                    &empty_content(),
-                    false,
-                    None,
-                )
+                .run(case.prepared_input.clone(), &empty_content(), None)
                 .await
-                .unwrap()
                 .unwrap();
             assert_eq!(result.credited_cumulative, PRICE);
             session.shutdown().await;
@@ -223,14 +194,8 @@ fn paid_settlement_finishes_after_full_provider_shutdown() {
             // The devnet keeps certifying on its own; sealing fast here would
             // only advance the chain past the proposal's acceptance deadline.
             let result = session
-                .run(
-                    Some(case.prepared_input.clone()),
-                    &empty_content(),
-                    false,
-                    None,
-                )
+                .run(case.prepared_input.clone(), &empty_content(), None)
                 .await
-                .unwrap()
                 .unwrap();
             assert_eq!(result.credited_cumulative, PRICE);
             session.shutdown().await;
@@ -900,14 +865,8 @@ fn cli_settles_paid_channel_without_provider() {
             // The devnet keeps certifying on its own; sealing fast here would
             // only advance the chain past the proposal's acceptance deadline.
             let result = session
-                .run(
-                    Some(case.prepared_input.clone()),
-                    &empty_content(),
-                    false,
-                    None,
-                )
+                .run(case.prepared_input.clone(), &empty_content(), None)
                 .await
-                .unwrap()
                 .unwrap();
             assert_eq!(result.credited_cumulative, PRICE);
             session.shutdown().await;
@@ -1095,14 +1054,8 @@ fn settlement_replays_a_finalized_response_after_full_provider_shutdown() {
             // The devnet keeps certifying on its own; sealing fast here would
             // only advance the chain past the proposal's acceptance deadline.
             let result = session
-                .run(
-                    Some(case.prepared_input.clone()),
-                    &empty_content(),
-                    false,
-                    None,
-                )
+                .run(case.prepared_input.clone(), &empty_content(), None)
                 .await
-                .unwrap()
                 .unwrap();
             assert_eq!(result.credited_cumulative, PRICE);
             let certificate = session
@@ -1276,14 +1229,8 @@ fn a_client_understatement_is_answered_by_the_provider_clock_within_the_window()
             .await
             .unwrap();
             let result = session
-                .run(
-                    Some(case.prepared_input.clone()),
-                    &empty_content(),
-                    false,
-                    None,
-                )
+                .run(case.prepared_input.clone(), &empty_content(), None)
                 .await
-                .unwrap()
                 .unwrap();
             assert_eq!(result.credited_cumulative, PRICE);
             let channel = session.descriptor().channel().clone();
@@ -1666,14 +1613,8 @@ async fn buyer_dies_after_one_job(
     .await
     .unwrap();
     let result = session
-        .run(
-            Some(case.prepared_input.clone()),
-            &empty_content(),
-            false,
-            None,
-        )
+        .run(case.prepared_input.clone(), &empty_content(), None)
         .await
-        .unwrap()
         .unwrap();
     assert_eq!(result.credited_cumulative, PRICE);
     let channel = session.descriptor().channel().clone();
@@ -1803,14 +1744,8 @@ fn a_buyer_that_lost_its_home_is_served_while_its_old_channel_settles() {
                 "served before the old channel's horizon"
             );
             let result = session
-                .run(
-                    Some(case.prepared_input.clone()),
-                    &empty_content(),
-                    false,
-                    None,
-                )
+                .run(case.prepared_input.clone(), &empty_content(), None)
                 .await
-                .unwrap()
                 .unwrap();
             assert_eq!(result.credited_cumulative, PRICE);
             session.shutdown().await;
