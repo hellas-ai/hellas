@@ -1010,15 +1010,22 @@ impl PaidWorkSession {
         ))
     }
 
-    /// Whether the provider accepted `work`. Asks it when its answer is missing.
-    pub(crate) async fn has_accepted(&self, work: Digest) -> Result<bool> {
+    /// Settle the last attempt, releasing this proposal's price on refusal.
+    pub(crate) async fn finish_proposal(&self, work: Digest) -> Result<bool> {
         self.answer_pending().await?;
-        self.with_state(|state| {
-            state
-                .job_by_id(work)
-                .is_some_and(|job| job.phase() != JobPhase::HalfSigned)
-        })
-        .await
+        let mut client = self.client.clone();
+        let mut endpoint = client.client().await?;
+        let state = endpoint.state();
+        let Some(job) = state.job_by_id(work) else {
+            return Ok(false);
+        };
+        if job.phase() != JobPhase::HalfSigned {
+            return Ok(true);
+        }
+        if state.job_book().pending_proposal() != Some(work) {
+            endpoint.fail(work).await?;
+        }
+        Ok(false)
     }
 
     /// Whether sending a refused or unanswered proposal again can still lead to

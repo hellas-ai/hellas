@@ -381,8 +381,10 @@ Keep the gateway's and the provider's homes across service restarts,
 including when the operating system's store is ephemeral. At route startup
 and when a request fails, the daemon takes up the jobs nobody waits for any more
 and keeps trying in the background, on full channels too. A channel has one
-unanswered proposal at most. Before the next one the gateway asks for its answer,
-and it does not start a job that the provider had not accepted.
+unanswered proposal at most. Before the next one the gateway asks whether the
+provider accepted it. This lookup cannot start a job. Once the provider has
+refused a proposal and the gateway stops retrying it, the buyer releases its
+reserved price immediately.
 
 A disconnect stops work that no provider has accepted. After acceptance the
 gateway asks the provider to cancel. Ctrl-C does the same for a command. A queued job
@@ -398,8 +400,9 @@ accepted [numbered job](jobs.md#folder-rules-and-retries) only if it still
 has the input. Fetch loses its input on restart. To resume it, repeat the
 command with the saved job folder and the same number. The buyer can verify
 a cancellation reply without the input. An unseen completion it can no longer
-verify stays unpaid. Unanswered proposals and unfinished accepted jobs expire
-at the terminal deadline, jobs with results at the payment deadline.
+verify stays unpaid. If the provider never answers, the buyer holds the
+reservation until the terminal deadline. Unfinished accepted jobs expire then
+too. Jobs with results expire at the payment deadline.
 
 Each backend bounds its running requests with `max_in_flight`. When every
 eligible backend is full, [requests wait](http-gateway.md#routing-and-sessions)

@@ -148,6 +148,8 @@ impl ChannelStore {
             contents: BTreeMap::new(),
             upload_generation: 0,
         };
+        // A refused proposal has no live caller left to retry it.
+        store.retire_refusals().await?;
         // A channel reopened past a deadline must not keep an active job the
         // watcher would have ended on the block that crossed it. A crash can
         // land between the cursor step and the expiry. The cursor block is the

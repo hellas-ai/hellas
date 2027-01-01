@@ -553,13 +553,6 @@ pub(crate) fn expiry_at(
                     )
                 {
                     deadlines.terminal.get()
-                } else if height > deadlines.acceptance.get()
-                    && job.phase() == JobPhase::HalfSigned
-                    && state.job_book().pending_proposal() != Some(job.work_id())
-                    && job.prepared_input().is_empty()
-                    && !state.retained_roots().contains_key(&job.work_id())
-                {
-                    deadlines.acceptance.get()
                 } else if height > deadlines.payment.get()
                     && job.result().is_some()
                     && state.payment(job.work_id()).is_none()

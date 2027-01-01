@@ -166,12 +166,11 @@ async fn restart_pays_verified_fetch_once_and_cancels_lost_payload_jobs() {
             .await
             .unwrap();
         crate::test_support::accept_uploaded(&fixture, &provider, &client, &request).await;
-        let (lost, acceptance) = client
+        let (lost, deadlines) = client
             .with_state(|s| {
                 let id = s.job_book().pending_proposal().unwrap();
                 let job = s.job_by_id(id).unwrap();
-                let deadlines = s.channel().deadlines(job.authorization()).unwrap();
-                (id, deadlines.acceptance.get())
+                (id, s.channel().deadlines(job.authorization()).unwrap())
             })
             .await
             .unwrap();
@@ -277,7 +276,7 @@ async fn restart_pays_verified_fetch_once_and_cancels_lost_payload_jobs() {
             );
             // Even past acceptance, lookup can recover the signature
             // without the Fetch input that was lost in the crash.
-            let height = acceptance + 1 + restart;
+            let height = deadlines.acceptance.get() + 1 + restart;
             fixture.advance_observer(&client.observer(), height).await;
             fixture.advance_observer(&provider, height).await;
             let endpoint = bind_paid_endpoint(SecretKey::from_bytes(&[5; 32]))
@@ -343,6 +342,7 @@ async fn restart_pays_verified_fetch_once_and_cancels_lost_payload_jobs() {
                 )
                 .await;
                 assert!(!session.answer_pending().await.unwrap());
+                session.with_state(settled).await.unwrap();
                 let late = provider.accept(&request, None).await.unwrap();
                 assert!(matches!(
                     late.outcome,
@@ -353,6 +353,15 @@ async fn restart_pays_verified_fetch_once_and_cancels_lost_payload_jobs() {
                     .await
                     .unwrap();
                 assert_eq!(last, 2);
+                // Only the older, accepted job can hold up close until its payment deadline.
+                fixture
+                    .advance_observer(&session.client.observer(), deadlines.payment.get() + 1)
+                    .await;
+                let mut buyer = session.client.client().await.unwrap();
+                let mut store = buyer.store().await.unwrap();
+                hellas_channel::work_close::prepare_start(&mut store, &signer(1))
+                    .await
+                    .unwrap();
             }
             assert_no_payloads(fixture.root.path());
             session.shutdown().await;
