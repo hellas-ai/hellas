@@ -66,3 +66,22 @@ fn a_signed_opening_is_kept_until_its_horizon() {
         assert_eq!(decide(&live, LATE, false, false).1, complete);
     }
 }
+
+/// A buyer that gives up while its opening is saved finds it when it comes
+/// back. Otherwise it would fund a second channel.
+#[tokio::test]
+async fn an_opening_whose_caller_gave_up_is_listed() {
+    let root = tempfile::tempdir().unwrap();
+    let setups = fixture::setups(root.path(), Side::A);
+    let resources = fixture::setup_resources(root.path(), fixture::client()).await;
+    let offer = fixture::signed_offer(fixture::setup_offer(), fixture::provider_policy());
+    let (entered, release) = setups.database().pause_next_commit().await;
+    tokio::select! {
+        created = setups.create(PeerId::from_bytes([7; 32]), offer, resources) => {
+            panic!("the save was not paused: {:?}", created.err())
+        }
+        paused = entered => paused.unwrap(),
+    }
+    let (listed, ()) = tokio::join!(setups.all(), async { drop(release) });
+    assert_eq!(listed.unwrap().len(), 1);
+}

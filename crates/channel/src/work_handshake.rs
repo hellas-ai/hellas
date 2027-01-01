@@ -32,13 +32,6 @@ pub enum SetupExchangeError {
 }
 
 impl SetupDriver {
-    /// Adds this side's signature.
-    pub async fn sign(&self) -> Result<SetupState, WorkStoreError> {
-        let signer = &self.resources().signer;
-        let (state, ()) = self.step(|state| state.sign(signer)).await?;
-        Ok(state)
-    }
-
     /// Saves the provider's signature it answered with.
     pub async fn accept_exchange(
         &self,

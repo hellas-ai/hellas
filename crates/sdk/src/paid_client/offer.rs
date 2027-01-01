@@ -3,7 +3,6 @@ use crate::client_chain::{BlockRate, CertifiedTip};
 use futures::{Stream, StreamExt as _};
 use hellas_channel::model::acceptance::AcceptanceError;
 use hellas_channel::model::offer::{OfferRefusal, SignedPaidOffer, request_digest};
-use hellas_channel::model::setup::Settlement;
 use hellas_channel::work_store::{SetupDriver, SetupState};
 use hellas_kernel::{ChannelTerms, Decode as _, Side};
 use hellas_rpc::pb::work::{Quote, RequestOfferRequest, request_offer_response::Outcome};
@@ -710,8 +709,6 @@ pub(super) async fn fund_offer(
 /// This client's openings with one provider that may still have a channel.
 pub(crate) struct RetainedSetups {
     setups: Vec<SetupState>,
-    /// Openings whose channel's verified close is saved.
-    settled: Vec<SetupState>,
     /// The highest certified block this client has read any of `setups` at; a
     /// source below it cannot answer for them. `None` when there are none.
     pub(crate) floor: Option<u64>,
@@ -719,7 +716,7 @@ pub(crate) struct RetainedSetups {
 
 impl RetainedSetups {
     pub(crate) async fn discover(args: &PaidWorkOptions) -> Result<Self> {
-        let (mut setups, mut settled, mut floor) = (Vec::new(), Vec::new(), None);
+        let (mut setups, mut floor) = (Vec::new(), None);
         let stored = args.config.setups(Side::A);
         for setup in args.openings().await? {
             if setup.expired() {
@@ -729,35 +726,12 @@ impl RetainedSetups {
                 Some(channel) => (channel.height, channel.settlement),
                 None => (setup.origin().map_or(0, |origin| origin.height), None),
             };
-            match settlement {
-                Some(Settlement::Verified(_)) => settled.push(setup),
-                Some(Settlement::Unverifiable) => {}
-                None => {
-                    floor = floor.max(Some(height));
-                    setups.push(setup);
-                }
+            if settlement.is_none() {
+                floor = floor.max(Some(height));
+                setups.push(setup);
             }
         }
-        Ok(Self {
-            setups,
-            settled,
-            floor,
-        })
-    }
-
-    /// Retires the signed funding intents of the settled setups.
-    pub(crate) async fn retire_settled(
-        &self,
-        args: &PaidWorkOptions,
-        owner: &ClientOwner,
-    ) -> Result<()> {
-        let intents = owner.live_funding_intents().await?;
-        for state in &self.settled {
-            if let Some((intent, _)) = funding::association(args, owner, state, &intents)? {
-                owner.retire_funding(intent).await?;
-            }
-        }
-        Ok(())
+        Ok(Self { setups, floor })
     }
 
     /// The one opening whose channel is live or can still open, claimed, with

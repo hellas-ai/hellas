@@ -21,12 +21,12 @@ async fn the_exchanged_open_survives_a_restart_of_both_endpoints() {
     let mut selling = buying.clone();
     selling.signer = fixture::provider();
 
-    let (client, _) = a.create(peer, offer.clone(), buying.clone()).await.unwrap();
+    let (client, asked) = a.create(peer, offer.clone(), buying.clone()).await.unwrap();
     let (provider, _) = b
         .create(peer, offer.clone(), selling.clone())
         .await
         .unwrap();
-    let request = client.sign().await.unwrap().request().unwrap();
+    let request = asked.request().unwrap();
     let answer = provider.exchange(&request).await;
     assert_eq!(answer, provider.exchange(&request).await);
     let mut unsigned = request;

@@ -179,9 +179,13 @@ The buyer's principal key funds channels; on the devnet, `hellas faucet` gives i
 coins. A new channel asks for one owner approval over its exact quoted amount: the
 buyer's cap and deposit, plus the fixed opening tariff, rent and close reserve when the buyer is the fee payer.
 At most four eligible owner coins fund one delegated output; change returns
-undelegated to the same owner. The wallet records the signed reshape before
-submission and shares reservations across jobs and gateways. Later jobs reuse
-the open channel. `transact --settle --provider ENROLLMENT_ID@NODE_ID` closes it and returns unspent funding.
+undelegated to the same owner. The wallet records the signed reshape in
+`<home>/hellas.sqlite` before submission, and with it the channel that spends it.
+A buyer that stopped in between takes the same reshape up again. It asks for a new
+approval if the amount has changed since, if the time limit of a deposit has moved
+on, or if the coins were spent elsewhere. The coin split off before can then be
+split again. Coins one provider's channel may still spend are never used for
+another's. Later jobs reuse the open channel. `transact --settle --provider ENROLLMENT_ID@NODE_ID` closes it and returns unspent funding.
 The daemon also closes it unaided: once no further job fits before the horizon and
 every job it bought is paid or past its payment deadline, it submits the buyer's
 one-sided close. It funds a new channel to that provider only after the chain shows

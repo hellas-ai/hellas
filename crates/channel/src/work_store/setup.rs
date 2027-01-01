@@ -11,9 +11,11 @@ use crate::model::offer::{PaidOfferError, SignedPaidOffer};
 use crate::model::setup::{WorkChannelDescriptor, WorkSetupError};
 use crate::work_store::WorkStoreError;
 
+mod funding;
 mod state;
 mod store;
 
+pub use funding::{FundingSplit, Reservation, Wallet};
 pub use state::SetupState;
 pub use store::{SetupDriver, SetupResources, Setups};
 

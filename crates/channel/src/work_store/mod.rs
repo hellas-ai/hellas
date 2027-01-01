@@ -19,7 +19,10 @@ pub use channel::{
 };
 pub use journal::{JournalError, Role};
 pub(crate) use setup::SetupDecision;
-pub use setup::{SetupDriver, SetupOrigin, SetupResources, SetupState, SetupStateError, Setups};
+pub use setup::{
+    FundingSplit, Reservation, SetupDriver, SetupOrigin, SetupResources, SetupState,
+    SetupStateError, Setups, Wallet,
+};
 
 /// Why a durable step could not be taken.
 #[derive(Debug, thiserror::Error)]

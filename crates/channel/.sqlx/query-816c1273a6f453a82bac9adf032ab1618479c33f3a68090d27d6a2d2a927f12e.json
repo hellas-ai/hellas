@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO paid_funding (\n    chain,\n    coin,\n    owner,\n    signer,\n    provider,\n    reservation,\n    split,\n    seen_height,\n    seen_payload\n)\nVALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 9
+    },
+    "nullable": []
+  },
+  "hash": "816c1273a6f453a82bac9adf032ab1618479c33f3a68090d27d6a2d2a927f12e"
+}

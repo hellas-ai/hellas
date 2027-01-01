@@ -51,7 +51,7 @@ async fn replay_and_settlement_share_the_jobs_apple_app() {
         crate::client_owner::ClientOwner::new(
             Arc::new(hellas_kernel::SoftPasskey::from_secret_scalar([0x11; 32]).unwrap()),
             signer(1).party_key(),
-            &options.config.chain,
+            &options.config,
         )
         .unwrap(),
     );
@@ -82,7 +82,6 @@ async fn replay_and_settlement_share_the_jobs_apple_app() {
     let offer = SignedPaidOffer::sign(offer, &signer(2)).unwrap();
     let setups = options.config.setups(Side::A);
     let (opening, _) = setups.create(peer, offer, resources).await.unwrap();
-    opening.sign().await.unwrap();
     let live = FinalizedSetup {
         query: opening.query().clone(),
         height: 1,

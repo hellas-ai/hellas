@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n    f.coin,\n    f.split\nFROM paid_funding AS f\nLEFT JOIN paid_setup AS s\n    ON f.chain = s.chain AND f.setup = s.setup AND s.side = 'client'\nWHERE\n    f.chain = ?\n    AND f.owner = ?\n    AND f.dropped = 0\n    AND (f.setup IS NULL OR (s.origin_height IS NULL AND s.expired = 0))\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "coin",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_funding",
+            "name": "coin"
+          }
+        }
+      },
+      {
+        "name": "split",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_funding",
+            "name": "split"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "71e8bbc26ff5e7a8bcf3c7b78e0ea3a5536a983daf2d1525eb444b99f0e523d8"
+}

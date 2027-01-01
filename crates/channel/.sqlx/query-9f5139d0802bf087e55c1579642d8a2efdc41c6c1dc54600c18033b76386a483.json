@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE paid_funding SET seen_height = ?, seen_payload = ?, dropped = ?\nWHERE chain = ? AND coin = ?\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "9f5139d0802bf087e55c1579642d8a2efdc41c6c1dc54600c18033b76386a483"
+}

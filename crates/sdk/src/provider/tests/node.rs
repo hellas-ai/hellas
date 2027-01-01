@@ -1901,9 +1901,9 @@ impl OfferFixture {
     fn countersigned(self, bundle: ChannelSetup) -> ChannelSetup {
         let sig = self
             .client()
-            .sign(bundle.consent(Side::A, hellas_kernel::Authority::Signer));
+            .sign(bundle.consent(Side::A, hellas_kernel::Authority::Owner));
         bundle
-            .sign(Side::A, hellas_kernel::PartyAuth::signer(Auth::native(sig)))
+            .sign(Side::A, hellas_kernel::PartyAuth::owner(Auth::native(sig)))
             .unwrap()
     }
     fn completed(self, bundle: ChannelSetup) -> ChannelSetup {
@@ -2526,8 +2526,7 @@ async fn run_advertised_paid_exchange(root: &Path, client_root: &Path, contested
     let peer = PeerId::from_bytes([0x63; 32]);
     let setups = client_config(client_root).setups(Side::A);
     let created = setups.create(peer, OfferFixture::first().offer(), resources);
-    let (caller, _) = created.await.unwrap();
-    let signed = caller.sign().await.unwrap();
+    let (caller, signed) = created.await.unwrap();
     let request = signed.request().unwrap();
     let lost = node.exchange_setup(request.clone()).await;
     node.wait_for_mount().await;
