@@ -203,8 +203,25 @@ fn sent(v: &Mock, d: Dialect) -> Value {
     serde_json::from_slice(&rs[0].body().unwrap()).unwrap()
 }
 fn clients() -> [(&'static str, &'static str); 4] {
-    let (a, b) = (("/v1/chat/completions", C_HI), ("/v1/responses", R_HI));
-    [a, b, ("/v1/messages", C_HI), ("/v1/completions", P_HI)]
+    let chat = r#"{"model":"m","max_tokens":16,"reasoning_effort":"max","messages":[{"role":"user","content":"hi"}]}"#;
+    let responses =
+        r#"{"model":"m","max_output_tokens":16,"reasoning":{"effort":"max"},"input":"hi"}"#;
+    let messages = r#"{"model":"m","max_tokens":16,"output_config":{"effort":"max"},"messages":[{"role":"user","content":"hi"}]}"#;
+    [
+        ("/v1/chat/completions", chat),
+        ("/v1/responses", responses),
+        ("/v1/messages", messages),
+        ("/v1/completions", P_HI),
+    ]
+}
+/// Where a request to `path` names its reasoning effort.
+fn effort(path: &str) -> &'static str {
+    match path {
+        "/v1/chat/completions" => "/reasoning_effort",
+        "/v1/responses" => "/reasoning/effort",
+        "/v1/messages" => "/output_config/effort",
+        _ => "/has no such field",
+    }
 }
 fn exp_u(c: &str) -> Value {
     let m = json!({"input_tokens": 3, "output_tokens": 1, "cache_read_input_tokens": 2, "cache_creation_input_tokens": 1});
@@ -259,6 +276,7 @@ async fn protocol_matrix_and_messages_cap_fallback() {
                 assert!(d != C || up["stream_options"] == json!({"include_usage": true}));
                 assert!(d != R || up["store"] == false);
             }
+            assert_eq!(up.pointer(effort(path(d))), req.pointer(effort(client)));
             req["stream"] = json!(true);
             if client.ends_with("/completions") {
                 req["stream_options"] = json!({"include_usage": true});
@@ -297,6 +315,14 @@ async fn protocol_matrix_and_messages_cap_fallback() {
         let (r, v) = mk(vec![sel(M), sel(C)], hello(C), |_| {}).await;
         assert_eq!(post(r, client, &rs).await.0, 200);
         sent(&v, C);
+    }
+    // Messages has neither effort, so the next seller gets the request.
+    for effort in ["none", "minimal"] {
+        let req = json!({"model": "m", "max_output_tokens": 16, "input": "hi",
+            "reasoning": {"effort": effort}});
+        let (r, v) = mk(vec![sel(M), sel(C)], hello(C), |_| {}).await;
+        assert_eq!(post(r, path(R), &req.to_string()).await.0, 200);
+        assert_eq!(sent(&v, C)["reasoning_effort"], effort);
     }
 
     let req = r#"{"model":"m","stop":["END"],"messages":[{"role":"user","content":"hi"}]}"#;
@@ -665,4 +691,52 @@ async fn e2e_usage_refusals_cut_calls_and_responses_fidelity() {
         .iter()
         .find(|e| e["type"] == "response.output_text.delta");
     assert_eq!(d.unwrap()["logprobs"][0]["token"], "a");
+}
+
+/// A Chat model thinks, speaks, then calls a tool. Codex sends the three items
+/// back, and the seller gets the one message it streamed.
+#[tokio::test]
+async fn a_tool_turn_goes_back_as_one_message() {
+    let rep = r#"{"choices":[{"index":0,"delta":{"reasoning_content":"Read the note."}}]}
+        {"choices":[{"index":0,"delta":{"content":"Looking."}}]}
+        {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read","arguments":"{}"}}]}}]}
+        {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#;
+    let turn = r#"{"model":"m","stream":true,"input":"What does the note say?"}"#;
+    let (status, body) = go(C, wrap(C, rep), "/v1/responses", turn).await;
+    assert_eq!(status, 200, "{body}");
+    let events = sse_vals(&body);
+    let done = |event: &&Value| event["type"] == "response.output_item.done";
+    let items: Vec<_> = events
+        .iter()
+        .filter(done)
+        .map(|e| e["item"].clone())
+        .collect();
+
+    let mut input = vec![
+        json!({"role": "user", "content": "What does the note say?"}),
+        json!({"role": "assistant", "content": "I will look."}),
+        json!({"type": "reasoning", "id": "r0", "summary": [],
+            "content": [{"type": "reasoning_text", "text": "List first."}]}),
+        json!({"type": "function_call", "call_id": "c0", "name": "list", "arguments": "{}"}),
+        json!({"type": "function_call_output", "call_id": "c0", "output": "note"}),
+    ];
+    input.extend(items);
+    input.push(json!({"type": "function_call_output", "call_id": "c1", "output": "tea"}));
+    let (r, v) = app(sel(C), hello(C)).await;
+    let turn = json!({"model": "m", "input": input}).to_string();
+    let (status, body) = post(r, "/v1/responses", &turn).await;
+    assert_eq!(status, 200, "{body}");
+    let call = |id: &str, name: &str| json!([{"id": id, "type": "function", "function": {"name": name, "arguments": "{}"}}]);
+    let messages = json!([
+        {"role": "assistant", "content": "I will look."},
+        {"role": "assistant", "content": null, "reasoning_content": "List first.", "tool_calls": call("c0", "list")},
+        {"role": "tool", "tool_call_id": "c0", "content": "note"},
+        {"role": "assistant", "content": "Looking.", "reasoning_content": "Read the note.", "tool_calls": call("c1", "read")},
+        {"role": "tool", "tool_call_id": "c1", "content": "tea"},
+    ]);
+    let sent = sent(&v, C);
+    assert_eq!(
+        sent["messages"].as_array().unwrap()[1..],
+        *messages.as_array().unwrap()
+    );
 }

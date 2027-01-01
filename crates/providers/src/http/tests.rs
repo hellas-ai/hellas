@@ -1078,6 +1078,56 @@ async fn an_upstream_that_never_sends_a_head_fails_at_the_head_limit() {
     upstream.abort();
 }
 
+/// Only the configured silence bounds a wait: a head after 25 minutes and a
+/// body that ends after 50 are delivered. The job's own deadline, which the
+/// executor holds, bounds their sum. The clock is paused only to be advanced,
+/// so that nothing but `advance` moves it.
+#[tokio::test]
+async fn an_upstream_may_be_silent_for_as_long_as_configured() {
+    let (listener, provider, request) = plaintext_origin().await;
+    let provider = provider.with_silence_timeout_seconds(std::num::NonZeroU32::new(30 * 60));
+    let later = async || {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(25 * 60)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::resume();
+    };
+    let call = tokio::spawn(async move { send(&provider, &request, &[]).await });
+    let mut socket = accept_get(&listener).await;
+    later().await;
+    assert!(!call.is_finished());
+    socket
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na")
+        .await
+        .unwrap();
+    let mut response = call.await.unwrap().unwrap();
+    assert_eq!(response.stream.next().await.unwrap().unwrap(), b"a");
+    let last = tokio::spawn(async move { response.stream.next().await });
+    tokio::task::yield_now().await;
+    later().await;
+    assert!(!last.is_finished());
+    socket.write_all(b"b").await.unwrap();
+    assert_eq!(last.await.unwrap().unwrap().unwrap(), b"b");
+}
+
+/// A cancelled exchange drops its upstream connection, even one that has not
+/// answered yet.
+#[tokio::test]
+async fn dropping_an_unanswered_exchange_closes_the_upstream_connection() {
+    let (listener, provider, request) = plaintext_origin().await;
+    let call = tokio::spawn(async move { send(&provider, &request, &[]).await.map(|_| ()) });
+    let mut socket = accept_get(&listener).await;
+    call.abort();
+    let mut byte = [0];
+    let read = tokio::select! {
+        read = socket.read(&mut byte) => read.unwrap(),
+        () = context().sleep(Duration::from_secs(5)) => panic!("the connection stayed open"),
+    };
+    assert_eq!(read, 0);
+}
+
 #[tokio::test]
 async fn configured_silence_timeout_applies_between_body_chunks() {
     let (listener, provider, request) = plaintext_origin().await;

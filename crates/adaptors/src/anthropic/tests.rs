@@ -129,11 +129,11 @@ fn parse_render_controls_claude_code_and_tool_search() {
         m[k] = j(v);
         can(m)
     };
-    let bad_opts = "temperature|1.1\ntop_p|-0.1\nstop_sequences|[5]\ntop_k|4\noutput_config|{\"format\":{\"type\":\"json_schema\"}}\noutput_config|{\"effort\":3}\ncontext_management|{\"edits\":[{\"type\":\"clear_tool_uses_20250919\"}]}\nthinking|{\"type\":\"sometimes\"}";
+    let bad_opts = "temperature|1.1\ntop_p|-0.1\nstop_sequences|[5]\ntop_k|4\noutput_config|{\"format\":{\"type\":\"json_schema\"}}\noutput_config|{\"effort\":3}\noutput_config|{\"effort\":\"maximal\"}\ncontext_management|{\"edits\":[{\"type\":\"clear_tool_uses_20250919\"}]}\nthinking|{\"type\":\"sometimes\"}";
     for (k, v) in bad_opts.lines().map(|l| l.split_once('|').unwrap()) {
         assert!(opt(k, v).is_err(), "{k}={v}");
     }
-    let ok_opts = "output_config|{\"effort\":\"high\"}\nthinking|{\"type\":\"disabled\"}\ncontext_management|{\"edits\":[{\"type\":\"clear_thinking_20251015\",\"keep\":\"all\"}]}\nthinking|{\"type\":\"adaptive\",\"display\":\"updates\"}";
+    let ok_opts = "thinking|{\"type\":\"disabled\"}\ncontext_management|{\"edits\":[{\"type\":\"clear_thinking_20251015\",\"keep\":\"all\"}]}\nthinking|{\"type\":\"adaptive\",\"display\":\"updates\"}";
     for (k, v) in ok_opts.lines().map(|l| l.split_once('|').unwrap()) {
         assert!(opt(k, v).unwrap().reasoning.is_none());
     }
@@ -148,7 +148,9 @@ fn parse_render_controls_claude_code_and_tool_search() {
     let c_cc = can(cc.clone()).unwrap();
     let ts = cc["tools"].as_array().unwrap();
     let off = ts.iter().filter(|t| t["defer_loading"].is_null()).count();
-    assert!(c_cc.sampling.max_output_tokens == Some(128_000) && c_cc.reasoning.is_none());
+    assert_eq!(c_cc.sampling.max_output_tokens, Some(128_000));
+    let effort = c_cc.reasoning.as_ref().unwrap().effort;
+    assert_eq!(effort, Some(crate::ReasoningEffort::Medium));
     assert_eq!(c_cc.tools.len(), off);
     let Input::Items(its) = &c_cc.input else {
         panic!()
