@@ -638,7 +638,9 @@ async fn cancellation_or_expiry_at_the_end_of_the_body_never_signs_success() {
 }
 
 fn project(upstream: &Arc<Upstream>) -> Projection {
-    let job = open_job();
+    project_within(upstream, open_job())
+}
+fn project_within(upstream: &Arc<Upstream>, job: Job) -> Projection {
     let admitted = job.admitted(job.facts(), paid()).unwrap();
     route(upstream).admit(&admitted).unwrap().response
 }
@@ -696,18 +698,42 @@ async fn projection_pulls_exact_bytes_on_demand_and_closes_on_drop_or_terminal()
     }
 }
 
+/// An upstream that writes one byte at a time: half the events leave as they
+/// come, the others share what is left, and an error follows what came before.
 #[tokio::test]
-async fn projection_limits_refuse_before_releasing_the_excess_item() {
-    let one = || project(&Arc::new(upstream(&[b"a"])));
-    let mut events = one();
-    events.events = MAX_FETCH_OUTPUT_EVENTS - 2;
-    assert!(matches!(events.next().await, Ok(Projected::Event(_))));
-    assert!(events.next().await.is_err(), "the terminal's slot is kept");
-
-    let mut bytes = one();
-    assert!(matches!(bytes.next().await, Ok(Projected::Event(_))));
-    bytes.payload_bytes = MAX_FETCH_OUTPUT_PAYLOAD_BYTES;
-    assert!(bytes.next().await.is_err());
+async fn many_small_pieces_are_joined_to_fit_the_signed_events() {
+    let whole = ["a", "b", "c", "d", "e", "f", "g", "h"].map(str::as_bytes);
+    for (upstream, events, pieces, failure) in [
+        (
+            upstream(&whole),
+            6,
+            ["a", "b", "cde", "fgh"].as_slice(),
+            None,
+        ),
+        (upstream(&whole), 3, &["abcdefgh"], None),
+        (
+            interrupted(&whole[..4], Kind::Failed),
+            6,
+            &["a", "b", "cd"],
+            Some(Kind::Failed),
+        ),
+    ] {
+        let edit =
+            |fetch: &mut FetchAdmission, _: &mut Limits| fetch.limits.max_output_events = events;
+        let job = job(false, 1, &request(8), edit);
+        let mut response = project_within(&Arc::new(upstream), job);
+        assert!(matches!(response.next().await, Ok(Projected::Event(_))));
+        for piece in pieces {
+            let base64 = STANDARD.encode(piece);
+            let expected = event(HttpResponseEvent::Body { base64 }).unwrap();
+            assert_eq!(response.next().await.unwrap(), expected);
+        }
+        match (response.next().await, failure) {
+            (Ok(Projected::Terminal(_)), None) => {}
+            (Err(error), Some(kind)) => assert_eq!(error.kind(), kind),
+            (end, _) => panic!("{end:?}"),
+        }
+    }
 }
 
 /// One running job holds the only worker; grants queue behind it uncharged.
