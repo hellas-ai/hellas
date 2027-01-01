@@ -4,7 +4,7 @@ use super::{
     compute, error, fetch::FetchProduct, output,
 };
 use crate::protocol::value::CanonicalDecodeError;
-use crate::{ContentId, ContentRef, OutputEventEnvelope, ProgramManifest, Retention};
+use crate::{ContentId, ContentRef, ProgramManifest, Retention};
 use hellas_auth::PublicKey;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,31 +80,38 @@ impl AdmissionFacts {
             .max(other.max_transcript_payload_bytes);
         Ok(())
     }
-    fn check_events(
-        &self,
-        events: &[OutputEventEnvelope],
-        encoded: &[u8],
-    ) -> Result<(), CanonicalDecodeError> {
-        if events.len() as u64 > self.max_output_events
-            || encoded.len() as u64 > self.max_spool_bytes
-        {
-            return Err(error("invocation transcript exceeds event or spool bounds"));
-        }
-        for event in events {
-            if super::encode(event)?.len() as u64 > u64::from(self.max_encoded_result_frame) {
-                return Err(error("invocation output frame exceeds its bound"));
-            }
-        }
-        Ok(())
-    }
 }
 
+/// The authenticated stream and application result accepted for this invocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedOutput {
-    pub output: output::InvocationOutput,
-    pub output_id: ContentId,
-    pub transcript: ContentRef,
-    pub transcript_bytes: Vec<u8>,
+    output: output::InvocationOutput,
+    output_id: ContentId,
+    transcript: ContentRef,
+    transcript_bytes: Vec<u8>,
+    input: crate::InputCommitment,
+    terminal: crate::EventCommitment,
+}
+
+impl VerifiedOutput {
+    pub fn output(&self) -> &output::InvocationOutput {
+        &self.output
+    }
+    pub fn output_id(&self) -> ContentId {
+        self.output_id
+    }
+    pub fn transcript(&self) -> ContentRef {
+        self.transcript
+    }
+    pub fn input(&self) -> crate::InputCommitment {
+        self.input
+    }
+    pub fn terminal(&self) -> crate::EventCommitment {
+        self.terminal
+    }
+    pub fn into_parts(self) -> (output::InvocationOutput, Vec<u8>) {
+        (self.output, self.transcript_bytes)
+    }
 }
 
 impl InvocationPolicy {
@@ -266,6 +273,22 @@ impl InvocationPolicy {
         }
         Ok(facts)
     }
+    /// Use the Fetch selection saved for this policy, or None for Compute.
+    /// All Compute admissions share the same frame bound.
+    pub fn result_frame_limit(
+        &self,
+        fetch: Option<super::fetch::FetchSelection>,
+    ) -> Result<u32, CanonicalDecodeError> {
+        let admission = match fetch {
+            Some(selected) => self.admissions.get(selected.admission),
+            None => self
+                .admissions
+                .iter()
+                .find(|a| matches!(a, Admission::Compute(_))),
+        };
+        Ok(self.facts(admission.into_iter())?.max_encoded_result_frame)
+    }
+
     /// Restore the selection of accepted work, whose co-signed authorization and
     /// prepared-input digest were checked when it was accepted.
     pub fn accepted_fetch(
@@ -287,150 +310,74 @@ impl InvocationPolicy {
     }
 }
 impl PreparedInvocation {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn verify_output(
         &self,
         policy: &InvocationPolicy,
         caller: &PublicKey,
         provider: &PublicKey,
-        events: &[OutputEventEnvelope],
+        events: &[crate::OutputEventEnvelope],
     ) -> Result<VerifiedOutput, CanonicalDecodeError> {
         let facts = policy.admit(self, caller)?;
-        self.verify_admitted_output(policy, facts, provider, events)
+        let mut stream = output::StreamVerifier::admitted(&self.request, *provider, facts)?;
+        for event in events {
+            stream.push(event.clone())?;
+        }
+        stream.finish_admitted(self, policy, facts)
     }
 
-    /// Verify the result against facts obtained from admission or from saved work.
-    pub fn verify_admitted_output(
+    pub(super) fn check_output(
         &self,
         policy: &InvocationPolicy,
-        capture: AdmissionFacts,
-        provider: &PublicKey,
-        events: &[OutputEventEnvelope],
+        output: output::InvocationOutput,
+        transcript: output::Transcript,
     ) -> Result<VerifiedOutput, CanonicalDecodeError> {
         self.validate()?;
-        let mut _operation = None;
-        let matching = if let Some(selected) = capture.fetch {
+        let limit = policy.limits.max_output_bytes;
+        if let Some(selected) = transcript.facts.fetch {
             if selected.input != self.request.input {
                 return Err(error("Fetch admission input mismatch"));
             }
-            _operation = selected.resolve(policy)?.1;
-            vec![&policy.admissions[selected.admission]]
-        } else if capture.capacity_domain == CapacityDomain::Gpu {
-            policy.candidates_for(self.manifest()).collect()
+            #[cfg(feature = "fetch")]
+            {
+                let (admission, operation) = selected.resolve(policy)?;
+                let headers = operation.map(|op| op.response_headers.as_slice());
+                if output.is_success() {
+                    super::fetch::validate_output(
+                        self,
+                        admission,
+                        headers,
+                        limit,
+                        &self.request.runner_public_key,
+                        &output,
+                    )?;
+                } else {
+                    super::fetch::validate_failed_output(self, admission, headers, limit, &output)?;
+                }
+            }
+            #[cfg(not(feature = "fetch"))]
+            return Err(error("Fetch support is disabled"));
         } else {
-            return Err(error("missing verified Fetch selection"));
-        };
-        // Bound retained input before encoding a second representation of it.
-        let retained = events.iter().try_fold(0usize, |sum, event| {
-            event
-                .retained_heap_bytes()
-                .and_then(|n| n.checked_add(4 * std::mem::size_of::<OutputEventEnvelope>()))
-                .and_then(|n| sum.checked_add(n))
-        });
-        if retained.is_none_or(|n| n as u64 > capture.max_spool_bytes) {
-            return Err(error(
-                "invocation transcript exceeds its retained-memory bound",
-            ));
-        }
-        let transcript_bytes = super::encode(&events)?;
-        capture.check_events(events, &transcript_bytes)?;
-        let output = output::verify(
-            &self.request,
-            provider,
-            events,
-            capture.max_transcript_payload_bytes as usize,
-        )?;
-        let mut accepted = false;
-        let mut rejections = Vec::new();
-        for admission in matching {
-            let facts = AdmissionFacts::for_admission(admission, policy.limits)?;
-            if let Err(e) = facts.check_events(events, &transcript_bytes) {
-                rejections.push(e);
-                continue;
+            if transcript.facts.capacity_domain != CapacityDomain::Gpu {
+                return Err(error("missing verified Fetch selection"));
             }
-            let result = match admission {
-                Admission::Compute(_) => {
-                    if output.is_success() {
-                        compute::Plan::from_canonical_bytes(self.input.parameters.as_bytes())
-                            .and_then(|plan| compute::validate_output(&plan, &output))
-                    } else {
-                        compute::validate_failed_output(&output, policy.limits.max_output_bytes)
-                    }
-                }
-                Admission::Fetch {
-                    admission: _admission,
-                } => {
-                    #[cfg(feature = "fetch")]
-                    {
-                        if output.is_success() {
-                            super::fetch::validate_output(
-                                self,
-                                _admission,
-                                _operation.map(|op| op.response_headers.as_slice()),
-                                policy.limits.max_output_bytes,
-                                provider,
-                                &output,
-                            )
-                        } else {
-                            super::fetch::validate_failed_output(
-                                self,
-                                _admission,
-                                _operation.map(|op| op.response_headers.as_slice()),
-                                policy.limits.max_output_bytes,
-                                &output,
-                            )
-                        }
-                    }
-                    #[cfg(not(feature = "fetch"))]
-                    {
-                        Err(error("Fetch support is disabled"))
-                    }
-                }
-            };
-            match result {
-                Ok(()) => {
-                    accepted = true;
-                    break;
-                }
-                Err(e) => rejections.push(e),
+            if output.is_success() {
+                let plan = compute::Plan::from_canonical_bytes(self.input.parameters.as_bytes())?;
+                compute::validate_output(&plan, &output)?;
+            } else {
+                compute::validate_failed_output(&output, limit)?;
             }
         }
-        if !accepted {
-            return Err(no_admission_fits(&rejections));
-        }
-        let output_id = output.content_id()?;
-        let transcript = ContentRef::for_bytes(&transcript_bytes);
+        let input = transcript.input;
+        let terminal = transcript.last;
+        let transcript_bytes = transcript.finish();
         Ok(VerifiedOutput {
+            output_id: output.content_id()?,
             output,
-            output_id,
-            transcript,
+            transcript: ContentRef::for_bytes(&transcript_bytes),
             transcript_bytes,
+            input,
+            terminal,
         })
-    }
-}
-
-/// Keep each candidate's refusal: without it the caller cannot tell which check failed.
-fn no_admission_fits(rejections: &[CanonicalDecodeError]) -> CanonicalDecodeError {
-    let reasons = rejections
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join("; ");
-    error(format!(
-        "invocation result does not fit any applicable admission: [{reasons}]"
-    ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn no_admission_fits_keeps_every_rejection_reason() {
-        let err = no_admission_fits(&[error("first refusal"), error("second refusal")]);
-        assert_eq!(
-            err.to_string(),
-            "invocation result does not fit any applicable admission: \
-             [first refusal; second refusal]"
-        );
     }
 }

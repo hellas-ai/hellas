@@ -73,10 +73,8 @@ pub enum AdmissionError {
 type Execute = dyn Fn(
         super::Admitted,
         super::PaidProgress,
-    ) -> futures::future::BoxFuture<
-        'static,
-        Result<Vec<hellas_rpc::OutputEventEnvelope>, BackendFault>,
-    > + Send
+    ) -> futures::future::BoxFuture<'static, Result<super::SignedOutput, BackendFault>>
+    + Send
     + Sync;
 pub struct ReservedExecution {
     pub execute: Box<Execute>,
@@ -631,11 +629,8 @@ mod tests {
                 permit(&capacity, CapacityDomain::Fetch)
                     .retaining(Arc::new(ReservedExecution {
                         execute: Box::new(move |_, _| {
-                            let backend = backend.clone();
-                            Box::pin(async move {
-                                drop(backend);
-                                Ok(vec![])
-                            })
+                            let _ = &backend;
+                            panic!("no execution in this test")
                         }),
                     }))
                     .cancellable(stop.clone()),

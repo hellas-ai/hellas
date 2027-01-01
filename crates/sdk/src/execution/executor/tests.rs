@@ -136,7 +136,7 @@ async fn replay_and_settlement_share_the_jobs_apple_app() {
                 artifacts: vec![],
                 metadata: hellas_rpc::protocol::value::JsonBytes(vec![]),
             },
-            b"transcript".to_vec(),
+            b"transcript",
             true,
             Some(PaidDelivery {
                 channel_id,

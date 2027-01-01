@@ -1,7 +1,6 @@
 //! Funding types bind a job's authorization, clock and terminal obligations.
 
 use super::{PaymentState, TerminalOutcome};
-use crate::model::work::WorkResult;
 use crate::model::work::{CreditLedger, WorkAuthorization};
 use hellas_kernel::Sig;
 use std::fmt::{self, Debug};
@@ -94,8 +93,6 @@ pub trait Funding: sealed::Funding + Copy + Debug + Eq {
     type State: Clone + Debug + Eq;
     /// Funding-specific credit or reservation ledger.
     type Ledger: Clone + Debug + Eq;
-    /// Canonical result bound to the accepted work.
-    type Result: Clone + Debug + Eq;
     /// Signature evidence retained at each durable boundary.
     type Signature: Copy + Debug + Eq;
     /// Additional signed proposal evidence kept alongside its terminal.
@@ -114,7 +111,6 @@ impl Funding for PaymentFunding {
     type Endpoint = hellas_kernel::Side;
     type State = PaymentState;
     type Ledger = [CreditLedger; 2];
-    type Result = hellas_kernel::WorkResult;
     type Signature = Sig;
     type ProposalEvidence = Box<super::ArchivedProposal>;
     type Terminal = TerminalOutcome;
@@ -147,7 +143,6 @@ impl Funding for GrantFunding {
     type State = crate::work_store::grant::GrantChannelState;
     // Shared ancestor accounting is owned once by the provider's store.
     type Ledger = ();
-    type Result = WorkResult;
     type Signature = hellas_auth::Signature;
     type ProposalEvidence = ();
     type Terminal = crate::work_store::grant::GrantTerminal;

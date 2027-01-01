@@ -82,14 +82,11 @@ async fn late_certificates_pay_the_worker_only_when_the_contest_covers_them() {
         (Side::B, false, MissedRaise),
     ] {
         let missed_window = matches!(path, Omitted | Agreed);
-        let verifying = opener == Side::B && !before_start && !missed_window;
-        let mut job = if verifying {
-            f::delivered_job().await
-        } else {
-            let mut job = f::checked_job().await;
+        let late_payment = opener == Side::B && !before_start && !missed_window;
+        let mut job = f::checked_job().await;
+        if !late_payment {
             job.client.pay(job.id, current()).await.unwrap();
-            job
-        };
+        }
         let held = if opener == Side::B {
             job.service.prepare_close().await.unwrap()
         } else {
@@ -155,14 +152,9 @@ async fn late_certificates_pay_the_worker_only_when_the_contest_covers_them() {
             contest = record(&store);
         }
         if opener == Side::B {
-            if verifying {
-                // Start has finalized while the earlier job is still in flight.
-                // The payer verifies and signs before its own observer learns of Start.
+            if late_payment {
+                // Start has finalized, but the payer signs before its observer learns of it.
                 assert!(job.client.state().payment(job.id).is_none());
-                job.client
-                    .verified(job.id, &f::bundle(f::NONCE))
-                    .await
-                    .unwrap();
                 job.client.pay(job.id, current()).await.unwrap();
             }
             let read = f::observed_at(height, &edge, Some(&contest));

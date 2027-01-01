@@ -130,7 +130,7 @@ pub fn response_stream<E: Send + 'static, X: Send + 'static>(
 pub trait GatewayEvent: serde::Serialize + Send + Sized + 'static {
     fn prefix(chunk: ArtifactChunk, pending: &mut Vec<u8>) -> Result<Vec<Self>, WorkGatewayError>;
     fn completed(
-        output: &InvocationOutput,
+        output: InvocationOutput,
         provider: &hellas_auth::PublicKey,
     ) -> Result<Self, WorkGatewayError>;
     fn bytes(&self) -> usize {
@@ -142,10 +142,10 @@ impl GatewayEvent for OutputEvent {
         fetch_prefix(chunk, pending)
     }
     fn completed(
-        output: &InvocationOutput,
+        output: InvocationOutput,
         provider: &hellas_auth::PublicKey,
     ) -> Result<Self, WorkGatewayError> {
-        fetch_terminal(output, provider)
+        fetch_terminal(&output, provider)
     }
 }
 impl GatewayEvent for ComputeEvent {
@@ -181,11 +181,11 @@ impl GatewayEvent for ComputeEvent {
         Ok(vec![ComputeEvent::Output(chunk)])
     }
     fn completed(
-        output: &InvocationOutput,
+        output: InvocationOutput,
         provider: &hellas_auth::PublicKey,
     ) -> Result<Self, WorkGatewayError> {
         Ok(ComputeEvent::Done {
-            output: output.clone(),
+            output,
             provider: *provider,
         })
     }
@@ -333,20 +333,16 @@ impl<E: GatewayEvent, X: std::fmt::Display + Send + 'static> Requester<E, X> {
         }
     }
     /// The signed transcript, then the completion. Queueing is the handoff.
-    pub(crate) fn delivery(&self) -> crate::execution::Delivery<'static>
+    fn deliver(&self, completed: crate::execution::Completed)
     where
         X: From<WorkGatewayError>,
     {
-        let requester = self.clone();
-        Box::new(move |completed| {
-            requester.emit(Ok(WorkEvent::Transcript(completed.transcript.clone())));
-            requester.emit(
-                E::completed(&completed.output, &completed.provider_key)
-                    .map(WorkEvent::Output)
-                    .map_err(Into::into),
-            );
-            Box::pin(std::future::ready(Ok(())))
-        })
+        self.emit(Ok(WorkEvent::Transcript(completed.transcript)));
+        self.emit(
+            E::completed(completed.output, &completed.provider_key)
+                .map(WorkEvent::Output)
+                .map_err(Into::into),
+        );
     }
 }
 
@@ -1188,7 +1184,7 @@ impl Backend {
         requester: &Requester<E, WorkGatewayError>,
         signer: &hellas_auth::ProducerSigningKey,
         context: &commonware_runtime::tokio::Context,
-    ) -> Result<crate::execution::Completed, crate::execution::AttemptError> {
+    ) -> Result<(), crate::execution::AttemptError> {
         use crate::execution::AttemptError;
         let result = Executor::new(self.clone())
             .run(
@@ -1198,14 +1194,16 @@ impl Backend {
                 None,
                 stop,
                 requester.observers(),
-                requester.delivery(),
+                Box::new(|_| Box::pin(std::future::ready(Ok(())))),
             )
             .await;
-        result.map_err(|error| match error {
-            ExecutionError::LocalAdmission(_) => AttemptError::PreProposal(Box::new(error)),
-            ExecutionError::Stopped(stopped) => AttemptError::Stopped(stopped),
-            _ => AttemptError::Committed(Box::new(error)),
-        })
+        result
+            .map(|completed| requester.deliver(completed))
+            .map_err(|error| match error {
+                ExecutionError::LocalAdmission(_) => AttemptError::PreProposal(Box::new(error)),
+                ExecutionError::Stopped(stopped) => AttemptError::Stopped(stopped),
+                _ => AttemptError::Committed(Box::new(error)),
+            })
     }
     async fn paid_session(
         &self,
@@ -1281,7 +1279,7 @@ impl Backend {
         requester: &Requester<E, WorkGatewayError>,
         signer: &hellas_auth::ProducerSigningKey,
         context: &commonware_runtime::tokio::Context,
-    ) -> Result<crate::execution::Completed, crate::execution::AttemptError> {
+    ) -> Result<(), crate::execution::AttemptError> {
         use crate::execution::{AttemptError, collect_paid, propose_paid, unless_stopped};
         let pre = |error: ExecutionError| AttemptError::PreProposal(Box::new(error));
         let rendered = requester
@@ -1364,10 +1362,7 @@ impl Backend {
                 }
             };
             let owed = result.payable.then_some(result.work_id);
-            let completed = crate::execution::paid_completed(result);
-            requester.delivery()(&completed).await.map_err(|error| {
-                AttemptError::Committed(Box::new(ExecutionError::Delivery(error)))
-            })?;
+            requester.deliver(crate::execution::paid_completed(result));
             // The client has its whole answer and waits for nothing more.
             if let Some(work) = owed
                 && let Err(error) = session.pay_work(work).await
@@ -1381,7 +1376,7 @@ impl Backend {
                     self.health(None);
                 }
             }
-            return Ok(completed);
+            return Ok(());
         }
     }
 
@@ -1392,10 +1387,9 @@ impl Backend {
         stop: &crate::execution::Stop,
         requester: &Requester<E, WorkGatewayError>,
         context: &commonware_runtime::tokio::Context,
-    ) -> Result<crate::execution::Completed, crate::execution::AttemptError> {
+    ) -> Result<(), crate::execution::AttemptError> {
         use crate::execution::{AttemptError, unless_stopped};
         let pre = |error: ExecutionError| AttemptError::PreProposal(Box::new(error));
-        let committed = |error: ExecutionError| AttemptError::Committed(Box::new(error));
         let GrantBackend {
             options,
             transport,
@@ -1449,10 +1443,8 @@ impl Backend {
         if self.down.load(std::sync::atomic::Ordering::Acquire) {
             self.health(None);
         }
-        requester.delivery()(&completed)
-            .await
-            .map_err(|error| committed(ExecutionError::Delivery(error)))?;
-        Ok(completed)
+        requester.deliver(completed);
+        Ok(())
     }
 }
 fn finish_job(
@@ -1965,7 +1957,7 @@ mod output_tests {
                 output.outcome = Outcome::Failed(FailureReason::Execution);
                 output.metadata = hellas_rpc::JsonBytes(Vec::new());
             }
-            let event = ComputeEvent::completed(&output, &provider).unwrap();
+            let event = ComputeEvent::completed(output.clone(), &provider).unwrap();
             assert!(
                 matches!(event, ComputeEvent::Done { output: actual, provider: signer }
                 if actual == output && signer == provider)
@@ -1987,12 +1979,12 @@ mod output_tests {
             metadata: hellas_rpc::JsonBytes(Vec::new()),
         };
         assert!(matches!(
-            OutputEvent::completed(&output, &provider),
+            OutputEvent::completed(output.clone(), &provider),
             Err(WorkGatewayError::Cut)
         ));
         output.outcome = Outcome::Failed(FailureReason::Execution);
         assert!(matches!(
-            OutputEvent::completed(&output, &provider),
+            OutputEvent::completed(output, &provider),
             Err(WorkGatewayError::Execution(_))
         ));
     }

@@ -26,7 +26,7 @@ use hellas_rpc::{
 use invocation::{
     Admission,
     fetch::FetchRoutePolicy,
-    output::{self, FailureReason, Outcome},
+    output::{FailureReason, Outcome},
 };
 use prost::Message;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -80,18 +80,10 @@ async fn record_paid(frame: u32, spool: u64) -> Outcome {
     let RunAdmission::Invoke(input) = service.begin_run(id, &ready).await.unwrap() else {
         unreachable!()
     };
-    let request = input.invocation().request.clone();
     let events = backend.execute(*input).await.unwrap();
-    // Paid WorkResult.outcome describes payment, not HTTP success.
-    service.record_result(id, &events).await.unwrap();
-    output::verify(
-        &request,
-        &request.runner_public_key,
-        &events,
-        spool as usize,
-    )
-    .unwrap()
-    .outcome
+    let outcome = events.output().outcome;
+    service.record_result(id, events, false).await.unwrap();
+    outcome
 }
 
 async fn grant(
@@ -106,6 +98,7 @@ async fn grant(
         frame,
         spool,
     );
+    let policy = allowance.definition.policies[0].invocation_policy.clone();
     let answer = Arc::new(Answer::default());
     let node = Node::bootstrap(root.path())
         .with_capacity(Capacity::new(1).with_limits(vec![Limit::new(
@@ -178,13 +171,16 @@ async fn grant(
     }
     assert!(stream.next().await.is_none());
     assert_eq!(answer.0.load(SeqCst), 1);
-    let request = &proposal.input.request;
-    assert_eq!(
-        output::verify(request, &request.runner_public_key, &events, spool as usize)
-            .unwrap()
-            .outcome,
-        expected
-    );
+    let verified = proposal
+        .input
+        .verify_output(
+            &policy,
+            &FRIEND.node_key().public_key(),
+            &PROVIDER.node_key().public_key(),
+            &events,
+        )
+        .unwrap();
+    assert_eq!(verified.output().outcome, expected);
     node.service.shutdown().await.unwrap();
     (largest, events)
 }

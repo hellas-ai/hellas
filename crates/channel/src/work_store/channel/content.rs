@@ -47,7 +47,12 @@ impl ChannelStore {
         input: bytes::Bytes,
     ) -> Result<(), WorkStoreError> {
         self.check_authority()?;
-        self.state.restore_input(work, input)?;
+        self.state
+            .book
+            .jobs
+            .get_mut(&work)
+            .ok_or(ChannelStateError::Malformed)?
+            .prepared_input = input;
         Ok(())
     }
     pub(crate) fn next_upload_generation(&mut self) -> u64 {
@@ -243,11 +248,16 @@ impl ChannelStore {
                 (work_id(self.state().channel(), authorization), None)
             }
             ChannelRecord::JobAccepted { work_id, .. } if retains(work_id) => (*work_id, None),
-            ChannelRecord::JobResult {
-                work_id,
-                transcript,
-                ..
-            } if retains(work_id) => (*work_id, Some(&transcript[..])),
+            ChannelRecord::JobResult(checked) => {
+                let result = checked.signed().result;
+                if result.outcome == WorkResultOutcome::Cancelled || !retains(&result.work_id) {
+                    return Ok(None);
+                }
+                (
+                    result.work_id,
+                    Some(crate::model::work::rpc_content(result.transcript_content)),
+                )
+            }
             _ => return Ok(None),
         };
         // A step retried late must not replace the tree that holds the result.
@@ -261,7 +271,7 @@ impl ChannelStore {
         let ScopeKind::Work { closure, .. } = &scope.kind else {
             return Err(Error::Denied.into());
         };
-        let tree = job_tree(closure, transcript.map(ContentRef::for_bytes))?;
+        let tree = job_tree(closure, transcript)?;
         match self.state().retained_roots().get(&work) {
             Some(held) if *held == tree.root => Ok(None),
             Some(_) if transcript.is_none() => Err(ChannelStateError::Conflict {
@@ -277,11 +287,13 @@ impl ChannelStore {
         record: &ChannelRecord,
         staged: &StagedTree,
     ) -> Result<ContentRef, WorkStoreError> {
-        if let ChannelRecord::JobResult { transcript, .. } = record {
-            stage(&self.content, &staged.scope, transcript).await?;
+        if let ChannelRecord::JobResult(checked) = record {
+            let object =
+                crate::model::work::rpc_content(checked.signed().result.transcript_content);
+            stage(&self.content, &staged.scope, object, checked.transcript()).await?;
         }
-        for (_, bytes) in &staged.tree.objects {
-            stage(&self.content, &staged.scope, bytes).await?;
+        for (object, bytes) in &staged.tree.objects {
+            stage(&self.content, &staged.scope, *object, bytes).await?;
         }
         Ok(staged.tree.root)
     }
@@ -428,12 +440,9 @@ impl ChannelStore {
                 .map_err(PaidWorkError::from)
                 .map_err(ChannelStateError::from)?;
                 self.state()
-                    .accepted_facts(
-                        self.state()
-                            .job_by_id(work)
-                            .ok_or(ChannelStateError::Malformed)?,
-                        &prepared,
-                    )
+                    .job_by_id(work)
+                    .ok_or(ChannelStateError::Malformed)?
+                    .accepted_facts(self.state().channel(), &prepared)
                     .map_err(ChannelStateError::from)
             }?;
             // Unfinished retained roots contain exactly the admitted input leaves.
@@ -460,123 +469,60 @@ impl ChannelStore {
         Ok(())
     }
 
-    /// Load one retained job only when a caller needs its authenticated bodies.
-    /// Recovery keeps references and reservations, rather than retaining every
-    /// input and transcript in the node's staging/scratch RAM pool.
-    pub async fn load_retained_input(&mut self, work: Digest) -> Result<(), WorkStoreError> {
+    // Evict other retained bodies before charging this read to the same RAM pool.
+    fn retained_job(&mut self, work: Digest) -> Result<Option<&mut JobState>, WorkStoreError> {
         self.check_authority()?;
-        if !self.state().retained_roots().contains_key(&work) {
-            return Ok(());
+        let roots = &self.state.funding.retained_roots;
+        if !roots.contains_key(&work) {
+            return Ok(None);
         }
-        let other = self
-            .state()
-            .retained_roots()
-            .keys()
-            .copied()
-            .filter(|id| *id != work)
-            .collect::<Vec<_>>();
-        for id in other {
-            if let Some(job) = self.state.book.jobs.get_mut(&id) {
+        for id in roots.keys() {
+            if *id != work
+                && let Some(job) = self.state.book.jobs.get_mut(id)
+            {
                 job.prepared_input = bytes::Bytes::new();
                 job.transcript = bytes::Bytes::new();
             }
         }
-        if let Some(job) = self.state.book.jobs.get_mut(&work) {
-            job.transcript = bytes::Bytes::new();
-        }
-        let Some(job) = self.state().job_by_id(work) else {
+        Ok(self.state.book.jobs.get_mut(&work))
+    }
+
+    pub async fn load_retained_input(&mut self, work: Digest) -> Result<(), WorkStoreError> {
+        let store = LocalStore::Disk(self.content.clone());
+        let Some(job) = self.retained_job(work)? else {
             return Ok(());
         };
-        let authorization = *job.authorization();
-        let store = LocalStore::Disk(self.content.clone());
-        if job.prepared_input().is_empty() {
-            let input = read(
+        job.transcript = bytes::Bytes::new();
+        if job.prepared_input.is_empty() {
+            job.prepared_input = read(
                 &store,
                 &Scope::Owner,
-                crate::model::work::rpc_content(authorization.input_content),
+                crate::model::work::rpc_content(job.authorization.input_content),
                 crate::content::MAX_CONTENT_BYTES as u64,
             )
             .await?;
-            self.state.restore_input(work, input)?;
         }
         Ok(())
     }
 
-    /// Ordinary direct commits may need both caches when no input was supplied.
-    pub async fn load_retained_content(&mut self, work: Digest) -> Result<(), WorkStoreError> {
-        self.load_retained_input(work).await?;
-        if !self.state().retained_roots().contains_key(&work) {
-            return Ok(());
-        }
-        let Some(job) = self.state().job_by_id(work) else {
+    /// Read the signed transcript without also holding the retained input.
+    pub async fn load_retained_transcript(&mut self, work: Digest) -> Result<(), WorkStoreError> {
+        let store = LocalStore::Disk(self.content.clone());
+        let Some(job) = self.retained_job(work)? else {
             return Ok(());
         };
-        if job.transcript().is_empty() && job.result().is_some() {
-            let input = PreparedInvocation::from_canonical_bytes(
-                job.prepared_input(),
-                crate::content::MAX_CONTENT_BYTES,
+        job.prepared_input = bytes::Bytes::new();
+        if job.transcript.is_empty()
+            && let Some((result, _)) = job.result()
+        {
+            job.transcript = read(
+                &store,
+                &Scope::Owner,
+                crate::model::work::rpc_content(result.transcript_content),
+                job.authorization.max_transcript_bytes,
             )
-            .map_err(PaidWorkError::from)
-            .map_err(ChannelStateError::from)?;
-            let (_, facts) = self
-                .state()
-                .accepted_facts(job, &input)
-                .map_err(ChannelStateError::from)?;
-            self.load_retained_transcript(work, facts.max_spool_bytes, true)
-                .await?;
+            .await?;
         }
-        Ok(())
-    }
-
-    pub(crate) async fn load_retained_transcript(
-        &mut self,
-        work: Digest,
-        maximum: u64,
-        keep_input: bool,
-    ) -> Result<(), WorkStoreError> {
-        self.check_authority()?;
-        if !self.state().retained_roots().contains_key(&work) {
-            return Ok(());
-        }
-        let retained = self
-            .state()
-            .retained_roots()
-            .keys()
-            .copied()
-            .collect::<Vec<_>>();
-        for id in retained {
-            if let Some(job) = self.state.book.jobs.get_mut(&id) {
-                if id != work {
-                    job.transcript = bytes::Bytes::new();
-                }
-                if !keep_input {
-                    job.prepared_input = bytes::Bytes::new();
-                }
-            }
-        }
-        let Some(job) = self.state().job_by_id(work) else {
-            return Ok(());
-        };
-        if !job.transcript().is_empty() {
-            return Ok(());
-        }
-        let Some((result, _)) = job.result() else {
-            return Ok(());
-        };
-        let reference = crate::model::work::rpc_content(result.transcript_content);
-        let transcript = read(
-            &LocalStore::Disk(self.content.clone()),
-            &Scope::Owner,
-            reference,
-            maximum,
-        )
-        .await?;
-        self.state
-            .book
-            .jobs
-            .get_mut(&work)
-            .ok_or(ChannelStateError::Malformed)?
-            .transcript = transcript;
         Ok(())
     }
 

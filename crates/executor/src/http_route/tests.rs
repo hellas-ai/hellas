@@ -19,6 +19,7 @@ use hellas_fetch::{
     resource::Operation,
     usage::ExchangeReader,
 };
+use hellas_rpc::protocol::invocation::output::SignedOutput;
 use hellas_rpc::{
     Assurance, OutputEventEnvelope, Retention,
     fetch::build_input_events_with_nonce,
@@ -293,7 +294,7 @@ async fn execute(
     job: &Job,
     admission: WorkAdmission,
     progress: PaidProgress,
-) -> Result<Vec<OutputEventEnvelope>, BackendFault> {
+) -> Result<SignedOutput, BackendFault> {
     execute_as(executor, job, job.facts(), admission, progress).await
 }
 async fn execute_as(
@@ -302,7 +303,7 @@ async fn execute_as(
     facts: AdmissionFacts,
     admission: WorkAdmission,
     progress: PaidProgress,
-) -> Result<Vec<OutputEventEnvelope>, BackendFault> {
+) -> Result<SignedOutput, BackendFault> {
     let admitted = job.admitted(facts, admission)?;
     executor.execute_stream(admitted, progress).await
 }
@@ -329,7 +330,7 @@ impl Job {
         self.prepared
             .verify_output(&self.policy, &caller, &provider, events)
             .ok()
-            .map(|verified| verified.output)
+            .map(|verified| verified.into_parts().0)
     }
     /// The output's one signed terminal, which is its last event.
     fn completed_once(&self, events: &[OutputEventEnvelope]) -> InvocationOutput {

@@ -293,8 +293,10 @@ impl NodeStore {
             &policy.invocation_policy,
             input,
         )?;
-        self.accept_checked(a, client_signature, facts, execution, signer, now)
-            .await
+        Ok(self
+            .accept_checked(a, client_signature, facts, execution, signer, now)
+            .await?
+            .0)
     }
 
     pub(crate) async fn accept_checked(
@@ -305,7 +307,7 @@ impl NodeStore {
         execution: super::ExecutionRecord,
         signer: &ProducerSigningKey,
         now: UnixMillis,
-    ) -> Result<Signature, NodeStoreError> {
+    ) -> Result<(Signature, Charge), NodeStoreError> {
         let id = grant_work_id(self.state.network(), &a);
         let policy = self.state.policy_for(&a)?;
         let charge = super::admission::reserve_for_selection(policy, facts.fetch(), &a)?;
@@ -320,7 +322,7 @@ impl NodeStore {
             next.accept(a, client_signature, provider_signature, admission, now)
         })
         .await?;
-        Ok(provider_signature)
+        Ok((provider_signature, charge))
     }
     /// Verify ownership without requiring the proposal's terms to remain current.
     pub(crate) fn authenticate_proposal(

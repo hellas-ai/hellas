@@ -754,10 +754,11 @@ async fn exchange(
     let output = executor.execute(admitted).await?;
     let verified = prepared
         .verify_output(&policy, &buyer.public_key(), &seller.public_key(), &output)?
-        .output;
+        .into_parts()
+        .0;
     Ok(SignedExchange {
         input: input_events,
-        output,
+        output: output.into_events(),
         verified,
         seller: seller.public_key(),
     })

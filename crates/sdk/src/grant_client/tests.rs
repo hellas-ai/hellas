@@ -217,7 +217,10 @@ async fn local_sessions_keep_authenticated_payloads_out_of_every_file() {
     assert_eq!(progress.load(Ordering::SeqCst), 1);
     assert_eq!(f.calls.load(Ordering::SeqCst), 1);
     assert_eq!(session.store_mut().next_nonce().await.unwrap(), 2);
-    assert_eq!(result.events.len(), 2);
+    assert_eq!(
+        hellas_rpc::ContentRef::for_bytes(&result.transcript),
+        hellas_channel::model::work::rpc_content(result.result.transcript_content),
+    );
     session.shutdown().await.unwrap();
     for path in hellas_channel::test_support::all_files(f.root.path()) {
         let bytes = std::fs::read(path).unwrap();
@@ -459,7 +462,10 @@ async fn remote_grant_session_authenticates_an_independent_client_transport() {
         )
         .await
         .unwrap();
-    assert_eq!(result.events.len(), 2);
+    assert_eq!(
+        hellas_rpc::ContentRef::for_bytes(&result.transcript),
+        hellas_channel::model::work::rpc_content(result.result.transcript_content),
+    );
     serve.abort();
     assert!(serve.await.unwrap_err().is_cancelled());
     session.shutdown().await.unwrap();
@@ -480,22 +486,17 @@ async fn completed_jobs_reconcile_ram_before_the_delivery_window_expires() {
     let f = Fixture::with_grant(definition).await;
     let mut session = f.session().await;
     for _ in 0..3 {
-        assert_eq!(
-            session
-                .run(
-                    "chat",
-                    f.input(),
-                    &hellas_channel::test_support::channel::program_content().await,
-                    None,
-                    None,
-                    None,
-                )
-                .await
-                .unwrap()
-                .events
-                .len(),
-            2
-        );
+        session
+            .run(
+                "chat",
+                f.input(),
+                &hellas_channel::test_support::channel::program_content().await,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
     }
     assert_eq!(f.calls.load(Ordering::SeqCst), 3);
     session.shutdown().await.unwrap();

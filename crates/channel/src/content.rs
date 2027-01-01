@@ -203,11 +203,12 @@ pub async fn root(store: &LocalStore, scope: &Scope, id: ContentId) -> Result<by
 
 /// Client-owned sources use explicit Owner object pins.
 pub async fn upload_object(store: &impl ContentStore, bytes: &[u8]) -> Result<ContentRef, Error> {
-    upload_bytes(
-        store,
-        &Scope::Owner,
+    let object = ContentRef::for_bytes(bytes);
+    fill(
+        store
+            .upload(&Scope::Owner, object, Some(object_pin(object)?))
+            .await?,
         bytes,
-        Some(object_pin(ContentRef::for_bytes(bytes))?),
     )
     .await
 }
@@ -230,22 +231,14 @@ pub async fn upload_bytes(
 pub(crate) async fn stage(
     store: &DiskStore,
     scope: &Scope,
+    object: ContentRef,
     bytes: &[u8],
 ) -> Result<ContentRef, Error> {
-    fill(
-        store
-            .stage_output(scope, ContentRef::for_bytes(bytes))
-            .await?,
-        bytes,
-    )
-    .await
+    fill(store.stage_output(scope, object).await?, bytes).await
 }
 
 async fn fill(mut session: UploadSession, bytes: &[u8]) -> Result<ContentRef, Error> {
-    let object = ContentRef::for_bytes(bytes);
-    if session.object() != object {
-        return Err(Error::Invalid("application upload reference"));
-    }
+    let object = session.object();
     if session.complete() {
         return Ok(object);
     }

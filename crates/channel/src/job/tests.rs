@@ -243,7 +243,8 @@ fn signed_failed_terminals_are_authentic_and_never_payable() {
     .sign(&input.request, &fixture::provider_producer(), 1024)
     .unwrap();
     let result =
-        paid_terminal_result(ready.channel(), &authorization, &policy, &input, &events).unwrap();
+        fixture::paid_terminal_result(ready.channel(), &authorization, &policy, &input, &events)
+            .unwrap();
     assert_eq!(result.outcome, WorkResultOutcome::Failed);
     assert!(next_payment(ready.channel(), &authorization, &result, 0).is_err());
 }
@@ -264,7 +265,8 @@ fn verification_accepts_signed_declared_shapes_without_reexecuting_the_program()
     .unwrap();
     let events = fixture::transcript_for(&input.request, &[999, 42]);
     let result =
-        paid_terminal_result(ready.channel(), &authorization, &policy, &input, &events).unwrap();
+        fixture::paid_terminal_result(ready.channel(), &authorization, &policy, &input, &events)
+            .unwrap();
     assert_eq!(result.outcome, WorkResultOutcome::Finished);
     assert!(!result.violates(&authorization));
 }

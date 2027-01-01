@@ -14,6 +14,7 @@ use futures::{FutureExt, future::BoxFuture};
 use hellas_auth::authority::UnixMillis;
 use hellas_auth::{Digest, ProducerSigningKey, PublicKey, Signature};
 use hellas_channel::job::WorkContext;
+use hellas_rpc::protocol::invocation::output::SignedOutput;
 
 use hellas_channel::model::work::{PrivateRecord, encode_transcript};
 use hellas_channel::work::admission::{WorkAdmission, WorkPermit};
@@ -96,7 +97,7 @@ type Run = dyn Fn(
         ),
         WorkAdmission,
         PaidProgress,
-    ) -> BoxFuture<'static, Result<Vec<OutputEventEnvelope>, BackendFault>>
+    ) -> BoxFuture<'static, Result<SignedOutput, BackendFault>>
     + Send
     + Sync;
 
@@ -120,10 +121,8 @@ struct Runtime {
 }
 struct Live {
     authorization: GrantJobAuthorizationV1,
-    policy: GrantPolicy,
     facts: hellas_rpc::protocol::invocation::AdmissionFacts,
     cache: Arc<ResultCache>,
-    prefix: cache::Prefix,
     reserved_ram: usize,
     terminal_read: bool,
     phase: LivePhase,
@@ -221,16 +220,10 @@ enum ExecutionError {
 
 #[derive(Debug, thiserror::Error)]
 enum CompletionError {
-    #[error("provider is not configured")]
-    ProviderUnavailable,
     #[error(transparent)]
     Backend(#[from] BackendFault),
-    #[error("backend transcript differs from the streamed prefix")]
-    Prefix,
     #[error("backend transcript exceeds the signed spool bound")]
     Spool,
-    #[error(transparent)]
-    Grant(#[from] GrantError),
     #[error(transparent)]
     Transcript(#[from] hellas_channel::model::work::PaidWorkError),
     #[error(transparent)]
@@ -610,7 +603,7 @@ impl GrantService {
                     a.grant_id,
                     now,
                 )?;
-                let signature = store
+                let (signature, reserved) = store
                     .accept_checked(a, client_signature, facts, execution, &self.signer, now)
                     .await?;
                 #[cfg(any(test, feature = "test-support"))]
@@ -637,11 +630,9 @@ impl GrantService {
                     id,
                     Live {
                         authorization: a,
-                        policy: policy.clone(),
                         facts,
                         cache,
                         terminal_read: false,
-                        prefix: Default::default(),
                         reserved_ram: reserve,
                         phase: LivePhase::Queued,
                     },
@@ -706,7 +697,7 @@ impl GrantService {
                 let task = tokio::spawn(async move {
                     let _changed = service.node.store.announce();
                     let execution = async {
-                        (service.run)(input.clone(), policy, facts, content, admission, progress)
+                        (service.run)(input.clone(), policy.clone(), facts, content, admission, progress)
                             .await
                     };
                     let execution = std::panic::AssertUnwindSafe(execution).catch_unwind();
@@ -720,7 +711,7 @@ impl GrantService {
                     if let Err(error) = job_content.end().await {
                         tracing::warn!(?id, %error, "grant job content could not be released");
                     }
-                    if let Err(error) = service.finish(id, &input, output).await {
+                    if let Err(error) = service.finish(id, &input, &policy, context, reserved, output).await {
                         tracing::error!(?id, %error, "a grant job's ending could not be saved");
                         let mut held = service.inner.lock().unwrap_or_else(PoisonError::into_inner);
                         if let Some(live) = held.live.get_mut(&id) {
@@ -818,184 +809,113 @@ impl GrantService {
         {
             return Err(BackendFault::caused_by(ExecutionError::OutputBound));
         }
-        live.prefix.push(&event).map_err(BackendFault::caused_by)?;
         body.bytes = next;
         body.events.push(event);
         Ok(())
     }
-    /// Whatever goes wrong here, whoever takes the writer next finds the job
-    /// ended.
     async fn finish(
         &self,
         id: Digest,
         input: &PreparedInvocation,
-        output: Result<Vec<OutputEventEnvelope>, BackendFault>,
+        policy: &GrantPolicy,
+        context: WorkContext,
+        reserved: crate::model::grant::budget::Charge,
+        output: Result<SignedOutput, BackendFault>,
     ) -> Result<(), NodeStoreError> {
+        // Seal the prefix but keep the job's RAM reserved through settlement.
+        let (a, facts) = {
+            let mut held = self
+                .inner
+                .lock()
+                .map_err(|_| NodeStoreError::WriterPoisoned)?;
+            let live = held.live.get_mut(&id).ok_or(GrantError::Unauthorized)?;
+            live.phase = LivePhase::Completing;
+            (live.authorization, live.facts)
+        };
+        let check = || -> Result<_, CompletionError> {
+            let signed = output?;
+            let ram = transcript_ram(&signed);
+            if ram as u64 > facts.max_spool_bytes {
+                return Err(CompletionError::Spool);
+            }
+            let (verified, events) = signed
+                .check(input, &policy.invocation_policy, facts)
+                .map_err(hellas_channel::model::work::PaidWorkError::from)?;
+            let result = hellas_channel::job::terminal_result(id, input, facts, &verified)?;
+            let signature = self
+                .signer
+                .sign_digest(result.digest(context.network, context.channel))?;
+            let observation = accounting::usage(policy, facts, verified.output(), reserved);
+            Ok((
+                observation,
+                Some((events, ram, SignedResult { result, signature })),
+            ))
+        };
+        let (observation, completion) = check().unwrap_or_else(|error| {
+            tracing::warn!(?id, %error, "grant execution did not produce a verified result");
+            (unread_usage(facts.fetch(), reserved), None)
+        });
+
         let mut store = self
             .node
             .store
             .lock()
             .await
             .map_err(|()| NodeStoreError::WriterPoisoned)?;
-        let ended = self.end(&mut store, id, input, output).await;
-        if ended.is_err() {
-            store.abandon(id);
-        }
-        ended
-    }
-    async fn end(
-        &self,
-        store: &mut NodeStore,
-        id: Digest,
-        input: &PreparedInvocation,
-        output: Result<Vec<OutputEventEnvelope>, BackendFault>,
-    ) -> Result<(), NodeStoreError> {
-        store.settle(self.node.now()).await?;
-        let now = self.node.observed_time(store);
-        let (a, phase, observation, completion) = {
+        let ended = async {
+            store.settle(self.node.now()).await?;
+            let now = self.node.observed_time(&store);
+            let phase = store
+                .state()
+                .channel(a.channel_id)
+                .and_then(|c| c.job_book().job_by_id(id))
+                .map(|job| job.phase());
+            let dispatched = matches!(phase, Some(JobPhase::Running | JobPhase::Streaming));
+            // A late result still settles at its verified usage.
+            let completion = completion.filter(|_| dispatched && now <= a.terminal_deadline_ms);
+            if phase == Some(JobPhase::Accepted) {
+                store.release(a.channel_id, id, now).await?;
+            } else if dispatched {
+                let signed = completion.as_ref().map(|(_, _, signed)| signed.clone());
+                let outcome = if signed.as_ref().is_some_and(|s| {
+                    s.result.outcome == hellas_channel::model::work::WorkResultOutcome::Finished
+                }) {
+                    GrantOutcome::Finished
+                } else {
+                    GrantOutcome::Failed
+                };
+                store
+                    .finish(a.channel_id, id, outcome, signed, observation, now)
+                    .await?;
+            }
             let mut held = self
                 .inner
                 .lock()
                 .map_err(|_| NodeStoreError::WriterPoisoned)?;
             let live = held.live.get_mut(&id).ok_or(GrantError::Unauthorized)?;
-            let a = live.authorization;
-            let phase = store
-                .state()
-                .channel(a.channel_id)
-                .and_then(|c| c.job_book().job_by_id(id))
-                .map(|j| j.phase());
-            let verified = if phase
-                .is_some_and(|p| matches!(p, JobPhase::Running | JobPhase::Streaming))
-            {
-                match self.verify_completion(store, live, id, input, output) {
-                    Ok(completion) => Some(completion),
-                    Err(error) => {
-                        tracing::warn!(?id, %error, "grant execution did not produce a verified result");
-                        None
-                    }
+            if let Some((events, ram, signed)) = completion {
+                let mut body = live.cache.lock()?;
+                if body.retained {
+                    body.bytes = ram;
+                    body.events = events;
                 }
+                live.phase = LivePhase::Finished(Box::new(signed));
             } else {
-                None
-            };
-            let reserved = store
-                .state()
-                .admission(a.channel_id, id)
-                .map(|admission| admission.reserved())
-                .unwrap_or_default();
-            let observation = match verified.as_ref() {
-                Some((_, _, output)) => {
-                    accounting::usage(&live.policy, live.facts, output, reserved)
-                }
-                None => unread_usage(live.facts.fetch(), reserved),
-            };
-            // Seal progress before persistence, without holding the RAM lock over I/O.
-            live.phase = LivePhase::Completing;
-            (
-                a,
-                phase,
-                observation,
-                verified.filter(|_| now <= a.terminal_deadline_ms),
-            )
-        };
-        if phase == Some(JobPhase::Accepted) {
-            store.release(a.channel_id, id, now).await?;
-        } else if phase.is_some_and(|p| matches!(p, JobPhase::Running | JobPhase::Streaming)) {
-            // Late output cannot satisfy the deadline, but its verified usage
-            // still settles at the observed value without faulting a healthy route.
-            store
-                .finish(
-                    a.channel_id,
-                    id,
-                    if completion.as_ref().is_some_and(|(_, signed, _)| {
-                        signed.result.outcome
-                            == hellas_channel::model::work::WorkResultOutcome::Finished
-                    }) {
-                        GrantOutcome::Finished
+                live.cache.cancel();
+                live.phase =
+                    LivePhase::Refused(if matches!(phase, Some(JobPhase::Accepted) | None) {
+                        GrantRefusalCode::Released
                     } else {
-                        GrantOutcome::Failed
-                    },
-                    completion.as_ref().map(|(_, signed, _)| signed.clone()),
-                    observation,
-                    now,
-                )
-                .await?;
-        }
-        let mut held = self
-            .inner
-            .lock()
-            .map_err(|_| NodeStoreError::WriterPoisoned)?;
-        let live = held.live.get_mut(&id).ok_or(GrantError::Unauthorized)?;
-        if let Some((events, signed, _)) = completion {
-            let mut body = live.cache.lock()?;
-            if body.retained {
-                body.bytes = transcript_ram(&events);
-                body.events = events;
+                        GrantRefusalCode::Indeterminate
+                    });
             }
-            live.phase = LivePhase::Finished(Box::new(signed));
-        } else {
-            live.cache.cancel();
-            live.phase =
-                LivePhase::Refused(if phase == Some(JobPhase::Accepted) || phase.is_none() {
-                    GrantRefusalCode::Released
-                } else {
-                    GrantRefusalCode::Indeterminate
-                });
+            Ok(())
         }
-        Ok(())
-    }
-    fn verify_completion(
-        &self,
-        store: &NodeStore,
-        live: &Live,
-        id: Digest,
-        input: &PreparedInvocation,
-        output: Result<Vec<OutputEventEnvelope>, BackendFault>,
-    ) -> Result<
-        (
-            Vec<OutputEventEnvelope>,
-            SignedResult,
-            hellas_rpc::protocol::invocation::output::InvocationOutput,
-        ),
-        CompletionError,
-    > {
-        let events = output?;
-        if !live.prefix.matches(&events)? {
-            return Err(CompletionError::Prefix);
+        .await;
+        if ended.is_err() {
+            store.abandon(id);
         }
-        let maximum = live.facts.max_spool_bytes;
-        if transcript_ram(&events) as u64 > maximum
-            || encode_transcript(&events)?.len() as u64 > maximum
-        {
-            return Err(CompletionError::Spool);
-        }
-        let a = &live.authorization;
-        let admission = store
-            .state()
-            .admission(a.channel_id, id)
-            .ok_or(GrantError::Unauthorized)?;
-        let context = WorkContext {
-            network: store.state().network(),
-            channel: a.channel_id.0,
-            client: ChannelClient::recorded(admission.accepted().caller())?.signer(),
-            provider: grant_producer(
-                store
-                    .state()
-                    .provider()
-                    .map_err(|_| CompletionError::ProviderUnavailable)?,
-            )?,
-        };
-        let (result, verified) = hellas_channel::job::admitted_terminal_result(
-            &context,
-            id,
-            &live.policy.invocation_policy,
-            input,
-            &events,
-            live.facts,
-        )?;
-        let signature = self
-            .signer
-            .sign_digest(result.digest(context.network, context.channel))?;
-        Ok((events, SignedResult { result, signature }, verified.output))
+        ended
     }
     fn stream(&self, access: Access, request: StreamResultRequest) -> PaidResultStream {
         let service = self.clone();
@@ -1080,43 +1000,40 @@ impl GrantService {
                     |t| terminal_refusal(id, &t.outcome),
                 ));
         }
-        let end = body
-            .events
-            .len()
-            .saturating_sub(usize::from(live.phase.result().is_some()));
-        let pending = body
-            .events
-            .get(position..end)
-            .ok_or_else(|| refused(GrantRefusalCode::Malformed))?;
-        if let Some(event) = pending.first() {
-            let prefix = encode_transcript(std::slice::from_ref(event))
-                .map_err(|_| refused(GrantRefusalCode::Malformed))?;
-            return Ok((
-                Some(WorkStreamEvent {
-                    outcome: Some(work_stream_event::Outcome::Prefix(prefix)),
-                }),
-                wake_at,
-            ));
-        }
-        if let Some(signed) = live.phase.result() {
+        let Some(event) = body.events.get(position).cloned() else {
+            if position == body.events.len() && live.phase.result().is_none() {
+                return Ok((None, wake_at));
+            }
+            return Err(refused(GrantRefusalCode::Malformed));
+        };
+        let terminal = live
+            .phase
+            .result()
+            .filter(|_| position + 1 == body.events.len())
+            .cloned();
+        if terminal.is_some() {
             live.terminal_read = true;
-            let last = body
-                .events
-                .last()
-                .ok_or_else(|| refused(GrantRefusalCode::Malformed))?;
-            return Ok((
-                Some(WorkStreamEvent {
-                    outcome: Some(work_stream_event::Outcome::Terminal(WorkStreamTerminal {
-                        result: signed.result.encode(),
-                        provider_signature: signed.signature.bytes().to_vec(),
-                        terminal_transcript: encode_transcript(std::slice::from_ref(last))
-                            .map_err(|_| refused(GrantRefusalCode::Malformed))?,
-                    })),
-                }),
-                wake_at,
-            ));
         }
-        Ok((None, wake_at))
+        drop(body);
+        drop(held);
+        drop(store);
+
+        let transcript =
+            encode_transcript(&[event]).map_err(|_| refused(GrantRefusalCode::Malformed))?;
+        let outcome = match terminal {
+            Some(signed) => work_stream_event::Outcome::Terminal(WorkStreamTerminal {
+                result: signed.result.encode(),
+                provider_signature: signed.signature.bytes().to_vec(),
+                terminal_transcript: transcript,
+            }),
+            None => work_stream_event::Outcome::Prefix(transcript),
+        };
+        Ok((
+            Some(WorkStreamEvent {
+                outcome: Some(outcome),
+            }),
+            wake_at,
+        ))
     }
     // A poisoned writer cannot be used again, but its task handles still own
     // physical invocations and must be joined during shutdown.

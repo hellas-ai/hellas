@@ -382,7 +382,7 @@ async fn twelve_mib_compute_input_retries_accepts_reopens_and_reuses_verified_co
     .await
     .unwrap();
     node.finish_recovery().await.unwrap();
-    channel.load_retained_content(work).await.unwrap();
+    channel.load_retained_input(work).await.unwrap();
     assert_eq!(
         channel.state().job_by_id(work).unwrap().prepared_input(),
         bytes

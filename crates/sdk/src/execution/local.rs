@@ -140,16 +140,17 @@ pub(crate) async fn run(
     )
     .await?
     .map_err(|fault| ExecutionError::Local(fault.to_string()))?;
-    let verified = prepared
-        .verify_admitted_output(policy, facts, &key, &events)
+    let (verified, _) = events
+        .check(&prepared, policy, facts)
         .map_err(JobError::from)?;
     if let Some(observe) = observers.verified {
-        observe(policy, facts, &verified.output);
+        observe(policy, facts, verified.output());
     }
+    let (output, transcript) = verified.into_parts();
     Ok(Completed {
         work_id,
-        output: verified.output,
-        transcript: verified.transcript_bytes,
+        output,
+        transcript,
         provider_key: key,
         paid: None,
         live: None,

@@ -1,6 +1,7 @@
 use super::principal;
 use crate::work::{admission::*, *};
 use hellas_fetch::http::HttpResponseEvent;
+use hellas_rpc::protocol::invocation::output::SignedOutput;
 use hellas_rpc::{fetch::*, output::*};
 use std::sync::{
     Arc,
@@ -33,21 +34,10 @@ impl Completion {
 
 #[derive(Clone)]
 pub enum Reply {
-    Events {
-        prefixes: Vec<OutputEvent>,
-        replacement: Option<Vec<OutputEvent>>,
-    },
-    Failure {
-        panic: bool,
-    },
+    Events(Vec<OutputEvent>),
+    Failure { panic: bool },
 }
 impl Reply {
-    pub fn events(prefixes: Vec<OutputEvent>) -> Self {
-        Self::Events {
-            prefixes,
-            replacement: None,
-        }
-    }
     /// `count` events of an HTTP answer: its head, then `text` as each body chunk.
     pub fn text(text: &str, count: usize) -> Self {
         use base64::Engine as _;
@@ -58,7 +48,7 @@ impl Reply {
                 base64: base64::engine::general_purpose::STANDARD.encode(text),
             }))
         }));
-        Self::events(events)
+        Self::Events(events)
     }
     pub fn http(status: u16, content_type: &str, body: &str) -> Vec<OutputEvent> {
         use base64::Engine as _;
@@ -76,21 +66,12 @@ impl Reply {
         .map(|event| OutputEvent::Adaptor(AdaptorEvent::Http(event)))
         .collect()
     }
-    pub fn usage(status: u16, rewrite: bool) -> Self {
-        Self::Events {
-            prefixes: Self::http(
-                status,
-                "application/json",
-                r#"{"usage":{"prompt_tokens":3,"completion_tokens":2}}"#,
-            ),
-            replacement: rewrite.then(|| {
-                Self::http(
-                    status,
-                    "application/json",
-                    r#"{"usage":{"prompt_tokens":3,"completion_tokens":1}}"#,
-                )
-            }),
-        }
+    pub fn usage(status: u16) -> Self {
+        Self::Events(Self::http(
+            status,
+            "application/json",
+            r#"{"usage":{"prompt_tokens":3,"completion_tokens":2}}"#,
+        ))
     }
 }
 
@@ -148,14 +129,14 @@ impl WorkBackend for Backend {
     async fn execute(
         &self,
         input: Admitted<hellas_rpc::protocol::invocation::PreparedInvocation>,
-    ) -> Result<Vec<hellas_rpc::OutputEventEnvelope>, BackendFault> {
+    ) -> Result<SignedOutput, BackendFault> {
         self.execute_stream(input, Arc::new(|_| Ok(()))).await
     }
     async fn execute_stream(
         &self,
         prepared: Admitted<hellas_rpc::protocol::invocation::PreparedInvocation>,
         progress: PaidProgress,
-    ) -> Result<Vec<hellas_rpc::OutputEventEnvelope>, BackendFault> {
+    ) -> Result<SignedOutput, BackendFault> {
         use hellas_rpc::protocol::invocation::{
             fetch as invocation_fetch, output as invocation_output,
         };
@@ -217,11 +198,7 @@ impl WorkBackend for Backend {
             if let Some(inspect) = self.inspect {
                 inspect(&request);
             }
-            let Reply::Events {
-                prefixes,
-                replacement,
-            } = &self.reply
-            else {
+            let Reply::Events(prefixes) = &self.reply else {
                 self.started.notify_one();
                 self.finish.wait().await;
                 assert!(
@@ -255,18 +232,6 @@ impl WorkBackend for Backend {
                 offset += bytes.len() as u64;
                 payloads.push(payload);
             }
-            if let Some(events) = replacement {
-                payloads = events
-                    .iter()
-                    .map(|event| encode_fetch_event_payload(event).unwrap())
-                    .collect();
-                stream = invocation_output::OutputStream::new(
-                    &prepared.request,
-                    &self.signer,
-                    limits.max_output_bytes as usize,
-                )
-                .unwrap();
-            }
             invocation_fetch::output(
                 &payloads,
                 &hellas_rpc::fetch::encode_http_terminal(hellas_rpc::output::HttpFraming::Length)
@@ -286,7 +251,7 @@ impl WorkBackend for Backend {
         } else {
             self.finish.wait().await;
         }
-        Ok(stream.finish(&output, 1024).unwrap())
+        Ok(stream.finish(output, 1024).unwrap())
     }
 
     fn try_admit(

@@ -186,8 +186,7 @@ impl ChannelStore {
         {
             return Err(ChannelStateError::Malformed.into());
         }
-        self.state.restore_input(work_id, bytes.into())?;
-        Ok(())
+        self.reattach_input(work_id, bytes.into())
     }
 
     /// What the database holds of this channel, for a test to compare with
@@ -233,49 +232,15 @@ impl ChannelStore {
         record: ChannelRecord,
         verifier: &V,
     ) -> impl std::future::Future<Output = Result<&'a Channel, WorkStoreError>> {
-        self.commit_with_input(record, None, verifier)
-    }
-
-    pub(crate) fn commit_with_input<'a, V: SigVerifier>(
-        &'a mut self,
-        record: ChannelRecord,
-        supplied: Option<&'a PreparedInvocation>,
-        verifier: &V,
-    ) -> impl std::future::Future<Output = Result<&'a Channel, WorkStoreError>> {
         // Own the validated candidate and content I/O here rather than in every
         // setup/settlement poll frame.
         Box::pin(async move {
             self.check_authority()?;
-            if let ChannelRecord::JobResult { work_id, .. }
-            | ChannelRecord::ResultVerified { work_id } = &record
-            {
-                if let Some(input) = supplied {
-                    let job = self
-                        .state()
-                        .job_by_id(*work_id)
-                        .ok_or(ChannelStateError::Malformed)?;
-                    let (_, facts) = self
-                        .state()
-                        .accepted_facts(job, input)
-                        .map_err(ChannelStateError::from)?;
-                    if self.state().retained_roots().contains_key(work_id)
-                        && let Some(job) = self.state.book.jobs.get_mut(work_id)
-                    {
-                        job.prepared_input = bytes::Bytes::new();
-                    }
-                    if matches!(record, ChannelRecord::ResultVerified { .. }) {
-                        self.load_retained_transcript(*work_id, facts.max_spool_bytes, false)
-                            .await?;
-                    }
-                } else {
-                    self.load_retained_content(*work_id).await?;
-                }
-            }
             let staged = self.prepare_tree(&record)?;
             // Applied to a copy first: a step the rules refuse must leave
             // neither the database nor the state touched.
             let mut next = self.state.clone();
-            let applied = next.apply(&record, supplied, verifier)?;
+            let applied = next.apply(&record, verifier)?;
             if applied == Applied::Redundant && staged.is_none() {
                 return Ok(&self.state);
             }

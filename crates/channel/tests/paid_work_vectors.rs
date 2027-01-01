@@ -1146,7 +1146,7 @@ fn digest_preimages_are_reproducible_by_hand() {
 
 /// One signed transcript, for a request nothing else here uses.
 fn spool_transcript() -> Vec<hellas_rpc::OutputEventEnvelope> {
-    fixture::transcript_for(&fixture::invocation_request(1), &[5, 6, 7])
+    fixture::transcript_for(&fixture::invocation_request(1), &[5, 6, 7]).into_events()
 }
 
 /// A spooled transcript comes back as the events that were spooled.

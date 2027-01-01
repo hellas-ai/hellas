@@ -7,9 +7,7 @@
 //! one intended.
 
 use hellas_channel::test_support::channel as fixture;
-use hellas_channel::test_support::channel::{
-    client, network, payload_at, provider, transcript_for as transcript_of,
-};
+use hellas_channel::test_support::channel::{client, network, payload_at, provider};
 use hellas_private::StoreLocation;
 use hellas_rpc::protocol::invocation::{InvocationRequest, PreparedInvocation};
 
@@ -134,7 +132,7 @@ fn terminal_result(
     authorization: &WorkAuthorization,
     events: &[OutputEventEnvelope],
 ) -> Result<WorkResult, PaidWorkError> {
-    hellas_channel::job::paid_terminal_result(
+    fixture::paid_terminal_result(
         channel,
         authorization,
         &fixture::work_policy(),
@@ -199,14 +197,9 @@ fn job_for(channel: &PaidChannel, worker: Side, nonce: u64, price: u64, credited
         fixture::PROMPT_TOKENS,
         Digest::from_bytes([0x77; 32]),
     );
-    let result = hellas_channel::job::paid_terminal_result(
-        channel,
-        &authorization,
-        &policy,
-        &input,
-        &transcript,
-    )
-    .unwrap();
+    let result =
+        fixture::paid_terminal_result(channel, &authorization, &policy, &input, &transcript)
+            .unwrap();
     let (certificate, binding) = match next_payment(channel, &authorization, &result, credited) {
         Ok(payment) => payment,
         Err(error) => panic!("the fixture payment builds: {error}"),
@@ -217,7 +210,7 @@ fn job_for(channel: &PaidChannel, worker: Side, nonce: u64, price: u64, credited
         work_id,
         consents: Side::ALL.map(|side| channel.job_consent(work_id, side)),
         result,
-        transcript,
+        transcript: transcript.into_events(),
         binding,
         certificate,
     }
@@ -237,7 +230,7 @@ fn ephemeral_job_at(channel: &PaidChannel, nonce: u8, credited: u64) -> Job {
     )
     .unwrap();
     let work_id = work_id(channel, &authorization);
-    let result = hellas_channel::job::paid_terminal_result(
+    let result = fixture::paid_terminal_result(
         channel,
         &authorization,
         &fixture::fetch_policy(),
@@ -252,7 +245,7 @@ fn ephemeral_job_at(channel: &PaidChannel, nonce: u8, credited: u64) -> Job {
         work_id,
         consents: Side::ALL.map(|side| channel.job_consent(work_id, side)),
         result,
-        transcript,
+        transcript: transcript.into_events(),
         binding,
         certificate,
     }
@@ -284,13 +277,16 @@ impl Job {
     }
 
     fn result_record(&self, channel: &PaidChannel) -> ChannelRecord {
-        ChannelRecord::JobResult {
-            work_id: self.work_id,
-            result: self.result,
-            provider_signature: party_signer(self.authorization.worker)
-                .sign(payload(result_digest(channel, &self.result))),
-            transcript: spool(&self.transcript).into(),
-        }
+        let input =
+            PreparedInvocation::from_canonical_bytes(&self.input, self.input.len()).unwrap();
+        fixture::result_record(
+            channel,
+            &self.authorization,
+            &input,
+            &self.transcript,
+            self.result,
+            &party_signer(self.authorization.worker),
+        )
     }
 
     fn paid(&self, channel: &PaidChannel) -> ChannelRecord {
@@ -340,9 +336,6 @@ async fn client_sequence(channel: &PaidChannel, job: &Job) -> Vec<ChannelRecord>
         job.accepted(),
         cursor_at(RECEIPT_HEIGHT),
         job.result_record(channel),
-        ChannelRecord::ResultVerified {
-            work_id: job.work_id,
-        },
         job.paid(channel),
     ]
 }
@@ -614,25 +607,6 @@ async fn transcript_result_binding_and_restart_recovery() {
     )
     .await;
 
-    let other_tr = transcript_of(&invocation_request(1), &[201, 202, 203]);
-    let mut alt = job.result;
-    let mut bytes = alt.canonical_output_digest.into_bytes();
-    bytes[0] ^= 1;
-    alt.canonical_output_digest = Digest::from_bytes(bytes);
-    for (result, tr) in [(job.result, other_tr), (alt, job.transcript.clone())] {
-        let provider_signature = provider().sign(payload(result_digest(&ch, &result)));
-        let rec = ChannelRecord::JobResult {
-            work_id: job.work_id,
-            result,
-            provider_signature,
-            transcript: spool(&tr).into(),
-        };
-        let err = commit_with_content(&mut s, rec, &v).await;
-        assert!(matches!(
-            ch_err(err),
-            ChannelStateError::WrongChannel { .. }
-        ));
-    }
     commit_with_content(&mut s, job.result_record(&ch), &v)
         .await
         .unwrap();
@@ -640,10 +614,12 @@ async fn transcript_result_binding_and_restart_recovery() {
     drop(s);
 
     let mut rec = open(dir.path(), Side::B).await;
-    rec.load_retained_content(job.work_id).await.unwrap();
+    rec.load_retained_input(job.work_id).await.unwrap();
     let active = rec.state().jobs().next().unwrap();
     assert_eq!(active.phase(), JobPhase::Ready);
     assert_eq!(active.prepared_input(), bundle_bytes(1).as_slice());
+    rec.load_retained_transcript(job.work_id).await.unwrap();
+    let active = rec.state().job_by_id(job.work_id).unwrap();
     let events = decode_transcript(active.transcript(), 1 << 20).unwrap();
     assert_eq!(
         terminal_result(&ch, &job.authorization, &events),
@@ -738,40 +714,14 @@ async fn deadlines_cursor_and_verdict_gates() {
     let (_d, mut s) = open_tmp(ch.clone(), Side::A).await;
     commit_all(&mut s, &[job.proposed(), job.accepted()]).await;
     advance(&mut s, dl.terminal.get()).await;
-    let verified = ChannelRecord::ResultVerified {
-        work_id: job.work_id,
-    };
-    commit_all(&mut s, &[job.result_record(&ch), verified]).await;
+    commit_all(&mut s, &[job.result_record(&ch)]).await;
     advance(&mut s, dl.payment.get()).await;
     commit_all(&mut s, &[job.paid(&ch)]).await;
 
-    // Verdict role/phase gate + payment deadline.
-    let (_d, mut ps) = open_tmp(ch.clone(), Side::B).await;
-    commit_all(&mut ps, &provider_sequence(&ch, &job).await[..4]).await;
-    let ver = ChannelRecord::ResultVerified {
-        work_id: job.work_id,
-    };
-    assert!(matches!(
-        commit_with_content(&mut ps, ver.clone(), &v).await,
-        Err(WorkStoreError::Channel(ChannelStateError::WrongRole { .. }))
-    ));
+    // Delivery verifies in the same step. The payment deadline still applies.
     let cseq = client_sequence(&ch, &job).await;
     let (_d, mut cs) = open_tmp(ch.clone(), Side::A).await;
-    commit_all(&mut cs, &cseq[..3]).await;
-    assert!(matches!(
-        commit_with_content(&mut cs, ver.clone(), &v).await,
-        Err(WorkStoreError::Channel(
-            ChannelStateError::WrongPhase { .. }
-        ))
-    ));
-    commit_all(&mut cs, &cseq[3..4]).await;
-    assert!(
-        commit_with_content(&mut cs, job.paid(&ch), &v)
-            .await
-            .is_err()
-    );
-    commit_all(&mut cs, &cseq[4..5]).await;
-    commit_with_content(&mut cs, ver, &v).await.unwrap();
+    commit_all(&mut cs, &cseq[..4]).await;
     assert_eq!(
         cs.state().jobs().next().map(JobState::phase),
         Some(JobPhase::Verified)

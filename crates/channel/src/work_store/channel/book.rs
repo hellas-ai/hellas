@@ -2,8 +2,7 @@
 use super::funding::{Clock, JobAuthorization, JobOutcome};
 use super::*;
 
-/// Job lifecycle shared by the channel and authority stores. Each store
-/// checks signatures and funding before it can publish a transition.
+/// Job lifecycle shared by the channel and authority stores.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobBook<F: Funding> {
     pub pending_proposal: Option<Digest>,
@@ -193,11 +192,11 @@ impl<F: Funding> JobBook<F> {
     }
     pub fn record_result(
         &mut self,
-        id: Digest,
-        result: F::Result,
+        result: WorkResult,
         signature: F::Signature,
         transcript: bytes::Bytes,
     ) -> Result<Applied, ChannelStateError> {
+        let id = result.work_id;
         if self.indeterminate.contains(&id) {
             return Err(ChannelStateError::Indeterminate);
         }
@@ -207,6 +206,9 @@ impl<F: Funding> JobBook<F> {
             result: Box::new((result, signature)),
         };
         job.stage = match job.stage {
+            JobStage::Accepted(consent) if result.outcome != WorkResultOutcome::Failed => {
+                JobStage::Verified(answer(consent))
+            }
             JobStage::Accepted(consent) | JobStage::Running(consent) => {
                 JobStage::Ready(answer(consent))
             }
@@ -214,18 +216,6 @@ impl<F: Funding> JobBook<F> {
             _ => return Err(job.wrong_phase("recording a result")),
         };
         job.transcript = transcript;
-        Ok(Applied::Changed)
-    }
-    pub(in crate::work_store) fn mark_verified(
-        &mut self,
-        id: Digest,
-    ) -> Result<Applied, ChannelStateError> {
-        let job = self.open_job_mut(id, "recording a verified result")?;
-        job.stage = match &job.stage {
-            JobStage::Verified(_) => return Ok(Applied::Redundant),
-            JobStage::Ready(answer) => JobStage::Verified(answer.clone()),
-            _ => return Err(job.wrong_phase("recording a verified result")),
-        };
         Ok(Applied::Changed)
     }
     pub(in crate::work_store) fn release(

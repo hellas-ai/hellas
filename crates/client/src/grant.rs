@@ -36,7 +36,7 @@ pub mod test_hook {
 use crate::ProviderTrustAnchor;
 pub use crate::{PinnedOffer, UnpinnedOffer};
 use commonware_runtime::Clock as _;
-use futures::{StreamExt, stream::BoxStream};
+use futures::{FutureExt, StreamExt, stream::BoxStream};
 use hellas_auth::{
     Digest, ProducerSigningKey, PublicKey, Signature,
     authority::{GrantId, PrincipalId, UnixMillis},
@@ -46,12 +46,10 @@ use hellas_authority::model::grant::records::{
 };
 use hellas_channel::work_store::{JobBook, channel::funding::GrantFunding};
 use hellas_kernel::NetworkId;
-use hellas_rpc::protocol::invocation::{
-    InvocationPolicy, PreparedInvocation, output::StreamVerifier,
-};
+use hellas_rpc::protocol::invocation::{InvocationPolicy, PreparedInvocation, VerifiedOutput};
 use hellas_rpc::{ContentRef, protocol::content::encode_reference};
 use hellas_rpc::{
-    OutputEventEnvelope, ProviderEnrollmentBundle,
+    ProviderEnrollmentBundle,
     pb::work::{
         AcceptWorkRequest, AcceptWorkResponse, CancelWorkRequest, CancelWorkResponse,
         GetStandingRequest, GetStandingResponse, GrantRefusalCode, GrantTerminalMetadata,
@@ -74,7 +72,8 @@ use {
     hellas_authority::grant_service::GrantService,
     hellas_authority::grant_service::GrantWork,
     hellas_authority::work_store::grant::{
-        GrantClientStore, GrantWorkStatus, NodeStoreError, SignedResult,
+        AcceptedGrant, CheckedGrant, GrantClientStore, GrantWorkStatus, NodeStoreError,
+        SignedResult,
     },
     hellas_channel::work::PaidProgress,
 };
@@ -185,10 +184,6 @@ pub enum GrantProtocolError {
     FrameBound,
     #[error("expected one terminal envelope")]
     TerminalCount,
-    #[error("terminal transcript exceeds signed spool bound")]
-    SpoolBound,
-    #[error("event after terminal")]
-    AfterTerminal,
     #[error("unexpected grant stream event")]
     StreamEvent,
     #[error("stream ended without result")]
@@ -209,8 +204,6 @@ pub enum GrantProtocolError {
     TerminalIdentity,
     #[error("wrong prefix event kind")]
     PrefixKind,
-    #[error("output exceeds its signed resource bounds")]
-    OutputBound,
 }
 
 type Result<T> = std::result::Result<T, GrantClientError>;
@@ -815,9 +808,8 @@ pub struct GrantWorkResult {
     /// Provider co-signature over the accepted work identity.
     pub acceptance_signature: Signature,
     pub result: WorkResult,
-    /// The verified signed transcript; `result.transcript_content` names
-    /// its canonical encoding.
-    pub events: Vec<OutputEventEnvelope>,
+    /// The canonical signed transcript named by `result.transcript_content`.
+    pub transcript: Vec<u8>,
     pub output: hellas_rpc::protocol::invocation::output::InvocationOutput,
     pub provider_key: PublicKey,
     /// Provider signature over the channel-bound result.
@@ -1213,25 +1205,15 @@ impl GrantSession {
         let (policy, id, link, finish_by) = self
             .admit(selection, &input, content, hints, proposed, tracker)
             .await?;
-        let acceptance_signature = self
+        let job = self
             .store
-            .book()
-            .await?
-            .job_by_id(id)
-            .and_then(|job| job.provider_signature())
-            .ok_or(GrantProtocolError::AcceptanceIdentity)?;
-        let facts = self
-            .store
-            .accepted_facts(id, &policy.invocation_policy, &input)
+            .accepted_job(id, policy.invocation_policy, input)
             .await?;
         Ok(GrantDelivery {
-            facts,
-            policy,
+            job,
             id,
             link,
             finish_by,
-            acceptance_signature,
-            input,
             channel: self.store.channel().id,
             target: self.target.clone(),
             context: self.options.context.clone(),
@@ -1249,26 +1231,25 @@ impl GrantSession {
             facts,
             observe,
             policy,
-            input,
-            result,
+            verified,
+            checked,
+            acceptance_signature,
+            producer,
         } = completed;
-        self.store
-            .complete(
-                result.work_id,
-                &policy.invocation_policy,
-                &input,
-                &result.events,
-                SignedResult {
-                    result: result.result,
-                    signature: result.result_signature,
-                },
-                self.now(),
-            )
-            .await?;
+        let signed = self.store.complete(checked, self.now()).await?;
         if let Some(observe) = observe {
-            observe(&policy.invocation_policy, facts, &result.output);
+            observe(&policy, facts, verified.output());
         }
-        Ok(result)
+        let (output, transcript) = verified.into_parts();
+        Ok(GrantWorkResult {
+            work_id: signed.result.work_id,
+            acceptance_signature,
+            result: signed.result,
+            transcript,
+            output,
+            provider_key: producer,
+            result_signature: signed.signature,
+        })
     }
 
     /// Propose, have accepted and open delivery. The returned instant bounds
@@ -1506,17 +1487,14 @@ impl GrantSession {
 /// Accepted work owns its stream and verification state while the session
 /// admits another proposal. Completion only borrows the session to record it.
 pub struct GrantDelivery {
-    policy: GrantPolicy,
+    job: AcceptedGrant,
     id: Digest,
     link: Link,
     /// The delivery's one deadline: the signed terminal deadline plus grace
     /// for the provider to report it.
     finish_by: SystemTime,
-    acceptance_signature: Signature,
-    input: PreparedInvocation,
     channel: ChannelId,
     target: GrantTarget,
-    facts: hellas_rpc::protocol::invocation::AdmissionFacts,
     context: Arc<commonware_runtime::tokio::Context>,
     /// Bounds the cancellation exchange, like every control call.
     control_timeout: Duration,
@@ -1524,9 +1502,11 @@ pub struct GrantDelivery {
 pub struct GrantCollected {
     facts: hellas_rpc::protocol::invocation::AdmissionFacts,
     observe: Option<crate::work::VerifiedExecution>,
-    policy: GrantPolicy,
-    input: PreparedInvocation,
-    result: GrantWorkResult,
+    policy: InvocationPolicy,
+    verified: VerifiedOutput,
+    checked: CheckedGrant,
+    acceptance_signature: Signature,
+    producer: PublicKey,
 }
 /// Resolves when the caller stops wanting a result.
 pub type Stop = futures::future::Shared<futures::future::BoxFuture<'static, ()>>;
@@ -1564,7 +1544,6 @@ pub async fn collect_or_cancel<T, E>(
 #[cfg(test)]
 #[tokio::test]
 async fn disconnect_preserves_verified_delivery_and_waits_for_confirmation_on_error() {
-    use futures::FutureExt;
     use std::future::{pending, ready};
     let stop = ready(()).boxed().shared();
     let error = || ready(Err::<(), _>("delivery"));
@@ -1602,15 +1581,12 @@ impl GrantDelivery {
         cancel: Option<&Stop>,
     ) -> Result<GrantCollected> {
         let Self {
-            policy,
+            job,
             id,
             link,
             finish_by,
-            acceptance_signature,
-            input,
             channel,
             target,
-            facts,
             context,
             control_timeout,
         } = self;
@@ -1628,14 +1604,9 @@ impl GrantDelivery {
         }
         let delivered = async {
             let mut stream = link.stream(delivery).await?;
-            let mut verifier = StreamVerifier::new(
-                input.request.clone(),
-                producer,
-                facts.max_transcript_payload_bytes as usize,
-            )?;
-            let mut seen = 0u64;
-            let mut captured_bytes = 9u64;
-            let mut captured_heap = 0u64;
+            let mut verifier = job.stream()?;
+            let facts = job.facts();
+            let acceptance_signature = job.acceptance();
             // Compute may remain silent throughout compilation and execution.
             while let Some(event) = stream.next().await {
                 let event = event?;
@@ -1648,33 +1619,11 @@ impl GrantDelivery {
                         for event in decode_transcript(&bytes, facts.max_spool_bytes as usize)
                             .map_err(GrantClientError::from)?
                         {
-                            seen += 1;
-                            captured_bytes = captured_bytes.saturating_add(
-                                hellas_rpc::canonical_dag_cbor(&event)?.len() as u64,
-                            );
-                            captured_heap = captured_heap.saturating_add(
-                                event
-                                    .retained_heap_bytes()
-                                    .and_then(|n| {
-                                        n.checked_add(
-                                            4 * std::mem::size_of::<OutputEventEnvelope>(),
-                                        )
-                                    })
-                                    .map(|n| n as u64)
-                                    .unwrap_or(u64::MAX),
-                            );
-                            if seen >= facts.max_output_events
-                                || captured_bytes > facts.max_spool_bytes
-                                || captured_heap > facts.max_spool_bytes
-                            {
-                                return Err(GrantProtocolError::OutputBound.into());
-                            }
-                            verifier.push(event.clone())?;
-                            if verifier.terminal_seen() {
-                                return Err(GrantProtocolError::PrefixKind.into());
-                            }
+                            let prefix = verifier
+                                .push(event)?
+                                .ok_or(GrantProtocolError::PrefixKind)?;
                             if let Some(progress) = &progress {
-                                progress(event).map_err(GrantClientError::from)?;
+                                progress(prefix).map_err(GrantClientError::from)?;
                             }
                         }
                     }
@@ -1701,19 +1650,18 @@ impl GrantDelivery {
                                     .map_err(GrantClientError::from)?,
                             ),
                         };
-                        if stream.next().await.transpose()?.is_some() {
-                            return Err(GrantProtocolError::AfterTerminal.into());
-                        }
-                        let (_, events) = verifier.finish()?;
-                        let output = input
-                            .verify_admitted_output(
-                                &policy.invocation_policy,
-                                facts,
-                                &producer,
-                                &events,
-                            )?
-                            .output;
-                        return Ok((signed, events, output));
+                        let (checked, verified, policy) = job.finish(verifier, signed)?;
+                        // The trailer only closes the RPC span, so take it if it is here.
+                        let _ = stream.next().now_or_never();
+                        return Ok(GrantCollected {
+                            facts,
+                            observe,
+                            policy,
+                            verified,
+                            checked,
+                            acceptance_signature,
+                            producer,
+                        });
                     }
                     Some(work_stream_event::Outcome::Refused(refusal)) => {
                         return Err(refusal_error(&refusal, Some((&target, channel, id)))?);
@@ -1729,30 +1677,15 @@ impl GrantDelivery {
                 .cancel_work(channel, id, &context, control_timeout)
                 .await)
         };
-        let (signed, events, output) = tokio::select! {
+        tokio::select! {
             biased;
             result = collect_or_cancel(delivered, cancel, cancellation) => {
-                result?.ok_or(GrantClientError::Cancelled)?
+                result?.ok_or(GrantClientError::Cancelled)
             }
-            () = context.sleep_until(finish_by) => return Err(GrantClientError::Timeout {
+            () = context.sleep_until(finish_by) => Err(GrantClientError::Timeout {
                 operation: "Work/StreamResult",
             }),
-        };
-        Ok(GrantCollected {
-            facts,
-            observe,
-            policy,
-            input,
-            result: GrantWorkResult {
-                work_id: id,
-                acceptance_signature,
-                result: signed.result,
-                events,
-                output,
-                provider_key: producer,
-                result_signature: signed.signature,
-            },
-        })
+        }
     }
 }
 

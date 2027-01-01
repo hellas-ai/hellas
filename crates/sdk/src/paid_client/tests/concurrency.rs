@@ -3,6 +3,7 @@ use crate::test_support::{BODY, PRICE, PaidFixture};
 use hellas_channel::work::{Admitted, BackendFault, WorkBackend, admission::WorkPermit};
 use hellas_channel::work_close::CloseChannel as _;
 use hellas_rpc::output::OutputEvent;
+use hellas_rpc::protocol::invocation::output::SignedOutput;
 use hellas_rpc::services::work::Work;
 use tokio::sync::{Mutex, Semaphore, mpsc};
 
@@ -25,10 +26,7 @@ impl WorkBackend for Controlled {
     ) -> std::result::Result<WorkPermit, BackendFault> {
         self.backend.try_admit(backend, _caller)
     }
-    async fn execute(
-        &self,
-        input: Admitted,
-    ) -> std::result::Result<Vec<hellas_rpc::OutputEventEnvelope>, BackendFault> {
+    async fn execute(&self, input: Admitted) -> std::result::Result<SignedOutput, BackendFault> {
         let index = self.sequence.fetch_add(1, Ordering::SeqCst);
         self.started.send(index).unwrap();
         self.gates[index].acquire().await.unwrap().forget();
@@ -47,8 +45,7 @@ impl WorkBackend for Controlled {
                 OutputStream::new(&prepared.request, &self.backend.signer, 65536)
                     .unwrap()
                     .fail(FailureReason::Execution)
-                    .unwrap()
-                    .1,
+                    .unwrap(),
             );
         }
         self.backend.execute(input).await

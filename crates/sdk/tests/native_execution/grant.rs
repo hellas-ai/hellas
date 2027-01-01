@@ -141,7 +141,7 @@ async fn granted_compute_executes_through_the_native_facade() {
     )
     .await
     .unwrap();
-    let Some(hellas_sdk::execution::ExecutionResult::Grant(result)) = result.live else {
+    let Some(hellas_sdk::execution::ExecutionResult::Grant { .. }) = result.live else {
         panic!("grant result")
     };
     assert_eq!(result.output.artifacts[0].bytes.as_bytes(), &[0]);
@@ -205,23 +205,31 @@ async fn local_grant_session_executes_without_http() {
     )
     .await
     .unwrap();
-    let Some(hellas_sdk::execution::ExecutionResult::Grant(result)) = result.live else {
+    let Some(hellas_sdk::execution::ExecutionResult::Grant {
+        acceptance_signature,
+        result: signed,
+        result_signature,
+    }) = result.live
+    else {
         panic!("grant result")
     };
     hellas_auth::signature::verify_digest_signature(
         &result.provider_key,
-        &result.acceptance_signature,
+        &acceptance_signature,
         result.work_id,
     )
     .unwrap();
     hellas_auth::signature::verify_digest_signature(
         &result.provider_key,
-        &result.result_signature,
-        result.result.digest(network(), session.channel().0),
+        &result_signature,
+        signed.digest(network(), session.channel().0),
     )
     .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(result.events.len(), 2);
+    assert_eq!(
+        hellas_rpc::ContentRef::for_bytes(&result.transcript),
+        hellas_channel::model::work::rpc_content(signed.transcript_content),
+    );
     assert!(attempt.inspect().unwrap().result_available);
     // Restart after receipt commit but before the caller acknowledges delivery.
     drop(attempt);

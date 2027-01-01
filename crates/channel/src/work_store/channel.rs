@@ -14,8 +14,8 @@ use hellas_kernel::{
 
 use crate::model::work::{
     CreditLedger, PaidChannel, PaidWorkError, PaymentBindingV1, PrivateRecord as _,
-    WorkAuthorization, WorkResult, WorkResultOutcome, decode_transcript, payment_binding_digest,
-    result_digest, signing_hash, work_id,
+    WorkAuthorization, WorkResult, WorkResultOutcome, payment_binding_digest, result_digest,
+    signing_hash, work_id,
 };
 use crate::work_store::Role;
 use crate::work_store::setup::SetupOrigin;
@@ -216,7 +216,7 @@ pub enum JobPhase {
     Running,
     /// Live output may leave; delivery credit is reserved before terminal.
     Streaming,
-    /// A signed terminal result exists.
+    /// A provider has a result to release, or a buyer has an unpaid failure.
     Ready,
     /// The client authenticated the provider's result and declared stop rule.
     /// Client-only.
@@ -291,7 +291,7 @@ pub enum JobStage<F: Funding = PaymentFunding> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobAnswer<F: Funding = PaymentFunding> {
     pub provider_signature: F::Signature,
-    pub result: Box<(F::Result, F::Signature)>,
+    pub result: Box<(WorkResult, F::Signature)>,
 }
 
 impl<F: Funding> JobStage<F> {
@@ -300,7 +300,7 @@ impl<F: Funding> JobStage<F> {
     pub fn stored(
         phase: JobPhase,
         provider_signature: Option<F::Signature>,
-        result: Option<(F::Result, F::Signature)>,
+        result: Option<(WorkResult, F::Signature)>,
     ) -> Option<Self> {
         let Some(consent) = provider_signature else {
             return (phase == JobPhase::HalfSigned && result.is_none()).then_some(Self::HalfSigned);
@@ -522,30 +522,10 @@ pub enum ChannelRecord {
     /// The complete transcript is authenticated before its reference is saved.
     /// Retained content survives a restart in the content store and ephemeral
     /// content remains in RAM.
-    JobResult {
-        /// Job the result belongs to.
-        work_id: Digest,
-        /// The result body.
-        result: WorkResult,
-        /// The provider's signature over its digest.
-        provider_signature: Sig,
-        /// The transcript the result was derived from.
-        transcript: bytes::Bytes,
-    },
-    /// The provider stopped a dispatched job, or the payer received its own stop reply.
-    Cancelled {
-        work_id: Digest,
-        provider_signature: Sig,
-    },
+    JobResult(crate::work::CheckedResult),
     /// The provider is about to release the plaintext.
     PlaintextReleased {
         /// Job whose plaintext is being released.
-        work_id: Digest,
-    },
-    /// The client authenticated this job's result and its declared stop rule.
-    /// This durable record is required before signing a payment.
-    ResultVerified {
-        /// Job whose result the client authenticated.
         work_id: Digest,
     },
     /// One authenticated signed result seen on a staked channel.
@@ -710,7 +690,7 @@ impl<F: Funding> JobState<F> {
 
     /// Returns the signed result, once it exists.
     #[must_use]
-    pub fn result(&self) -> Option<&(F::Result, F::Signature)> {
+    pub fn result(&self) -> Option<&(WorkResult, F::Signature)> {
         self.stage.answer().map(|answer| &*answer.result)
     }
 

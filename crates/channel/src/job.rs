@@ -6,10 +6,10 @@ use crate::model::work::{
 };
 use hellas_auth::{Digest, PublicKey};
 use hellas_kernel::{Key, NetworkId, Side, WorkRetention};
-use hellas_rpc::protocol::invocation::{AdmissionFacts, InvocationPolicy, PreparedInvocation};
-use hellas_rpc::{
-    ContentId, ContentRef, OutputEventEnvelope, ProgramManifest, RequestCommitment, Retention,
+use hellas_rpc::protocol::invocation::{
+    AdmissionFacts, InvocationPolicy, PreparedInvocation, VerifiedOutput,
 };
+use hellas_rpc::{ContentId, ContentRef, ProgramManifest, RequestCommitment, Retention};
 
 const POLICY: &[u8] = b"hellas.work.invocation-policy.v1";
 const INPUT: &[u8] = b"hellas.work.prepared-input.v1";
@@ -332,66 +332,47 @@ pub(crate) fn job_facts(
     Ok((policy, facts))
 }
 
-/// A result in the kernel's signed work format whose outcome says whether
-/// the execution succeeded. A grant settles through its own accounting; a
-/// paid result is built by [`paid_admitted_result`].
-pub fn admitted_terminal_result(
-    context: &WorkContext,
+/// Derive all commitments from a checked invocation.
+pub fn terminal_result(
     work: Digest,
-    policy: &InvocationPolicy,
     input: &PreparedInvocation,
-    events: &[OutputEventEnvelope],
     facts: AdmissionFacts,
-) -> Result<(WorkResult, hellas_rpc::protocol::invocation::VerifiedOutput), PaidWorkError> {
-    let verified = input.verify_admitted_output(
-        policy,
-        facts,
-        &PublicKey::Secp256k1(context.provider.to_bytes()),
-        events,
-    )?;
-    let terminal = events
-        .last()
-        .ok_or_else(|| PaidWorkError::Transcript("missing terminal".into()))?;
+    verified: &VerifiedOutput,
+) -> Result<WorkResult, PaidWorkError> {
     let (route_commitment, contract_commitment) = execution_commitments(input, facts)?;
-    let outcome = if verified.output.is_success() {
+    let outcome = if verified.output().is_success() {
         WorkResultOutcome::Finished
     } else {
         WorkResultOutcome::Failed
     };
-    Ok((
-        WorkResult {
-            work_id: work,
-            terminal_transcript_commitment: terminal.event_commitment().digest(),
-            canonical_output_digest: verified.output_id.digest(),
-            outcome,
-            transcript_content: work_content(verified.transcript),
-            request_commitment: terminal.event().body().input().digest(),
-            environment_commitment: input.request.execution_environment.digest(),
-            route_commitment,
-            contract_commitment,
-        },
-        verified,
-    ))
+    Ok(WorkResult {
+        work_id: work,
+        terminal_transcript_commitment: verified.terminal().digest(),
+        canonical_output_digest: verified.output_id().digest(),
+        outcome,
+        transcript_content: work_content(verified.transcript()),
+        request_commitment: verified.input().digest(),
+        environment_commitment: input.request.execution_environment.digest(),
+        route_commitment,
+        contract_commitment,
+    })
 }
 
-/// A paid result in the kernel's signed work format. Its outcome is the
-/// payment decision: `Finished` is payable.
-pub(crate) fn paid_admitted_result(
-    context: &WorkContext,
+/// A paid result's outcome is the payment decision.
+pub(crate) fn paid_result(
     work: Digest,
     policy: &InvocationPolicy,
     input: &PreparedInvocation,
-    events: &[OutputEventEnvelope],
     facts: AdmissionFacts,
-) -> Result<(WorkResult, hellas_rpc::protocol::invocation::VerifiedOutput), PaidWorkError> {
-    let (mut result, verified) =
-        admitted_terminal_result(context, work, policy, input, events, facts)?;
-    result.outcome = if payable(policy, facts, &verified.output) {
+    verified: &VerifiedOutput,
+) -> Result<WorkResult, PaidWorkError> {
+    let mut result = terminal_result(work, input, facts, verified)?;
+    result.outcome = if payable(policy, facts, verified.output()) {
         WorkResultOutcome::Finished
     } else {
         WorkResultOutcome::Failed
     };
-    Ok((result, verified))
+    Ok(result)
 }
 
 /// Whether a verified result is paid for. The outcome classifier decides a
@@ -429,39 +410,6 @@ fn payable(
             )
         })
         .is_some_and(|exchange| exchange.outcome.payment != hellas_fetch::outcome::Payment::Zero)
-}
-
-/// Builds a grant result in the kernel's signed work format.
-pub fn grant_terminal_result(
-    context: &WorkContext,
-    work: Digest,
-    binding: &JobInputBinding,
-    policy: &InvocationPolicy,
-    input: &PreparedInvocation,
-    events: &[OutputEventEnvelope],
-) -> Result<WorkResult, PaidWorkError> {
-    let facts = check_input(context, binding, policy, input)?;
-    admitted_terminal_result(context, work, policy, input, events, facts).map(|(result, _)| result)
-}
-
-/// Builds a paid result in the kernel's signed work format.
-pub fn paid_terminal_result(
-    channel: &PaidChannel,
-    a: &WorkAuthorization,
-    policy: &InvocationPolicy,
-    input: &PreparedInvocation,
-    events: &[OutputEventEnvelope],
-) -> Result<WorkResult, PaidWorkError> {
-    let facts = check_paid_input(channel, a, policy, input)?;
-    paid_admitted_result(
-        &WorkContext::paid(channel, a.worker),
-        work_id(channel, a),
-        policy,
-        input,
-        events,
-        facts,
-    )
-    .map(|(result, _)| result)
 }
 
 #[cfg(test)]

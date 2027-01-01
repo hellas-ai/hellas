@@ -10,7 +10,7 @@ use super::{
 use crate::protocol::value::{CanonicalDecodeError, decode_canonical_dag_cbor};
 use crate::{
     CanonicalizationId, ContentId, JsonBytes, Operation, OutputEventEnvelope,
-    OutputTranscriptBuilder, scheme_id, verify_output_event_envelopes,
+    OutputTranscriptBuilder, scheme_id,
 };
 
 pub const ARTIFACT_CHUNK: &str = "invocation.artifact-chunk.v1";
@@ -213,7 +213,7 @@ fn envelope_bounds(
     let envelope_framing = encode(&envelope)?.len() as u64 + cbor_header(maximum_payload) - 1;
     // The envelope's Vec<u8> serializes as a CBOR integer array (at most two
     // bytes per byte). Reserve both that wire form and the retained-memory
-    // accounting used by incremental verification and grant delivery.
+    // accounting used by signers and grant delivery.
     let event_framing = envelope_framing
         .max((4 * std::mem::size_of::<OutputEventEnvelope>() + ARTIFACT_CHUNK.len()) as u64)
         .max(1024);
@@ -276,6 +276,21 @@ struct Terminal {
     metadata: JsonBytes,
 }
 
+fn artifact_ends<'a>(
+    artifacts: impl Iterator<Item = &'a Artifact>,
+) -> Result<Vec<ArtifactEnd>, CanonicalDecodeError> {
+    artifacts
+        .map(|a| {
+            Ok(ArtifactEnd {
+                name: a.name.clone(),
+                format: a.format.clone(),
+                bytes: a.bytes.0.len() as u64,
+                content_id: a.content_id()?,
+            })
+        })
+        .collect()
+}
+
 impl InvocationOutput {
     pub const fn is_success(&self) -> bool {
         matches!(self.outcome, Outcome::Succeeded)
@@ -283,18 +298,7 @@ impl InvocationOutput {
     fn terminal(&self) -> Result<Terminal, CanonicalDecodeError> {
         validate_artifacts(&self.artifacts)?;
         Ok(Terminal {
-            artifacts: self
-                .artifacts
-                .iter()
-                .map(|a| {
-                    Ok(ArtifactEnd {
-                        name: a.name.clone(),
-                        format: a.format.clone(),
-                        bytes: a.bytes.0.len() as u64,
-                        content_id: a.content_id()?,
-                    })
-                })
-                .collect::<Result<_, CanonicalDecodeError>>()?,
+            artifacts: artifact_ends(self.artifacts.iter())?,
             metadata: self.metadata.clone(),
         })
     }
@@ -315,12 +319,13 @@ impl InvocationOutput {
         Ok(ContentId::hash(&bytes))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn sign(
         &self,
         request: &InvocationRequest,
         key: &ProducerSigningKey,
         chunk_size: usize,
-    ) -> Result<Vec<OutputEventEnvelope>, OutputError> {
+    ) -> Result<SignedOutput, OutputError> {
         let mut stream = OutputStream::new(request, key, super::MAX_INVOCATION_BYTES)?;
         if let Outcome::Failed(reason) = self.outcome {
             self.content_id()?;
@@ -340,9 +345,57 @@ impl InvocationOutput {
                     stream.push(&artifact.name, &artifact.format, 0, &[])?;
                 }
             }
-            return Ok(stream.fail(reason)?.1);
+            return stream.fail(reason);
         }
-        stream.finish(self, chunk_size)
+        stream.finish(self.clone(), chunk_size)
+    }
+}
+
+/// An invocation and its complete, immutable chain of signed events.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedOutput {
+    output: InvocationOutput,
+    events: Vec<OutputEventEnvelope>,
+}
+
+impl std::ops::Deref for SignedOutput {
+    type Target = [OutputEventEnvelope];
+
+    fn deref(&self) -> &Self::Target {
+        &self.events
+    }
+}
+
+impl SignedOutput {
+    pub fn output(&self) -> &InvocationOutput {
+        &self.output
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn into_events(self) -> Vec<OutputEventEnvelope> {
+        self.events
+    }
+
+    pub fn check(
+        self,
+        input: &super::PreparedInvocation,
+        policy: &super::InvocationPolicy,
+        facts: AdmissionFacts,
+    ) -> Result<(super::VerifiedOutput, Vec<OutputEventEnvelope>), CanonicalDecodeError> {
+        let end = self
+            .events
+            .last()
+            .ok_or_else(|| error("missing invocation terminal"))?
+            .event();
+        if end.body().input() != input.request.input_commitment()? {
+            return Err(error("signed output belongs to another invocation"));
+        }
+        let mut transcript = Transcript::new(facts, end.body().input(), end.event_commitment());
+        for event in &self.events {
+            transcript.push(event)?;
+        }
+        let verified = input.check_output(policy, self.output, transcript)?;
+        Ok((verified, self.events))
     }
 }
 
@@ -350,8 +403,6 @@ impl InvocationOutput {
 /// must contain every published byte unchanged; it may append unstreamed tails.
 /// Artifacts can interleave, while each artifact's byte offsets stay contiguous.
 pub struct OutputStream<'a> {
-    request: InvocationRequest,
-    key: &'a ProducerSigningKey,
     inner: OutputTranscriptBuilder<'a>,
     artifacts: BTreeMap<String, Artifact>,
     payload_bytes: usize,
@@ -436,9 +487,6 @@ impl Transport {
 }
 
 impl<'a> OutputStream<'a> {
-    pub fn maximum_payload_bytes(&self) -> usize {
-        self.maximum_payload_bytes
-    }
     pub fn new(
         request: &InvocationRequest,
         key: &'a ProducerSigningKey,
@@ -450,8 +498,6 @@ impl<'a> OutputStream<'a> {
             ));
         }
         Ok(Self {
-            request: request.clone(),
-            key,
             inner: OutputTranscriptBuilder::new(
                 scheme_id(Operation::Invoke, request.assurance),
                 request.input_commitment()?,
@@ -484,47 +530,7 @@ impl<'a> OutputStream<'a> {
         self.artifacts.values().cloned().collect()
     }
 
-    /// Resume only a delivered artifact prefix, using the shared signature and
-    /// chain verifier. Unpublished tails must not enter a failed continuation.
-    pub fn resume(
-        request: &InvocationRequest,
-        key: &'a ProducerSigningKey,
-        events: Vec<OutputEventEnvelope>,
-        maximum_payload_bytes: usize,
-    ) -> Result<Self, OutputError> {
-        Self::new(request, key, maximum_payload_bytes)?.replay(events)
-    }
-
-    fn replay(mut self, events: Vec<OutputEventEnvelope>) -> Result<Self, OutputError> {
-        let mut prefix = ArtifactPrefix::default();
-        for event in &events {
-            let chunk = prefix.push(event)?;
-            self.transport = self.reserve(ARTIFACT_CHUNK, event.payload(), false)?;
-            self.payload_bytes += event.payload().len();
-            self.artifacts
-                .entry(chunk.name.clone())
-                .or_insert_with(|| Artifact::new(chunk.name, chunk.format, Vec::new()))
-                .bytes
-                .0
-                .extend_from_slice(chunk.bytes.as_bytes());
-        }
-        if !events.is_empty() {
-            self.inner = OutputTranscriptBuilder::resume_verified(
-                scheme_id(Operation::Invoke, self.request.assurance),
-                self.request.input_commitment()?,
-                self.key,
-                canonicalization(),
-                events,
-            )
-            .map_err(|e| stream_error(e.to_string()))?;
-        }
-        Ok(self)
-    }
-
-    pub fn fail(
-        mut self,
-        reason: FailureReason,
-    ) -> Result<(InvocationOutput, Vec<OutputEventEnvelope>), OutputError> {
+    pub fn fail(mut self, reason: FailureReason) -> Result<SignedOutput, OutputError> {
         let payload = encode(&(FAILURE, reason))?;
         self.reserve(FAILURE, &payload, false)?;
         self.inner
@@ -532,15 +538,18 @@ impl<'a> OutputStream<'a> {
             .map_err(|e| stream_error(e.to_string()))?;
         let output = InvocationOutput {
             outcome: Outcome::Failed(reason),
-            artifacts: self.artifacts.into_values().collect(),
+            artifacts: std::mem::take(&mut self.artifacts).into_values().collect(),
             metadata: JsonBytes(Vec::new()),
         };
-        let events = self
+        self.signed(output)
+    }
+
+    fn signed(self, output: InvocationOutput) -> Result<SignedOutput, OutputError> {
+        let (events, _) = self
             .inner
             .finish()
-            .map_err(|e| stream_error(e.to_string()))?
-            .0;
-        Ok((output, events))
+            .map_err(|e| stream_error(e.to_string()))?;
+        Ok(SignedOutput { output, events })
     }
 
     pub fn push(
@@ -634,61 +643,67 @@ impl<'a> OutputStream<'a> {
     /// against the final artifacts. The returned transcript includes live events.
     pub fn finish(
         mut self,
-        output: &InvocationOutput,
+        output: InvocationOutput,
         chunk_size: usize,
-    ) -> Result<Vec<OutputEventEnvelope>, OutputError> {
-        self.append_completion(output, chunk_size, &mut || None)?;
-        Ok(self
-            .inner
-            .finish()
-            .map_err(|e| stream_error(e.to_string()))?
-            .0)
+    ) -> Result<SignedOutput, OutputError> {
+        self.append_completion(&output, chunk_size, &mut || None)?;
+        self.signed(output)
     }
 
     /// Finish one execution, or authenticate its failure after the previously
     /// published prefix. Locally signed but unpublished tails are discarded.
-    pub fn finish_or_fail(
+    #[cfg(test)]
+    pub(super) fn finish_or_fail(
         self,
         output: InvocationOutput,
         chunk_size: usize,
-    ) -> Result<(InvocationOutput, Vec<OutputEventEnvelope>), OutputError> {
-        self.finish_or_fail_checked(output, chunk_size, || None)
+    ) -> Result<SignedOutput, OutputError> {
+        self.finish_or_fail_checked(output, chunk_size, || None, |_| Ok(()))
     }
 
     /// Finish one execution, checking `before_terminal` during chunk assembly
     /// and immediately before signing the success terminal so an expired or
     /// cancelled execution never signs a local `Outcome::Succeeded`.
+    /// If publication stops, end the exact published prefix with a failure.
     pub fn finish_or_fail_checked(
         mut self,
         output: InvocationOutput,
         chunk_size: usize,
         mut before_terminal: impl FnMut() -> Option<FailureReason>,
-    ) -> Result<(InvocationOutput, Vec<OutputEventEnvelope>), OutputError> {
-        let published = self.inner.event_count();
+        mut publish: impl FnMut(&OutputEventEnvelope) -> Result<(), FailureReason>,
+    ) -> Result<SignedOutput, OutputError> {
+        let mut published = self.inner.events().len();
         let reason = match self.append_completion(&output, chunk_size, &mut before_terminal) {
             Ok(None) => {
-                return Ok((
-                    output,
-                    self.inner
-                        .finish()
-                        .map_err(|e| stream_error(e.to_string()))?
-                        .0,
-                ));
+                let tail = &self.inner.events()[published..];
+                let Err(reason) = tail.iter().try_for_each(|event| {
+                    publish(event)?;
+                    published += 1;
+                    Ok(())
+                }) else {
+                    return self.signed(output);
+                };
+                reason
             }
             Ok(Some(reason)) => reason,
             Err(OutputError::Limit) => FailureReason::OutputLimit,
             Err(_) => FailureReason::Execution,
         };
         drop(output);
-        let mut events = match self.inner.finish() {
-            Ok((events, _)) => events,
-            Err(crate::StreamVerifyError::EmptyTranscript) => Vec::new(),
-            Err(e) => return Err(stream_error(e.to_string())),
-        };
-        events.truncate(published);
-        let mut published = Self::new(&self.request, self.key, self.maximum_payload_bytes)?;
-        published.transport = self.transport.map(|used| Transport::new(used.budget));
-        published.replay(events)?.fail(reason)
+        if self.inner.events().len() == published {
+            return self.fail(reason);
+        }
+        self.inner.truncate(published);
+        self.artifacts.clear();
+        self.payload_bytes = 0;
+        self.transport = self.transport.map(|used| Transport::new(used.budget));
+        let mut prefix = ArtifactPrefix::default();
+        for event in self.inner.events() {
+            self.transport = self.reserve(ARTIFACT_CHUNK, event.payload(), false)?;
+            self.payload_bytes += event.payload().len();
+            append(&mut self.artifacts, &prefix.push(event)?);
+        }
+        self.fail(reason)
     }
 
     fn append_completion(
@@ -768,7 +783,7 @@ impl ArtifactPrefix {
 
     /// Decode a chunk and advance its contiguous artifact prefix. Call only
     /// after authenticating the event's producer, request and signature chain.
-    /// This does not authenticate the final artifact; `verify` checks its terminal.
+    /// The stream verifier checks the final artifact at its terminal.
     pub fn push(
         &mut self,
         event: &OutputEventEnvelope,
@@ -808,27 +823,105 @@ impl ArtifactPrefix {
     }
 }
 
+/// Each canonical array member is independent. Only the header needs the final count.
+pub(super) struct Transcript {
+    pub(super) facts: AdmissionFacts,
+    pub(super) input: crate::InputCommitment,
+    pub(super) last: crate::EventCommitment,
+    bytes: Vec<u8>,
+    count: u64,
+    payload: u64,
+}
+
+impl Transcript {
+    fn new(
+        facts: AdmissionFacts,
+        input: crate::InputCommitment,
+        last: crate::EventCommitment,
+    ) -> Self {
+        Self {
+            facts,
+            input,
+            last,
+            bytes: Vec::new(),
+            count: 0,
+            payload: 0,
+        }
+    }
+
+    fn push(&mut self, event: &OutputEventEnvelope) -> Result<(), CanonicalDecodeError> {
+        self.count += 1;
+        self.payload += event.payload().len() as u64;
+        if self.count > self.facts.max_output_events
+            || self.payload > self.facts.max_transcript_payload_bytes
+        {
+            return Err(error(
+                "invocation transcript exceeds event or payload bounds",
+            ));
+        }
+        let encoded = encode(event)?;
+        if encoded.len() > self.facts.max_encoded_result_frame as usize {
+            return Err(error("invocation output frame exceeds its bound"));
+        }
+        if self.bytes.len() as u64 + encoded.len() as u64 + cbor_header(self.count)
+            > self.facts.max_spool_bytes
+        {
+            return Err(error("invocation transcript exceeds its spool bound"));
+        }
+        self.bytes.extend_from_slice(&encoded);
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self) -> Vec<u8> {
+        let mut header = crate::DagCborEncoder::new();
+        header.array(self.count);
+        self.bytes.splice(..0, header.into_bytes());
+        self.bytes
+    }
+}
+
 /// Incremental authentication shared by paid delivery and direct execution.
 /// No application bytes are released before their signature, chain position,
 /// canonical encoding and contiguous artifact offset have been checked.
 pub struct StreamVerifier {
     request: InvocationRequest,
-    provider: PublicKey,
-    previous: crate::EventCommitment,
     prefix: ArtifactPrefix,
-    events: Vec<OutputEventEnvelope>,
-    bytes: usize,
-    budget: usize,
-    retained_bytes: usize,
-    retained_limit: usize,
+    artifacts: BTreeMap<String, Artifact>,
+    transcript: Transcript,
     output: Option<InvocationOutput>,
 }
 
 impl StreamVerifier {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new(
         request: InvocationRequest,
         provider: PublicKey,
         budget: usize,
+    ) -> Result<Self, CanonicalDecodeError> {
+        let hard = super::MAX_INVOCATION_BYTES;
+        let facts = AdmissionFacts {
+            fetch: None,
+            limits: super::Limits {
+                max_upload_bytes: hard as u64,
+                max_output_bytes: budget as u64,
+                max_steps: u64::MAX,
+                execution_timeout_ms: u64::MAX,
+            },
+            capacity_domain: super::CapacityDomain::Gpu,
+            retention: crate::Retention::Retain,
+            max_encoded_prepared_input: hard as u32,
+            max_encoded_result_frame: hard as u32,
+            max_spool_bytes: hard as u64,
+            max_output_events: u64::MAX,
+            max_transcript_payload_bytes: budget as u64,
+        };
+        Self::admitted(&request, provider, facts)
+    }
+
+    pub fn admitted(
+        request: &InvocationRequest,
+        provider: PublicKey,
+        facts: AdmissionFacts,
     ) -> Result<Self, CanonicalDecodeError> {
         if request.runner_public_key != provider {
             return Err(error(
@@ -836,100 +929,68 @@ impl StreamVerifier {
             ));
         }
         let input = request.input_commitment()?;
+        let genesis = crate::output_genesis(input, crate::StreamId::from_input_commitment(input));
         Ok(Self {
-            request,
-            provider,
-            previous: crate::output_genesis(input, crate::StreamId::from_input_commitment(input)),
+            request: request.clone(),
             prefix: ArtifactPrefix::default(),
-            events: Vec::new(),
-            bytes: 0,
-            budget,
-            retained_bytes: 0,
-            retained_limit: super::MAX_INVOCATION_BYTES,
+            artifacts: BTreeMap::new(),
+            transcript: Transcript::new(facts, input, genesis),
             output: None,
         })
     }
 
-    pub fn terminal_seen(&self) -> bool {
-        self.output.is_some()
-    }
-
+    /// Return the authenticated event for progress, or None for the signed end.
+    /// Discard the verifier after any error.
     pub fn push(
         &mut self,
         event: OutputEventEnvelope,
-    ) -> Result<Option<ArtifactChunk>, CanonicalDecodeError> {
-        if self.terminal_seen() {
+    ) -> Result<Option<OutputEventEnvelope>, CanonicalDecodeError> {
+        if self.output.is_some() {
             return Err(error("event after invocation terminal"));
         }
-        // Charge spare payload/kind capacity and conservatively four times the fixed
-        // event size to include the event Vec's amortized spare allocation.
-        let retained_bytes = event
-            .retained_heap_bytes()
-            .and_then(|n| n.checked_add(4 * std::mem::size_of::<OutputEventEnvelope>()))
-            .and_then(|n| self.retained_bytes.checked_add(n))
-            .ok_or_else(|| error("invocation transcript memory accounting overflow"))?;
-        if retained_bytes > self.retained_limit {
-            return Err(error(
-                "invocation transcript exceeds its retained-memory budget",
-            ));
-        }
-        let bytes = self
-            .bytes
-            .checked_add(event.payload().len())
-            .ok_or_else(|| error("invocation transcript size overflow"))?;
-        if bytes > self.budget {
-            return Err(error("invocation result exceeds its byte budget"));
-        }
-        let previous = crate::verify_output_event_continuation(
+        self.transcript.last = crate::verify_output_event_continuation(
             scheme_id(Operation::Invoke, self.request.assurance),
-            self.request.input_commitment()?,
-            &self.provider,
-            self.events.len() as u64,
-            self.previous,
+            self.transcript.input,
+            &self.request.runner_public_key,
+            self.transcript.count,
+            self.transcript.last,
             &event,
         )
         .map_err(|e| error(e.to_string()))?;
         if event.event().body().canonicalization() != canonicalization() {
             return Err(error("wrong invocation output canonicalization"));
         }
-        let chunk = match event.event().body().kind() {
-            ARTIFACT_CHUNK => Some(self.prefix.push(&event)?),
-            TERMINAL | FAILURE => None,
-            _ => return Err(error("unknown invocation output event")),
-        };
-        self.events.push(event);
-        if chunk.is_none() {
-            match verify(&self.request, &self.provider, &self.events, self.budget) {
-                Ok(output) => self.output = Some(output),
-                Err(error) => {
-                    self.events.pop();
-                    return Err(error);
+        self.transcript.push(&event)?;
+        match event.event().body().kind() {
+            ARTIFACT_CHUNK => append(&mut self.artifacts, &self.prefix.push(&event)?),
+            TERMINAL | FAILURE => {
+                let (mut output, expected) = ending(&event)?;
+                if output.is_success() && artifact_ends(self.artifacts.values())? != expected {
+                    return Err(error("terminal artifacts do not match delivered bytes"));
                 }
+                output.artifacts = std::mem::take(&mut self.artifacts).into_values().collect();
+                self.output = Some(output);
             }
+            _ => return Err(error("unknown invocation output event")),
         }
-        self.previous = previous;
-        self.bytes = bytes;
-        self.retained_bytes = retained_bytes;
-        Ok(chunk)
+        Ok(self.output.is_none().then_some(event))
     }
 
-    /// Call only after transport EOF and its trailer have been accepted.
-    pub fn finish(
+    /// Apply admission and application rules to the authenticated stream.
+    pub fn finish_admitted(
         self,
-    ) -> Result<(InvocationOutput, Vec<OutputEventEnvelope>), CanonicalDecodeError> {
-        Ok((
-            self.output
-                .ok_or_else(|| error("missing invocation terminal"))?,
-            self.events,
-        ))
+        input: &super::PreparedInvocation,
+        policy: &super::InvocationPolicy,
+        facts: AdmissionFacts,
+    ) -> Result<super::VerifiedOutput, CanonicalDecodeError> {
+        if self.request != input.request || self.transcript.facts != facts {
+            return Err(error("invocation stream differs from admission"));
+        }
+        let output = self
+            .output
+            .ok_or_else(|| error("missing invocation terminal"))?;
+        input.check_output(policy, output, self.transcript)
     }
-}
-
-/// Whether the executor cut this transcript off because the job was cancelled.
-pub fn was_cancelled(events: &[OutputEventEnvelope]) -> bool {
-    events
-        .last()
-        .is_some_and(|event| matches!(failure_reason(event), Ok(FailureReason::Cancelled)))
 }
 
 fn failure_reason(event: &OutputEventEnvelope) -> Result<FailureReason, CanonicalDecodeError> {
@@ -940,81 +1001,56 @@ fn failure_reason(event: &OutputEventEnvelope) -> Result<FailureReason, Canonica
     Ok(reason)
 }
 
-/// Verify the expected provider, request, canonical event encoding, contiguous
-/// artifacts, all terminal lengths/digests, and the complete payload budget.
-pub fn verify(
-    request: &InvocationRequest,
-    provider: &PublicKey,
-    events: &[OutputEventEnvelope],
-    budget: usize,
-) -> Result<InvocationOutput, CanonicalDecodeError> {
-    if request.runner_public_key != *provider {
-        return Err(error(
-            "invocation runner differs from the expected provider",
-        ));
-    }
-    let size = events
-        .iter()
-        .try_fold(0usize, |n, e| n.checked_add(e.payload().len()))
-        .ok_or_else(|| error("invocation transcript size overflow"))?;
-    if size > budget {
-        return Err(error("invocation result exceeds its byte budget"));
-    }
-    verify_output_event_envelopes(
-        scheme_id(Operation::Invoke, request.assurance),
-        request.input_commitment()?,
-        provider,
-        events,
-    )
-    .map_err(|e| error(e.to_string()))?;
-    let mut artifacts = BTreeMap::new();
-    let mut prefix = ArtifactPrefix::default();
-    let mut terminal = None;
-    for (index, event) in events.iter().enumerate() {
-        if terminal.is_some() {
-            return Err(error("event after invocation terminal"));
+fn append(artifacts: &mut BTreeMap<String, Artifact>, chunk: &ArtifactChunk) {
+    artifacts
+        .entry(chunk.name.clone())
+        .or_insert_with(|| Artifact::new(&chunk.name, &chunk.format, Vec::new()))
+        .bytes
+        .0
+        .extend_from_slice(chunk.bytes.as_bytes());
+}
+
+fn ending(
+    event: &OutputEventEnvelope,
+) -> Result<(InvocationOutput, Vec<ArtifactEnd>), CanonicalDecodeError> {
+    let (outcome, metadata, expected) = match event.event().body().kind() {
+        FAILURE => (
+            Outcome::Failed(failure_reason(event)?),
+            JsonBytes(Vec::new()),
+            Vec::new(),
+        ),
+        TERMINAL => {
+            let (domain, terminal): (String, Terminal) =
+                decode_canonical_dag_cbor(event.payload())?;
+            domain_is(&domain, TERMINAL)?;
+            (Outcome::Succeeded, terminal.metadata, terminal.artifacts)
         }
-        let body = event.event().body();
-        if body.canonicalization() != canonicalization() {
-            return Err(error("wrong invocation output canonicalization"));
-        }
-        match body.kind() {
-            ARTIFACT_CHUNK => {
-                let chunk = prefix.push(event)?;
-                let artifact = artifacts
-                    .entry(chunk.name.clone())
-                    .or_insert_with(|| Artifact::new(&chunk.name, &chunk.format, Vec::new()));
-                artifact.bytes.0.extend_from_slice(chunk.bytes.as_bytes());
-            }
-            FAILURE => {
-                if index + 1 != events.len() {
-                    return Err(error("event after invocation failure"));
-                }
-                let reason = failure_reason(event)?;
-                return Ok(InvocationOutput {
-                    outcome: Outcome::Failed(reason),
-                    artifacts: artifacts.into_values().collect(),
-                    metadata: JsonBytes(Vec::new()),
-                });
-            }
-            TERMINAL => {
-                let (domain, value): (String, Terminal) =
-                    decode_canonical_dag_cbor(event.payload())?;
-                domain_is(&domain, TERMINAL)?;
-                terminal = Some(value);
-            }
-            _ => return Err(error("unknown invocation output event")),
-        }
-    }
-    let terminal = terminal.ok_or_else(|| error("missing invocation terminal"))?;
-    let output = InvocationOutput {
-        outcome: Outcome::Succeeded,
-        artifacts: artifacts.into_values().collect(),
-        metadata: terminal.metadata.clone(),
+        _ => return Err(error("missing invocation terminal")),
     };
-    if output.terminal()? != terminal {
-        return Err(error("terminal artifacts do not match delivered bytes"));
+    Ok((
+        InvocationOutput {
+            outcome,
+            metadata,
+            artifacts: Vec::new(),
+        },
+        expected,
+    ))
+}
+
+/// Reassemble a previously checked local transcript. This does not authenticate it.
+pub fn decode_retained(
+    events: &[OutputEventEnvelope],
+) -> Result<InvocationOutput, CanonicalDecodeError> {
+    let (end, prefix) = events
+        .split_last()
+        .ok_or_else(|| error("missing invocation terminal"))?;
+    let (mut output, _) = ending(end)?;
+    let mut artifacts = BTreeMap::new();
+    for event in prefix {
+        let (_, chunk): (String, ArtifactChunk) = decode_canonical_dag_cbor(event.payload())?;
+        append(&mut artifacts, &chunk);
     }
+    output.artifacts = artifacts.into_values().collect();
     Ok(output)
 }
 
@@ -1059,18 +1095,12 @@ mod tests {
         prefix
             .validate(&stream.push("b", "bytes-v1", 1, &[6]).unwrap())
             .unwrap();
-        let events = stream.finish(&output, 1).unwrap();
+        let events = stream.finish(output.clone(), 1).unwrap();
         assert_eq!(events[0], first);
-        assert_eq!(
-            verify(&request, &key.public_key(), &events, 65536).unwrap(),
-            output
-        );
+        assert_eq!(decode_retained(&events).unwrap(), output);
         let whole = output.sign(&request, &key, MAX_CHUNK_BYTES).unwrap();
         assert_eq!(
-            verify(&request, &key.public_key(), &whole, 65536)
-                .unwrap()
-                .content_id()
-                .unwrap(),
+            decode_retained(&whole).unwrap().content_id().unwrap(),
             output.content_id().unwrap()
         );
         for event in &events[3..events.len() - 1] {
@@ -1095,11 +1125,8 @@ mod tests {
         assert!(stream.push("missing", "bytes-v1", 1, &[0]).is_err());
         stream.push("a", "bytes-v1", 1, &[2]).unwrap();
         let output = result();
-        let events = stream.finish(&output, 2).unwrap();
-        assert_eq!(
-            verify(&request, &key.public_key(), &events, 65536).unwrap(),
-            output
-        );
+        let events = stream.finish(output.clone(), 2).unwrap();
+        assert_eq!(decode_retained(&events).unwrap(), output);
     }
     #[test]
     fn completion_rejects_changed_removed_or_truncated_prefixes() {
@@ -1117,7 +1144,7 @@ mod tests {
                 2 => output.artifacts[0].bytes.0.truncate(1),
                 _ => output.artifacts[0].format = "changed".into(),
             }
-            assert!(stream.finish(&output, 2).is_err());
+            assert!(stream.finish(output, 2).is_err());
         }
     }
     #[test]
@@ -1132,13 +1159,13 @@ mod tests {
         assert!(
             OutputStream::new(&request, &key, size - 1)
                 .unwrap()
-                .finish(&output, 2)
+                .finish(output.clone(), 2)
                 .is_err()
         );
         assert!(
             OutputStream::new(&request, &key, size)
                 .unwrap()
-                .finish(&output, 2)
+                .finish(output, 2)
                 .is_ok()
         );
     }
@@ -1171,26 +1198,11 @@ mod tests {
                 )
                 .unwrap();
             let events = signed.finish().unwrap().0;
-            assert!(verify(&request, &key.public_key(), &events, 65536).is_err());
-            let mut prefix = ArtifactPrefix::default();
-            prefix.validate(&events[0]).unwrap();
-            assert!(prefix.validate(&events[1]).is_err());
+            let mut verifier =
+                StreamVerifier::new(request.clone(), key.public_key(), 65536).unwrap();
+            verifier.push(events[0].clone()).unwrap();
+            assert!(verifier.push(events[1].clone()).is_err());
         }
-    }
-    #[test]
-    fn incremental_verification_charges_retained_capacity_before_accepting_a_prefix() {
-        let key = ProducerSigningKey::from_secret_bytes([2; 32]).unwrap();
-        let request = request(&key);
-        let events = result().sign(&request, &key, 64).unwrap();
-        let mut payload = Vec::with_capacity(8192);
-        payload.extend_from_slice(events[0].payload());
-        let oversized = OutputEventEnvelope::new(events[0].event().clone(), payload).unwrap();
-        let mut verifier = StreamVerifier::new(request, key.public_key(), 65536).unwrap();
-        verifier.retained_limit = 4096;
-        assert!(verifier.push(oversized).is_err());
-        // Rejecting excess spare capacity does not advance the signature chain.
-        assert!(verifier.push(events[0].clone()).unwrap().is_some());
-        assert_eq!(verifier.events.len(), 1);
     }
     const REASONS: [FailureReason; 8] = [
         FailureReason::Compilation,
@@ -1223,7 +1235,7 @@ mod tests {
                 stream.push("a", "bytes-v1", 1, &[2]),
                 Err(OutputError::Limit)
             ));
-            let (output, events) = stream.fail(reason).unwrap();
+            let SignedOutput { output, events } = stream.fail(reason).unwrap();
             assert_eq!(output.outcome, Outcome::Failed(reason));
             assert!(!output.is_success());
             assert_eq!(
@@ -1232,17 +1244,13 @@ mod tests {
             );
             assert_eq!(events.len(), 2);
             assert!(events.iter().map(|e| e.payload().len()).sum::<usize>() <= budget);
-            assert_eq!(
-                verify(&request, &key.public_key(), &events, budget).unwrap(),
-                output
-            );
             let mut incremental =
                 StreamVerifier::new(request.clone(), key.public_key(), budget).unwrap();
             for event in events.clone() {
                 incremental.push(event).unwrap();
             }
-            assert!(incremental.terminal_seen());
-            assert_eq!(incremental.finish().unwrap(), (output.clone(), events));
+            assert_eq!(decode_retained(&events).unwrap(), output);
+            assert_eq!(incremental.output.as_ref(), Some(&output));
             assert_ne!(
                 output.content_id().unwrap(),
                 InvocationOutput {
@@ -1259,11 +1267,15 @@ mod tests {
     fn failed_completion_discards_locally_signed_unpublished_tails() {
         let key = ProducerSigningKey::from_secret_bytes([8; 32]).unwrap();
         let request = request(&key);
-        let mut stream = OutputStream::new(&request, &key, 512).unwrap();
+        let mut facts = StreamVerifier::new(request.clone(), key.public_key(), 512)
+            .unwrap()
+            .transcript
+            .facts;
+        facts.max_output_events = 2;
+        let budget = OutputBudget::new(facts, |len, _| len, None).unwrap();
+        let mut stream = OutputStream::admitted(&request, &key, budget).unwrap();
         let first = stream.push("a", "bytes-v1", 0, &[1]).unwrap();
-        let mut output = result();
-        output.artifacts[1].bytes.0 = vec![5; 4096];
-        let (output, events) = stream.finish_or_fail(output, 64).unwrap();
+        let SignedOutput { output, events } = stream.finish_or_fail(result(), 64).unwrap();
         assert_eq!(output.outcome, Outcome::Failed(FailureReason::OutputLimit));
         assert_eq!(
             output.artifacts,
@@ -1275,42 +1287,47 @@ mod tests {
             events[1].event().body().previous_event(),
             first.event_commitment()
         );
-        assert_eq!(
-            verify(&request, &key.public_key(), &events, 512).unwrap(),
-            output
-        );
+        assert_eq!(decode_retained(&events).unwrap(), output);
     }
 
     #[test]
-    fn resume_authenticates_the_exact_unfinished_request_prefix() {
+    fn interruption_ends_only_the_published_prefix() {
         let key = ProducerSigningKey::from_secret_bytes([8; 32]).unwrap();
         let request = request(&key);
-        let mut stream = OutputStream::new(&request, &key, 65536).unwrap();
-        let prefix = stream.push("a", "bytes-v1", 0, &[1]).unwrap();
-        let mut other = request.clone();
-        other.nonce[0] ^= 1;
-        assert!(OutputStream::resume(&other, &key, vec![prefix.clone()], 65536).is_err());
-        let wrong_key = ProducerSigningKey::from_secret_bytes([9; 32]).unwrap();
-        assert!(OutputStream::resume(&request, &wrong_key, vec![prefix.clone()], 65536).is_err());
-        let (_, failed) = stream.fail(FailureReason::Execution).unwrap();
-        assert!(OutputStream::resume(&request, &key, failed, 65536).is_err());
-        let succeeded = result().sign(&request, &key, 64).unwrap();
-        assert!(OutputStream::resume(&request, &key, succeeded, 65536).is_err());
-        let (output, events) = OutputStream::resume(&request, &key, vec![prefix], 65536)
+        let mut first = None;
+        let signed = OutputStream::new(&request, &key, 65536)
             .unwrap()
-            .fail(FailureReason::Cancelled)
+            .finish_or_fail_checked(
+                result(),
+                1,
+                || None,
+                |event| {
+                    if first.is_some() {
+                        return Err(FailureReason::Cancelled);
+                    }
+                    first = Some(event.clone());
+                    Ok(())
+                },
+            )
             .unwrap();
+        assert_eq!(signed[0], first.unwrap());
+        assert_eq!(signed.len(), 2);
         assert_eq!(
-            verify(&request, &key.public_key(), &events, 65536).unwrap(),
-            output
+            signed.output().outcome,
+            Outcome::Failed(FailureReason::Cancelled)
         );
+        let mut verifier = StreamVerifier::new(request, key.public_key(), 65536).unwrap();
+        for event in signed.iter() {
+            verifier.push(event.clone()).unwrap();
+        }
+        assert_eq!(verifier.output.as_ref(), Some(signed.output()));
     }
 
     #[test]
     fn failed_outcome_and_reason_are_authenticated_and_cannot_be_continued() {
         let key = ProducerSigningKey::from_secret_bytes([8; 32]).unwrap();
         let request = request(&key);
-        let (output, events) = OutputStream::new(&request, &key, 65536)
+        let SignedOutput { output, events } = OutputStream::new(&request, &key, 65536)
             .unwrap()
             .fail(FailureReason::Cancelled)
             .unwrap();
@@ -1335,19 +1352,18 @@ mod tests {
             crate::SignedOutputEvent::from_parts(changed, *old.signature(), *old.public_key())
                 .unwrap();
         let forged = crate::OutputEventEnvelope::new(signed, payload).unwrap();
-        assert!(verify(&request, &key.public_key(), &[forged], 65536).is_err());
+        let mut verifier = StreamVerifier::new(request.clone(), key.public_key(), 65536).unwrap();
+        assert!(verifier.push(forged).is_err());
         for kind in [TERMINAL, ARTIFACT_CHUNK] {
-            let mut builder = OutputTranscriptBuilder::resume_verified(
+            let mut builder = OutputTranscriptBuilder::new(
                 scheme_id(Operation::Invoke, request.assurance),
                 request.input_commitment().unwrap(),
                 &key,
                 canonicalization(),
-                events.clone(),
-            )
-            .unwrap();
+            );
+            builder.push(FAILURE, events[0].payload()).unwrap();
             builder.push(kind, vec![]).unwrap();
             let continued = builder.finish().unwrap().0;
-            assert!(verify(&request, &key.public_key(), &continued, 65536).is_err());
             let mut verifier =
                 StreamVerifier::new(request.clone(), key.public_key(), 65536).unwrap();
             verifier.push(continued[0].clone()).unwrap();
@@ -1356,7 +1372,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_failure_does_not_poison_the_incremental_prefix() {
+    fn malformed_failure_is_rejected() {
         let key = ProducerSigningKey::from_secret_bytes([8; 32]).unwrap();
         let request = request(&key);
         let mut builder = OutputTranscriptBuilder::new(
@@ -1368,14 +1384,8 @@ mod tests {
         let bad = builder
             .push_envelope(FAILURE, encode(&(FAILURE, "unknown-reason")).unwrap())
             .unwrap();
-        let (output, events) = OutputStream::new(&request, &key, 65536)
-            .unwrap()
-            .fail(FailureReason::Execution)
-            .unwrap();
-        let mut verifier = StreamVerifier::new(request.clone(), key.public_key(), 65536).unwrap();
+        let mut verifier = StreamVerifier::new(request, key.public_key(), 65536).unwrap();
         assert!(verifier.push(bad).is_err());
-        verifier.push(events[0].clone()).unwrap();
-        assert_eq!(verifier.finish().unwrap(), (output, events));
     }
 
     #[test]
@@ -1404,14 +1414,13 @@ mod tests {
             )
             .unwrap();
         let events = builder.finish().unwrap().0;
-        verify_output_event_envelopes(
+        crate::verify_output_event_envelopes(
             scheme_id(Operation::Invoke, request.assurance),
             request.input_commitment().unwrap(),
             &key.public_key(),
             &events,
         )
         .unwrap();
-        assert!(verify(&request, &key.public_key(), &events, 65536).is_err());
         assert!(StreamVerifier::new(request, key.public_key(), 65536).is_err());
     }
 }

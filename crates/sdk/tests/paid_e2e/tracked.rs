@@ -801,7 +801,7 @@ fn tracked_attempts_reuse_retained_policy_with_zero_funding_cap() {
                     *setup_id.get_or_insert(session.setup_id()),
                     session.setup_id()
                 );
-                let Some(ExecutionResult::Paid(result)) = execute(
+                let result = execute(
                     ExecutionSession::Paid(&mut session),
                     job.input().clone(),
                     terms,
@@ -810,12 +810,15 @@ fn tracked_attempts_reuse_retained_policy_with_zero_funding_cap() {
                     Some(&mut attempt),
                 )
                 .await
-                .unwrap()
-                .live
+                .unwrap();
+                let Some(ExecutionResult::Paid {
+                    credited_cumulative,
+                    ..
+                }) = result.live
                 else {
                     panic!("paid result");
                 };
-                assert_eq!(result.credited_cumulative, PRICE * (n + 1));
+                assert_eq!(credited_cumulative, PRICE * (n + 1));
                 assert_eq!(attempt.inspect().unwrap().payment, Payment::Paid);
                 assert!(
                     session

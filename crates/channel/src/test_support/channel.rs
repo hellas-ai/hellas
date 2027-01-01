@@ -1,14 +1,18 @@
 //! Shared funded-channel and signed invocation fixtures for paid-work tests.
 
 use super::transport::transport_pair;
+use crate::job::{check_paid_input, paid_result};
 use crate::model::setup::ObservedChannel;
-use crate::model::work::{WorkAuthorization, encode_kernel, signing_hash, work_id};
+use crate::model::work::{
+    PaidChannel, PaidWorkError, WorkAuthorization, WorkResult, encode_kernel, signing_hash, work_id,
+};
 use crate::work::{
     BackendFault, ClientChannel as _, JobProposal, PaidEndpoint, RunOutcome, WorkBackend,
     WorkService, fetch_result_stream, run_accepted_work,
 };
 use hellas_kernel::{ChannelTerms, ChannelTiming, Penalty, PenaltyRoute, Side, SideTerms};
 use hellas_private::StoreLocation;
+use hellas_rpc::protocol::invocation::output::SignedOutput;
 use hellas_rpc::services::work::WorkServer;
 use hellas_wire::mux::MuxTransport;
 use hellas_wire::{Dispatcher, StreamTransport};
@@ -616,7 +620,7 @@ pub async fn commit(store: &mut ChannelStore, record: ChannelRecord) {
     }
 }
 
-pub fn transcript_for(request: &InvocationRequest, answer: &[u32]) -> Vec<OutputEventEnvelope> {
+pub fn transcript_for(request: &InvocationRequest, answer: &[u32]) -> SignedOutput {
     transcript_chunks(
         request,
         &[answer],
@@ -846,13 +850,11 @@ pub const ANSWER: [u32; 5] = [101, 102, 103, 104, 105];
 /// A backend that counts its calls and signs the fixture answer.
 pub struct AnsweringBackend {
     pub calls: Arc<AtomicUsize>,
-    transcript: fn(&InvocationRequest, &[u32]) -> Vec<OutputEventEnvelope>,
+    transcript: fn(&InvocationRequest, &[u32]) -> SignedOutput,
 }
 
 impl AnsweringBackend {
-    pub fn with_transcript(
-        transcript: fn(&InvocationRequest, &[u32]) -> Vec<OutputEventEnvelope>,
-    ) -> Self {
+    pub fn with_transcript(transcript: fn(&InvocationRequest, &[u32]) -> SignedOutput) -> Self {
         Self {
             transcript,
             ..Self::new()
@@ -880,7 +882,7 @@ impl WorkBackend for AnsweringBackend {
     async fn execute(
         &self,
         prepared: crate::work::Admitted<PreparedInvocation>,
-    ) -> Result<Vec<OutputEventEnvelope>, BackendFault> {
+    ) -> Result<SignedOutput, BackendFault> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let produced = (self.transcript)(&prepared.invocation().request, &ANSWER);
         Ok(produced)
@@ -956,17 +958,54 @@ pub struct Checked {
     pub id: Digest,
 }
 
-pub async fn checked_job() -> Checked {
-    let mut job = delivered_job().await;
-    job.client
-        .verified(job.id, &bundle(NONCE))
-        .await
-        .expect("the fixture verification records");
-    job
+pub fn paid_terminal_result(
+    channel: &PaidChannel,
+    a: &WorkAuthorization,
+    policy: &InvocationPolicy,
+    input: &PreparedInvocation,
+    events: &[OutputEventEnvelope],
+) -> Result<WorkResult, PaidWorkError> {
+    let facts = check_paid_input(channel, a, policy, input)?;
+    let verified = input.verify_output(
+        policy,
+        &PublicKey::Secp256k1(channel.signer(a.worker.other()).to_bytes()),
+        &PublicKey::Secp256k1(channel.signer(a.worker).to_bytes()),
+        events,
+    )?;
+    paid_result(work_id(channel, a), policy, input, facts, &verified)
 }
 
-/// An in-flight payer has received the result and still owes its verification and payment.
-pub async fn delivered_job() -> Checked {
+pub fn result_record(
+    channel: &crate::model::work::PaidChannel,
+    authorization: &WorkAuthorization,
+    input: &PreparedInvocation,
+    events: &[OutputEventEnvelope],
+    result: crate::model::work::WorkResult,
+    signer: &Secp256k1Signer,
+) -> ChannelRecord {
+    let (policy, facts) = crate::job::job_facts(channel, authorization, input).unwrap();
+    let caller = PublicKey::Secp256k1(channel.signer(authorization.worker.other()).to_bytes());
+    let provider = PublicKey::Secp256k1(channel.signer(authorization.worker).to_bytes());
+    let verified = input
+        .verify_output(&policy, &caller, &provider, events)
+        .unwrap();
+    let signature = signer.sign(signing_hash(crate::model::work::result_digest(
+        channel, &result,
+    )));
+    let (checked, _) = crate::work::CheckedResult::received(
+        channel,
+        authorization,
+        input,
+        facts,
+        &policy,
+        verified,
+        hellas_kernel::SignedWorkResult { result, signature },
+    )
+    .unwrap();
+    ChannelRecord::JobResult(checked)
+}
+
+pub async fn checked_job() -> Checked {
     let client_root = tempfile::tempdir().expect("a temp dir");
     let provider_root = tempfile::tempdir().expect("a temp dir");
     let descriptor = descriptor();
@@ -1019,7 +1058,7 @@ pub fn transcript_chunks(
     key: &ProducerSigningKey,
     input_units: u64,
     text_artifact: Digest,
-) -> Vec<OutputEventEnvelope> {
+) -> SignedOutput {
     let _ = (input_units, text_artifact);
     let answer: Vec<u8> = chunks
         .iter()
@@ -1162,7 +1201,7 @@ pub async fn accept_fetch(
     (service, ready, id)
 }
 
-pub fn fetch_transcript(input: &PreparedInvocation) -> Vec<OutputEventEnvelope> {
+pub fn fetch_transcript(input: &PreparedInvocation) -> SignedOutput {
     use hellas_fetch::http::HttpResponseEvent;
     use hellas_rpc::output::{AdaptorEvent, OutputEvent};
     let events = [

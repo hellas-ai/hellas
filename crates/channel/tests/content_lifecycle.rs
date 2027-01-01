@@ -1,6 +1,6 @@
 use hellas_channel::{
     model::setup::WorkChannelDescriptor,
-    model::work::{encode_transcript, result_digest, signing_hash, work_id},
+    model::work::{encode_transcript, signing_hash, work_id},
     test_support::channel as fixture,
     work::WorkService,
     work_store::{ChannelRecord, ChannelStore},
@@ -13,7 +13,7 @@ use hellas_rpc::{
 use hellas_store::content::*;
 
 #[tokio::test]
-async fn invalid_result_leaves_exact_retained_allowance_available_for_valid_delivery() {
+async fn premature_result_leaves_exact_retained_allowance_available_for_valid_delivery() {
     let root = tempfile::tempdir().unwrap();
     let ready = fixture::ready();
     let authorization = fixture::authorization();
@@ -100,7 +100,6 @@ async fn invalid_result_leaves_exact_retained_allowance_available_for_valid_deli
     )
     .await;
     let initial_root = store.state().retained_roots()[&work];
-    fixture::commit(&mut store, ChannelRecord::JobRunning { work_id: work }).await;
     let events = InvocationOutput {
         outcome: Outcome::Failed(FailureReason::Execution),
         artifacts: vec![],
@@ -108,7 +107,7 @@ async fn invalid_result_leaves_exact_retained_allowance_available_for_valid_deli
     }
     .sign(&prepared.request, &fixture::provider_producer(), 1024)
     .unwrap();
-    let result = hellas_channel::job::paid_terminal_result(
+    let result = fixture::paid_terminal_result(
         ready.channel(),
         &authorization,
         &fixture::work_policy(),
@@ -116,23 +115,17 @@ async fn invalid_result_leaves_exact_retained_allowance_available_for_valid_deli
         &events,
     )
     .unwrap();
-    let digest = signing_hash(result_digest(ready.channel(), &result));
     let transcript = encode_transcript(&events).unwrap();
-    let before = node.stats().unwrap();
-    assert!(
-        store
-            .commit(
-                ChannelRecord::JobResult {
-                    work_id: work,
-                    result,
-                    provider_signature: fixture::client().sign(digest),
-                    transcript: transcript.clone().into(),
-                },
-                &verifier
-            )
-            .await
-            .is_err()
+    let valid = fixture::result_record(
+        ready.channel(),
+        &authorization,
+        &prepared,
+        &events,
+        result,
+        &fixture::provider(),
     );
+    let before = node.stats().unwrap();
+    assert!(store.commit(valid.clone(), &verifier).await.is_err());
     let after = node.stats().unwrap();
     assert_eq!(
         (after.used, after.outstanding),
@@ -140,12 +133,7 @@ async fn invalid_result_leaves_exact_retained_allowance_available_for_valid_deli
     );
     assert_eq!(after.used + after.outstanding, capacity);
     assert_eq!(store.state().retained_roots()[&work], initial_root);
-    let valid = ChannelRecord::JobResult {
-        work_id: work,
-        result,
-        provider_signature: fixture::provider().sign(digest),
-        transcript: transcript.clone().into(),
-    };
+    fixture::commit(&mut store, ChannelRecord::JobRunning { work_id: work }).await;
     store.commit(valid.clone(), &verifier).await.unwrap();
     let finished = store.state().retained_roots()[&work];
     assert_ne!(finished, initial_root);
