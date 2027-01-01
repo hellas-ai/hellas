@@ -1722,6 +1722,7 @@ fn gateway_error(error: ExecutionError) -> WorkGatewayError {
     use crate::client_owner::ClientOwnerError;
     use crate::coin_owner::CoinOwnerError;
     use crate::paid_client::PaidClientError;
+    use hellas_channel::work::{ProposeError, WorkRefusal};
 
     if error.unsupported_method() {
         return WorkGatewayError::IncompatiblePeer;
@@ -1731,6 +1732,9 @@ fn gateway_error(error: ExecutionError) -> WorkGatewayError {
             CoinOwnerError::Insufficient { .. },
         ))) => PaymentRequired.into(),
         ExecutionError::Grant(error) => grant_error(error),
+        ExecutionError::Paid(PaidClientError::Propose(ProposeError::Refused {
+            refusal, ..
+        })) if refusal.is_retryable() || refusal == WorkRefusal::Expired => WorkGatewayBusy.into(),
         ExecutionError::Paid(ref e) if e.timed_out() => WorkGatewayError::Timeout(Box::new(error)),
         #[cfg(feature = "compute")]
         ExecutionError::LocalAdmission(_) => WorkGatewayBusy.into(),

@@ -2374,7 +2374,7 @@ async fn a_refused_job_allows_a_different_upload_on_the_same_connection() {
         while !replies.next().await.unwrap().unwrap().complete {}
     }
     assert!(upload(older(), &connection).await.is_err());
-    let decline = async |wire: &AcceptWorkRequest| {
+    let busy = async |wire: &AcceptWorkRequest| {
         let response = service
             .accept(
                 wire,
@@ -2382,13 +2382,13 @@ async fn a_refused_job_allows_a_different_upload_on_the_same_connection() {
             )
             .await
             .unwrap();
-        assert_eq!(refusal_code(&response), WorkRefusalCode::Declined);
+        assert_eq!(refusal_code(&response), WorkRefusalCode::NotReady);
     };
-    decline(&first).await;
+    busy(&first).await;
     assert!(upload(older(), &connection).await.is_err());
     drive_upload(Ok(replies)).await.unwrap();
     // An abandoned opening cannot evict the first job's retryable input;
-    // the single decline above already freed it once the stream ended.
+    // the capacity refusal freed the slot once the stream ended.
     let abandoned = Cancellation::new();
     abandoned.cancel();
     assert!(upload(older(), &abandoned).await.is_err());
@@ -2430,6 +2430,8 @@ async fn a_refused_job_allows_a_different_upload_on_the_same_connection() {
     let fourth = upload_complete(&service, &signed_request(4, 4), &connection)
         .await
         .unwrap();
+    // Once a worker is free the same proposal needs no second upload.
+    busy(&fourth).await;
     assert!(matches!(
         service.accept(&fourth, None).await.unwrap().outcome,
         Some(Outcome::Accepted(_))

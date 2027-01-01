@@ -185,8 +185,8 @@ use hellas_rpc::services::work::{WorkClientImpl, WorkHandler};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkRefusal {
     /// The provider cannot answer yet: it has not processed a finalized
-    /// block it can admit work at, or the job it accepted has not
-    /// finished. Retryable unchanged.
+    /// block it can admit work at, its workers are busy, or the job it
+    /// accepted has not finished. Retryable unchanged.
     NotReady,
     /// A deadline or the channel's admission horizon has passed.
     /// Permanent for these bytes; a fresh proposal may still be
@@ -714,7 +714,13 @@ impl PaidEndpoint {
                 )
             })
             .transpose()
-            .map_err(|error| Refusal::new(WorkRefusal::Declined, error.to_string()))?;
+            .map_err(|error| {
+                let code = match error.0.downcast_ref::<AdmissionError>() {
+                    Some(AdmissionError::Capacity) => WorkRefusal::NotReady,
+                    _ => WorkRefusal::Declined,
+                };
+                Refusal::new(code, error.to_string())
+            })?;
         if authorization.retention.should_retain() {
             self.store
                 .reserve_retained(work_id, Some(facts.max_spool_bytes))
@@ -2512,7 +2518,6 @@ impl WorkService {
                 }
                 if let Some((_, _, Some(upload))) = endpoint.store.contents.get_mut(&work)
                     && upload_generation == Some(upload.generation)
-                    && (!upload.active || refused.code == WorkRefusal::Declined)
                 {
                     upload.refused = true;
                 }
