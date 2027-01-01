@@ -1390,16 +1390,10 @@ impl Backend {
     ) -> Result<(), crate::execution::AttemptError> {
         use crate::execution::{AttemptError, unless_stopped};
         let pre = |error: ExecutionError| AttemptError::PreProposal(Box::new(error));
-        let GrantBackend {
-            options,
-            transport,
-            policy,
-            ..
-        } = target;
         let mut guard = unless_stopped(stop, None, target.channel.session.lock()).await?;
         if guard
             .as_ref()
-            .is_some_and(|session| !session.reusable_with(options))
+            .is_some_and(|session| !session.reusable_with(&target.options))
         {
             if target
                 .channel
@@ -1417,7 +1411,10 @@ impl Backend {
             }
         }
         if guard.is_none() {
-            let open = crate::grant_client::GrantSession::open(options.clone(), transport.clone());
+            let open = crate::grant_client::GrantSession::take_over(
+                target.options.clone(),
+                target.transport.clone(),
+            );
             *guard = Some(
                 unless_stopped(stop, None, open)
                     .await?
@@ -1433,7 +1430,7 @@ impl Backend {
         let completed = Box::pin(crate::execution::run_grant(
             crate::execution::SessionSource::Shared(&target.channel.session),
             request,
-            policy.resource,
+            target.policy.resource,
             (context, None, stop, requester.observers(), &proposed),
             None,
         ))
