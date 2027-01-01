@@ -1148,7 +1148,6 @@ pub async fn accept_fetch(
                 prepared_input: input,
             },
             &program_content().await,
-            None,
         )
         .await
         .unwrap();

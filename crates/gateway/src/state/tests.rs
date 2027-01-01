@@ -36,7 +36,7 @@ async fn authenticated_prefixes_arrive_before_the_paid_terminal() {
 
     struct Paid {
         calls: Arc<AtomicUsize>,
-        payment_ack: Arc<tokio::sync::Notify>,
+        finish: Arc<tokio::sync::Notify>,
     }
     impl WorkExecutionBackend for Paid {
         crate::test_support::no_fetch!();
@@ -64,12 +64,10 @@ async fn authenticated_prefixes_arrive_before_the_paid_terminal() {
                 )]
             );
             assert_eq!(job.plan.step.unwrap().stop.max_steps, 1);
-            let payment_ack = self.payment_ack.clone();
+            let finish = self.finish.clone();
             Ok(Box::pin(async_stream::try_stream! {
                 yield ComputeEvent::Output(hellas_rpc::protocol::invocation::output::ArtifactChunk { name: "emitted".into(), format: "catena.u64le.v1".into(), offset: 0, bytes: hellas_rpc::JsonBytes(1u64.to_le_bytes().to_vec()) });
-                // Match the paid backend contract: an authenticated prefix is
-                // available before durable payment, but its terminal is not.
-                payment_ack.notified().await;
+                finish.notified().await;
                 yield ComputeEvent::Done {
                     output: hellas_rpc::protocol::invocation::output::InvocationOutput {
                         outcome: hellas_rpc::protocol::invocation::output::Outcome::Succeeded,
@@ -90,10 +88,10 @@ async fn authenticated_prefixes_arrive_before_the_paid_terminal() {
     }
 
     let calls = Arc::new(AtomicUsize::new(0));
-    let payment_ack = Arc::new(tokio::sync::Notify::new());
+    let finish = Arc::new(tokio::sync::Notify::new());
     let state = open(Arc::new(Paid {
         calls: calls.clone(),
-        payment_ack: payment_ack.clone(),
+        finish: finish.clone(),
     }))
     .await;
     let (_, mut live) = state
@@ -120,7 +118,7 @@ async fn authenticated_prefixes_arrive_before_the_paid_terminal() {
         let terminal = live.next();
         tokio::pin!(terminal);
         assert!(futures::poll!(terminal.as_mut()).is_pending());
-        payment_ack.notify_one();
+        finish.notify_one();
         terminal.await.unwrap().unwrap()
     };
     assert!(matches!(

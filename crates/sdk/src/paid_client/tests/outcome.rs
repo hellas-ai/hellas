@@ -149,10 +149,7 @@ async fn a_completed_fetch_pays_only_when_its_outcome_row_pays() {
         )
         .unwrap();
         let key = ProducerSigningKey::from_secret_bytes([1; 32]).unwrap();
-        let delivery = session
-            .propose_job(&job, &key, &Arc::new(AtomicBool::new(false)), None)
-            .await
-            .unwrap();
+        let delivery = crate::daemon::testing::accepted_job(&session, &job, &key).await;
         let result = delivery.collect(None, None, None).await.unwrap();
         assert_eq!(result.payable, paid.is_some(), "{status}");
         let head = hellas_rpc::protocol::invocation::fetch::http_events(&result.output)
@@ -197,7 +194,6 @@ async fn a_restarted_buyer_settles_a_delivered_fetch_by_its_outcome_row() {
             .propose(
                 &proposal,
                 &hellas_channel::test_support::channel::program_content().await,
-                None,
             )
             .await
             .unwrap();

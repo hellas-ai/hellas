@@ -456,7 +456,6 @@ async fn child(root: &Path, funding: &str, phase: &str, seed: &str) -> ! {
             },
             &content(),
             &Default::default(),
-            None,
         )
         .await
         .unwrap();

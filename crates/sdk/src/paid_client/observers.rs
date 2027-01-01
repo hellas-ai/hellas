@@ -231,21 +231,14 @@ impl PaidWorkSession {
         Ok(leftovers(&endpoint).any(|left| left == work))
     }
 
-    /// Has the provider answer an earlier proposal that never got its reply,
-    /// so that the next one can follow. Returns whether that job now runs.
+    /// Asks for the answer to an earlier proposal that never got one, so that
+    /// the next one can follow. Returns whether the provider accepted that job.
     pub(crate) async fn answer_pending(&self) -> Result<bool> {
         let Some(work) = self.with_state(pending).await? else {
             return Ok(false);
         };
-        match resume_work_proposal(
-            self.dialer.work().await?,
-            &mut self.client.clone(),
-            work,
-            &empty_content(),
-            &Default::default(),
-        )
-        .await
-        {
+        let transport = self.dialer.work().await?;
+        match look_up_acceptance(transport, &mut self.client.clone(), work).await {
             Ok(_) => Ok(true),
             Err(hellas_channel::work::ProposeError::Refused { .. }) => Ok(false),
             Err(error) => Err(error.into()),

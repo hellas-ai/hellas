@@ -94,46 +94,21 @@ fn assert_no_payloads(root: &std::path::Path) {
     }
 }
 
-async fn accept_uploaded_fetch(
-    fixture: &PaidFixture,
-    provider: &hellas_channel::work::WorkService,
-    client: &hellas_channel::work::ClientService,
-    request: &hellas_rpc::pb::work::AcceptWorkRequest,
-) -> hellas_rpc::pb::work::AcceptWorkResponse {
-    crate::test_support::accept_uploaded(fixture, provider, client, request).await
-}
-
 #[tokio::test]
 async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
     async {
         let fixture = PaidFixture::new();
         let (mut client, provider) = fixture.services().await;
-        let request = client
-            .propose(
-                &fixture.proposal(),
-                &hellas_channel::test_support::channel::program_content().await,
-                None,
-            )
-            .await
-            .unwrap();
-        let response = accept_uploaded_fetch(&fixture, &provider, &client, &request).await;
-        let lost = client
-            .client()
-            .await
-            .unwrap()
-            .accepted(&response)
-            .await
-            .unwrap();
         let delivered_proposal = fixture.proposal();
         let request = client
             .propose(
                 &delivered_proposal,
                 &hellas_channel::test_support::channel::program_content().await,
-                None,
             )
             .await
             .unwrap();
-        let response = accept_uploaded_fetch(&fixture, &provider, &client, &request).await;
+        let response =
+            crate::test_support::accept_uploaded(&fixture, &provider, &client, &request).await;
         let delivered = client
             .client()
             .await
@@ -141,7 +116,6 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
             .accepted(&response)
             .await
             .unwrap();
-        assert_ne!(lost, delivered);
         let backend = Backend::default();
         let ready = provider.readiness().await.unwrap();
         run_accepted_work(&provider, &ready, &backend, delivered, None)
@@ -186,6 +160,20 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
                 .last_payment(hellas_kernel::Side::A)
                 .is_none()
         );
+        // The provider accepts another job, and its answer gets lost.
+        let request = client
+            .propose(
+                &fixture.proposal(),
+                &hellas_channel::test_support::channel::program_content().await,
+            )
+            .await
+            .unwrap();
+        crate::test_support::accept_uploaded(&fixture, &provider, &client, &request).await;
+        let lost = client
+            .with_state(|s| s.job_book().pending_proposal())
+            .await
+            .unwrap()
+            .unwrap();
         assert_no_payloads(fixture.root.path());
         client
             .client()
@@ -300,6 +288,7 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
                 client,
                 observer: None,
             };
+            assert_eq!(session.answer_pending().await.unwrap(), restart == 0);
             let remaining = session
                 .with_state(|state| unfinished(state).map(JobState::work_id).collect::<Vec<_>>())
                 .await
@@ -315,6 +304,35 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
                     .unwrap(),
                 PRICE
             );
+            if restart == 1 {
+                // Recovery starts no job, even when the input has arrived.
+                let unsent = session
+                    .client
+                    .propose(
+                        &fixture.proposal(),
+                        &hellas_channel::test_support::channel::program_content().await,
+                    )
+                    .await
+                    .unwrap();
+                let (request, _upload) = crate::test_support::upload_paid_input(
+                    &fixture,
+                    &provider,
+                    &session.client,
+                    &unsent,
+                )
+                .await;
+                assert!(!session.answer_pending().await.unwrap());
+                let late = provider.accept(&request, None).await.unwrap();
+                assert!(matches!(
+                    late.outcome,
+                    Some(hellas_rpc::pb::work::accept_work_response::Outcome::Refused(_))
+                ));
+                let last = provider
+                    .with_state(|s| s.proposal_nonce_high_water(hellas_kernel::Side::A))
+                    .await
+                    .unwrap();
+                assert_eq!(last, 2);
+            }
             assert_no_payloads(fixture.root.path());
             session.shutdown().await;
             session.args.content.close().await;

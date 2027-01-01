@@ -1268,23 +1268,8 @@ impl Backend {
         error: &ExecutionError,
         pre: bool,
     ) {
-        use crate::paid_client::PaidClientError;
-        use crate::transact::TransactError;
-        use hellas_channel::work::{ProposeError, WorkRefusal};
-
         let cached = target.session.lock().unwrap();
-        if cached.as_ref().is_some_and(|s| Arc::ptr_eq(s, session))
-            && (backend_failed(error, pre)
-                || matches!(
-                    error,
-                    ExecutionError::Transaction(TransactError::Client(PaidClientError::Propose(
-                        ProposeError::Refused {
-                            refusal: WorkRefusal::NotReady,
-                            ..
-                        }
-                    )))
-                ))
-        {
+        if cached.as_ref().is_some_and(|s| Arc::ptr_eq(s, session)) && backend_failed(error, pre) {
             self.health(Some(error.to_string()));
         }
     }
@@ -1492,7 +1477,7 @@ fn backend_failed(error: &ExecutionError, pre_proposal: bool) -> bool {
     use crate::grant_client::GrantClientError as G;
     use crate::paid_client::PaidClientError as P;
     use hellas_authority::model::grant::records::GrantError;
-    use hellas_channel::work::{DeliverError, ProposeError};
+    use hellas_channel::work::{DeliverError, ProposeError, WorkRefusal};
     use hellas_channel::work_store::WorkStoreError;
     use hellas_rpc::pb::work::GrantRefusalCode;
     match error {
@@ -1512,6 +1497,10 @@ fn backend_failed(error: &ExecutionError, pre_proposal: bool) -> bool {
                 | P::Propose(
                     ProposeError::Transport(_)
                         | ProposeError::Endpoint(_)
+                        | ProposeError::Refused {
+                            refusal: WorkRefusal::NotReady,
+                            ..
+                        }
                         | ProposeError::Conflict
                         | ProposeError::Store(WorkStoreError::Database(_) | WorkStoreError::Stale)
                 )

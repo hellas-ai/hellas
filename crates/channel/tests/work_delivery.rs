@@ -95,9 +95,8 @@ async fn accept_input(
             store,
             ChannelRecord::JobProposed {
                 authorization: a,
-                client_signature: client().sign(
-                    hellas_channel::test_support::channel::job_consent(id, hellas_kernel::Side::A),
-                ),
+                client_signature: client()
+                    .sign(ready.channel().job_consent(id, hellas_kernel::Side::A)),
                 prepared_input: input.canonical_bytes().unwrap().into(),
             },
         )
@@ -106,9 +105,8 @@ async fn accept_input(
             store,
             ChannelRecord::JobAccepted {
                 work_id: id,
-                provider_signature: provider().sign(
-                    hellas_channel::test_support::channel::job_consent(id, hellas_kernel::Side::B),
-                ),
+                provider_signature: provider()
+                    .sign(ready.channel().job_consent(id, hellas_kernel::Side::B)),
             },
         )
         .await;
@@ -1058,6 +1056,72 @@ async fn cancelled_payment_is_replayed_before_another_job_is_paid() {
 }
 
 #[tokio::test]
+async fn an_answer_waits_while_an_unpaid_one_holds_the_delivery_credit() {
+    use hellas_channel::work::admit_payment;
+    use hellas_kernel::Side;
+
+    let policy = hellas_channel::model::setup::ProviderChannelPolicy {
+        channel_policy: credit_policy(2 * PRICE, PRICE),
+        ..provider_policy()
+    };
+    let mut terms = payment_terms();
+    terms.private_policy_commitment = hellas_channel::model::work::private_policy_commitment(
+        network(),
+        &SALT,
+        &policy.channel_policy,
+    );
+    let ready = policy
+        .admit(edge(), terms)
+        .unwrap()
+        .check_ready(&observed_at(CURSOR, &payment_object_for(terms), None))
+        .unwrap();
+    let (cr, pr) = (temp(), temp());
+    let mut cs = store_at(cr.path(), &ready, Side::A, CURSOR).await;
+    let mut ps = store_at(pr.path(), &ready, Side::B, CURSOR).await;
+    let (first, _) = accept_input(&ready, &bundle(1), &mut [&mut cs, &mut ps], 1).await;
+    let (second, _) = accept_input(&ready, &bundle(2), &mut [&mut cs, &mut ps], 2).await;
+    let service = WorkService::new(context(), endpoint(ready.clone(), ps, provider()).unwrap());
+    let mut payer = client_service(
+        endpoint(ready.clone(), cs, client()).unwrap(),
+        ready.clone(),
+    )
+    .await;
+    let (transport, server) = transport_pair();
+    let serving = serve(server, service.clone());
+    for id in [first, second] {
+        run_to_result(&service, &ready, id).await;
+    }
+    fetch_result_stream(transport.clone(), &mut payer, &ready, first, |_| Ok(()))
+        .await
+        .unwrap();
+    let mut held = service
+        .stream_result(
+            delivery_request(ready.channel(), second),
+            hellas_wire::TransportContext {
+                open_exporter: Some(EXPORTER),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    tokio::select! {
+        frame = held.next() => panic!("no credit is left: {frame:?}"),
+        () = context().sleep(Duration::from_millis(100)) => {}
+    }
+    let mut endpoint = payer.client().await.unwrap();
+    endpoint.verified(first, &bundle(1)).await.unwrap();
+    drop(endpoint);
+    admit_payment(&WorkClientImpl::new(transport), &mut payer, first)
+        .await
+        .unwrap();
+    assert!(matches!(
+        held.next().await.unwrap().unwrap().outcome,
+        Some(Outcome::Prefix(_))
+    ));
+    stop(serving).await;
+}
+
+#[tokio::test]
 async fn one_channel_runs_fetch_then_compute_with_per_job_retention_and_durable_verification() {
     use hellas_channel::work::admit_payment;
     struct Backend;
@@ -1143,7 +1207,6 @@ async fn one_channel_runs_fetch_then_compute_with_per_job_retention_and_durable_
                     prepared_input: input.clone(),
                 },
                 &program_content().await,
-                None,
             )
             .await
             .unwrap();

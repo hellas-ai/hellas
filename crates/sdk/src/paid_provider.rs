@@ -512,7 +512,7 @@ impl MountedWork {
 
     /// A signed setup may finalize on the client before this clock mounts it.
     /// Only that authenticated peer's already-countersigned channel may wait.
-    /// Unknown channels are refused immediately; no proposal is sent twice.
+    /// Unknown channels are refused immediately.
     pub async fn wait_handler(
         &self,
         context: &TransportContext,
@@ -1585,7 +1585,6 @@ mod tests {
             .propose(
                 &fixture.proposal(),
                 &hellas_channel::test_support::channel::program_content().await,
-                None,
             )
             .await
             .unwrap();
@@ -1765,7 +1764,6 @@ mod tests {
                 .propose(
                     &fixture.proposal(),
                     &hellas_channel::test_support::channel::program_content().await,
-                    None,
                 )
                 .await
                 .unwrap();
@@ -1855,7 +1853,6 @@ mod tests {
                 .propose(
                     &fixture.proposal(),
                     &hellas_channel::test_support::channel::program_content().await,
-                    None,
                 )
                 .await
                 .unwrap();
@@ -1924,7 +1921,6 @@ mod tests {
                 .propose(
                     &fixture.proposal(),
                     &hellas_channel::test_support::channel::program_content().await,
-                    None,
                 )
                 .await
                 .unwrap();

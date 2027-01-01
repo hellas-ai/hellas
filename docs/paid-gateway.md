@@ -357,7 +357,7 @@ use local credit checks, signatures and database commits. Channels settle throug
 the existing close protocol; nothing refills them automatically.
 
 Each channel observes finalized history independently of its requests. Jobs
-on the same channel collect output concurrently and pay one at a time.
+on the same channel collect output concurrently.
 Proposals take turns on a channel, and so do payments. A payment or a result
 that gets lost on the way is sent or fetched again until the provider answers.
 Each job stays on the channel where it was proposed, including after an HTTP disconnect.
@@ -379,16 +379,16 @@ Keep the gateway's and the provider's homes across service restarts,
 including when the operating system's store is ephemeral. At route startup
 and when a request fails, the daemon takes up the jobs nobody waits for any more
 and keeps trying in the background, on full channels too. A channel can
-have only one unanswered proposal. The next request waits for that answer
-and can proceed while the old job runs.
+have only one unanswered proposal. Before the next one, the gateway asks for its
+answer, and it does not start a job that the provider had not accepted.
 Recovery can resume retained Compute jobs and re-send payment certificates.
 Fetch channels keep no bodies. A verified delivery recorded before a crash is
 paid from its retained evidence, even when the payload is gone. Recovery
 skips work with neither a payload nor a verified delivery. A proposal whose
 input is gone expires at its acceptance deadline, unfinished accepted work at
 its terminal deadline and work with a result at its payment deadline. Disconnecting an
-HTTP client cancels work that has not yet been proposed. Once a signed proposal
-may have reached a provider, collection and payment continue despite disconnects.
+HTTP client stops a request that no provider has accepted. After acceptance,
+collection and payment continue despite disconnects.
 Each backend bounds its running requests with `max_in_flight`. When every
 eligible backend is full, [requests wait](http-gateway.md#routing-and-sessions)
 before anything is proposed. SIGTERM and wrapped-command failures drain

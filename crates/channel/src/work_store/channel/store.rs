@@ -163,43 +163,7 @@ impl ChannelStore {
                 .await?;
         }
         store.restore_content().await?;
-        store.release_unresumable_proposal(verifier).await?;
         Ok(store)
-    }
-
-    /// Releases a pending proposal this side can no longer send.
-    ///
-    /// A proposal is resumable only from the exact bytes it was signed over.
-    /// Ephemeral input is never saved, and retained input can be sent
-    /// only when its whole upload closure survived. When neither holds, the
-    /// marker would refuse every later proposal forever while the job it
-    /// names can never leave its half-signed phase except by expiry.
-    /// Clearing the marker is a durable step: the nonce stays
-    /// burned and the job stays open for a late acceptance, so this frees
-    /// the channel's one proposal slot without deciding that the provider
-    /// owes or is owed anything.
-    async fn release_unresumable_proposal<V: SigVerifier>(
-        &mut self,
-        verifier: &V,
-    ) -> Result<(), WorkStoreError> {
-        let Some(work_id) = self.state.job_book().pending_proposal() else {
-            return Ok(());
-        };
-        let Some(job) = self.state.job_by_id(work_id) else {
-            return Ok(());
-        };
-        if job.phase() != JobPhase::HalfSigned || self.recoverable_content(work_id)?.is_some() {
-            return Ok(());
-        }
-        self.commit(
-            ChannelRecord::ProposalExchange {
-                work_id,
-                pending: false,
-            },
-            verifier,
-        )
-        .await?;
-        Ok(())
     }
 
     /// Returns what this endpoint durably knows.

@@ -376,8 +376,8 @@ async fn one_observer_per_endpoint_wakes_both_lanes_on_a_duplex_connection() {
     reverse.prepared_input.request.runner_public_key =
         PublicKey::Secp256k1(client().party_key().to_bytes());
     let content = fixture::program_content().await;
-    let from_a = payer_a.propose(&forward, &content, None).await.unwrap();
-    let from_b = payer_b.propose(&reverse, &content, None).await.unwrap();
+    let from_a = payer_a.propose(&forward, &content).await.unwrap();
+    let from_b = payer_b.propose(&reverse, &content).await.unwrap();
     for (driver, (request, input)) in drivers
         .iter_mut()
         .zip([(&from_b, &reverse), (&from_a, &forward)])
@@ -454,7 +454,6 @@ async fn an_accepted_exchange_leaves_both_signatures_on_both_disks() {
         &proposal(1),
         &content,
         &Default::default(),
-        None,
     )
     .await;
     let Ok(work_id) = accepted else {
@@ -525,7 +524,6 @@ async fn a_retained_compute_proposal_resumes_after_an_interrupted_preacceptance_
             &pending_proposal,
             &content,
             &hints,
-            None,
         );
         tokio::pin!(sending);
         async {
@@ -624,7 +622,6 @@ async fn a_missing_retained_proposal_root_blocks_recovery_and_collection() {
         .propose(
             &proposal(2),
             &hellas_channel::test_support::channel::program_content().await,
-            None,
         )
         .await
         .unwrap();
@@ -658,115 +655,6 @@ async fn a_missing_retained_proposal_root_blocks_recovery_and_collection() {
         content.collect(&Scope::Owner).await,
         Err(Error::Denied)
     ));
-}
-
-/// A committed proposal whose body did not survive a restart must not occupy
-/// the channel's one proposal slot forever.
-///
-/// Ephemeral input is never written to disk, so metadata-only
-/// recovery cannot rebuild the request. The job stays half-signed — a late
-/// acceptance is still evidence — but the durable exchange marker is
-/// released, and the next proposal takes a strictly higher nonce rather
-/// than reusing the burned one.
-#[tokio::test]
-async fn an_unreconstructable_proposal_releases_the_channel_for_a_fresh_nonce() {
-    let root = temp();
-    let ready = ready_with_descriptor(descriptor_with_policy(
-        hellas_channel::test_support::channel::fetch_policy(),
-    ));
-    let mut endpoint = hellas_channel::test_support::channel::client_service(
-        endpoint(
-            ready.clone(),
-            hellas_channel::test_support::channel::store_at(
-                root.path(),
-                &ready,
-                hellas_kernel::Side::A,
-                CURSOR,
-            )
-            .await,
-            client(),
-        )
-        .unwrap(),
-        ready.clone(),
-    )
-    .await;
-    let request = endpoint
-        .propose(
-            &JobProposal {
-                prepared_input: hellas_channel::test_support::channel::fetch_bundle(1),
-            },
-            &hellas_channel::test_support::channel::program_content().await,
-            None,
-        )
-        .await
-        .unwrap();
-    let authorization = WorkAuthorization::decode(&request.authorization).unwrap();
-    let id = work_id(ready.channel(), &authorization);
-    assert_eq!(
-        endpoint
-            .client()
-            .await
-            .unwrap()
-            .state()
-            .job_book()
-            .pending_proposal(),
-        Some(id)
-    );
-    close_client(&mut endpoint).await;
-    drop(endpoint);
-
-    // Metadata-only reopening: the authorization survives, the body does not.
-    let store = hellas_channel::test_support::channel::store_at(
-        root.path(),
-        &ready,
-        hellas_kernel::Side::A,
-        CURSOR,
-    )
-    .await;
-    assert_eq!(
-        store.state().job_book().pending_proposal(),
-        None,
-        "the unreconstructable proposal no longer holds the slot",
-    );
-    assert_eq!(
-        store
-            .state()
-            .proposal_nonce_high_water(hellas_kernel::Side::A),
-        1
-    );
-    assert_eq!(
-        store.state().job_by_id(id).map(JobState::phase),
-        Some(JobPhase::HalfSigned),
-        "the signed job is kept for a late acceptance",
-    );
-
-    let mut endpoint = hellas_channel::test_support::channel::client_service(
-        hellas_channel::test_support::channel::endpoint(ready.clone(), store, client()).unwrap(),
-        ready.clone(),
-    )
-    .await;
-    let request = endpoint
-        .propose(
-            &JobProposal {
-                prepared_input: hellas_channel::test_support::channel::fetch_bundle(2),
-            },
-            &hellas_channel::test_support::channel::program_content().await,
-            None,
-        )
-        .await
-        .expect("a fresh proposal is admitted after the release");
-    let next = WorkAuthorization::decode(&request.authorization).unwrap();
-    assert_eq!(next.proposal_nonce, 2, "the burned nonce is not reused");
-    assert_eq!(
-        endpoint
-            .client()
-            .await
-            .unwrap()
-            .state()
-            .job_book()
-            .pending_proposal(),
-        Some(work_id(ready.channel(), &next)),
-    );
 }
 
 #[tokio::test]
@@ -844,7 +732,6 @@ async fn a_client_commits_its_signature_before_the_request_leaves() {
         .propose(
             &proposal(1),
             &hellas_channel::test_support::channel::program_content().await,
-            None,
         )
         .await
     else {
@@ -887,7 +774,6 @@ async fn a_proposal_refused_before_signing_leaves_no_job() {
         .propose(
             &unreachable,
             &hellas_channel::test_support::channel::program_content().await,
-            None,
         )
         .await;
     assert!(
@@ -924,7 +810,6 @@ async fn a_repeat_proposal_returns_the_retained_request() {
         .propose(
             &proposal(1),
             &hellas_channel::test_support::channel::program_content().await,
-            None,
         )
         .await
     else {
@@ -934,7 +819,6 @@ async fn a_repeat_proposal_returns_the_retained_request() {
         .propose(
             &proposal(1),
             &hellas_channel::test_support::channel::program_content().await,
-            None,
         )
         .await
     else {
@@ -952,7 +836,6 @@ async fn a_retained_proposal_survives_restart_expiry_and_policy_change() {
         .propose(
             &proposal(1),
             &hellas_channel::test_support::channel::program_content().await,
-            None,
         )
         .await
         .unwrap();
@@ -1031,7 +914,6 @@ async fn a_different_proposal_waits_for_the_outstanding_reply() {
         .propose(
             &proposal(1),
             &hellas_channel::test_support::channel::program_content().await,
-            None,
         )
         .await
         .unwrap();
@@ -1039,8 +921,7 @@ async fn a_different_proposal_waits_for_the_outstanding_reply() {
         endpoint
             .propose(
                 &proposal(2),
-                &hellas_channel::test_support::channel::program_content().await,
-                None
+                &hellas_channel::test_support::channel::program_content().await
             )
             .await,
         Err(ProposeError::Conflict)
@@ -1059,8 +940,7 @@ async fn a_different_proposal_waits_for_the_outstanding_reply() {
         endpoint
             .propose(
                 &proposal(1),
-                &hellas_channel::test_support::channel::program_content().await,
-                None
+                &hellas_channel::test_support::channel::program_content().await
             )
             .await
             .unwrap(),
@@ -1080,8 +960,7 @@ async fn a_different_proposal_waits_for_the_outstanding_reply() {
         endpoint
             .propose(
                 &proposal(2),
-                &hellas_channel::test_support::channel::program_content().await,
-                None
+                &hellas_channel::test_support::channel::program_content().await
             )
             .await
             .is_ok()
@@ -1132,7 +1011,6 @@ async fn a_known_refusal_releases_only_the_proposal_slot_durably() {
         .propose(
             &proposal(1),
             &hellas_channel::test_support::channel::program_content().await,
-            None,
         )
         .await
         .unwrap();
@@ -1213,8 +1091,7 @@ async fn a_known_refusal_releases_only_the_proposal_slot_durably() {
         reopened
             .propose(
                 &proposal(2),
-                &hellas_channel::test_support::channel::program_content().await,
-                None
+                &hellas_channel::test_support::channel::program_content().await
             )
             .await,
         Err(ProposeError::Conflict)
@@ -1230,8 +1107,7 @@ async fn a_known_refusal_releases_only_the_proposal_slot_durably() {
         reopened
             .propose(
                 &proposal(2),
-                &hellas_channel::test_support::channel::program_content().await,
-                None
+                &hellas_channel::test_support::channel::program_content().await
             )
             .await
             .is_ok()
@@ -1247,7 +1123,6 @@ async fn a_lost_reply_blocks_new_nonces_across_restart_and_malformed_replies() {
         .propose(
             &proposal(1),
             &hellas_channel::test_support::channel::program_content().await,
-            None,
         )
         .await
         .unwrap();
@@ -1307,8 +1182,7 @@ async fn a_lost_reply_blocks_new_nonces_across_restart_and_malformed_replies() {
         reopened
             .propose(
                 &proposal(2),
-                &hellas_channel::test_support::channel::program_content().await,
-                None
+                &hellas_channel::test_support::channel::program_content().await
             )
             .await,
         Err(ProposeError::Conflict)
@@ -1359,7 +1233,6 @@ async fn a_co_signature_from_another_key_is_not_an_acceptance() {
         .propose(
             &proposal(1),
             &hellas_channel::test_support::channel::program_content().await,
-            None,
         )
         .await
     else {
@@ -1395,7 +1268,6 @@ async fn a_refusal_is_read_back_as_the_refusal_it_names() {
         .propose(
             &proposal(1),
             &hellas_channel::test_support::channel::program_content().await,
-            None,
         )
         .await
     else {
@@ -1439,7 +1311,6 @@ async fn every_wire_code_reads_back_as_the_refusal_it_names() {
             .propose(
                 &proposal(1),
                 &hellas_channel::test_support::channel::program_content().await,
-                None,
             )
             .await
         else {
@@ -1468,7 +1339,6 @@ async fn a_response_this_service_does_not_define_is_malformed() {
         .propose(
             &proposal(1),
             &hellas_channel::test_support::channel::program_content().await,
-            None,
         )
         .await
     else {
@@ -1648,7 +1518,6 @@ async fn a_retry_after_the_deadline_still_returns_the_retained_signature() {
         .propose(
             &proposal(1),
             &hellas_channel::test_support::channel::program_content().await,
-            None,
         )
         .await
         .expect("the client stores its proposal");
@@ -1835,7 +1704,6 @@ async fn expired_upload_returns_the_typed_refusal_and_preserves_the_signed_propo
         &proposal(1),
         &hellas_channel::test_support::channel::program_content().await,
         &Default::default(),
-        None,
     )
     .await;
     assert!(matches!(
@@ -2391,7 +2259,6 @@ async fn the_wire_carries_the_authorization_the_signature_covers() {
         .propose(
             &proposal(1),
             &hellas_channel::test_support::channel::program_content().await,
-            None,
         )
         .await
     else {
@@ -2450,7 +2317,6 @@ async fn shared_client_can_follow_blocks_while_waiting_for_provider_acceptance()
             &proposal(1),
             &hellas_channel::test_support::channel::program_content().await,
             &Default::default(),
-            None,
         )
         .await
     });
@@ -2565,8 +2431,7 @@ async fn managed_observers_start_closed_and_repeated_tip_cannot_restore_suspende
         client
             .propose(
                 &proposal(1),
-                &hellas_channel::test_support::channel::program_content().await,
-                None
+                &hellas_channel::test_support::channel::program_content().await
             )
             .await,
         Err(ProposeError::Endpoint(EndpointError::ObservationStale))

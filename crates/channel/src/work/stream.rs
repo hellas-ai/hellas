@@ -347,24 +347,37 @@ impl WorkService {
     }
 
     /// Lets one frame leave. The first takes delivery credit for the job,
-    /// recorded before any output is out.
+    /// recorded before any output is out. While answers that are not paid yet
+    /// hold the credit, it waits.
     async fn release(&self, work_id: Digest, sent: bool) -> Result<(), DeliverError> {
-        let mut endpoint = self.releasable(work_id, sent).await?;
-        if endpoint
-            .state()
-            .job_by_id(work_id)
-            .is_some_and(|job| job.phase().delivered())
-        {
-            return Ok(());
+        loop {
+            let changed = self.endpoint.changed().notified();
+            let mut endpoint = self.releasable(work_id, sent).await?;
+            if endpoint
+                .state()
+                .job_by_id(work_id)
+                .is_some_and(|job| job.phase().delivered())
+            {
+                return Ok(());
+            }
+            let record = ChannelRecord::PlaintextReleased { work_id };
+            match endpoint
+                .store
+                .commit(record, &Secp256k1Verifier::new())
+                .await
+            {
+                Err(WorkStoreError::Channel(error))
+                    if channel_refusal(&error) == WorkRefusal::NotReady =>
+                {
+                    drop(endpoint);
+                    changed.await;
+                }
+                saved => {
+                    saved?;
+                    return Ok(());
+                }
+            }
         }
-        endpoint
-            .store
-            .commit(
-                ChannelRecord::PlaintextReleased { work_id },
-                &Secp256k1Verifier::new(),
-            )
-            .await?;
-        Ok(())
     }
 
     /// Where this job's stream reads on, or nothing while there is neither
@@ -1339,7 +1352,6 @@ mod tests {
                     prepared_input: input.clone(),
                 },
                 &fixture::program_content().await,
-                None,
             )
             .await
             .unwrap();

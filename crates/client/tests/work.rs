@@ -520,7 +520,6 @@ async fn model_job_restart_inner(provider_held: bool) {
         &proposal,
         &content,
         &Default::default(),
-        None,
     )
     .await;
 
