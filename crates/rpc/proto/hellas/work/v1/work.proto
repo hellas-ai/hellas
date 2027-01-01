@@ -231,8 +231,9 @@ message StreamResultRequest {
 message CancelWorkRequest {
   WorkRoute route = 1;
   // The accepted job's `work_id`, exactly 32 bytes, as in StreamResult.
-  // Grant work only: the authenticated session actor must own the channel.
   bytes work_id = 2;
+  // Paid work signs the cancellation on this connection. Grants use the session actor.
+  bytes client_signature = 3;
 }
 
 message CancelWorkResponse {
@@ -242,6 +243,8 @@ message CancelWorkResponse {
     // The job had already ended; nothing changed.
     WorkEnded ended = 2;
     WorkRefused refused = 3;
+    // The provider signed the fixed-price Cancelled result for this paid job.
+    bytes charged = 4;
   }
 }
 
@@ -424,5 +427,5 @@ message WorkStreamEvent {
 message WorkStreamTerminal {
   bytes result = 1;
   bytes provider_signature = 2;
-  bytes terminal_transcript = 3; // exactly one signed terminal envelope
+  bytes terminal_transcript = 3; // one signed terminal envelope for StreamResult
 }

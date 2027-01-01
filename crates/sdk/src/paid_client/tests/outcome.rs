@@ -78,7 +78,7 @@ impl WorkBackend for Answer {
     }
 }
 
-fn session(
+pub(super) fn session(
     fixture: &PaidFixture,
     server: &Endpoint,
     dialer: Arc<ProviderDialer>,
@@ -150,7 +150,7 @@ async fn a_completed_fetch_pays_only_when_its_outcome_row_pays() {
         .unwrap();
         let key = ProducerSigningKey::from_secret_bytes([1; 32]).unwrap();
         let delivery = crate::daemon::testing::accepted_job(&session, &job, &key).await;
-        let result = delivery.collect(None, None, None).await.unwrap();
+        let result = delivery.collect(None, None).await.unwrap();
         assert_eq!(result.payable, paid.is_some(), "{status}");
         let head = hellas_rpc::protocol::invocation::fetch::http_events(&result.output)
             .unwrap()

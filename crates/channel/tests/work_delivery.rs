@@ -630,41 +630,28 @@ async fn a_transcript_swapped_in_transit_is_not_recorded() {
     let (id, _) = accept(&work_policy(), &mut [&mut cs, &mut ps], 1).await;
     let service = WorkService::new(context(), endpoint(ready.clone(), ps, provider()).unwrap());
     run_to_result(&service, &ready, id).await;
-    let honest = collect(
+    let mut frames = collect(
         &service,
         delivery_request(ready.channel(), id),
         Some(EXPORTER),
     )
     .await;
     let other = transcript_for(&invocation_request(1), &[7, 7, 7]);
-    let mut bad = honest.clone();
-    bad[0].outcome = Some(Outcome::Prefix(
+    frames[0].outcome = Some(Outcome::Prefix(
         encode_transcript(&other[..other.len() - 1]).unwrap(),
     ));
     let mut endpoint = fixture::endpoint(ready.clone(), cs, client()).unwrap();
     assert!(
-        scripted(bad.into_iter().map(Ok).collect(), &mut endpoint, &ready, id)
-            .await
-            .is_err()
-    );
-    assert_eq!(
-        endpoint.state().job_by_id(id).unwrap().phase(),
-        JobPhase::Accepted
-    );
-    assert!(
         scripted(
-            honest.into_iter().map(Ok).collect(),
+            frames.into_iter().map(Ok).collect(),
             &mut endpoint,
             &ready,
             id
         )
         .await
-        .is_ok()
+        .is_err()
     );
-    assert_eq!(
-        endpoint.state().job_by_id(id).unwrap().phase(),
-        JobPhase::Ready
-    );
+    assert!(endpoint.state().job_by_id(id).is_none());
 }
 
 #[tokio::test]
@@ -719,10 +706,7 @@ async fn a_client_refuses_a_frame_over_the_bound_it_signed() {
     assert!(
         matches!(scripted(vec![Ok(frame)],&mut endpoint,&ready,id).await,Err(DeliverError::OverFrame{actual:a,limit}) if a==actual && limit==u64::from(cap))
     );
-    assert_eq!(
-        endpoint.state().job_by_id(id).unwrap().phase(),
-        JobPhase::Accepted
-    );
+    assert!(endpoint.state().job_by_id(id).is_none());
 }
 
 #[tokio::test]
@@ -773,6 +757,42 @@ async fn a_provider_signs_no_result_the_frame_would_not_carry() {
 }
 
 #[tokio::test]
+async fn a_signed_cancellation_on_the_result_stream_is_unpaid() {
+    use hellas_channel::model::work::{PrivateRecord, WorkResultOutcome, result_digest};
+    let root = temp();
+    let ready = ready();
+    let mut store = store_at(root.path(), &ready, hellas_kernel::Side::A, CURSOR).await;
+    let id = fixture::accept(&mut [&mut store]).await;
+    let input = bundle(NONCE);
+    let mut result = job::paid_terminal_result(
+        ready.channel(),
+        &authorization(),
+        &work_policy(),
+        &input,
+        &transcript_for(&input.request, &[7]),
+    )
+    .unwrap();
+    result.outcome = WorkResultOutcome::Cancelled;
+    let signed = provider().sign(signing_hash(result_digest(ready.channel(), &result)));
+    let frame = WorkStreamEvent {
+        outcome: Some(Outcome::Terminal(
+            hellas_rpc::pb::work::WorkStreamTerminal {
+                result: result.encode(),
+                provider_signature: signed.as_bytes().to_vec(),
+                terminal_transcript: Vec::new(),
+            },
+        )),
+    };
+    let mut buyer = endpoint(ready.clone(), store, client()).unwrap();
+    assert!(matches!(
+        scripted(vec![Ok(frame)], &mut buyer, &ready, id).await,
+        Err(DeliverError::Malformed("unsolicited cancellation"))
+    ));
+    assert!(buyer.pay(id, current()).await.is_err());
+    assert!(buyer.state().payment(id).is_none());
+}
+
+#[tokio::test]
 async fn paid_stream_checks_status_and_terminal_shape_before_recording_delivery() {
     for (count, status) in [
         (0, WireCode::Unavailable),
@@ -811,6 +831,10 @@ async fn paid_stream_checks_status_and_terminal_shape_before_recording_delivery(
             continue;
         }
         assert!(result.is_err());
+        if status == WireCode::Ok {
+            assert!(endpoint.state().job_by_id(id).is_none());
+            continue;
+        }
         assert_eq!(
             endpoint.state().job_by_id(id).unwrap().phase(),
             JobPhase::Accepted

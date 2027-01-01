@@ -1017,13 +1017,13 @@ fn a_paid_fetch_pays_the_fixed_price_only_when_its_outcome_row_pays() {
             },
         )))
         .unwrap();
-        let transcript = invocation_fetch::output(&[head, body], &terminal_payload())
-            .unwrap()
-            .sign(&input.request, &producer_key(), 4096)
-            .unwrap();
-        let result =
+        let mut output = invocation_fetch::output(&[head, body], &terminal_payload()).unwrap();
+        let signed = |output: &InvocationOutput| {
+            let transcript = output.sign(&input.request, &producer_key(), 4096).unwrap();
             job::paid_terminal_result(&channel(), &authorization, &policy, &input, &transcript)
-                .unwrap();
+                .unwrap()
+        };
+        let result = signed(&output);
         assert_eq!(
             result.outcome,
             if payable {
@@ -1039,5 +1039,9 @@ fn a_paid_fetch_pays_the_fixed_price_only_when_its_outcome_row_pays() {
             payable.then_some(fixed_price()),
             "{status} {encoding} {response}"
         );
+        // The same answer from a provider that stopped the job is free.
+        output.outcome = Outcome::Failed(FailureReason::Cancelled);
+        output.metadata = hellas_rpc::JsonBytes(vec![]);
+        assert_eq!(signed(&output).outcome, WorkResultOutcome::Failed);
     }
 }

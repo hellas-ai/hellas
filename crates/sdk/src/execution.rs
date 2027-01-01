@@ -480,7 +480,7 @@ pub struct ExecutionObservers {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RequestStopped {
-    #[error("request cancelled before proposal")]
+    #[error("request cancelled")]
     Disconnected,
     #[error("request deadline elapsed, including queue wait")]
     Deadline,
@@ -844,8 +844,8 @@ impl ExecutionSession<'_> {
     /// The one request lifecycle, on a session the caller opened and closes.
     /// It prepares the input, proposes and collects it, retains a tracked
     /// result, hands it to `controls.deliver` and only then reports it.
-    /// After proposal, a stop requests cancellation of grant work. Paid
-    /// collection and settlement continue until `controls.deadline`.
+    /// After acceptance, a stop asks the provider to cancel. A paid job
+    /// already dispatched is paid even if the caller received no output.
     ///
     /// Boxed rather than an `async fn`: every command and gateway awaits it
     /// inside its own future, and its state must not be composed inline there.
@@ -991,7 +991,7 @@ async fn run_paid(
         purchase.as_deref_mut(),
     )
     .await?;
-    let result = collect_paid(delivery, context, deadline, &observers).await?;
+    let result = collect_paid(session, delivery, context, deadline, stop, &observers).await?;
     let result = within(context, deadline, session.pay(result))
         .await?
         .map_err(committed)?;
@@ -1070,24 +1070,27 @@ pub(crate) async fn propose_paid(
     Ok(delivery)
 }
 
-/// Collects and checks the result of an accepted job. The caller pays.
+/// Collects and checks the result of an accepted job. The caller pays. On a
+/// stop the provider decides: a job that it finished first is still collected.
 pub(crate) async fn collect_paid(
+    session: &PaidWorkSession,
     delivery: crate::paid_client::PaidDelivery,
     context: &commonware_runtime::tokio::Context,
     deadline: Option<SystemTime>,
+    stop: &Stop,
     observers: &ExecutionObservers,
 ) -> Attempted<PaidWorkResult> {
-    within(
-        context,
-        deadline,
-        delivery.collect(
-            observers.progress.as_ref(),
-            observers.accepted.as_ref(),
-            observers.verified.as_ref(),
-        ),
-    )
-    .await?
-    .map_err(committed)
+    delivery.accepted(observers.accepted.as_ref());
+    let work = delivery.work_id;
+    // Boxed: neither may be copied through the frames below.
+    let collect =
+        Box::pin(delivery.collect(observers.progress.as_ref(), observers.verified.as_ref()));
+    let cancel = Box::pin(session.cancel_job(work));
+    let result = hellas_client::grant::collect_or_cancel(collect, Some(stop), cancel);
+    within(context, deadline, result)
+        .await?
+        .map_err(committed)?
+        .ok_or(RequestStopped::Disconnected.into())
 }
 
 pub(crate) fn paid_completed(result: crate::paid_client::PaidWorkResult) -> Completed {

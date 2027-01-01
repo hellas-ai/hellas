@@ -705,19 +705,27 @@ pub fn delivery_request_digest(
     work_id: Digest,
     exporter: &[u8; 32],
 ) -> Digest {
-    bound_delivery_request_digest(channel.network(), channel.id(), work_id, exporter)
+    request_digest(DELIVERY_REQUEST, channel, work_id, exporter)
 }
 
-/// The shared digest domain, bound to a funding-separated channel identity.
-pub fn bound_delivery_request_digest(
-    network: NetworkId,
-    channel: Digest,
+pub(crate) fn cancel_request_digest(
+    channel: &PaidChannel,
     work_id: Digest,
     exporter: &[u8; 32],
 ) -> Digest {
+    request_digest(b"hellas.work.cancel-request.v1", channel, work_id, exporter)
+}
+
+fn request_digest(
+    domain: &[u8],
+    channel: &PaidChannel,
+    work_id: Digest,
+    exporter: &[u8; 32],
+) -> Digest {
+    let (network, channel) = (channel.network(), channel.id());
     let network_bytes = EncodedNetwork::new(network);
     xh(
-        DELIVERY_REQUEST,
+        domain,
         &[
             network_bytes.as_slice(),
             channel.as_bytes(),
@@ -828,7 +836,7 @@ pub fn next_payment(
     result: &WorkResult,
     previous_signed: u64,
 ) -> Result<(LaneCert, PaymentBindingV1), PaidWorkError> {
-    if result.outcome != WorkResultOutcome::Finished {
+    if result.outcome == WorkResultOutcome::Failed {
         return Err(PaidWorkError::Mismatch {
             field: "failed result is not payable",
         });

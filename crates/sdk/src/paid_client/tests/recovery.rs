@@ -95,7 +95,7 @@ fn assert_no_payloads(root: &std::path::Path) {
 }
 
 #[tokio::test]
-async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
+async fn restart_pays_verified_fetch_once_and_cancels_lost_payload_jobs() {
     async {
         let fixture = PaidFixture::new();
         let (mut client, provider) = fixture.services().await;
@@ -142,7 +142,7 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
         )
         .await
         .unwrap();
-        serving.abort();
+        hellas_channel::test_support::channel::stop(serving).await;
         client
             .client()
             .await
@@ -187,6 +187,26 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
             .await;
         drop(client);
 
+        // The provider lost its worker between marking the run and saving a result.
+        provider.begin_run(lost, &ready).await.unwrap();
+        provider
+            .drive()
+            .unwrap()
+            .store()
+            .await
+            .unwrap()
+            .content_store()
+            .close()
+            .await;
+        drop(provider);
+        let provider = fixture.provider().await;
+        assert!(
+            provider
+                .with_state(|state| state.job_is_indeterminate(lost))
+                .await
+                .unwrap()
+        );
+
         let server = Endpoint::builder(presets::Minimal)
             .alpns(vec![Work::ALPN.as_bytes().to_vec()])
             .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
@@ -229,7 +249,7 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
         });
         for restart in 0..2 {
             let store = fixture.store(Role::Client).await;
-            assert!(store.state().job_by_id(lost).is_some());
+            assert_eq!(store.state().job_by_id(lost).is_some(), restart == 0);
             assert_eq!(
                 store.state().last_payment(hellas_kernel::Side::A).is_some(),
                 restart == 1
@@ -261,49 +281,40 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
             let endpoint = bind_paid_endpoint(SecretKey::from_bytes(&[5; 32]))
                 .await
                 .unwrap();
-            let mut session = PaidWorkSession {
-                provider_assurance: Assurance::ProducerSigned,
-                setup_id: fixture.proposal.setup_id(),
-                args: PaidWorkOptions {
-                    content,
-                    config: fixture.config.clone(),
-                    provider: crate::test_support::address(server.id()),
-                    provider_addrs: server.bound_sockets(),
-                    apple_policy: Default::default(),
-                    assurance: Assurance::ProducerSigned,
-                    expected_price: PRICE,
-                    acceptance: Default::default(),
-                    timeout: Some(Duration::from_secs(5)),
-                    context: std::sync::Arc::new(hellas_channel::test_support::context()),
-                },
-                descriptor: fixture.descriptor.clone(),
-                policy: fixture.policy.clone(),
-                dialer: Arc::new(ProviderDialer::new(
-                    server.id(),
-                    server.bound_sockets(),
-                    endpoint.clone(),
-                    trust.clone(),
-                    std::sync::Arc::new(hellas_channel::test_support::context()),
-                )),
-                client,
-                observer: None,
-            };
+            let dialer = Arc::new(ProviderDialer::new(
+                server.id(),
+                server.bound_sockets(),
+                endpoint.clone(),
+                trust.clone(),
+                std::sync::Arc::new(hellas_channel::test_support::context()),
+            ));
+            let mut session = super::outcome::session(&fixture, &server, dialer, client, content);
             assert_eq!(session.answer_pending().await.unwrap(), restart == 0);
             let remaining = session
                 .with_state(|state| unfinished(state).map(JobState::work_id).collect::<Vec<_>>())
                 .await
                 .unwrap();
-            assert_eq!(remaining, (restart == 0).then_some(delivered).as_slice());
+            if restart == 0 {
+                assert_eq!(remaining.len(), 2);
+                assert!(remaining.contains(&delivered) && remaining.contains(&lost));
+            } else {
+                assert!(remaining.is_empty());
+            }
             for work in remaining {
                 session.recover_job(work).await.unwrap();
             }
-            assert_eq!(
-                provider
-                    .with_state(|state| state.ledger(hellas_kernel::Side::A).credited_cumulative())
-                    .await
-                    .unwrap(),
-                PRICE
-            );
+            let settled = |state: &Channel| {
+                let payer = hellas_kernel::Side::A;
+                assert!(matches!(
+                    state.terminal_by_id(lost).map(|job| &job.outcome),
+                    Some(hellas_channel::work_store::TerminalOutcome::Failed { .. })
+                ));
+                assert_eq!(state.ledger(payer).credited_cumulative(), PRICE);
+                let cap = state.channel().payment_terms().side[payer.index()].cap;
+                state.check_capacity(payer, cap - PRICE).unwrap();
+            };
+            provider.with_state(settled).await.unwrap();
+            session.with_state(settled).await.unwrap();
             if restart == 1 {
                 // Recovery starts no job, even when the input has arrived.
                 let unsent = session

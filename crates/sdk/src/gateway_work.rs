@@ -312,8 +312,7 @@ impl<E: GatewayEvent, X: std::fmt::Display + Send + 'static> Requester<E, X> {
     pub(crate) fn is_closed(&self) -> bool {
         self.sender.is_closed()
     }
-    /// Disconnecting stops a request before its proposal and, for grant
-    /// work, cancels it at the provider after acceptance.
+    /// After acceptance the execution owner forwards a disconnect to the provider.
     pub(crate) fn stop(&self) -> crate::execution::Stop {
         let sender = self.sender.clone();
         let job = self.job.clone();
@@ -1341,7 +1340,8 @@ impl Backend {
                     .carry(delivery.work_id)
                     .expect("newly accepted job has one carrier");
                 drop(turn);
-                match collect_paid(delivery, context, None, &requester.observers()).await {
+                let observers = requester.observers();
+                match collect_paid(&session, delivery, context, None, stop, &observers).await {
                     Ok(result) => Ok((result, carried)),
                     Err(error) => {
                         target.channels.finish(session.clone(), carried);

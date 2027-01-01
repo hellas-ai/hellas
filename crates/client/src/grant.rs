@@ -748,6 +748,7 @@ impl Link {
         control_timeout: Duration,
     ) -> bool {
         let request = CancelWorkRequest {
+            client_signature: Vec::new(),
             route: Some(WorkRoute::grant(channel.0)),
             work_id: id.as_bytes().to_vec(),
         };
@@ -767,7 +768,7 @@ impl Link {
             Some(cancel_work_response::Outcome::Refused(refusal)) => {
                 Err(refusal_error(&refusal, None)?)
             }
-            None => Err(GrantProtocolError::CancelOutcome.into()),
+            _ => Err(GrantProtocolError::CancelOutcome.into()),
         });
         if let Err(error) = &cancelled {
             tracing::warn!(work = %id, %error, "provider did not confirm cancellation");
@@ -1530,31 +1531,32 @@ pub struct GrantCollected {
 /// Resolves when the caller stops wanting a result.
 pub type Stop = futures::future::Shared<futures::future::BoxFuture<'static, ()>>;
 
-/// A verified delivery wins. On disconnect the seller can close the stream
+/// On a stop, `cancel` returns whether the provider stopped the job; there is
+/// no result then. A verified delivery wins. The provider can close the stream
 /// before its cancellation reply arrives, so wait for that bounded reply.
-async fn collect_or_cancel<T>(
-    delivery: impl Future<Output = Result<T>>,
+pub async fn collect_or_cancel<T, E>(
+    delivery: impl Future<Output = std::result::Result<T, E>>,
     stop: Option<&Stop>,
-    cancel: impl Future<Output = bool>,
-) -> Result<T> {
+    cancel: impl Future<Output = std::result::Result<bool, E>>,
+) -> std::result::Result<Option<T>, E> {
     let Some(stop) = stop else {
-        return delivery.await;
+        return delivery.await.map(Some);
     };
     tokio::pin!(delivery, cancel);
     tokio::select! {
         biased;
         () = stop.clone() => {}
-        result = &mut delivery => return result,
+        result = &mut delivery => return result.map(Some),
     }
     tokio::select! {
         biased;
         result = &mut delivery => {
-            if result.is_err() && cancel.await { return Err(GrantClientError::Cancelled); }
-            result
+            if result.is_err() && cancel.await? { return Ok(None); }
+            result.map(Some)
         }
-        confirmed = &mut cancel => {
-            if confirmed { return Err(GrantClientError::Cancelled); }
-            delivery.await
+        cancelled = &mut cancel => {
+            if cancelled? { return Ok(None); }
+            delivery.await.map(Some)
         }
     }
 }
@@ -1565,14 +1567,13 @@ async fn disconnect_preserves_verified_delivery_and_waits_for_confirmation_on_er
     use futures::FutureExt;
     use std::future::{pending, ready};
     let stop = ready(()).boxed().shared();
-    let error = || ready(Err::<(), _>(GrantClientError::RecoveryRequired));
-    let result = collect_or_cancel(error(), Some(&stop), ready(true)).await;
-    assert!(matches!(result, Err(GrantClientError::Cancelled)));
-    let result = collect_or_cancel(error(), Some(&stop), ready(false)).await;
-    assert!(matches!(result, Err(GrantClientError::RecoveryRequired)));
-    collect_or_cancel(ready(Ok(())), Some(&stop), pending())
-        .await
-        .unwrap();
+    let error = || ready(Err::<(), _>("delivery"));
+    let result = collect_or_cancel(error(), Some(&stop), ready(Ok(true))).await;
+    assert_eq!(result, Ok(None));
+    let result = collect_or_cancel(error(), Some(&stop), ready(Ok(false))).await;
+    assert_eq!(result, Err("delivery"));
+    let result = collect_or_cancel(ready(Ok::<_, ()>(())), Some(&stop), pending()).await;
+    assert_eq!(result, Ok(Some(())));
 }
 
 impl GrantDelivery {
@@ -1723,10 +1724,16 @@ impl GrantDelivery {
             Err(GrantProtocolError::MissingResult.into())
         };
         // A pending cancellation must not stall delivery or extend its deadline.
-        let cancellation = link.cancel_work(channel, id, &context, control_timeout);
+        let cancellation = async {
+            Ok(link
+                .cancel_work(channel, id, &context, control_timeout)
+                .await)
+        };
         let (signed, events, output) = tokio::select! {
             biased;
-            result = collect_or_cancel(delivered, cancel, cancellation) => result?,
+            result = collect_or_cancel(delivered, cancel, cancellation) => {
+                result?.ok_or(GrantClientError::Cancelled)?
+            }
             () = context.sleep_until(finish_by) => return Err(GrantClientError::Timeout {
                 operation: "Work/StreamResult",
             }),

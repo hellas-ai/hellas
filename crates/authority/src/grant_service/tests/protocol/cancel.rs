@@ -2,6 +2,7 @@ use super::*;
 
 fn cancel_request(a: &GrantJobAuthorizationV1, id: Digest) -> CancelWorkRequest {
     CancelWorkRequest {
+        client_signature: Vec::new(),
         route: Some(WorkRoute::grant(a.channel_id.0)),
         work_id: id.as_bytes().to_vec(),
     }

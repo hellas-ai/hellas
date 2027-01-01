@@ -120,7 +120,9 @@ pub use client_channel::{ClientChannel, ClientService};
 
 pub mod admission;
 mod admitted;
+mod cancel;
 pub use admitted::Admitted;
+pub use cancel::{CancelOutcome, cancel_work};
 mod stream;
 use admission::{AdmissionError, WorkAdmission, WorkPermit};
 pub use stream::{
@@ -173,12 +175,6 @@ use hellas_rpc::pb::work::{
 };
 use hellas_rpc::protocol::invocation::{AdmissionFacts, PreparedInvocation};
 use hellas_rpc::services::work::{WorkClientImpl, WorkHandler};
-
-pub(super) struct ResultTranscript {
-    result: Vec<u8>,
-    provider_signature: Vec<u8>,
-    transcript: Vec<u8>,
-}
 
 // ── Refusals ──────────────────────────────────────────────────────────
 
@@ -1135,6 +1131,11 @@ impl PaidEndpoint {
     /// and [`RunError::Store`] when the ending cannot be made durable.
     pub async fn end_run(&mut self, work_id: Digest) -> Result<(), RunError> {
         self.state().job_by_id(work_id).ok_or(RunError::NoSuchJob)?;
+        Ok(self.fail(work_id).await?)
+    }
+
+    /// Release the reservation when execution or delivery failed.
+    pub async fn fail(&mut self, work_id: Digest) -> Result<(), WorkStoreError> {
         self.store
             .commit(
                 ChannelRecord::JobTerminated {
@@ -1614,14 +1615,15 @@ where
         }
     };
     let input = if let Some(permit) = permit {
-        input.with_admission(WorkAdmission::reserved(permit))
+        input.with_permit(permit)
     } else {
         input
     };
     let facts = input.facts().ok_or(PaidWorkError::Mismatch {
         field: "accepted invocation facts",
     })?;
-    let live = service.go_live(work_id, facts);
+    let stop = input.admission().cancellation().clone();
+    let live = service.go_live(work_id, facts, stop.clone());
     let progress: PaidProgress = Arc::new(move |event| live.publish(event));
 
     let transcript = match execute(backend, input, progress).await {
@@ -1629,6 +1631,12 @@ where
         Err(fault) => return Err(end_failed(service, work_id, RunError::Backend(fault)).await),
     };
 
+    // Only the executor can say whether cancellation won. An error above is
+    // unpaid, also for a job that the operator stopped. A late stop cannot
+    // change a terminal.
+    if stop.is_cancelled() && hellas_rpc::protocol::invocation::output::was_cancelled(&transcript) {
+        return service.record_cancelled(work_id).await;
+    }
     match service.record_result(work_id, &transcript).await {
         Ok((result, signature)) => Ok(RunOutcome::Completed { result, signature }),
         // A transcript that is not this job's, and a result the signed
@@ -1748,6 +1756,15 @@ impl From<DeliverError> for Refusal {
             _ => WorkRefusal::Invalid,
         };
         Self::new(code, reason)
+    }
+}
+
+fn refused(error: DeliverError) -> WorkRefused {
+    let refusal = Refusal::from(error);
+    WorkRefused {
+        grant: None,
+        code: refusal.code.code() as i32,
+        reason: refusal.reason,
     }
 }
 
@@ -2817,22 +2834,15 @@ impl WorkHandler for WorkService {
         Ok(self.result_stream(request, context))
     }
 
-    /// Paid work is not cancelled: its payment requires the complete
-    /// durable terminal result.
     async fn cancel_work(
         &self,
-        _request: hellas_rpc::pb::work::CancelWorkRequest,
-        _context: TransportContext,
+        request: hellas_rpc::pb::work::CancelWorkRequest,
+        context: TransportContext,
     ) -> Result<
         impl Into<hellas_rpc::call::WithTrailer<hellas_rpc::pb::work::CancelWorkResponse>> + Send,
         WireStatus,
     > {
-        use hellas_rpc::pb::work::CancelWorkResponse;
-        Ok(CancelWorkResponse::refused(WorkRefused {
-            code: WorkRefusalCode::Invalid as i32,
-            reason: "CancelWork requires grant funding".into(),
-            grant: None,
-        }))
+        Ok(self.cancel(request, context).await)
     }
 
     async fn admit_certificate(
@@ -3104,23 +3114,31 @@ impl PaidEndpoint {
         self.store.load_retained_input(work).await
     }
 
-    /// Load a retained transcript after rechecking the caller's original input.
+    /// Return the saved transcript, if any, after checking the original input.
     pub async fn load_retained_transcript(
         &mut self,
         work: Digest,
         input: &PreparedInvocation,
-    ) -> Result<(), WorkStoreError> {
+    ) -> Result<Option<bytes::Bytes>, WorkStoreError> {
         let job = self
             .state()
             .job_by_id(work)
             .ok_or(ChannelStateError::Malformed)?;
+        if job.result().is_none() {
+            return Ok(None);
+        }
         let (_, facts) = self
             .state()
             .accepted_facts(job, input)
             .map_err(ChannelStateError::from)?;
         self.store
             .load_retained_transcript(work, facts.max_spool_bytes, false)
-            .await
+            .await?;
+        Ok(self
+            .state()
+            .job_by_id(work)
+            .filter(|job| !job.transcript().is_empty())
+            .map(|job| job.transcript.clone()))
     }
 
     /// Resend a half-signed proposal exactly as retained, including the
@@ -3293,37 +3311,32 @@ impl PaidEndpoint {
         advance_close(observed, sink, self, &Secp256k1Verifier::new(), now).await
     }
 
-    async fn witness_result(
+    async fn signed_reply(
         &mut self,
         work_id: Digest,
-        result: &[u8],
-        signature_bytes: &[u8],
-    ) -> Result<(), DeliverError> {
-        if self.state().channel().payment_terms().side[self.state().side().other().index()]
-            .penalty
-            .violation
-            == 0
-        {
-            return Ok(());
-        }
-        let record = <WorkResult as PrivateRecord>::decode(result)?;
-        if record.work_id != work_id {
+        result: WorkResult,
+        signed: &[u8],
+    ) -> Result<(WorkResult, Sig), DeliverError> {
+        if result.work_id != work_id {
             return Err(DeliverError::Malformed("signed result work ID"));
         }
-        let signature =
-            signature(signature_bytes).ok_or(DeliverError::Malformed("provider signature"))?;
-        self.store
-            .commit(
-                ChannelRecord::ResultWitnessed {
-                    signed: hellas_kernel::SignedWorkResult {
-                        result: record,
-                        signature,
+        let signature = signature(signed).ok_or(DeliverError::Malformed("provider signature"))?;
+        let worker = self.state().side().other();
+        if self.state().channel().payment_terms().side[worker.index()]
+            .penalty
+            .violation
+            > 0
+        {
+            self.store
+                .commit(
+                    ChannelRecord::ResultWitnessed {
+                        signed: hellas_kernel::SignedWorkResult { result, signature },
                     },
-                },
-                &Secp256k1Verifier::new(),
-            )
-            .await?;
-        Ok(())
+                    &Secp256k1Verifier::new(),
+                )
+                .await?;
+        }
+        Ok((result, signature))
     }
 
     /// Accepts a complete stream only after its EOF, trailer and signed result verify.
@@ -3331,7 +3344,7 @@ impl PaidEndpoint {
         &mut self,
         work_id: Digest,
         ready: &ReadyChannel,
-        delivered: &ResultTranscript,
+        delivered: Delivery,
         input: &PreparedInvocation,
     ) -> Result<Delivery, DeliverError> {
         bind(ready, &self.store, &self.signer)?;
@@ -3348,26 +3361,19 @@ impl PaidEndpoint {
             return Err(DeliverError::Policy);
         }
         ready.check_caught_up(self.state().cursor().0)?;
-        let result = <WorkResult as PrivateRecord>::decode(&delivered.result)?;
-        let signature = signature(&delivered.provider_signature)
-            .ok_or(DeliverError::Malformed("provider signature"))?;
         self.store
             .commit_with_input(
                 ChannelRecord::JobResult {
                     work_id,
-                    result,
-                    provider_signature: signature,
-                    transcript: delivered.transcript.clone().into(),
+                    result: delivered.result,
+                    provider_signature: delivered.signature,
+                    transcript: delivered.transcript.clone(),
                 },
                 Some(input),
                 &Secp256k1Verifier::new(),
             )
             .await?;
-        Ok(Delivery {
-            result,
-            signature,
-            transcript: delivered.transcript.clone().into(),
-        })
+        Ok(delivered)
     }
 
     /// Signs the request that asks for one job's plaintext on one

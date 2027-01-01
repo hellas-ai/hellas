@@ -69,6 +69,7 @@ fn payer_daemon_restarts_past_horizon_and_releases_a_silent_providers_channel() 
                 &case.identity,
                 None,
                 Some(transport),
+                None,
             )
             .await;
             let job = gateway
