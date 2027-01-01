@@ -45,18 +45,18 @@ fn proposal(node: &TestNode, nonce: u64) -> Proposal {
     request.signature = FRIEND.node_key().sign_digest(request.work()).unwrap();
     request
 }
-async fn end(node: &mut TestNode, request: &Proposal, usage: Usage, fault: bool) {
+async fn end(node: &mut TestNode, request: &Proposal, usage: Usage) {
     node.dispatch(FRIEND, ids::FRIEND_GRANT, request)
         .await
         .unwrap();
-    node.finish(request, usage, fault).await;
+    node.finish(request, usage).await;
 }
-async fn settle(node: &mut TestNode, nonce: u64, usage: Usage, fault: bool) {
+async fn settle(node: &mut TestNode, nonce: u64, usage: Usage) {
     let request = proposal(node, nonce);
     node.accept(FRIEND, ids::FRIEND_GRANT, &request)
         .await
         .unwrap();
-    end(node, &request, usage, fault).await;
+    end(node, &request, usage).await;
 }
 fn quarantined(node: &TestNode) -> bool {
     node.store
@@ -84,13 +84,7 @@ async fn an_observed_overrun_quarantines_the_resource() {
     for profile in [Profile::Chat, Profile::Glm] {
         let directory = tempfile::tempdir().unwrap();
         let mut node = fixture(directory.path(), profile).await;
-        settle(
-            &mut node,
-            1,
-            Usage::Observed(Charge([1, 0, 9, 0, 0, 0, 0])),
-            false,
-        )
-        .await;
+        settle(&mut node, 1, Usage::Observed(Charge([1, 0, 9, 0, 0, 0, 0]))).await;
         assert!(quarantined(&node), "{profile:?}");
         assert_spent(&node, 9);
         let request = node.proposal(FRIEND, ids::ALLOWANCE, 2);
@@ -109,9 +103,8 @@ async fn unverified_jobs_charge_quota_without_reducing_concurrency() {
     let allowance = Allowance::chat(ids::ALLOWANCE, FRIEND).with_concurrency(4);
     let mut node = fixture_with(directory.path(), Profile::Chat, allowance).await;
     for nonce in 1..=3 {
-        settle(&mut node, nonce, Usage::Unknown, true).await;
+        settle(&mut node, nonce, Usage::Unknown).await;
     }
-    node.store.rotate().await.unwrap();
     let mut node = node.reopen().await;
     assert_spent(&node, 24);
     for nonce in 4..=7 {
@@ -131,20 +124,6 @@ async fn unverified_jobs_charge_quota_without_reducing_concurrency() {
 }
 
 #[tokio::test]
-async fn an_explicit_no_fault_terminal_stays_clear_on_replay() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut node = fixture(directory.path(), Profile::Chat).await;
-    settle(&mut node, 1, Usage::Unknown, false).await;
-    let node = node.reopen().await;
-    let health = node
-        .store
-        .state()
-        .resource_health(policy().resource)
-        .unwrap();
-    assert!(!health.quarantined);
-}
-
-#[tokio::test]
 async fn only_explicit_repair_clears_persisted_quarantine() {
     let directory = tempfile::tempdir().unwrap();
     let mut node = fixture(directory.path(), Profile::Chat).await;
@@ -152,7 +131,6 @@ async fn only_explicit_repair_clears_persisted_quarantine() {
         &mut node,
         1,
         Usage::Observed(Charge([1, 0, 99, 0, 0, 0, 0])),
-        false,
     )
     .await;
     let mut terms = node.store.state().grant(ids::ALLOWANCE).unwrap().clone();
@@ -175,7 +153,6 @@ async fn only_explicit_repair_clears_persisted_quarantine() {
     node.now = UnixMillis(86_400_000);
     node.store.tick(node.now).await.unwrap();
     assert!(quarantined(&node));
-    node.store.rotate().await.unwrap();
     let mut node = node.reopen().await;
     assert_eq!(
         node.store.state().resource(changed.resource),
@@ -195,13 +172,7 @@ async fn only_explicit_repair_clears_persisted_quarantine() {
         .unwrap();
     assert!(!quarantined(&node));
     assert_spent(&node, 99);
-    settle(
-        &mut node,
-        2,
-        Usage::Observed(Charge([1, 0, 2, 0, 0, 0, 0])),
-        false,
-    )
-    .await;
+    settle(&mut node, 2, Usage::Observed(Charge([1, 0, 2, 0, 0, 0, 0]))).await;
     assert!(!quarantined(&node));
     assert_spent(&node, 101);
 }
@@ -259,14 +230,9 @@ async fn accepted_policy_history_survives_current_policy_changes() {
             .unwrap(),
         &original
     );
-    node.finish(
-        &request,
-        Usage::Observed(Charge([1, 0, 2, 0, 0, 0, 0])),
-        false,
-    )
-    .await;
+    node.finish(&request, Usage::Observed(Charge([1, 0, 2, 0, 0, 0, 0])))
+        .await;
     assert_eq!(node.used(BudgetNode::Machine, Meter::Requests), 1);
-    node.store.rotate().await.unwrap();
     let node = node.reopen().await;
     assert_eq!(
         node.store

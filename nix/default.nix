@@ -135,16 +135,10 @@ let
           # An owner also built as a dependency of the next is checked there
           # against its own cache, so only the one being prepared has a database.
           export "''${owner^^}_DATABASE_URL=$DATABASE_URL"
-          migrations=migrations
-          # The home database's tables are in the storage crate. Channel also
-          # has the tables of its journals.
-          if [[ $owner != store ]]; then
-            migrations="$scratch/$owner"
-            mkdir "$migrations"
-            cp ../storage/migrations/*.sql "$migrations"
-          fi
-          if [[ $owner == channel ]]; then
-            cp migrations/0001_baseline.sql "$migrations/9999_journal.sql"
+          # The home database's tables are in the storage crate.
+          migrations=../storage/migrations
+          if [[ $owner == store ]]; then
+            migrations=migrations
           fi
           sqlx database create
           sqlx migrate run --source "$migrations"

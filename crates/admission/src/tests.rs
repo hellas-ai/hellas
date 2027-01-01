@@ -189,7 +189,7 @@ fn pace_refuses_ahead_of_schedule_and_names_the_catch_up_time() {
     };
     let mut book = tree(vec![day]);
     // Usage from before the pace was configured.
-    book.restore(id(1), &Candidate::path(SHARED, tokens(2_300_000)), 0)
+    book.take(id(1), &Candidate::path(SHARED, tokens(2_300_000)), 0)
         .unwrap();
     book.charge(id(1), Usage::Unknown, 0);
     let nine = 9 * H;
@@ -403,35 +403,6 @@ fn queue_depth_applies_only_to_the_scope_preventing_admission() {
     assert_eq!((blocked.at, blocked.why), (ACCOUNT, Why::QueueFull));
 }
 
-#[test]
-fn restoring_a_hold_with_a_missing_scope_allows_discharge() {
-    let mut book = tree(vec![held(2)]);
-    for n in [1, 2] {
-        book.admit(&empty(), &now(n, SHARED, requests(1)), 0)
-            .unwrap();
-    }
-    book.nodes.remove(&SHARED);
-    let mut restored: Book = serde_json::from_str(&serde_json::to_string(&book).unwrap()).unwrap();
-    let view = restored.view(&empty(), 0);
-    assert_eq!(
-        view.nodes.iter().find(|n| n.key == ACCOUNT).unwrap().holds,
-        [id(1), id(2)]
-    );
-    assert_eq!(restored.release(id(1)), Discharged::Released);
-    assert_eq!(
-        restored.charge(id(2), Usage::Unknown, 0),
-        Discharged::Charged { overrun: false }
-    );
-    assert_eq!(
-        restored
-            .node(ACCOUNT)
-            .unwrap()
-            .counter(Meter::Requests, Window::Total)
-            .used,
-        1
-    );
-}
-
 /// Worked example (e) and finding 12: lowering a limit keeps holds and
 /// counters; a waiter that can never fit is refused at once.
 #[test]
@@ -570,31 +541,6 @@ fn a_hold_is_discharged_exactly_once_at_its_observed_usage() {
             .counter(Meter::OutputTokens, Window::Total)
             .used,
         16
-    );
-}
-
-/// Ruling 1: replay restores reservations without limit checks, never without
-/// identity and path checks.
-#[test]
-fn restore_skips_limits_but_not_structure() {
-    let mut book = tree(vec![held(1)]);
-    book.admit(&empty(), &now(1, SHARED, requests(1)), 0)
-        .unwrap();
-    book.restore(id(2), &Candidate::path(SHARED, requests(1)), 0)
-        .unwrap();
-    assert_eq!(book.reserved(ACCOUNT, Meter::Requests), 2);
-    assert_eq!(
-        book.restore(id(2), &Candidate::path(SHARED, requests(1)), 0)
-            .unwrap_err()
-            .why,
-        Why::Duplicate
-    );
-    let unknown = Key::Pool([9; 16]);
-    assert_eq!(
-        book.restore(id(3), &Candidate::path(unknown, requests(1)), 0)
-            .unwrap_err()
-            .why,
-        Why::UnknownKey
     );
 }
 
@@ -829,10 +775,8 @@ fn check(book: &Book, model: &Model) -> Result<(), TestCaseError> {
             prop_assert_eq!(used, model.used(book, key, window));
         }
     }
-    // I7: serialize → restore gives the same book.
-    let mut restored: Book = serde_json::from_str(&serde_json::to_string(book).unwrap()).unwrap();
-    restored.advance(model.now);
-    prop_assert_eq!(&restored, book);
+    // I7: a saved book loads as it was.
+    prop_assert_eq!(&reloaded(book), book);
     Ok(())
 }
 
@@ -1048,9 +992,7 @@ proptest! {
         prop_assert_eq!(book.hold(id(1)).unwrap().scopes().len(), 4);
         prop_assert_eq!(book.reserved(ACCOUNT, Meter::Requests), 1);
         prop_assert_eq!(book.reserved(model, Meter::OutputTokens), reserved);
-        let journal = serde_json::to_string(&book).unwrap();
-        let mut restored: Book = serde_json::from_str(&journal).unwrap();
-        let settlement = restored.charge_scopes(id(1), 3, |key| {
+        let settlement = book.charge_scopes(id(1), 3, |key| {
             if key == model {
                 Usage::Observed(tokens(observed))
             } else {
@@ -1059,7 +1001,7 @@ proptest! {
         });
         prop_assert_eq!(settlement, Discharged::Charged { overrun: false });
         prop_assert_eq!(
-            restored
+            book
                 .node(model)
                 .unwrap()
                 .counter(Meter::OutputTokens, Window::Total)
@@ -1067,14 +1009,14 @@ proptest! {
             observed.min(reserved)
         );
         prop_assert_eq!(
-            restored
+            book
                 .node(ACCOUNT)
                 .unwrap()
                 .counter(Meter::Requests, Window::Total)
                 .used,
             1
         );
-        prop_assert_eq!(restored.release(id(1)), Discharged::Gone);
+        prop_assert_eq!(book.release(id(1)), Discharged::Gone);
     }
 
     #[test]
@@ -1213,7 +1155,14 @@ fn bucket(basis: BucketBasis) -> Limit {
     Limit::new(Meter::OutputTokens, Window::Bucket { every: 100, basis }, 2)
 }
 fn reloaded(book: &Book) -> Book {
-    serde_json::from_str(&serde_json::to_string(book).unwrap()).unwrap()
+    let nodes = serde_json::to_string(&book.nodes().collect::<Vec<_>>()).unwrap();
+    let nodes: Vec<(Key, Node)> = serde_json::from_str(&nodes).unwrap();
+    let holds = book.holds().map(|(id, held)| {
+        let leaf = *held.scopes().last().unwrap();
+        let charge = held.debits().next().unwrap().1.reserved;
+        (*id, Candidate::path(leaf, charge))
+    });
+    Book::load(nodes, holds, book.high_water()).unwrap()
 }
 
 /// A hold does not record which basis debited it, so a bucket's basis cannot

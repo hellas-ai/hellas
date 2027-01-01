@@ -2,7 +2,6 @@ use super::*;
 use crate::grant_service::{Access, Delivery};
 use hellas_auth::authority::{AdministrationCommand, GrantCommand};
 use hellas_channel::test_support::transport::{CarrierGate, transport_pair_with_server_gate};
-use hellas_private::StoreLocation;
 use std::{future::Future, io, task::Poll};
 
 pub(super) fn delivery_request(a: &GrantJobAuthorizationV1, id: Digest) -> StreamResultRequest {
@@ -153,7 +152,7 @@ async fn expiring_access(
     let grant = store
         .state()
         .authority()
-        .grant(JOURNAL_AUTHORIZATION)
+        .grant(STORE_AUTHORIZATION)
         .unwrap()
         .clone();
     let mut scope = grant.spec().clone();
@@ -176,7 +175,7 @@ async fn expiring_access(
                     &admin,
                     AdministrationCommand::Grant(GrantCommand::Revise {
                         authorization: GrantId([0; 16]),
-                        id: JOURNAL_AUTHORIZATION,
+                        id: STORE_AUTHORIZATION,
                         expected: grant.revision(),
                         spec: scope,
                     }),
@@ -201,8 +200,8 @@ async fn expiring_access(
     (
         store,
         admin,
-        Access::for_caller(expiring, JOURNAL_AUTHORIZATION),
-        Access::for_caller(lasting, JOURNAL_AUTHORIZATION),
+        Access::for_caller(expiring, STORE_AUTHORIZATION),
+        Access::for_caller(lasting, STORE_AUTHORIZATION),
         request,
     )
 }
@@ -272,7 +271,7 @@ async fn extending_expired_authority_does_not_revive_an_unpolled_response() {
             let grant = store
                 .state()
                 .authority()
-                .grant(JOURNAL_AUTHORIZATION)
+                .grant(STORE_AUTHORIZATION)
                 .unwrap()
                 .clone();
             let mut spec = grant.spec().clone();
@@ -282,7 +281,7 @@ async fn extending_expired_authority_does_not_revive_an_unpolled_response() {
                     &admin,
                     AdministrationCommand::Grant(GrantCommand::Revise {
                         authorization: GrantId([0; 16]),
-                        id: JOURNAL_AUTHORIZATION,
+                        id: STORE_AUTHORIZATION,
                         expected: grant.revision(),
                         spec,
                     }),
@@ -388,9 +387,8 @@ async fn rpc_revocation_blocks_stream_body_and_end_at_the_carrier() {
                     service.content.close().await;
                     drop(work);
                     drop(service);
-                    let location = StoreLocation::for_test(dir.path());
                     let store = NodeStore::open(
-                        &location,
+                        lease(dir.path()),
                         network(),
                         Some(hellas_channel::test_support::software_enrollment(
                             2, [2; 32],

@@ -13,13 +13,13 @@ pub(super) fn install(s: &mut AuthorityState, scope: GrantSpec) -> CredentialSec
     .unwrap();
     secret
 }
-fn issuance_record(
-    state: &AuthorityState,
+fn issue_as(
+    state: &mut AuthorityState,
     caller: &AuthenticatedCaller,
     target: GrantSpec,
     now: UnixMillis,
 ) -> Result<AdministrationRecord, AuthorityError> {
-    state.record_administration(
+    state.administer(
         caller,
         AdministrationCommand::Grant(GrantCommand::Issue {
             authorization: ids::ROOT_GRANT,
@@ -251,7 +251,7 @@ fn credential_revocation_invalidates_all_caller_entry_points() {
     let mut w = Credentials::operator();
     let caller = w.caller();
     assert_eq!(
-        issuance_record(&w.state, &caller, spec(FRIEND), UnixMillis(3)),
+        issue_as(&mut w.state, &caller, spec(FRIEND), UnixMillis(3)),
         Err(AuthorityError::Denied)
     );
     w.revoke();
@@ -263,7 +263,7 @@ fn credential_revocation_invalidates_all_caller_entry_points() {
     );
     assert_eq!(w.authorize(&caller, 4), Err(AuthorityError::Credential));
     assert_eq!(
-        issuance_record(&w.state, &caller, spec(FRIEND), UnixMillis(4)),
+        issue_as(&mut w.state, &caller, spec(FRIEND), UnixMillis(4)),
         Err(AuthorityError::Credential)
     );
     assert_eq!(w.state, before);
@@ -305,13 +305,13 @@ fn administrative_credentials_cannot_borrow_a_wider_issuance_ceiling() {
         max_delegation_depth: 0,
     });
     let (credential, token) = prepare(scope, 1);
-    let s = bootstrap(ids::ROOT_GRANT, root, credential, UnixMillis(0)).unwrap();
+    let mut s = bootstrap(ids::ROOT_GRANT, root, credential, UnixMillis(0)).unwrap();
     let caller = s
         .authenticate_secret(&token, SessionKind::Passkey, UnixMillis(1))
         .unwrap();
     let mut target = spec(OPERATOR);
     target.expires = UnixMillis(50);
-    issuance_record(&s, &caller, target.clone(), UnixMillis(1)).unwrap();
+    issue_as(&mut s, &caller, target.clone(), UnixMillis(1)).unwrap();
     let changes: [fn(&mut GrantSpec); 4] = [
         |s| s.permissions = [permission("work.execute", resource(2))].into(),
         |s| s.permissions = [permission("host.status", resource(1))].into(),
@@ -322,27 +322,21 @@ fn administrative_credentials_cannot_borrow_a_wider_issuance_ceiling() {
         let mut denied = target.clone();
         change(&mut denied);
         assert_eq!(
-            issuance_record(&s, &caller, denied, UnixMillis(1)),
+            issue_as(&mut s, &caller, denied, UnixMillis(1)),
             Err(AuthorityError::Denied)
         );
     }
 }
 
 #[test]
-fn snapshots_never_contain_credential_secrets() {
+fn a_saved_authority_contains_no_credential_secret() {
     let w = Credentials::operator();
-    let bytes = serde_ipld_dagcbor::to_vec(&w.state.snapshot()).unwrap();
+    let bytes = serde_ipld_dagcbor::to_vec(&w.state).unwrap();
     assert!(
         !bytes
             .windows(32)
             .any(|bytes| bytes == w.secret.expose_secret())
     );
-    let restored =
-        AuthorityState::restore(serde_ipld_dagcbor::from_slice(&bytes).unwrap()).unwrap();
-    assert_eq!(restored, w.state);
-    restored
-        .authenticate_secret(&w.secret, SessionKind::Passkey, UnixMillis(3))
-        .unwrap();
 }
 
 #[test]
@@ -354,54 +348,20 @@ fn credential_debug_redacts_the_secret() {
 #[test]
 fn credential_verifiers_are_bound_to_the_authority() {
     let w = Credentials::operator();
-    let mut other = w.state.snapshot();
-    other.authority = AuthorityId(Digest::hash(b"other node"));
-    for grant in &mut other.grants {
-        grant.spec.authority = other.authority;
-    }
-    for credential in &mut other.credentials {
-        credential.scope.authority = other.authority;
-    }
-    let other = AuthorityState::restore(other).unwrap();
-    assert_err!(
-        other.authenticate_secret(&w.secret, SessionKind::Passkey, UnixMillis(3)),
-        AuthorityError::Credential
+    let other = AuthorityId(Digest::hash(b"other node"));
+    assert_ne!(
+        w.secret.verifier(authority(), 1),
+        w.secret.verifier(other, 1)
     );
-}
-
-#[test]
-fn malformed_credential_snapshots_are_refused() {
-    let w = Credentials::operator();
-    let changes: [fn(&mut AuthoritySnapshot); 6] = [
-        |s| s.credentials.push(s.credentials[0].clone()),
-        |s| s.credentials.clear(),
-        |s| s.credentials[0].scope.authority = AuthorityId(Digest::hash(b"other")),
-        |s| s.credentials[0].generation += 1,
-        |s| s.credentials[0].revision = Revision(0),
-        |s| s.credentials = vec![s.credentials[0].clone(); 257],
-    ];
-    for change in changes {
-        let mut snapshot = w.state.snapshot();
-        change(&mut snapshot);
-        assert_eq!(
-            AuthorityState::restore(snapshot),
-            Err(AuthorityError::Invalid)
-        );
-    }
 }
 
 #[test]
 fn a_caller_authenticated_against_forged_state_has_no_authority() {
     let w = Credentials::operator();
     let forged = CredentialSecret::from_parts(w.secret.id(), STRANGER.node_key().to_secret_bytes());
-    let mut fabricated = w.state.snapshot();
-    fabricated
-        .credentials
-        .iter_mut()
-        .find(|c| c.id == w.secret.id())
-        .unwrap()
-        .verifier = forged.verifier(authority(), 1);
-    let fabricated = AuthorityState::restore(fabricated).unwrap();
+    let mut fabricated = w.state.clone();
+    let credential = fabricated.credentials.get_mut(&w.secret.id()).unwrap();
+    credential.verifier = forged.verifier(authority(), 1);
     let caller = fabricated
         .authenticate_secret(&forged, SessionKind::Passkey, UnixMillis(3))
         .unwrap();
@@ -440,12 +400,13 @@ fn copying_an_old_verifier_cannot_revive_a_previous_generation_secret() {
     w.state
         .recover(&recovery::command(&w.state, OPERATOR), UnixMillis(4))
         .unwrap();
-    let mut snapshot = w.state.snapshot();
-    snapshot.credentials[0].id = w.secret.id();
-    snapshot.credentials[0].verifier = w.secret.verifier(authority(), 1);
-    let restored = AuthorityState::restore(snapshot).unwrap();
+    let (_, mut credential) = w.state.credentials.pop_first().unwrap();
+    credential.id = w.secret.id();
+    credential.verifier = w.secret.verifier(authority(), 1);
+    w.state.credentials.insert(credential.id, credential);
     assert_err!(
-        restored.authenticate_secret(&w.secret, SessionKind::Passkey, UnixMillis(4)),
+        w.state
+            .authenticate_secret(&w.secret, SessionKind::Passkey, UnixMillis(4)),
         AuthorityError::Credential
     );
 }

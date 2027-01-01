@@ -93,7 +93,7 @@ async fn small_compute_grant_runs_and_settles_one_request_without_tokens_or_devi
 }
 
 #[tokio::test]
-async fn oversized_compute_grant_is_refused_before_reserving_capacity_or_journaling_acceptance() {
+async fn oversized_compute_grant_is_refused_before_reserving_capacity_or_accepting() {
     let directory = tempfile::tempdir().unwrap();
     let mut policy = work_policy();
     policy.limits.max_output_bytes = 64 << 20;
@@ -114,9 +114,7 @@ async fn oversized_compute_grant_is_refused_before_reserving_capacity_or_journal
         ),
         GrantRefusalCode::StateCapacity
     );
-    // The refusal may only tick the journal's clock.
-    let after = world.snapshot().await;
-    assert_eq!(after, before.at(after.now()));
+    assert_eq!(world.snapshot().await, before);
     assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
     assert_eq!(backend.slots.available_permits(), 1);
     assert_eq!(world.used(BudgetNode::Machine, Meter::Requests).await, 0);
@@ -263,9 +261,8 @@ async fn unseen_grant_program_closure_reaches_only_the_ram_backend_and_never_fil
     loop {
         let reply = replies.next().await.unwrap().unwrap();
         if reply.complete {
-            // Uploading a grant closure writes nothing to the authority but its clock.
-            let after = world.snapshot().await;
-            assert_eq!(after, before.at(after.now()));
+            // Uploading a grant closure writes nothing to the authority.
+            assert_eq!(world.snapshot().await, before);
             assert_eq!(world.service.content.stats().unwrap().used, 0);
             assert!(
                 world

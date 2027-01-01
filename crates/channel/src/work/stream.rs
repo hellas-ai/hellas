@@ -1805,10 +1805,7 @@ mod tests {
                         work_stream_event::Outcome::Terminal(end) => &end.terminal_transcript,
                         _ => panic!("unexpected frame"),
                     };
-                    decoded.extend(
-                        decode_transcript(bytes, crate::work_store::journal::MAX_RECORD_BYTES)
-                            .unwrap(),
-                    );
+                    decoded.extend(decode_transcript(bytes, bytes.len()).unwrap());
                 }
                 assert_eq!(decoded, events[position..]);
                 assert!(matches!(

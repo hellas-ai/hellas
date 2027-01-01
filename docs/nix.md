@@ -130,7 +130,7 @@ Put paid offer terms in `settings.paid_policy`, using the policy fields from
 [the paid-work guide](paid-gateway.md). The owner authenticates each startup;
 unchanged paid terms retain their revision and salt. Removing `paid_policy`
 disables new automatic offers while preserving funded channels and recovery.
-Configuration and paid terms have separate journal commits; interrupted startup
+Configuration and paid terms are committed separately; interrupted startup
 converges on retry. Startup never requests faucet coins or delegates a deposit.
 Fund the owner and delegate a deposit scope to the node's settlement key explicitly as
 described in that guide.
@@ -149,7 +149,7 @@ implicitly. Declarative startup's retained local control profile lives at
 `HOME/provider/startup-profile/profile.json`. With no paired node, operator
 commands use it and `HOME/provider/control.sock` by default. The next
 declarative restart restores the declared document. Preserve the whole home
-across restarts; losing the authority journal after initialization fails closed.
+across restarts.
 The root owner scope and canonical credential use the standard one-year
 validity. Renew or explicitly rebind them with the service stopped:
 
@@ -168,7 +168,8 @@ profile and the next declarative startup use the same credential. No startup
 implicitly renews or recovers authority. If the process dies or credential
 publication fails after recovery commits, inspect the current revision and run
 this explicit operation again at that revision; a stale revision is refused.
-Never remove journals or startup metadata to work around expiry.
+Never remove `hellas.sqlite` to work around expiry: it also holds the money in
+paid channels.
 
 For the default NixOS DynamicUser deployment, run inspection/rebind as the
 service's owning identity, not as a bare root CLI. A manually started maintenance
@@ -192,13 +193,13 @@ systemd.services.hellas-owner-maintenance = {
 ```
 
 First use that unit's same account/state-directory settings with
-`admin inspect-offline --journal provider/authority /run/hellas-inspection.json`
+`admin inspect-offline /run/hellas-inspection.json`
 as the command, where the query file contains `{"Grants":{"after":null}}`.
 Read the reported authority revision, then select the rebind command above.
 Start the maintenance unit explicitly with `systemctl start
 hellas-owner-maintenance`; inspect its output and restart `hellas` explicitly
 after success. Adapt the home, account and writable-path bindings for a custom
-deployment. Do not change journal ownership to bypass private-file checks.
+deployment. Do not change file ownership to bypass private-file checks.
 
 Home Manager accepts externally provisioned `serve.configFile` and requires
 `serve.passkey` for declarative startup. Both must be readable by the login user;

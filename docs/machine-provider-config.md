@@ -91,7 +91,7 @@ on the existing `share` and `pair` commands. A template does not download models
 or create allowances. See [sharing](../README.md#2-share-your-gpu).
 The template keeps model assets and content pins in `/var/lib/hellas/.hellas/content`
 on the persistent volume. `--secrets-dir` places the device identity, credentials,
-authority journal (which can contain upstream credentials), and local control
+database (which can contain upstream credentials), and local control
 socket together on the container disk. Without this option, both locations use
 the existing home layout. Use the secrets directory as `--home` for local
 administration of a split worker.

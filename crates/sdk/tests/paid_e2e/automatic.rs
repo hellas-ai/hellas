@@ -394,9 +394,8 @@ impl Provider {
         identity: NodeIdentity,
     ) -> Self {
         let enrollment = provider_enrollment(&identity);
-        let location = StoreLocation::for_test(&root.join("authority"));
         let store = NodeStore::open(
-            &location,
+            hellas_authority::test_support::lease(root),
             hellas_authority::model::grant::grant_network(),
             Some(enrollment.clone()),
             UnixMillis(1),
@@ -1570,7 +1569,7 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
     assert_eq!(short.value, FUNDING - 1);
     let (store, secret) =
         hellas_authority::test_support::common_node::bootstrap_node_with_credential(
-            &root.path().join("authority"),
+            root.path(),
             hellas_authority::model::grant::grant_network(),
             Some(provider_enrollment(&identity)),
             UnixMillis(1),

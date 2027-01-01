@@ -2,7 +2,7 @@ use super::*;
 
 const MAX_SCOPES: usize = 64;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Settlement {
     /// Retain verified use, including overruns.
     #[default]
@@ -13,7 +13,7 @@ pub enum Settlement {
     Capped,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Debit {
     pub reserved: Charge,
     pub settle: Settlement,
@@ -37,12 +37,11 @@ impl Debit {
 }
 
 /// All leaves required for one assignment. Overrides are keyed by expanded scope.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
     pub leaf: Key,
     pub additional: Vec<Key>,
     pub charge: Charge,
-    #[serde(with = "super::entries")]
     pub overrides: BTreeMap<Key, Debit>,
 }
 
@@ -100,17 +99,11 @@ pub(super) struct Expanded {
     pub owners: BTreeMap<Key, bool>,
 }
 
-/// Journal this set with the chosen account and accepted work. A uniform grant
-/// path retains its original checkpoint encoding.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// What one live ask holds in every scope it goes through.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reservation {
     pub(super) path: Vec<Key>,
     charge: Charge,
-    #[serde(
-        default,
-        with = "super::entries",
-        skip_serializing_if = "BTreeMap::is_empty"
-    )]
     overrides: BTreeMap<Key, Debit>,
 }
 impl Reservation {
@@ -125,8 +118,5 @@ impl Reservation {
     }
     pub fn debits(&self) -> impl Iterator<Item = (Key, Debit)> + '_ {
         self.path.iter().map(|&key| (key, self.debit(key)))
-    }
-    pub fn uniform_charge(&self) -> Option<Charge> {
-        self.overrides.is_empty().then_some(self.charge)
     }
 }

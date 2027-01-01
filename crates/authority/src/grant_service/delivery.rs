@@ -222,7 +222,7 @@ fn writer(source: DeliverySource) -> hellas_wire::WriteAuthority {
 
 struct DeliveryWriter {
     source: DeliverySource,
-    pending: Option<BoxFuture<'static, Result<OwnedEndpointGuard<NodeStore>, ()>>>,
+    pending: Option<BoxFuture<'static, Result<OwnedEndpointGuard<NodeStore>, NodeStoreError>>>,
     changed: BoxFuture<'static, ()>,
     cancelled: BoxFuture<'static, ()>,
     /// The expiry the armed timer wakes at, re-armed only when it changes.
@@ -246,10 +246,9 @@ impl hellas_wire::WriteAuthorization for DeliveryWriter {
         while self.changed.as_mut().poll(cx).is_ready() {
             self.changed = Box::pin(self.source.node().store.changed().clone().notified_owned());
         }
-        let pending = self.pending.get_or_insert_with(|| {
-            let store = self.source.node().store.clone();
-            Box::pin(async move { store.lock_owned().await })
-        });
+        let pending = self
+            .pending
+            .get_or_insert_with(|| Box::pin(self.source.node().clone().writer_owned()));
         let store = std::task::ready!(pending.as_mut().poll(cx));
         self.pending = None;
         let Ok(store) = store else {

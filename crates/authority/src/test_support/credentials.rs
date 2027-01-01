@@ -1,7 +1,7 @@
 use crate::{node::NodeCoordinator, work_store::grant::NodeStore};
 use hellas_auth::authority::*;
 
-/// Store tests choose their journal time; service tests keep the checked node API.
+/// Store tests choose their own time; service tests keep the checked node API.
 pub enum Issuer<'a> {
     Store(&'a mut NodeStore, UnixMillis),
     Node(&'a NodeCoordinator),

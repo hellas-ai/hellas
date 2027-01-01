@@ -186,7 +186,7 @@ exactly the one its own configuration already set at the same place.
 paid provider terms and cannot be mixed with `--model`, `--upstream` or `--bind`.
 The existing flags remain useful for foreground use and compile into the same
 daemon document. The gateway retains its ephemeral HTTP authority and bearer
-behavior; it does not journal routing configuration.
+behavior; it does not save routing configuration.
 
 The TOML schema is the SDK's daemon document (`listeners`, `backends`, `routes`,
 `resources`, `machine`, `budgets`, `limits`, `execution`), plus `models`,
@@ -218,9 +218,9 @@ backends = ["local"]
 
 `hellas --passkey /run/secrets/owner.passkey serve --config provider.toml`
 approves a fresh local authority without a pairing prompt, then reconciles the
-complete document before listening. The software passkey, saved approval and
+complete document before listening. The software passkey and
 initial credential remain runtime data. Identical restarts retain revisions;
-changes and removals are journaled while identity, payment state, usage and
+changes and removals are saved while identity, payment state, usage and
 outstanding duties survive. `--config` conflicts with `serve --port`; declare
 the listener port in TOML. Existing paired authorities without a local startup
 credential are refused rather than replaced. See [Nix deployments](nix.md) for
@@ -228,9 +228,9 @@ paid terms, runtime paths and retained control-profile details.
 
 ## Persistent service
 
-`hellas serve` runs the same core, restoring its document from the authority
-journal. An explicit `serve --port PORT` changes the saved iroh port through
-a journaled configuration edit before listening; later starts without the flag
+`hellas serve` runs the same core, restoring its document from the home's
+database. An explicit `serve --port PORT` changes the saved iroh port through
+a saved configuration edit before listening; later starts without the flag
 restore that port. A fresh node has no HTTP listener. Pair its printed invite first, then use the
 paired profile for edits:
 
@@ -246,14 +246,14 @@ hellas backend rm upstream
 
 Each mutation reads `Watch`, changes the complete document and sends one
 `Configure` with its expected revision. A stale revision or invalid candidate
-changes nothing. The authority journal commits the document, resources and
-budgets in one frame; the serving snapshot changes only after durability.
+changes nothing. The document, resources and budgets are
+committed together; the serving snapshot changes only after durability.
 Commit and publication survive the control caller disconnecting. `Watch`
 reports the result to other callers. Keys are never echoed.
 
 A missing model or failed backend activation appears as Down with its error;
 the control service remains available to repair the document. A failure after
-the journal commit returns an error naming the committed revision and is also
+the commit returns an error naming the committed revision and is also
 visible on Watch. Paid backends contact their provider on the first request.
 An unreachable provider marks that backend Down; other routes remain usable.
 

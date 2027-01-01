@@ -34,7 +34,6 @@ async fn local_grant(
     .unwrap();
     common_node::provision(
         &mut store,
-        &secret,
         (4, vec![Limit::new(Meter::Requests, Window::Total, 4)]),
         vec![(
             grant.clone(),
@@ -55,7 +54,7 @@ async fn local_grant(
     let credential =
         common_node::execution_credential(&service.node(), &secret, principal(1).0, grant.id).await;
     let caller = hellas_authority::test_support::session(&service.node(), &secret).await;
-    // The provider serves on the real clock. Sign only after opening its journal.
+    // The provider serves on the real clock. Sign only after opening its store.
     let now = hellas_channel::test_support::now();
     let offer = SignedOffer::sign(
         Offer {
@@ -252,7 +251,7 @@ async fn local_grant_session_executes_without_http() {
     assert!(reopened.retained_result().unwrap().is_some());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     // Simulate losing the process after attempt intent was persisted, but
-    // before the corresponding proposal was appended to the grant journal.
+    // before the provider saved the corresponding proposal.
     use hellas_channel::model::work::PrivateRecord as _;
     let mut orphan: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -428,7 +427,7 @@ async fn local_grant_session_executes_without_http() {
         unresolved.terminal,
         hellas_sdk::execution::Terminal::Unknown
     );
-    // Simulate a crash after the signed terminal was journaled but before
+    // Simulate a crash after the signed terminal was saved but before
     // application completion metadata was committed.
     std::fs::remove_file(root.path().join(".hellas-execution").join(format!(
         "{}.receipt",

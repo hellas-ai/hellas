@@ -290,7 +290,7 @@ crate::test_support::PRICE, hellas_rpc::FetchContract::http().unwrap(), "openai"
             Some(hellas_rpc::provenance::ExecutionProvenance { commitment_id: *result.work_id.as_bytes(), provider: result.provider_key })
         );
         assert!(seen[1..].iter().all(Option::is_none), "one acceptance, before any output");
-        for envelope in hellas_channel::model::work::decode_transcript(&result.transcript, hellas_channel::work_store::journal::MAX_RECORD_BYTES).unwrap() {
+        for envelope in hellas_channel::model::work::decode_transcript(&result.transcript, hellas_wire::frame::MAX_FRAME_BYTES).unwrap() {
             envelope.verify(&result.provider_key).unwrap();
         }
         assert_ne!(result.work_id, first);

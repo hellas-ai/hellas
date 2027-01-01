@@ -122,7 +122,7 @@ async fn portable_grant_rpc_streams_before_terminal_reserves_once_and_survives_r
                     .used,
                 1
             );
-            store.rotate().await
+            Ok(())
         })
         .await
         .unwrap();
@@ -130,7 +130,7 @@ async fn portable_grant_rpc_streams_before_terminal_reserves_once_and_survives_r
         let bytes = std::fs::read(file).unwrap();
         for secret in [
             b"private-grant-result".as_slice(),
-            b"never-journal-this-body",
+            b"never-persist-this-body",
         ] {
             assert!(!bytes.windows(secret.len()).any(|window| window == secret));
         }

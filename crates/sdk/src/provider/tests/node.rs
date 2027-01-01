@@ -3751,7 +3751,7 @@ async fn one_peer_routes_distinct_channels_without_crossing_them() {
 }
 
 #[tokio::test]
-async fn grant_and_paid_work_share_a_peer_but_never_a_journal() {
+async fn grant_and_paid_work_share_a_peer_but_never_a_channel() {
     use {
         hellas_authority::grant_service::GrantService, hellas_channel::work::admission::WorkPermit,
     };
@@ -3861,7 +3861,6 @@ async fn grant_and_paid_work_share_a_peer_but_never_a_journal() {
     let mut store = store;
     common_node::provision(
         &mut store,
-        &secret,
         (2, vec![Limit::new(Meter::Requests, Window::Total, 3)]),
         vec![(definition, vec![], 1)],
     )
@@ -3873,7 +3872,7 @@ async fn grant_and_paid_work_share_a_peer_but_never_a_journal() {
     // Grant work is memory-only.
     let mut input = bundle();
     input.request.retain = false;
-    // The grant service runs on the real clock; its journal starts at `now`.
+    // The grant service runs on the real clock; its store starts at `now`.
     let live = hellas_channel::test_support::now().0;
     let auth = grant::GrantJobAuthorizationV1 {
         channel_id: channel,

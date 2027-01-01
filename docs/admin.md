@@ -132,7 +132,7 @@ host that initialized before its provider enrolled. The node verifies the canoni
 enrollment offline. It checks the software root signature or the App Attest
 certificate chain at the enrollment's validation time and the root assertion
 against that credential. The consumer applies its Apple policy when it uses
-the provider. The binding is journaled and survives restart and offline recovery.
+the provider. The binding is saved and survives restart and offline recovery.
 Repeating it with the identical enrollment succeeds, so a lost reply can be retried.
 Any other enrollment is refused with `FailedPrecondition` (`provider already bound`),
 and a malformed or unverifiable one with `InvalidArgument`. There is no unbind. The
@@ -143,7 +143,8 @@ the authority's current resource policies and uses the profile's authorization g
 These operations require distinct rights on this authority's Work machine resource:
 
 `List`, `Inspect`, `InspectResource`, `InspectBudget` and `Catalogue` use
-`work.allowance.read`. `Create` and `Revise` use
+`work.allowance.read`. `List` answers up to 256 grants at once; pass its `next` as
+`{"List": {"after": …}}` for those that follow. `Create` and `Revise` use
 `work.allowance.configure`. The remaining Work commands use their corresponding
 budget, resource, offer, generation or repair operation. The mounted operation
 table below is checked against the implementation by the Work tests.
@@ -183,8 +184,8 @@ by exactly one. Configuration returns the changed node and revision; `InspectBud
 requires the read permission and returns the current definition and accounting.
 
 The daemon document declares resource inputs and budgets. Core derives their
-executable policies, and Configure commits the document and authority changes in
-one journal frame. The writer assigns policy revisions when terms change. Resource
+executable policies, and Configure commits the document and authority changes
+together. The writer assigns policy revisions when terms change. Resource
 and account IDs are stable; a resource cannot move to another account. Removing a
 resource withdraws it from `Catalogue` and new grants. The authority retains its
 recorded terms for existing allowances and accepted work. Each resource chooses
@@ -382,7 +383,7 @@ separate revocation state. Revisions require the current allowance revision. Gen
 resource repair require their own expected versions, so retrying an old request
 cannot silently reset another generation or clear newer faults. Mutations return
 the changed versions; private usage is returned only by authorized inspection.
-`Offers` with one explicit allowance ID can write one signed offer with
+`Offer` exports the signed offer of one enabled allowance and can write it with
 `--offer-out`; export prints the provider's enrollment content ID to stderr.
 
 A contact is a person on one device. `hellas contact [--name NAME]` prints one
@@ -445,9 +446,8 @@ request. Filling the remote pool does not prevent local administration.
 The shared node and grant Work services emit `hellas_authority_audit` events through
 the host's tracing sink. Keep that target at INFO to retain allowed private reads and
 authority checks as well as WARN denials, unavailable decisions and cancelled requests.
-Configure log storage/rotation for the retention you need. These events do not append
-to the authority journal; successful mutations retain their atomic journal records.
-Events contain fixed decision codes and IDs, never request content or credential
+Configure log storage/rotation for the retention you need. These events change
+nothing that is saved. They contain fixed decision codes and IDs, never request content or credential
 secrets. `credential_claimed` is an unverified locator; only `verified=true` supplies
 an actor validated by this node. A revoked credential or wrong session binding cannot
 attribute a request to that actor.
@@ -580,33 +580,32 @@ administration.
 
 ## Explicit offline initialization and recovery
 
-Stop the daemon before initializing or recovering its exclusively locked journal.
-Prepare `administrator.json` and `application-scope.json` as Auth `GrantSpec`
-values: the authority, the administrator principal as subject, exact
-operation/resource pairs, validity, delegation depth and issuance ceiling. The
-application scope cannot exceed the administrator's rights. `--holder` names the
-device that will hold the initial credential. The administrator's `--passkey` must
-be given: it asserts the ownership digest, which commits to the root grant or
-expected revision, both specs and the holder, so nobody can initialize or recover an
-authority administered by someone else's passkey. Initialization requires an empty
-journal and a new output file; ordinary daemon startup never creates authority or
-issues credentials.
+The provider is part of the home's database, `<home>/hellas.sqlite`, and one process at
+a time may change it. Stop the daemon before initializing or recovering it. Prepare
+`administrator.json` and `application-scope.json` as Auth `GrantSpec` values: the
+authority, the administrator principal as subject, exact operation/resource pairs,
+validity, delegation depth and issuance ceiling. The application scope cannot exceed the
+administrator's rights. `--holder` names the device that will hold the initial
+credential. The administrator's `--passkey` must be given: it asserts the ownership
+digest, which commits to the root grant or expected revision, both specs and the holder,
+so nobody can initialize or recover an authority administered by someone else's passkey.
+Initialization requires a home without a provider and a new output file; ordinary daemon
+startup never creates authority or issues credentials.
 
 Verify system UTC before starting the node. While running, the node refuses authority
 times more than one minute ahead of startup UTC plus monotonic elapsed time, so a
-forward clock spike cannot become a permanent journal high-water mark. Correct a bad
+forward clock spike cannot become the latest saved time for good. Correct a bad
 clock; after a legitimate large adjustment or long suspend, verify UTC and restart.
 Work inspection and standing queries calculate current windows without writing clock
 ticks. Existing spending and reservations are preserved.
 
-Journal paths are relative to `--home`; an absolute path is also accepted.
 For recovery, set `REVISION` to the authority revision returned by
-`admin inspect-offline` after stopping the daemon. The JSON files and passkey
+`admin inspect-offline`. The JSON files and passkey
 below are the independently prepared administrator, credential scope and holder.
 
 ```sh
-hellas --home node-home --passkey operator.passkey admin bootstrap --journal provider/authority --root-grant 01010101010101010101010101010101 --administrator administrator.json --credential-scope application-scope.json --holder holder.json --credential-out operator.credential
-hellas --home node-home --passkey operator.passkey admin recover --journal provider/authority --expected-revision "$REVISION" --administrator administrator.json --credential-scope application-scope.json --holder holder.json --credential-out recovered.credential
+hellas --home node-home --passkey operator.passkey admin bootstrap --root-grant 01010101010101010101010101010101 --administrator administrator.json --credential-scope application-scope.json --holder holder.json --credential-out operator.credential
+hellas --home node-home --passkey operator.passkey admin recover --expected-revision "$REVISION" --administrator administrator.json --credential-scope application-scope.json --holder holder.json --credential-out recovered.credential
 ```
 
 Bootstrap can also issue a bearer for an HTTP gateway: `--bearer-scope` names its
@@ -622,17 +621,14 @@ credentials and sessions. The CLI prints the credential ID, file path, authority
 subject fingerprint, never the secret. Build the caller profile using the initialized
 authority and grant values.
 
-For local service startup, independently provision `control.cert.der` and its
-PKCS#8 `control.key.der` under `<home>/provider`. The control socket and TLS files
-use that directory; the grant authority journal is `<home>/provider/authority`.
-The daemon validates TLS identity before
-opening the provider and binding listeners. Startup does not generate trust files.
-After explicit initialization, start `hellas serve`. Routing and resource
-configuration live in the authority journal. `Configure` validates the whole
-candidate, including resource revisions, then commits the document, machine
-budget, accounts and resources in one frame. A rejected update leaves all of
-them unchanged in memory and after restart. Budget edits preserve usage and
-reservations. Configuration never issues allowances or credentials.
+For a provider initialized this way, independently provision `control.cert.der` and its
+PKCS#8 `control.key.der` under `<home>/provider`. `hellas serve` loads them before it
+binds its local control socket there, and generates them only for a provider that it sets
+up itself. Routing and resource configuration live in the home's database. `Configure`
+validates the whole candidate, including resource revisions, then commits the document,
+machine budget, accounts and resources together. A rejected update leaves all of them
+unchanged in memory and after restart. Budget edits preserve usage and reservations.
+Configuration never issues allowances or credentials.
 
 A resource's `config_change` is `keep` by default: accepted jobs retain their
 original policy through execution and delivery. `release` ends accepted work
@@ -772,10 +768,10 @@ job commands. Import it with `pair FILE --name CONTACT` for gateway
 `hellas_sdk::daemon::Core` owns one snapshot, backend sessions, listeners and
 admitted jobs. Open it with the host's `NodeCoordinator`, content store,
 identity and optional iroh prover; `restore` reads its document from the
-journal. The local HostControl listener attaches to `core.control()`.
+home's database. The local HostControl listener attaches to `core.control()`.
 
 `Configure(expected_revision, document)` requires `host.configure`. Preparation
-may be cancelled, but journal commit and publication form one daemon-owned
+may be cancelled, but its commit and publication form one daemon-owned
 task that survives the requesting connection. `Watch` requires `host.status`
 and streams the initial document, backend health and jobs followed by changes.
 Secrets are redacted. `CancelJob` requires `host.job.cancel`: it stops an
@@ -860,16 +856,11 @@ and compare the returned scope, holder, generation and revocation state with the
 intended issuance. The client retains the exact ID and secret before submission,
 so identical concurrent issuances remain distinguishable.
 
-With the daemon stopped, `admin inspect-offline --journal PATH QUERY.json` reads
-these same bounded views without an identity, credential or passkey. It takes the
-writer's exclusive identity lock and replays a private temporary copy of the database
-and any crash-left WAL inside the data directory. The temporary copy is removed
-after inspection; the source database and sidecars remain unchanged. Inspection
-does not create authority state, run startup recovery, change clocks or migrate the
-database. Use
-its revision for `admin recover --expected-revision`, including after a recovery
-whose reply or credential file was lost. Successful bootstrap and recovery print
-the committed revision; credential publication failures report it too.
+`admin inspect-offline QUERY.json` reads these same bounded views from the home's
+database without an identity, credential or passkey, whether or not the daemon runs. It
+changes nothing. Use its revision for `admin recover --expected-revision`, including
+after a recovery whose reply or credential file was lost. Successful bootstrap and
+recovery print the committed revision; credential publication failures report it too.
 
 An authorized stale revision returns `FailedPrecondition`, requiring inspection
 before retrying. Invalid authority records and invalid Work limits return
@@ -877,8 +868,8 @@ before retrying. Invalid authority records and invalid Work limits return
 
 ## Node durability
 
-`hellas --durability crash <command>` (the default) commits the home database and
-the authority journal using SQLite WAL with `synchronous=NORMAL`.
+`hellas --durability crash <command>` (the default) commits the home database using
+SQLite WAL with `synchronous=NORMAL`.
 Committed work survives a **process crash**. An OS crash or power loss may roll
 back recent commits with **no time bound**. Content publication skips file and
 directory fsync. The setting applies to every command, including serve, gateway,
@@ -888,5 +879,5 @@ barriers in both modes.
 Use `--durability power` (Nix: `services.hellas.serve.durability = "power"`)
 for WAL with `synchronous=FULL`, macOS `fullfsync=ON`, and flushed content
 publication. Identity, key, profile and configuration writes always keep their
-durable writes. A journal or channel already owned by another process is refused
+durable writes. A provider or channel already owned by another process is refused
 immediately.

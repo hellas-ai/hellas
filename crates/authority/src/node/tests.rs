@@ -1,9 +1,10 @@
 use super::*;
 use hellas_kernel::NetworkId;
-use hellas_private::StoreLocation;
 use {
-    crate::test_support::ids, hellas_channel::test_support::Actor,
-    hellas_channel::test_support::actors::*, hellas_channel::test_support::assert_err,
+    crate::test_support::{ids, lease},
+    hellas_channel::test_support::Actor,
+    hellas_channel::test_support::actors::*,
+    hellas_channel::test_support::assert_err,
 };
 
 fn scope(actor: Actor) -> GrantSpec {
@@ -20,9 +21,8 @@ fn network() -> NetworkId {
     NetworkId::new("checked-node-fixture").unwrap()
 }
 async fn fixture(path: &std::path::Path, admin: GrantSpec) -> (NodeCoordinator, CredentialSecret) {
-    let location = StoreLocation::for_test(path);
     let (store, secret) = NodeStore::bootstrap(
-        &location,
+        lease(path),
         network(),
         ids::ROOT_GRANT,
         crate::test_support::common_node::approval(
@@ -101,8 +101,7 @@ async fn checked_administration_persists_caller_audit_and_rechecks_sessions_afte
     assert_eq!(receipt.caller().actor(), scope(OPERATOR).subject);
     assert_eq!(receipt.caller().credential(), secret.id());
     assert_eq!(receipt.caller().credential_revision(), Revision(1));
-    let revoked = node
-        .revoke_credential(&root, ids::ROOT_GRANT, secret.id(), Revision(1))
+    node.revoke_credential(&root, ids::ROOT_GRANT, secret.id(), Revision(1))
         .await
         .unwrap();
     assert_err!(
@@ -114,13 +113,10 @@ async fn checked_administration_persists_caller_audit_and_rechecks_sessions_afte
             .await,
         NodeStoreError::Authority(AuthorityError::Credential)
     );
-    node.store.lock().await.unwrap().rotate().await.unwrap();
     drop(node);
-    let location = StoreLocation::for_test(directory.path());
-    let store = NodeStore::open(&location, network(), None, UnixMillis(11))
+    let store = NodeStore::open(lease(directory.path()), network(), None, UnixMillis(11))
         .await
         .unwrap();
-    assert_eq!(store.state().last_administration(), Some(&revoked));
     assert!(store.state().authority().grant(ids::FRIEND_GRANT).is_some());
     assert!(store.state().authority().grant(ids::AGENT_GRANT).is_none());
     assert_err!(
@@ -160,7 +156,8 @@ async fn unmounted_operations_cannot_be_issued() {
     };
     before
         .authority()
-        .record_administration(
+        .clone()
+        .administer(
             &caller,
             AdministrationCommand::Grant(command.clone()),
             hellas_channel::test_support::now(),
@@ -172,81 +169,35 @@ async fn unmounted_operations_cannot_be_issued() {
     );
     assert_eq!(node.store.lock().await.unwrap().state(), &before);
     drop(node);
-    let location = StoreLocation::for_test(directory.path());
-    let reopened = NodeStore::open(&location, network(), None, UnixMillis(10))
+    let reopened = NodeStore::open(lease(directory.path()), network(), None, UnixMillis(10))
         .await
         .unwrap();
     assert_eq!(reopened.state().authority(), before.authority());
-    assert!(reopened.state().last_administration().is_none());
 }
 
-#[test]
-fn cancelled_native_append_refuses_authentication_and_administration_until_reopen() {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            {
-                let directory = tempfile::tempdir().unwrap();
-                let (node, secret) = fixture(directory.path(), host_scope(ROOT)).await;
-                let caller = crate::test_support::session(&node, &secret).await;
-                let before = node.store.lock().await.unwrap().state().clone();
-                let (prepared, retained) =
-                    Credential::prepare(scope(OPERATOR), OPERATOR.holder(), caller.generation())
-                        .unwrap();
-                let (started, release) = node.store.lock().await.unwrap().pause_next_statement().await;
-                {
-                    let mut issue = Box::pin(
-                        node.issue_credential(&caller, ids::ROOT_GRANT, prepared.clone()),
-                    );
-                    tokio::select! {
-                        entered = started => entered.unwrap(),
-                        result = &mut issue => panic!("administration completed before cancellation: {result:?}"),
-                    }
-                }
-                assert_eq!(node.store.lock().await.unwrap().state(), &before);
-                assert_err!(
-                    crate::test_support::try_session(&node, &secret).await,
-                    NodeStoreError::Journal(hellas_channel::work_store::journal::JournalError::Poisoned)
-                );
-                assert_err!(
-                    node.begin_authentication(Digest::hash(b"new session"))
-                        .await,
-                    NodeStoreError::Journal(hellas_channel::work_store::journal::JournalError::Poisoned)
-                );
-                assert_err!(
-                    node.grant(
-                        &caller,
-                        issue(ids::ROOT_GRANT, ids::OPERATOR_GRANT, OPERATOR)
-                    )
-                    .await,
-                    NodeStoreError::Journal(hellas_channel::work_store::journal::JournalError::Poisoned)
-                );
-                assert_err!(
-                    node.status(&caller, ids::ROOT_GRANT).await,
-                    NodeStoreError::Journal(hellas_channel::work_store::journal::JournalError::Poisoned)
-                );
-                node.store.lock().await.unwrap().resume_statements(release).await;
-                drop(node);
-                let location = StoreLocation::for_test(directory.path());
-                let reopened = NodeStore::open(&location, network(), None, UnixMillis(11))
-                    .await
-                    .unwrap();
-                let now = reopened.state().now();
-                crate::test_support::passkey_caller(reopened.state().authority(), &secret, now);
-                // The caller retains its exact ID and secret even if cancellation
-                // races the append. Reconcile that record, never guess by scope.
-                if let Some(installed) = reopened.state().authority().credential(retained.id()) {
-                    assert_eq!(installed, &prepared);
-                    crate::test_support::passkey_caller(
-                        reopened.state().authority(),
-                        &retained,
-                        now,
-                    );
-                }
-            }
-        });
+/// Whoever asks next waits for a change whose caller gave up, and sees it.
+#[tokio::test]
+async fn a_change_cancelled_while_saving_is_seen_by_the_next_use() {
+    let directory = tempfile::tempdir().unwrap();
+    let (node, secret) = fixture(directory.path(), host_scope(ROOT)).await;
+    let caller = crate::test_support::session(&node, &secret).await;
+    let (prepared, _) =
+        Credential::prepare(scope(OPERATOR), OPERATOR.holder(), caller.generation()).unwrap();
+    let (started, release) = crate::test_support::pause_next_commit(&node).await;
+    tokio::select! {
+        entered = started => entered.unwrap(),
+        result = node.issue_credential(&caller, ids::ROOT_GRANT, prepared.clone()) => {
+            panic!("issued before it was cancelled: {result:?}")
+        }
+    }
+    let mut next = Box::pin(node.writer());
+    assert!(futures::poll!(&mut next).is_pending());
+    drop(release);
+    let store = next.await.unwrap();
+    assert_eq!(
+        store.state().authority().credential(prepared.id()),
+        Some(&prepared)
+    );
 }
 
 use crate::test_support as common;
@@ -361,8 +312,7 @@ async fn an_owner_binds_one_verified_provider_and_may_retry_it() {
     );
     node.check_provider(&provider).await.unwrap();
     drop((node, root, gateway));
-    let location = StoreLocation::for_test(directory.path());
-    let reopened = NodeStore::open(&location, network(), None, UnixMillis(10))
+    let reopened = NodeStore::open(lease(directory.path()), network(), None, UnixMillis(10))
         .await
         .unwrap();
     assert_eq!(reopened.state().provider().unwrap(), &provider);

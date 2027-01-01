@@ -76,13 +76,8 @@ impl Fixture {
             grant.policies[0].invocation_policy.limits.max_output_bytes = 2 << 20;
         }
         let mut store = store;
-        common::common_node::provision(
-            &mut store,
-            &secret,
-            (4, vec![]),
-            vec![(grant.clone(), vec![], 2)],
-        )
-        .await;
+        common::common_node::provision(&mut store, (4, vec![]), vec![(grant.clone(), vec![], 2)])
+            .await;
         let now = hellas_channel::test_support::now();
         let calls = Arc::new(AtomicUsize::new(0));
         let backend = Backend {

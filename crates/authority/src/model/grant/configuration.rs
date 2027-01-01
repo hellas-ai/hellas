@@ -21,8 +21,7 @@ pub struct ConfiguredBudget {
 /// A validated node configuration. Serving resources requires a machine
 /// budget; every resource's account is declared, and every declared account is
 /// used. The default serves nothing and configures no budgets.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NodeConfiguration {
     machine: Option<ConfiguredBudget>,
     accounts: BTreeMap<ResourceId, ConfiguredBudget>,

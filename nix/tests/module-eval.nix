@@ -427,7 +427,7 @@ in
         };
       }));
     assert
-      !(assertion "gateway writable journal paths" (evalGateway {
+      !(assertion "services.hellas.gateway.home" (evalGateway {
         home = "/";
       }));
     assert

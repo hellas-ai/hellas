@@ -106,13 +106,19 @@ async fn conclusive_accept_and_upload_refusals_release_the_authenticated_stage()
                     if matches!(denial, Denial::Policy) {
                         def.policies[0].revision.0 += 1;
                         store
-                            .configure_resource(def.policies[0].clone(), UnixMillis(1000))
+                            .configure_resource(
+                                def.policies[0].clone(),
+                                hellas_channel::test_support::now(),
+                            )
                             .await
                             .unwrap();
                     } else {
                         def.enabled = false;
                     }
-                    store.define(def, UnixMillis(1000)).await.unwrap();
+                    store
+                        .define(def, hellas_channel::test_support::now())
+                        .await
+                        .unwrap();
                     if matches!(denial, Denial::Policy) {
                         GrantRefusalCode::StaleRevision
                     } else {
@@ -125,7 +131,7 @@ async fn conclusive_accept_and_upload_refusals_release_the_authenticated_stage()
                         .writer()
                         .await
                         .unwrap()
-                        .bump_generation(GrantId([1; 16]), UnixMillis(1000))
+                        .bump_generation(GrantId([1; 16]), hellas_channel::test_support::now())
                         .await
                         .unwrap();
                     GrantRefusalCode::StaleGeneration
@@ -218,7 +224,7 @@ async fn quota_refusal_releases_staging_for_the_next_proposal_without_waiting() 
         .configure_machine(
             vec![Limit::new(Meter::Requests, Window::Total, 0)],
             4,
-            UnixMillis(1000),
+            hellas_channel::test_support::now(),
         )
         .await
         .unwrap();
@@ -231,7 +237,7 @@ async fn quota_refusal_releases_staging_for_the_next_proposal_without_waiting() 
         let node = f.service.node();
         let mut store = node.writer().await.unwrap();
         store
-            .configure_machine(vec![], 4, UnixMillis(1000))
+            .configure_machine(vec![], 4, hellas_channel::test_support::now())
             .await
             .unwrap();
     }
@@ -334,8 +340,6 @@ async fn unowned_refusals_preserve_the_original_stage() {
         GrantRefusalCode::Malformed
     );
     assert!(f.staged());
-    // A durable failure leaves the journal unable to answer authority checks.
-    f.service.node().close().await;
     f.service.inner.lock().unwrap().status =
         crate::grant_service::ServiceStatus::Failed(Arc::new(NodeStoreError::WriterPoisoned));
     assert_eq!(
@@ -364,47 +368,6 @@ async fn pending_snapshot(f: &Fixture) -> (u64, bytes::Bytes, u64) {
         unreachable!()
     };
     (reservation, bytes, held)
-}
-
-#[tokio::test]
-async fn a_failed_precheck_journal_append_preserves_the_completed_stage_and_its_reservation() {
-    let dir = tempfile::tempdir().unwrap();
-    let f = Fixture::new(dir.path()).await;
-    let before = pending_snapshot(&f).await;
-    let node = f.service.node();
-    let (rows, journal_time) = {
-        let store = node.writer().await.unwrap();
-        (store.journal_len(), store.state().now())
-    };
-    node.writer().await.unwrap().refuse_writes().await;
-    // The precheck appends a clock frame only once real time passes the journal's.
-    commonware_runtime::Clock::sleep_until(
-        &hellas_channel::test_support::context(),
-        std::time::SystemTime::from(journal_time) + std::time::Duration::from_millis(1),
-    )
-    .await;
-    assert!(
-        upload_grant_frames(
-            &f.work,
-            f.chunks.clone(),
-            context(),
-            hellas_channel::work::admission::Cancellation::new(),
-        )
-        .await
-        .is_err()
-    );
-    assert!(f.staged());
-    assert_eq!(pending_snapshot(&f).await, before);
-    // The clock append was attempted in SQLite, rather than bypassed by a
-    // failed runtime status. Its journal is now poisoned and no row committed.
-    let store = node.store.lock().await.unwrap();
-    assert_eq!(store.journal_len(), rows);
-    assert!(matches!(
-        store.check_authority(),
-        Err(NodeStoreError::Journal(
-            hellas_channel::work_store::journal::JournalError::Poisoned
-        ))
-    ));
 }
 
 #[tokio::test]

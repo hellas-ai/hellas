@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO provider_grant_history (id, revision, definition) VALUES (?, ?, ?);\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "edd538c87743687c6debadff9fd085cf3f6e699ae68d02356b7df3d39d6eec52"
+}

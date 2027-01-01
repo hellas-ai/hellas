@@ -11,9 +11,10 @@ async fn signed_model_and_settings_limits_reject_before_client_signing_and_provi
     let offer = standing(&mut store).await.offer;
     let (template, _, valid_input) = proposal(&store, 1);
     let original = store.state().clone();
-    let location = StoreLocation::for_test(&directory.path().join("client"));
     let mut client = GrantClientStore::open(
-        &hellas_storage::home::HomeDatabase::at(&location),
+        &hellas_storage::home::HomeDatabase::at(&StoreLocation::for_test(
+            &directory.path().join("client"),
+        )),
         &offer,
         hellas_channel::test_support::channel_client(principal(1).0),
         now,
@@ -167,11 +168,9 @@ async fn signed_model_and_settings_limits_reject_before_client_signing_and_provi
         0
     );
     assert_eq!(store.state().policy_for(&template).unwrap(), &policy());
-    store.rotate().await.unwrap();
     drop(store);
-    let other_location = StoreLocation::for_test(&directory.path().join("provider"));
     let store = NodeStore::open(
-        &other_location,
+        lease(&directory.path().join("provider")),
         network(),
         Some(hellas_channel::test_support::software_enrollment(
             2, [2; 32],
@@ -301,11 +300,9 @@ async fn identical_interpreters_keep_separate_accounts_and_exact_signed_resource
             .reserved(BudgetNode::Machine.key(), Meter::Requests),
         2
     );
-    store.rotate().await.unwrap();
     drop(store);
-    let location = StoreLocation::for_test(directory.path());
     let store = NodeStore::open(
-        &location,
+        lease(directory.path()),
         network(),
         Some(hellas_channel::test_support::software_enrollment(
             2, [2; 32],
@@ -417,47 +414,6 @@ async fn a_resource_cannot_move_to_another_account() {
 }
 
 #[tokio::test]
-async fn checkpoints_bind_every_policy_copy_to_its_account() {
-    use {crate::test_support::ids, hellas_channel::test_support::actors::FRIEND};
-    let directory = tempfile::tempdir().unwrap();
-    let mut node = work_node(directory.path()).build().await;
-    let request = node.proposal(FRIEND, ids::ALLOWANCE, 1);
-    node.accept(FRIEND, ids::FRIEND_GRANT, &request)
-        .await
-        .unwrap();
-    node.dispatch(FRIEND, ids::FRIEND_GRANT, &request)
-        .await
-        .unwrap();
-    let changed = rename_resource(&mut node, ConfigChange::Release).await;
-    let mut terms = node.store.state().grant(ids::ALLOWANCE).unwrap().clone();
-    terms.revision.0 += 1;
-    terms.policies = vec![changed];
-    node.store.define(terms, node.now).await.unwrap();
-    node.finish(
-        &request,
-        Usage::Observed(Charge([1, 0, 2, 0, 0, 0, 0])),
-        false,
-    )
-    .await;
-    let checkpoint = serde_json::to_value(node.store.state().snapshot().unwrap()).unwrap();
-    for copy in PolicyCopy::ALL {
-        let mut corrupt = checkpoint.clone();
-        let policy = copy.get_mut(&mut corrupt);
-        policy["account"] =
-            serde_json::to_value(ResourceId(Digest::hash(b"wrong account"))).unwrap();
-        let result = super::super::State::restore(serde_json::from_value(corrupt).unwrap());
-        match copy {
-            PolicyCopy::History => {
-                assert_err!(result, NodeStoreError::Grant(GrantError::OutOfScope))
-            }
-            PolicyCopy::Catalogue | PolicyCopy::Current => {
-                assert_err!(result, NodeStoreError::Malformed)
-            }
-        }
-    }
-}
-
-#[tokio::test]
 async fn keep_retains_accepted_terms_but_refuses_stale_new_proposals() {
     use {crate::test_support::ids, hellas_channel::test_support::actors::FRIEND};
     let directory = tempfile::tempdir().unwrap();
@@ -489,7 +445,6 @@ async fn keep_retains_accepted_terms_but_refuses_stale_new_proposals() {
         node.accept(FRIEND, ids::FRIEND_GRANT, &stale).await,
         NodeStoreError::Grant(GrantError::OutOfScope)
     );
-    node.store.rotate().await.unwrap();
     let node = node.reopen().await;
     node.store
         .state()

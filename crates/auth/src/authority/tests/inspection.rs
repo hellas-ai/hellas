@@ -20,10 +20,8 @@ fn lost_mutation_reply_can_be_reconciled_after_other_mutations() {
             spec: spec(FRIEND),
         })
     };
-    let record = s
-        .record_administration(&caller, command(old), UnixMillis(3))
-        .unwrap();
-    s.apply_administration(&record).unwrap(); // its response is lost
+    // The response is lost.
+    s.administer(&caller, command(old), UnixMillis(3)).unwrap();
     let committed = s.revision();
     s.issue(
         ROOT.principal(),
@@ -35,7 +33,7 @@ fn lost_mutation_reply_can_be_reconciled_after_other_mutations() {
     .unwrap();
     assert!(s.revision() > committed);
     assert_eq!(
-        s.record_administration(&caller, command(old), UnixMillis(3))
+        s.administer(&caller, command(old), UnixMillis(3))
             .unwrap_err(),
         AuthorityError::Revision
     );
@@ -54,7 +52,7 @@ fn lost_mutation_reply_can_be_reconciled_after_other_mutations() {
     };
     assert_eq!(records[0].revision(), committed);
     assert_eq!(records[0].spec(), &spec(FRIEND));
-    s.record_administration(&caller, command(records[0].revision()), UnixMillis(3))
+    s.administer(&caller, command(records[0].revision()), UnixMillis(3))
         .unwrap();
 }
 
@@ -66,17 +64,15 @@ fn lost_issuance_is_enumerable_without_secret_or_verifier_and_revocation_remains
     for _ in 0..INSPECTION_PAGE_SIZE + 2 {
         let (credential, secret) = prepare(spec(FRIEND), s.generation());
         issued.push(secret.id());
-        let record = s
-            .record_administration(
-                &caller,
-                AdministrationCommand::Credential(CredentialCommand::Issue {
-                    authorization: ids::ROOT_GRANT,
-                    credential: Box::new(credential),
-                }),
-                UnixMillis(3),
-            )
-            .unwrap();
-        s.apply_administration(&record).unwrap();
+        s.administer(
+            &caller,
+            AdministrationCommand::Credential(CredentialCommand::Issue {
+                authorization: ids::ROOT_GRANT,
+                credential: Box::new(credential),
+            }),
+            UnixMillis(3),
+        )
+        .unwrap();
     }
     let mut found = Vec::new();
     let mut after = None;
@@ -101,18 +97,16 @@ fn lost_issuance_is_enumerable_without_secret_or_verifier_and_revocation_remains
     }
     assert!(found.windows(2).all(|pair| pair[0] < pair[1]));
     assert!(issued.iter().all(|id| found.contains(id)));
-    let record = s
-        .record_administration(
-            &caller,
-            AdministrationCommand::Credential(CredentialCommand::Revoke {
-                authorization: ids::ROOT_GRANT,
-                id: issued[0],
-                expected: Revision(1),
-            }),
-            UnixMillis(3),
-        )
-        .unwrap();
-    s.apply_administration(&record).unwrap();
+    s.administer(
+        &caller,
+        AdministrationCommand::Credential(CredentialCommand::Revoke {
+            authorization: ids::ROOT_GRANT,
+            id: issued[0],
+            expected: Revision(1),
+        }),
+        UnixMillis(3),
+    )
+    .unwrap();
     let view = s
         .inspect(
             &caller,
@@ -177,7 +171,7 @@ fn both_credential_and_selected_grant_bound_inspection_and_stale_revision_disclo
         },
     ] {
         assert_eq!(
-            s.record_administration(
+            s.administer(
                 &caller,
                 AdministrationCommand::Grant(command),
                 UnixMillis(3)
@@ -197,7 +191,7 @@ fn both_credential_and_selected_grant_bound_inspection_and_stale_revision_disclo
     )
     .unwrap();
     assert_eq!(
-        s.record_administration(
+        s.administer(
             &caller,
             AdministrationCommand::Credential(CredentialCommand::Revoke {
                 authorization: ids::OPERATOR_GRANT,

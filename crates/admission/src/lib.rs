@@ -1,5 +1,5 @@
 //! Pure capacity decisions over downstream and upstream scopes.
-//! The caller supplies the clock and journals reservations and binding changes.
+//! The caller supplies the clock and saves reservations and binding changes.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -464,15 +464,30 @@ impl Node {
 }
 /// Scope hierarchies and live reservations. The durable owner commits the
 /// selected candidate, binding change and work id together.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Book {
-    #[serde(with = "entries")]
     nodes: BTreeMap<Key, Node>,
-    #[serde(with = "entries")]
     holds: BTreeMap<HoldId, Reservation>,
     high_water: Millis,
 }
 impl Book {
+    /// A saved book. Its nodes already carry what the holds took from them.
+    pub fn load(
+        nodes: impl IntoIterator<Item = (Key, Node)>,
+        holds: impl IntoIterator<Item = (HoldId, Candidate)>,
+        high_water: Millis,
+    ) -> Result<Self, Refusal> {
+        let mut book = Self {
+            nodes: nodes.into_iter().collect(),
+            holds: BTreeMap::new(),
+            high_water,
+        };
+        for (id, candidate) in holds {
+            let held = candidate.expand(&book)?.reservation;
+            book.holds.insert(id, held);
+        }
+        Ok(book)
+    }
     pub fn high_water(&self) -> Millis {
         self.high_water
     }
@@ -622,7 +637,7 @@ impl Book {
         }
     }
     /// Test every candidate against the live queue and record just the winner.
-    /// The returned index identifies the account to journal with this hold.
+    /// The returned index identifies the account to save with this hold.
     pub fn admit(&mut self, queue: &Queue, ask: &Ask, now: Millis) -> Result<usize, Refusal> {
         let immediate = Ask {
             wait: false,
@@ -631,27 +646,14 @@ impl Book {
         match decide(self, queue, &immediate, now) {
             Decision::Admit(index) => {
                 let candidate = ask.candidates().nth(index).expect("selected candidate");
-                self.restore(ask.id, candidate, now)?;
+                self.take(ask.id, candidate, now)?;
                 Ok(index)
             }
             Decision::Refuse(r) => Err(r),
             Decision::Wait { .. } => unreachable!("immediate admission"),
         }
     }
-    /// Replay an accepted assignment without reselecting or checking new limits.
-    pub fn restore(
-        &mut self,
-        id: HoldId,
-        candidate: &Candidate,
-        now: Millis,
-    ) -> Result<(), Refusal> {
-        if self.holds.contains_key(&id) {
-            return Err(Refusal {
-                at: candidate.leaf,
-                why: Why::Duplicate,
-                retry_at: None,
-            });
-        }
+    fn take(&mut self, id: HoldId, candidate: &Candidate, now: Millis) -> Result<(), Refusal> {
         let held = candidate.expand(self)?.reservation;
         self.advance(now);
         for (key, debit) in held.debits() {
@@ -1160,8 +1162,8 @@ pub fn next_event(book: &Book, ask: &Ask, now: Millis) -> Option<Millis> {
     times.into_iter().filter(|time| *time > now).min()
 }
 
-/// Maps as ordered entry lists: DAG-CBOR and JSON maps need string keys.
-mod entries {
+/// A map saved as a list of its entries, for keys that are not text.
+pub mod entries {
     use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
     use std::collections::BTreeMap;
     pub fn serialize<K: Serialize + Ord, V: Serialize, S: Serializer>(

@@ -58,9 +58,8 @@ impl OfferHost {
         let exported = provider.output(&["identity", "export-enrollment"]).await;
         assert!(exported.status.success());
         let provider_enrollment = decode_enrollment(&exported.stdout).unwrap();
-        let location = StoreLocation::for_test(&provider.home);
         let (store, app_secret) = common_node::bootstrap_node_with_credential(
-            &location.child("provider").child("authority"),
+            &provider.home,
             hellas_authority::model::grant::grant_network(),
             Some(provider_enrollment.clone()),
             hellas_channel::test_support::now(),
@@ -109,7 +108,7 @@ impl OfferHost {
         .await
         .unwrap();
         let control = provider.home.join("provider");
-        std::fs::create_dir_all(&control).unwrap();
+        hellas_private::create_dir_all_durable(&control).unwrap();
         let provider_profile = profile(&control, "control", authority, root_grant, &app_secret);
         let client_profile = profile(&control, "reader", authority, reader_grant, &client_secret);
         let socket = control.join("control.sock");
@@ -279,7 +278,7 @@ impl OfferHost {
             },
         )
         .await;
-        let export = request_file(root, &WorkControlCommand::Offers { id: Some(id) });
+        let export = request_file(root, &WorkControlCommand::Offer { id });
         let exported_offer = provider
             .output(&[
                 "admin",
@@ -416,7 +415,7 @@ async fn remote_admin_uses_the_explicit_reader_profile() {
     let list = root.join("list-work.json");
     std::fs::write(
         &list,
-        serde_json::to_vec(&WorkControlCommand::List).unwrap(),
+        serde_json::to_vec(&WorkControlCommand::List { after: None }).unwrap(),
     )
     .unwrap();
     let remote = [
@@ -449,8 +448,9 @@ async fn remote_admin_uses_the_explicit_reader_profile() {
             string(&command),
         ])
         .await;
-    let WorkControlReply::Allowances(listed) =
-        serde_json::from_str(&client.run(&remote).await).unwrap()
+    let WorkControlReply::Allowances {
+        records: listed, ..
+    } = serde_json::from_str(&client.run(&remote).await).unwrap()
     else {
         panic!("allowance list")
     };

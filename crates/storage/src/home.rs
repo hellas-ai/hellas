@@ -101,12 +101,14 @@ impl HomeDatabase {
         // install its schema: SQLite refuses the loser without waiting.
         let opening = tokio::task::spawn_blocking(move || {
             home.durability().create_dir_all(&home)?;
-            FileLock::acquire(hellas_private::open_lock_beside(&path)?)
+            let opening = FileLock::acquire(hellas_private::open_lock_beside(&path)?)?;
+            // It may hold keys that were written in a configuration.
+            hellas_private::create_private(&path)?;
+            Ok::<_, std::io::Error>(opening)
         })
         .await
         .map_err(std::io::Error::from)??;
-        let options =
-            sqlite::options(&self.path(), self.0.home.durability()).create_if_missing(true);
+        let options = sqlite::options(&self.path(), self.0.home.durability());
         let database = Database::open(options).await?;
         // Avoid the generic Acquire bound in run() so the open future stays Send.
         sqlx::migrate!()

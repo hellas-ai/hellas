@@ -3,8 +3,8 @@ use super::{GrantService, NodeStore, NodeStoreError};
 use crate::model::grant::{admin::*, records::*, *};
 use crate::operations::Operation;
 use crate::work_store::grant::{
-    WORK_ALLOWANCE_CONFIGURE, WORK_ALLOWANCE_READ, WORK_BUDGET_CONFIGURE, WORK_GENERATION_RESET,
-    WORK_OFFER_EXPORT, WORK_RESOURCE_REPAIR, WorkMutation,
+    Granted, WORK_ALLOWANCE_CONFIGURE, WORK_ALLOWANCE_READ, WORK_BUDGET_CONFIGURE,
+    WORK_GENERATION_RESET, WORK_OFFER_EXPORT, WORK_RESOURCE_REPAIR,
 };
 use hellas_admission::Revision;
 use hellas_auth::authority::{AuthenticatedCaller, GrantId as Authorization};
@@ -18,11 +18,6 @@ use std::num::NonZeroU64;
 pub struct WorkAdministration {
     service: GrantService,
     max_job_millis: NonZeroU64,
-}
-enum ChangeReply {
-    Ready(WorkControlReply),
-    Allowance(GrantId),
-    ResourceHealth(String),
 }
 
 impl WorkAdministration {
@@ -49,12 +44,12 @@ impl WorkAdministration {
             | WorkControlCommand::CloseChannel { .. } => {
                 crate::work_store::grant::WORK_PAID_POLICY_CONFIGURE
             }
-            WorkControlCommand::List
+            WorkControlCommand::List { .. }
             | WorkControlCommand::Catalogue
             | WorkControlCommand::InspectBudget { .. }
             | WorkControlCommand::Inspect { .. }
             | WorkControlCommand::InspectResource { .. } => WORK_ALLOWANCE_READ,
-            WorkControlCommand::Offers { .. } => WORK_OFFER_EXPORT,
+            WorkControlCommand::Offer { .. } => WORK_OFFER_EXPORT,
             WorkControlCommand::Create { .. } | WorkControlCommand::Revise { .. } => {
                 WORK_ALLOWANCE_CONFIGURE
             }
@@ -67,7 +62,6 @@ impl WorkAdministration {
         let result = self
             .service
             .administer(async |store, now| {
-                store.check_authority()?;
                 decision.observe(store.state().authority(), Some(caller), now);
                 let authority = store.state().authority();
                 authority.authorize_caller(
@@ -76,7 +70,7 @@ impl WorkAdministration {
                     &Operation::named(operation)?.permission(authority.authority(), None)?,
                     now,
                 )?;
-                let (mutation, reply) = match command {
+                match command {
                     WorkControlCommand::SetPaidPolicy {
                         expected_revision,
                         policy,
@@ -90,7 +84,7 @@ impl WorkAdministration {
                                 now,
                             )
                             .await?;
-                        return Ok(WorkControlReply::PaidPolicyChanged { revision });
+                        Ok(WorkControlReply::PaidPolicyChanged { revision })
                     }
                     WorkControlCommand::DisablePaidPolicy { expected_revision } => {
                         let revision = store
@@ -102,16 +96,14 @@ impl WorkAdministration {
                                 now,
                             )
                             .await?;
-                        return Ok(WorkControlReply::PaidPolicyChanged { revision });
+                        Ok(WorkControlReply::PaidPolicyChanged { revision })
                     }
                     WorkControlCommand::CloseChannel { channel } => {
-                        return Ok(WorkControlReply::CloseRequested { channel });
+                        Ok(WorkControlReply::CloseRequested { channel })
                     }
-                    WorkControlCommand::Catalogue => {
-                        return Ok(WorkControlReply::Catalogue(
-                            store.state().catalogue().cloned().collect(),
-                        ));
-                    }
+                    WorkControlCommand::Catalogue => Ok(WorkControlReply::Catalogue(
+                        store.state().catalogue().cloned().collect(),
+                    )),
                     WorkControlCommand::ConfigureBudget { definition } => {
                         // The host configuration owns the machine and accounts.
                         if !matches!(
@@ -120,137 +112,87 @@ impl WorkAdministration {
                         ) {
                             return Err(GrantError::OutOfScope.into());
                         }
-                        let node = definition.node;
-                        let revision = definition.revision;
-                        let mutation = WorkMutation::Budget(definition);
-                        (
-                            mutation,
-                            ChangeReply::Ready(WorkControlReply::BudgetChanged { node, revision }),
-                        )
+                        let (node, revision) = (definition.node, definition.revision);
+                        store
+                            .commit(now, |next, _| next.set_budget(definition))
+                            .await?;
+                        Ok(WorkControlReply::BudgetChanged { node, revision })
                     }
-                    WorkControlCommand::InspectBudget { node } => {
-                        return budget_status(store, node, now);
-                    }
-                    WorkControlCommand::List => {
-                        return Ok(WorkControlReply::Allowances(
-                            store
-                                .state()
-                                .grants()
-                                .map(|g| summary(store, g))
-                                .collect::<Result<_, _>>()?,
-                        ));
-                    }
-                    WorkControlCommand::Inspect { id } => {
-                        return Ok(WorkControlReply::Status {
-                            allowance: summary(
-                                store,
-                                store.state().grant(id).ok_or(GrantError::Unauthorized)?,
-                            )?,
-                            now,
-                            nodes: store.allowances(id, true, now)?,
-                        });
-                    }
-                    WorkControlCommand::Offers { id } => {
-                        let offers = store
+                    WorkControlCommand::InspectBudget { node } => budget_status(store, node, now),
+                    WorkControlCommand::List { after } => {
+                        let mut records: Vec<_> = store
                             .state()
-                            .grants()
-                            .filter(|g| id.is_none_or(|id| id == g.id) && g.enabled)
-                            .map(|g| {
-                                store.offer(
-                                    g.id,
-                                    &self.service.signer,
-                                    self.service.addresses.as_ref().clone(),
-                                    now,
-                                )
-                            })
-                            .collect::<Result<_, _>>()?;
-                        return Ok(WorkControlReply::Offers(offers));
+                            .granted_after(after)
+                            .take(ALLOWANCE_PAGE_SIZE + 1)
+                            .map(summary)
+                            .collect();
+                        let more = records.len() > ALLOWANCE_PAGE_SIZE;
+                        records.truncate(ALLOWANCE_PAGE_SIZE);
+                        let next = records.last().filter(|_| more).map(|last| last.id);
+                        Ok(WorkControlReply::Allowances { records, next })
+                    }
+                    WorkControlCommand::Inspect { id } => Ok(match store.state().granted(id) {
+                        Some(granted) => WorkControlReply::Status {
+                            allowance: summary(granted),
+                            now,
+                            nodes: store.allowances(granted.definition.budget, now)?,
+                        },
+                        None => WorkControlReply::Missing { id },
+                    }),
+                    WorkControlCommand::Offer { id } => {
+                        let granted = store.state().granted(id).ok_or(GrantError::Unauthorized)?;
+                        granted.definition.admit()?;
+                        let addresses = self.service.addresses.as_ref().clone();
+                        let offer = store.offer(granted, &self.service.signer, addresses, now)?;
+                        Ok(WorkControlReply::Offer(Box::new(offer)))
                     }
                     WorkControlCommand::Create { id, terms } => {
                         if store.state().grant(id).is_some() {
                             return Err(GrantError::Malformed.into());
                         }
                         let definition = self.definition((id, Revision(1)), terms, store)?;
-                        let mutation = WorkMutation::Define(Box::new(definition));
-                        (mutation, ChangeReply::Allowance(id))
+                        define(store, definition, now).await
                     }
                     WorkControlCommand::Revise {
                         id,
                         expected_revision,
                         terms,
                     } => {
-                        let old = existing(store, id, expected_revision)?;
-                        let definition = self.definition(
-                            (id, old.revision.next().ok_or(GrantError::StateCapacity)?),
-                            terms,
-                            store,
-                        )?;
-                        let mutation = WorkMutation::Define(Box::new(definition));
-                        (mutation, ChangeReply::Allowance(id))
+                        store.state().grant(id).ok_or(GrantError::Unauthorized)?;
+                        let revision = expected_revision.next().ok_or(GrantError::StateCapacity)?;
+                        let definition = self.definition((id, revision), terms, store)?;
+                        define(store, definition, now).await
                     }
                     WorkControlCommand::NewGeneration {
                         id,
                         expected_generation,
                     } => {
-                        let mutation = WorkMutation::Generation {
-                            id,
-                            expected: expected_generation,
-                        };
-                        (mutation, ChangeReply::Allowance(id))
+                        store
+                            .commit(now, |next, _| {
+                                next.start_generation(id, expected_generation)
+                            })
+                            .await?;
+                        changed(store, id)
                     }
                     WorkControlCommand::InspectResource { policy } => {
-                        return self.resource_status(store, &policy);
+                        resource_status(store, &policy)
                     }
                     WorkControlCommand::RepairResource {
                         policy,
                         expected_revision,
                     } => {
                         let resource = configured_resource(store, &policy)?.resource;
-                        let mutation = WorkMutation::Repair {
-                            resource,
-                            expected: expected_revision,
-                        };
-                        (mutation, ChangeReply::ResourceHealth(policy))
+                        store
+                            .commit(now, |next, _| next.repair(resource, expected_revision))
+                            .await?;
+                        resource_status(store, &policy)
                     }
-                };
-                store
-                    .commit_work(caller, authorization, mutation, now)
-                    .await?;
-                match reply {
-                    ChangeReply::Ready(reply) => Ok(reply),
-                    ChangeReply::ResourceHealth(policy) => self.resource_status(store, &policy),
-                    ChangeReply::Allowance(id) => Ok(WorkControlReply::Changed {
-                        id,
-                        revision: store
-                            .state()
-                            .grant(id)
-                            .ok_or(GrantError::Unauthorized)?
-                            .revision,
-                        generation: store
-                            .state()
-                            .generation(id)
-                            .ok_or(NodeStoreError::Malformed)?,
-                    }),
                 }
             })
             .await;
         decision.finish(result)
     }
 
-    fn resource_status(
-        &self,
-        store: &NodeStore,
-        name: &str,
-    ) -> Result<WorkControlReply, NodeStoreError> {
-        let health = store
-            .state()
-            .resource_health(configured_resource(store, name)?.resource)
-            .ok_or(GrantError::OutOfScope)?;
-        Ok(WorkControlReply::Resource {
-            revision: health.revision,
-            quarantined: health.quarantined,
-        })
-    }
     fn definition(
         &self,
         identity: (GrantId, Revision),
@@ -266,7 +208,7 @@ impl WorkAdministration {
             .iter()
             .map(|name| configured_resource(store, name).cloned())
             .collect::<Result<_, _>>()?;
-        let definition = GrantDef {
+        Ok(GrantDef {
             id,
             revision,
             policies,
@@ -274,21 +216,37 @@ impl WorkAdministration {
             max_job_millis: terms.max_job_millis,
             allow_account_backed: terms.allow_account_backed,
             enabled: terms.enabled,
-        };
-        definition.validate()?;
-        Ok(definition)
+        })
     }
 }
-fn existing(
-    store: &NodeStore,
-    id: GrantId,
-    expected: Revision,
-) -> Result<GrantDef, NodeStoreError> {
-    let definition = store.state().grant(id).ok_or(GrantError::Unauthorized)?;
-    if definition.revision != expected {
-        return Err(GrantError::Revision(definition.revision).into());
-    }
-    Ok(definition.clone())
+async fn define(
+    store: &mut NodeStore,
+    definition: GrantDef,
+    now: UnixMillis,
+) -> Result<WorkControlReply, NodeStoreError> {
+    let id = definition.id;
+    store
+        .commit(now, |next, now| next.define(definition, now))
+        .await?;
+    changed(store, id)
+}
+fn changed(store: &NodeStore, id: GrantId) -> Result<WorkControlReply, NodeStoreError> {
+    let granted = store.state().granted(id).ok_or(GrantError::Unauthorized)?;
+    Ok(WorkControlReply::Changed {
+        id,
+        revision: granted.definition.revision,
+        generation: granted.generation,
+    })
+}
+fn resource_status(store: &NodeStore, name: &str) -> Result<WorkControlReply, NodeStoreError> {
+    let health = store
+        .state()
+        .resource_health(configured_resource(store, name)?.resource)
+        .ok_or(GrantError::OutOfScope)?;
+    Ok(WorkControlReply::Resource {
+        revision: health.revision,
+        quarantined: health.quarantined,
+    })
 }
 fn budget_status(
     store: &NodeStore,
@@ -304,18 +262,16 @@ fn budget_status(
         allowance: store.allowance(node, now)?,
     })
 }
-fn summary(store: &NodeStore, g: &GrantDef) -> Result<AllowanceSummary, NodeStoreError> {
-    Ok(AllowanceSummary {
+fn summary(granted: &Granted) -> AllowanceSummary {
+    let g = &granted.definition;
+    AllowanceSummary {
         id: g.id,
         budget: g.budget,
         revision: g.revision,
         policies: g.policies.iter().map(|p| p.name.clone()).collect(),
         enabled: g.enabled,
-        generation: store
-            .state()
-            .generation(g.id)
-            .ok_or(NodeStoreError::Malformed)?,
-    })
+        generation: granted.generation,
+    }
 }
 
 fn configured_resource<'a>(

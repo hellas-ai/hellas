@@ -28,7 +28,7 @@ pub use sessions::{
     AuthenticatedSession, MAX_CHALLENGE_LIFETIME_MS, MAX_SESSION_LIFETIME_MS,
     PendingAuthentication, SessionChallenge, SessionProof,
 };
-pub use state::{AuthoritySnapshot, AuthorityState};
+pub use state::AuthorityState;
 pub use types::*;
 
 use hellas_admission::Revision;

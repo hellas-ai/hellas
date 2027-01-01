@@ -301,7 +301,7 @@ pub struct SharedResource {
 }
 
 /// Immutable reference into the accepted invocation policy. Model identities
-/// are digests so an open catalogue never journals buyer-supplied text.
+/// are digests so an open catalogue never saves buyer-supplied text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FetchSelection {
     pub terms: crate::ContentId,

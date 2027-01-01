@@ -3,7 +3,7 @@ use crate::stdio::{line, note, show};
 use anyhow::{Context, Result, ensure};
 use commonware_runtime::{Clock as _, Supervisor as _};
 use hellas_auth::authority::{NodeKey, PrincipalId};
-use hellas_authority::authenticator::Authenticator;
+use hellas_authority::{authenticator::Authenticator, work_store::grant::ProviderLease};
 use hellas_client::model::ModelSpec;
 use hellas_gateway::{Presentation, Route};
 use hellas_private::StoreLocation;
@@ -11,6 +11,7 @@ use hellas_sdk::daemon::{Core, Options};
 use hellas_sdk::daemon_config::{
     Backend, BackendKind, Credential, Document, Listener, Resource, ResourceKind, Upstream,
 };
+use hellas_storage::home::HomeDatabase;
 use std::io::{IsTerminal, Write};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::{
@@ -524,23 +525,6 @@ pub fn validate_name(name: &str) -> Result<()> {
     );
     Ok(())
 }
-/// Says where an unreadable stored configuration lives and how to clear it,
-/// so a fixed `--config` can serve. Hellas never discards it on its own.
-fn stored_configuration_error(
-    error: hellas_sdk::daemon::Error,
-    home: &StoreLocation,
-) -> anyhow::Error {
-    if !error.is::<hellas_sdk::daemon::StoredConfigurationUnreadable>() {
-        return anyhow::Error::from_boxed(error);
-    }
-    let provider = home.join("provider");
-    anyhow::anyhow!(
-        "{error}. It is kept in the node's authority journal, {}. To serve a fixed configuration, stop every process using this home, remove {} (this also forgets the node's owner pairing and grants; `hellas serve --config` sets up its local owner again), then start serve again.",
-        provider.join("authority").display(),
-        provider.display(),
-    )
-}
-
 /// A one-line secret the operator names on the command line or in
 /// configuration: a file (or systemd `credential:NAME`) that is re-read when
 /// it is replaced, or a value read once from `-` or `/dev/fd/N`.
@@ -917,7 +901,7 @@ where
 }
 
 async fn options(
-    home: StoreLocation,
+    database: HomeDatabase,
     content_dir: StoreLocation,
     identity: &hellas_sdk::identity::LocalIdentity,
     owner: Option<&hellas_kernel::SoftPasskey>,
@@ -939,8 +923,8 @@ async fn options(
     .await?;
     Ok(hellas_sdk::daemon::Options {
         discovery: true,
-        chain: hellas_chain::chain_dir::ChainDir::open(&home, profile)?,
-        database: hellas_storage::home::HomeDatabase::at(&home),
+        chain: hellas_chain::chain_dir::ChainDir::open(database.home(), profile)?,
+        database,
         signer: Arc::new(identity.node_key.clone()),
         transport: identity.transport_key.clone(),
         settlement,
@@ -1013,14 +997,14 @@ pub async fn gateway(
     let ephemeral = hellas_kernel::SoftPasskey::from_secret_scalar(rand::random())
         .map_err(|_| anyhow::anyhow!("invalid ephemeral key"))?;
     let (node, access) = super::admin::gateway_authority(
-        &home.child(temporary.path()),
+        &HomeDatabase::at(&home.child(temporary.path())),
         identity,
         &ephemeral,
         runtime,
     )
     .await?;
     let mut options = options(
-        home.clone(),
+        HomeDatabase::at(home),
         home.child("content"),
         identity,
         owner,
@@ -1122,9 +1106,8 @@ pub async fn serve(
     } else {
         None
     };
-    let ownership = hellas_authority::work_store::grant::StartupLock::acquire(
-        &home.child("provider/authority"),
-    )?;
+    let database = HomeDatabase::at(home);
+    let lease = ProviderLease::acquire(&database)?;
     let shutdown = shutdown_signal()?;
     tokio::pin!(shutdown);
     let (endpoint, store, declarative_start) = if let Some(state) = desired {
@@ -1132,7 +1115,7 @@ pub async fn serve(
             home,
             identity,
             owner.context("--config requires --passkey")?,
-            &ownership,
+            lease,
             hellas_auth::authority::UnixMillis::from(runtime.current()),
         )
         .await?;
@@ -1140,14 +1123,14 @@ pub async fn serve(
         (None, store, Some((state, credential, authorization)))
     } else {
         let (endpoint, store) = tokio::select! {
-            result = super::bootstrap::prepare(home, &identity.transport_key, &identity.enrollment, port, &ownership, runtime) => result?,
+            result = super::bootstrap::prepare(home, &identity.transport_key, &identity.enrollment, port, lease, runtime) => result?,
             signal = &mut shutdown => return Ok(signal?),
         };
         (endpoint, store, None)
     };
     let node = hellas_authority::node::NodeCoordinator::new(store, runtime.child("authority"));
     let mut options = options(
-        home.clone(),
+        database,
         content_dir,
         identity,
         owner,
@@ -1189,7 +1172,7 @@ pub async fn serve(
                 );
                 Core::open(options, document).await
             };
-            core.map_err(|error| stored_configuration_error(error, home))
+            core.map_err(anyhow::Error::from_boxed)
         },
         #[cfg(feature = "otel")]
         metrics,

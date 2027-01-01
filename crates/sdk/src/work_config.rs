@@ -60,13 +60,11 @@ impl WorkConfig {
 
 /// One optional custom file; no remote identity discovery.
 pub fn load_chain_profile(path: &Path) -> Result<ChainProfile> {
-    let bytes = hellas_private::read_bounded_regular_file(
-        path,
-        hellas_channel::work_store::journal::MAX_RECORD_BYTES,
-    )
-    .map_err(|source| WorkConfigError::Read {
-        path: path.to_path_buf(),
-        source,
+    let bytes = hellas_private::read_bounded_regular_file(path, 4 << 20).map_err(|source| {
+        WorkConfigError::Read {
+            path: path.to_path_buf(),
+            source,
+        }
     })?;
     let file: CustomChainFile =
         serde_json::from_slice(&bytes).map_err(|source| WorkConfigError::Parse {

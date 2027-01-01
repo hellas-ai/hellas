@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO provider_job (\n    work, channel, authorization, client_signature, provider_signature, charge,\n    selection, accepted, dispatched, outcome, result\n) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\nON CONFLICT (work) DO UPDATE SET\n    dispatched = excluded.dispatched,\n    outcome = excluded.outcome,\n    result = excluded.result;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 11
+    },
+    "nullable": []
+  },
+  "hash": "d346c9ca569f5bfc775a60c0e4fc8f15b0ba38148ed669f77b72c4110b1305ec"
+}

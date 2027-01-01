@@ -11,7 +11,6 @@ use hellas_channel::{
         Admitted, BackendFault, ClientChannel as _, JobProposal, RunOutcome, WorkBackend,
         WorkService, fetch_result_stream, propose_work,
     },
-    work_store::journal::test_support::{table_names, truncate_wal},
 };
 use hellas_rpc::{
     Assurance, Retention,
@@ -69,30 +68,20 @@ async fn scan(root: &Path, canaries: &[Vec<u8>]) -> Result<(), PathBuf> {
         if !bytes.starts_with(b"SQLite format 3\0") {
             continue;
         }
-        // Journals deliberately hold SQLite EXCLUSIVE locks. At the controlled
-        // child barrier, read the exact DB/WAL/SHM snapshot with SQLite itself.
-        let snapshot = tempfile::tempdir().unwrap();
-        let copied = snapshot.path().join("scan.sqlite");
-        std::fs::write(&copied, &bytes).unwrap();
-        for suffix in ["-wal", "-shm"] {
-            let mut original = path.as_os_str().to_owned();
-            original.push(suffix);
-            let mut destination = copied.as_os_str().to_owned();
-            destination.push(suffix);
-            match std::fs::copy(&original, &destination) {
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => panic!("copying {}: {error}", Path::new(&original).display()),
-            }
-        }
         let options = sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(&copied)
+            .filename(&path)
             .read_only(true)
             .busy_timeout(Duration::ZERO);
         let mut db = sqlx::SqliteConnection::connect_with(&options)
             .await
             .unwrap();
-        for table in table_names(&mut db).await {
+        #[expect(clippy::disallowed_methods, reason = "no crate owns every table here")]
+        let tables: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM sqlite_schema WHERE type = 'table'")
+                .fetch_all(&mut db)
+                .await
+                .unwrap();
+        for table in tables {
             let quoted = table.replace('"', "\"\"");
             // The fixture DB supplies an identifier; double quotes were escaped above.
             #[expect(
@@ -143,7 +132,11 @@ async fn checkpoint(root: &Path) {
         let mut db = sqlx::SqliteConnection::connect_with(&options)
             .await
             .unwrap();
-        truncate_wal(&mut db).await.unwrap();
+        #[expect(clippy::disallowed_methods, reason = "a PRAGMA has no checked query")]
+        sqlx::raw_sql("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&mut db)
+            .await
+            .unwrap();
         db.close().await.unwrap();
     }
 }
@@ -316,7 +309,7 @@ async fn scanner_detects_canonical_payloads_and_partial_content_chunks() {
         fixture::provider_producer().public_key(),
     );
     let transcript = encode_transcript(&output_events(&input, output_secret.repeat(4096))).unwrap();
-    // This separate control root never contains a node's journal or content store.
+    // This separate control root never contains a node's database or content store.
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("deliberate-leak");
     for (bytes, secret) in [
@@ -551,7 +544,7 @@ async fn ephemeral_process_loss_keeps_large_paid_and_grant_payloads_out_of_every
                 if let Some(grant) = grant {
                     assert!(grant.starts_with(&data));
                     let enrollment = hellas_channel::test_support::software_enrollment(2, *iroh::SecretKey::from_bytes(&[2;32]).public().as_bytes());
-                    let store = hellas_authority::work_store::grant::NodeStore::open(&hellas_private::StoreLocation::for_test(&grant.join("provider")), common::network(), Some(enrollment), hellas_channel::test_support::now(),).await.unwrap();
+                    let store = hellas_authority::work_store::grant::NodeStore::open(common::lease(&grant.join("provider")), common::network(), Some(enrollment), hellas_channel::test_support::now(),).await.unwrap();
                     let backend = Backend { finish:Completion::Immediate, ..Default::default() };
                     let calls = backend.calls.clone();
                     let content = common::content_store(&grant.join("provider")).await;

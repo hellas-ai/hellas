@@ -145,7 +145,7 @@ async fn paid_image_burst_is_verified_and_delivered() {
         .sign(&prepared.request, &key, output::MAX_CHUNK_BYTES)
         .unwrap();
     let transcript = hellas_channel::model::work::encode_transcript(&events).unwrap();
-    assert!(transcript.len() > hellas_channel::work_store::journal::MAX_RECORD_BYTES);
+    assert!(transcript.len() > hellas_wire::frame::MAX_FRAME_BYTES);
     let verified = verify_transcript(
         &prepared,
         &policy,
@@ -268,7 +268,7 @@ fn paid_image_transcript_uses_the_admitted_spool_bound() {
         .sign(&prepared.request, &key, output::MAX_CHUNK_BYTES)
         .unwrap();
     let transcript = hellas_channel::model::work::encode_transcript(&events).unwrap();
-    assert!(transcript.len() > hellas_channel::work_store::journal::MAX_RECORD_BYTES);
+    assert!(transcript.len() > hellas_wire::frame::MAX_FRAME_BYTES);
     assert_eq!(
         verify_transcript(
             &prepared,

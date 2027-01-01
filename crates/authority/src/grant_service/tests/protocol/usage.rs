@@ -89,7 +89,7 @@ async fn late_settlement_fails_the_job_but_keeps_verified_usage_without_faulting
     let work = world.work(FRIEND, ids::FRIEND_GRANT).await;
     let request = world.proposal(FRIEND, ids::ALLOWANCE, 1).await;
     let resource = request.authorization.resource_id;
-    let id = accepted_id(
+    accepted_id(
         crate::test_support::accept_grant(&work, &request.request(), &FRIEND.node_key()).await,
     );
     backend.started.notified().await;
@@ -105,13 +105,6 @@ async fn late_settlement_fails_the_job_but_keeps_verified_usage_without_faulting
     backend.finish.release();
     world.service.drain().await.unwrap();
     let state = world.snapshot().await;
-    let exchange = state
-        .admission(request.authorization.channel_id, id)
-        .unwrap()
-        .exchange
-        .unwrap();
-    assert_eq!(exchange.row, 11);
-    assert_eq!(exchange.observed.unwrap().output, 2);
     assert_eq!(
         state
             .ledger()

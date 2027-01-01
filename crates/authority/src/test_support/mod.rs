@@ -1,4 +1,4 @@
-use crate::work_store::grant::NodeStore;
+use crate::work_store::grant::{NodeStore, ProviderLease};
 use hellas_admission::Revision;
 use hellas_auth::authority::{GrantId, PrincipalId, UnixMillis};
 use hellas_auth::{Digest, ProducerSigningKey, Signature};
@@ -14,16 +14,10 @@ use {
         fetch::{FetchAdmission, FetchLimits, FetchRoutePolicy, SharedResource},
     },
 };
-tokio::task_local! {
-    /// Exit this task's process, as power loss would, when bootstrap reaches
-    /// the named phase ("staged" or "published"). Only a child process may set it.
-    pub static BOOTSTRAP_CRASH: String;
-}
-
-pub(crate) fn bootstrap_crash_point(phase: &str) {
-    if BOOTSTRAP_CRASH.try_with(|crash| crash == phase) == Ok(true) {
-        std::process::exit(73);
-    }
+/// The right to change the provider that lives in `home`.
+pub fn lease(home: &std::path::Path) -> ProviderLease {
+    let database = hellas_storage::home::HomeDatabase::at(&StoreLocation::for_test(home));
+    ProviderLease::acquire(&database).unwrap()
 }
 
 tokio::task_local! {
@@ -250,7 +244,7 @@ pub fn use_http(policy: &mut GrantPolicy, resource: hellas_fetch::HttpResource) 
         }
     }
 }
-pub const JOURNAL_AUTHORIZATION: hellas_auth::authority::GrantId = GrantId([237; 16]);
+pub const STORE_AUTHORIZATION: hellas_auth::authority::GrantId = GrantId([237; 16]);
 pub async fn setup(
     path: &std::path::Path,
 ) -> (NodeStore, hellas_auth::authority::AuthenticatedCaller) {
@@ -295,7 +289,7 @@ pub async fn execution_credential(
         credentials::Issuer::Store(store, now),
         &administrator,
         root,
-        Some(JOURNAL_AUTHORIZATION),
+        Some(STORE_AUTHORIZATION),
         scope,
     )
     .await;
@@ -317,7 +311,6 @@ pub async fn setup_with_credential(
     let requests = |amount| vec![Limit::new(Meter::Requests, Window::Total, amount)];
     common_node::provision(
         &mut store,
-        &secret,
         (4, requests(4)),
         vec![(definition(GrantId([1; 16]), principal(1).0), requests(3), 2)],
     )
@@ -332,7 +325,7 @@ pub fn proposal(
 }
 /// The chat body every test proposal signs.
 pub const PROPOSAL_BODY: &[u8] =
-    br#"{"model":"fixture","input":"never-journal-this-body","max_tokens":8}"#;
+    br#"{"model":"fixture","input":"never-persist-this-body","max_tokens":8}"#;
 
 pub fn proposal_for(
     store: &NodeStore,
@@ -501,7 +494,7 @@ pub async fn accept(
 ) -> Result<Signature, crate::work_store::grant::NodeStoreError> {
     store
         .accept(
-            (caller, JOURNAL_AUTHORIZATION),
+            (caller, STORE_AUTHORIZATION),
             request.0,
             request.1,
             request.2,
@@ -517,12 +510,7 @@ pub async fn dispatch(
     now: u64,
 ) -> Result<(), crate::work_store::grant::NodeStoreError> {
     store
-        .dispatch(
-            (caller, JOURNAL_AUTHORIZATION),
-            job.0,
-            job.1,
-            UnixMillis(now),
-        )
+        .dispatch((caller, STORE_AUTHORIZATION), job.0, job.1, UnixMillis(now))
         .await
 }
 pub async fn finish(
@@ -530,7 +518,6 @@ pub async fn finish(
     job: (ChannelId, Digest),
     outcome: crate::work_store::grant::GrantOutcome,
     usage: Usage,
-    fault: bool,
     now: u64,
 ) -> Result<(), crate::work_store::grant::NodeStoreError> {
     store
@@ -539,7 +526,7 @@ pub async fn finish(
             job.1,
             outcome,
             None,
-            crate::model::grant::budget::UsageObservation::for_test(usage, fault),
+            crate::model::grant::budget::UsageObservation::for_test(usage),
             UnixMillis(now),
         )
         .await
@@ -557,9 +544,8 @@ pub async fn reopen(
     path: &std::path::Path,
     now: u64,
 ) -> Result<NodeStore, crate::work_store::grant::NodeStoreError> {
-    let location = StoreLocation::for_test(path);
     NodeStore::open(
-        &location,
+        lease(path),
         network(),
         Some(hellas_channel::test_support::software_enrollment(
             2, [2; 32],
@@ -598,4 +584,15 @@ pub use hellas_channel::test_support::{
 /// Hold the node writer to exercise cancellation and deadlines under contention.
 pub async fn hold_writer(node: &crate::node::NodeCoordinator) -> impl Drop + '_ {
     node.writer().await.unwrap()
+}
+
+/// Pause the next commit of `node`'s store until the sender is dropped.
+pub async fn pause_next_commit(
+    node: &crate::node::NodeCoordinator,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let store = node.writer().await.unwrap();
+    store.pause_next_commit().await.unwrap()
 }

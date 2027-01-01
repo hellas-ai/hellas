@@ -218,20 +218,19 @@ async fn daemon(
     use crate::daemon_config::{Document, Listener};
     use hellas_authority::work_store::grant::{NodeStore, NodeStoreError};
     let home = StoreLocation::for_test(root);
-    let journal = home.child("authority");
     let (enrollment, signer) = crate::test_identity::enrollment(transport.public());
     let now = hellas_channel::test_support::now();
-    let store = match NodeStore::open(
-        &journal,
+    let opened = NodeStore::open(
+        hellas_authority::test_support::lease(root),
         hellas_authority::model::grant::grant_network(),
         Some(enrollment.clone()),
         now,
     )
-    .await
-    {
+    .await;
+    let store = match opened {
         Ok(store) => store,
         Err(NodeStoreError::Uninitialized) => crate::test_node::bootstrap_node(
-            &journal,
+            root,
             hellas_authority::model::grant::grant_network(),
             Some(enrollment.clone()),
             now,

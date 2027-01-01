@@ -61,6 +61,7 @@ struct Fixture {
 }
 async fn fixture() -> Fixture {
     let directory = tempfile::tempdir().unwrap();
+    hellas_private::restrict_directory(directory.path()).unwrap();
     let world = hellas_authority::test_support::Node::bootstrap(directory.path())
         .with_provider(crate::test_support::provider_enrollment())
         .build()

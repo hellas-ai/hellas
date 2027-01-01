@@ -5,12 +5,12 @@ fn enroll(s: &mut AuthorityState, scope: GrantSpec) -> AuthenticatedCaller {
     s.authenticate_secret(&secret, SessionKind::Passkey, UnixMillis(3))
         .unwrap()
 }
-fn record(
-    s: &AuthorityState,
+fn administer(
+    s: &mut AuthorityState,
     caller: &AuthenticatedCaller,
     command: GrantCommand,
 ) -> Result<AdministrationRecord, AuthorityError> {
-    s.record_administration(caller, AdministrationCommand::Grant(command), UnixMillis(3))
+    s.administer(caller, AdministrationCommand::Grant(command), UnixMillis(3))
 }
 
 #[test]
@@ -26,10 +26,10 @@ fn a_credential_needs_administrator_rights_to_issue_administrators() {
         id: ids::FRIEND_GRANT,
         spec,
     };
-    record(&s, &caller, issuance(spec(FRIEND))).unwrap();
+    administer(&mut s, &caller, issuance(spec(FRIEND))).unwrap();
     let before = s.clone();
     assert_eq!(
-        record(&s, &caller, issuance(administrator(FRIEND))),
+        administer(&mut s, &caller, issuance(administrator(FRIEND))),
         Err(AuthorityError::Denied)
     );
     assert_eq!(s, before);
@@ -68,7 +68,7 @@ impl RestrictedAdministrator {
 
 #[test]
 fn credential_ceilings_bound_existing_grant_administration() {
-    let w = RestrictedAdministrator::new();
+    let mut w = RestrictedAdministrator::new();
     let expected = revision(&w.state, ids::OPERATOR_GRANT);
     let before = w.state.clone();
     for command in [
@@ -90,7 +90,7 @@ fn credential_ceilings_bound_existing_grant_administration() {
         },
     ] {
         assert_eq!(
-            record(&w.state, &w.caller, command),
+            administer(&mut w.state, &w.caller, command),
             Err(AuthorityError::Denied)
         );
     }
@@ -108,7 +108,7 @@ fn credential_ceilings_bound_credential_administration() {
     };
     let before = w.state.clone();
     assert_eq!(
-        w.state.record_administration(
+        w.state.administer(
             &w.caller,
             AdministrationCommand::Credential(command.clone()),
             UnixMillis(3)
@@ -122,7 +122,7 @@ fn credential_ceilings_bound_credential_administration() {
     let expected = w.state.credential(id).unwrap().revision();
     let before = w.state.clone();
     assert_eq!(
-        w.state.record_administration(
+        w.state.administer(
             &w.caller,
             AdministrationCommand::Credential(CredentialCommand::Revoke {
                 authorization: ids::ROOT_GRANT,
@@ -157,82 +157,28 @@ fn delegation_requires_credential_depth() {
     let insufficient = enroll(&mut s, spec(OPERATOR));
     let before = s.clone();
     assert_eq!(
-        record(&s, &insufficient, command),
+        administer(&mut s, &insufficient, command),
         Err(AuthorityError::Denied)
     );
     assert_eq!(s, before);
 }
 
 #[test]
-fn replay_rejects_forged_administration_evidence() {
+fn delegation_revocation_uses_the_parent_authority() {
     let (mut s, parent, command) = delegation();
     let caller = enroll(&mut s, parent);
-    let record = record(&s, &caller, command).unwrap();
-    struct Tamper {
-        change: fn(&mut CallerRecord),
-        expected: AuthorityError,
-    }
-    for case in [
-        Tamper {
-            change: |r| r.actor = AGENT.principal(),
-            expected: AuthorityError::Credential,
-        },
-        Tamper {
-            change: |r| r.credential_revision = r.credential_revision.next().unwrap(),
-            expected: AuthorityError::Credential,
-        },
-        Tamper {
-            change: |r| r.generation += 1,
-            expected: AuthorityError::Audience,
-        },
-        Tamper {
-            change: |r| r.at = UnixMillis(500),
-            expected: AuthorityError::Credential,
-        },
-    ] {
-        let mut forged = record.clone();
-        (case.change)(&mut forged.caller);
-        let before = s.clone();
-        assert_eq!(s.apply_administration(&forged), Err(case.expected));
-        assert_eq!(s, before);
-    }
-}
-
-#[test]
-fn administration_records_replay_once() {
-    let (mut s, parent, command) = delegation();
-    let caller = enroll(&mut s, parent);
-    let record = record(&s, &caller, command).unwrap();
-    let bytes = serde_ipld_dagcbor::to_vec(&record).unwrap();
-    let decoded: AdministrationRecord = serde_ipld_dagcbor::from_slice(&bytes).unwrap();
-    assert_eq!(record, decoded);
-    s.apply_administration(&decoded).unwrap();
-    let before = s.clone();
-    assert_eq!(
-        s.apply_administration(&decoded),
-        Err(AuthorityError::Revision)
-    );
-    assert_eq!(s, before);
-}
-
-#[test]
-fn recorded_delegation_revocation_uses_the_parent_authority() {
-    let (mut s, parent, command) = delegation();
-    let caller = enroll(&mut s, parent);
-    let accepted = record(&s, &caller, command).unwrap();
-    s.apply_administration(&accepted).unwrap();
-    let revoke = s
-        .record_administration(
-            &caller,
-            AdministrationCommand::Grant(GrantCommand::Revoke {
-                authorization: ids::OPERATOR_GRANT,
-                id: ids::FRIEND_GRANT,
-                expected: revision(&s, ids::FRIEND_GRANT),
-            }),
-            UnixMillis(4),
-        )
-        .unwrap();
-    s.apply_administration(&revoke).unwrap();
+    administer(&mut s, &caller, command).unwrap();
+    let expected = revision(&s, ids::FRIEND_GRANT);
+    s.administer(
+        &caller,
+        AdministrationCommand::Grant(GrantCommand::Revoke {
+            authorization: ids::OPERATOR_GRANT,
+            id: ids::FRIEND_GRANT,
+            expected,
+        }),
+        UnixMillis(4),
+    )
+    .unwrap();
     assert!(s.grant(ids::FRIEND_GRANT).unwrap().revoked());
 }
 

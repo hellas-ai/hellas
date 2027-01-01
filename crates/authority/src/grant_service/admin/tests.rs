@@ -71,7 +71,6 @@ async fn queries_project_current_windows_without_persisting_time_or_usage() {
         (job.channel_id, work),
         GrantOutcome::Failed,
         Usage::Unknown,
-        true,
         1001,
     )
     .await
@@ -106,18 +105,8 @@ async fn queries_project_current_windows_without_persisting_time_or_usage() {
     let service = service(store, root.path()).await;
     let admin = common_node::WorkAdmin::new(service.clone(), &secret, vec![policy()]).await;
     let before = snapshot(&service).await;
-    let journal_files = || {
-        let mut files: Vec<_> =
-            hellas_channel::test_support::all_files(&root.path().join("journals"))
-                .into_iter()
-                .map(|path| (std::fs::read(&path).unwrap(), path))
-                .collect();
-        files.sort();
-        files
-    };
-    let journal = journal_files();
     for command in [
-        WorkControlCommand::List,
+        WorkControlCommand::List { after: None },
         WorkControlCommand::Catalogue,
         WorkControlCommand::Inspect { id: ALLOWANCE },
         WorkControlCommand::InspectResource {
@@ -138,18 +127,15 @@ async fn queries_project_current_windows_without_persisting_time_or_usage() {
         panic!("budget reply")
     };
     assert_eq!(total(&allowance), 1);
-    let WorkControlReply::Offers(offers) = admin
-        .command(WorkControlCommand::Offers {
-            id: Some(ALLOWANCE),
-        })
+    let WorkControlReply::Offer(offer) = admin
+        .command(WorkControlCommand::Offer { id: ALLOWANCE })
         .await
         .unwrap()
     else {
-        panic!("offers reply")
+        panic!("offer reply")
     };
-    assert!(offers[0].offer().valid_until >= UnixMillis(observed.0 + 300_000));
+    assert!(offer.offer().valid_until >= UnixMillis(observed.0 + 300_000));
     assert_eq!(snapshot(&service).await, before);
-    assert_eq!(journal_files(), journal);
 }
 
 #[tokio::test]
@@ -204,7 +190,11 @@ async fn work_administration_requires_the_mounted_operation() {
     let caller = world.caller(OPERATOR).await;
     admin
         .service
-        .execute(&caller, ids::OPERATOR_GRANT, WorkControlCommand::List)
+        .execute(
+            &caller,
+            ids::OPERATOR_GRANT,
+            WorkControlCommand::List { after: None },
+        )
         .await
         .unwrap();
     let definition = world
@@ -214,9 +204,7 @@ async fn work_administration_requires_the_mounted_operation() {
         .unwrap()
         .clone();
     for command in [
-        WorkControlCommand::Offers {
-            id: Some(ids::ALLOWANCE),
-        },
+        WorkControlCommand::Offer { id: ids::ALLOWANCE },
         WorkControlCommand::NewGeneration {
             id: ids::ALLOWANCE,
             expected_generation: 0,
@@ -240,52 +228,6 @@ async fn work_administration_requires_the_mounted_operation() {
         );
     }
     world.service.drain().await.unwrap();
-}
-
-#[tokio::test]
-async fn checked_work_mutations_persist_the_verified_caller() {
-    let directory = tempfile::tempdir().unwrap();
-    let (store, secret) = setup_with_credential(directory.path()).await;
-    let authority = store.state().authority().clone();
-    let expected = store.state().grant(ALLOWANCE).unwrap().revision;
-    let service = service(store, directory.path()).await;
-    let admin = common_node::WorkAdmin::new(service.clone(), &secret, vec![policy()]).await;
-
-    admin
-        .command(WorkControlCommand::Revise {
-            id: ALLOWANCE,
-            expected_revision: expected,
-            terms: AllowanceTerms {
-                enabled: false,
-                ..terms()
-            },
-        })
-        .await
-        .unwrap();
-
-    let before = snapshot(&service).await;
-    assert_eq!(
-        before.authority(),
-        &authority,
-        "Work operations cannot administer Auth grants"
-    );
-    let record = before.last_work_administration.as_ref().unwrap().clone();
-    assert_eq!(record.caller.credential(), secret.id());
-    assert_eq!(record.caller.actor(), admin.caller.subject());
-    assert_eq!(record.authorization, ROOT);
-    assert!(!before.grant(ALLOWANCE).unwrap().enabled);
-    service
-        .administer(async |store, _| store.rotate().await)
-        .await
-        .unwrap();
-    service.drain().await.unwrap();
-    drop(admin);
-    drop(service);
-    let store = reopen(directory.path(), 1000).await.unwrap();
-    assert_eq!(
-        store.state().last_work_administration.as_ref(),
-        Some(&record)
-    );
 }
 
 #[tokio::test]

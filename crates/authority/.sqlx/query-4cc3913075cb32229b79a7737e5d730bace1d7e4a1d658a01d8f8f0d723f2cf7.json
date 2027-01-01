@@ -1,0 +1,62 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n    policy,\n    configured,\n    revision,\n    quarantined\nFROM provider_resource;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "policy",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_resource",
+            "name": "policy"
+          }
+        }
+      },
+      {
+        "name": "configured",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "provider_resource",
+            "name": "configured"
+          }
+        }
+      },
+      {
+        "name": "revision",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "provider_resource",
+            "name": "revision"
+          }
+        }
+      },
+      {
+        "name": "quarantined",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "provider_resource",
+            "name": "quarantined"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "4cc3913075cb32229b79a7737e5d730bace1d7e4a1d658a01d8f8f0d723f2cf7"
+}

@@ -82,7 +82,10 @@ async fn checked_services_audit_reads_and_final_refusals_without_request_content
     let node = service.node();
     let root = GrantId([0; 16]);
     node.status(&admin.caller, root).await.unwrap();
-    admin.command(WorkControlCommand::List).await.unwrap();
+    admin
+        .command(WorkControlCommand::List { after: None })
+        .await
+        .unwrap();
     for action in [
         crate::node::HOST_STATUS,
         crate::work_store::grant::WORK_ALLOWANCE_READ,
@@ -201,7 +204,7 @@ async fn checked_services_audit_reads_and_final_refusals_without_request_content
     for forbidden in [
         "sensitive-resource-canary",
         "sensitive-malformed-canary",
-        "never-journal-this-body",
+        "never-persist-this-body",
         "verifier",
         "signature",
         "prepared_input",

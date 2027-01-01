@@ -169,7 +169,6 @@ async fn recovery_charges_running_jobs_once_and_reopens_the_shared_slot() {
     run(&mut house.node, &house.laptop, &laptop).await;
     house.node.now = UnixMillis(1001);
     for _ in 0..2 {
-        house.node.store.rotate().await.unwrap();
         house.node = house.node.reopen().await;
         let available = house
             .node
@@ -197,11 +196,7 @@ async fn recovery_charges_running_jobs_once_and_reopens_the_shared_slot() {
     run(&mut house.node, &house.laptop, &extra).await;
     house
         .node
-        .finish(
-            &extra,
-            Usage::Observed(Charge([1, 0, 2, 0, 0, 0, 0])),
-            false,
-        )
+        .finish(&extra, Usage::Observed(Charge([1, 0, 2, 0, 0, 0, 0])))
         .await;
     let over = house.node.proposal(FRIEND, ids::ALLOWANCE, 2);
     assert_err!(submit(&mut house.node, &house.desktop, &over).await,
@@ -218,11 +213,7 @@ async fn creating_an_allowance_cannot_hide_spending_by_the_same_subject() {
         run(&mut house.node, caller, request).await;
         house
             .node
-            .finish(
-                request,
-                Usage::Observed(Charge([1, 0, 2, 0, 0, 0, 0])),
-                false,
-            )
+            .finish(request, Usage::Observed(Charge([1, 0, 2, 0, 0, 0, 0])))
             .await;
     }
     house

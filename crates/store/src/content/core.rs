@@ -438,7 +438,7 @@ impl Core {
             self.changed.notify_waiters();
         } else if let ScopeKind::Work { reservation, .. } = &session.scope.kind {
             // Completed disk staging has a durable canonical name before the
-            // application can journal its reference. Scope protection stays live.
+            // application can save its reference. Scope protection stays live.
             if let (Some(_), ScopeKind::Work { job, .. }) = (&self.disk, &session.scope.kind)
                 && let super::storage::Data::File(file) = &stored.data
             {

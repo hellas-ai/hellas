@@ -8,6 +8,7 @@ use crate::model::grant::{
     records::{GrantError, GrantPolicy},
     standing::StandingLocator,
 };
+use crate::work_store::grant::store::unread_usage;
 use commonware_runtime::Clock as _;
 use futures::{FutureExt, future::BoxFuture};
 use hellas_auth::authority::UnixMillis;
@@ -360,31 +361,7 @@ impl GrantService {
             .map_err(|_| NodeStoreError::WriterPoisoned)?
             .status
             .check()?;
-        let result = op(&mut store, now).await.map_err(|error| {
-            // Preserve the first durable failure until replay.
-            if matches!(
-                &error,
-                NodeStoreError::Journal(
-                    hellas_channel::work_store::journal::JournalError::Io(_)
-                        | hellas_channel::work_store::journal::JournalError::Sqlx(_)
-                        | hellas_channel::work_store::journal::JournalError::Poisoned
-                )
-            ) {
-                let source = Arc::new(error);
-                // A poisoned runtime still has to stop admitting on the failed store.
-                let mut held = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-                if !matches!(held.status, ServiceStatus::Failed(_)) {
-                    held.discard();
-                    held.status = ServiceStatus::Failed(source.clone());
-                }
-                drop(held);
-                NodeStoreError::Completion(source)
-            } else {
-                error
-            }
-        });
-        drop(store);
-        result
+        op(&mut store, now).await
     }
     async fn standing(&self, access: &Access, request: &GetStandingRequest) -> GetStandingResponse {
         let mut decision = access.decision("work.standing");
@@ -492,18 +469,10 @@ impl GrantService {
                 let now = self.node.observed_time(&store);
                 let caller = access.caller(&store, now)?;
                 let client = ChannelClient::of(caller).map_err(NodeStoreError::from)?;
-                if let Some(signature) = store
-                    .precheck_acceptance(&a, client, &client_signature, now)
-                    .await?
+                if let Some(signature) =
+                    store.precheck_acceptance(id, &a, client, &client_signature, now)?
                 {
-                    access.authorize(&store, a.grant_id, self.node.observed_time(&store))?;
                     return Ok(accepted(id, signature));
-                }
-                // Refresh after the durable probe; its wait must not extend the job deadline.
-                let now = self.node.observed_time(&store);
-                access.authorize(&store, a.grant_id, now)?;
-                if now > a.acceptance_deadline_ms {
-                    return Err(refused(GrantRefusalCode::Expired));
                 }
                 let reference =
                     hellas_rpc::protocol::content::decode_reference(&request.prepared_input)
@@ -687,11 +656,7 @@ impl GrantService {
                             () = dispatch_cancel.cancelled() => {
                                 return Err(hellas_channel::work::admission::AdmissionError::Cancelled.into());
                             }
-                            store = service.node.store.lock() => {
-                                store.map_err(|_| {
-                                    BackendFault::caused_by(NodeStoreError::WriterPoisoned)
-                                })?
-                            }
+                            store = service.node.writer() => store.map_err(BackendFault::caused_by)?,
                         };
                         if dispatch_cancel.is_cancelled() {
                             return Err(
@@ -708,7 +673,7 @@ impl GrantService {
                         execution_access
                             .authorize(&store, a.grant_id, service.node.observed_time(&store))
                             .map_err(BackendFault::caused_by)?;
-                        // Unlike idempotent journal replay, an invocation must consume the
+                        // An invocation must consume the
                         // Accepted phase exactly once before any backend preparation.
                         let job = store
                             .state()
@@ -756,11 +721,14 @@ impl GrantService {
                         tracing::warn!(?id, %error, "grant job content could not be released");
                     }
                     if let Err(error) = service.finish(id, &input, output).await {
-                        tracing::error!(?id, %error, "grant completion could not be made durable");
+                        tracing::error!(?id, %error, "a grant job's ending could not be saved");
                         let mut held = service.inner.lock().unwrap_or_else(PoisonError::into_inner);
-                        held.fail(error);
                         if let Some(live) = held.live.get_mut(&id) {
+                            live.cache.cancel();
                             live.phase = LivePhase::Refused(GrantRefusalCode::StorageUnavailable);
+                        }
+                        if matches!(error, NodeStoreError::WriterPoisoned) {
+                            held.fail(error);
                         }
                     }
                 });
@@ -804,7 +772,7 @@ impl GrantService {
             let changed = self.node.store.changed().notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            let expires = match self.node.store.lock().await {
+            let expires = match self.node.writer().await {
                 Ok(store) => store.refresh_execution(id, self.node.observed_time(&store)),
                 Err(_) => {
                     cancellation.cancel();
@@ -855,14 +823,35 @@ impl GrantService {
         body.events.push(event);
         Ok(())
     }
+    /// Whatever goes wrong here, whoever takes the writer next finds the job
+    /// ended.
     async fn finish(
         &self,
         id: Digest,
         input: &PreparedInvocation,
         output: Result<Vec<OutputEventEnvelope>, BackendFault>,
     ) -> Result<(), NodeStoreError> {
-        let mut store = self.node.writer().await?;
-        let now = self.node.observed_time(&store);
+        let mut store = self
+            .node
+            .store
+            .lock()
+            .await
+            .map_err(|()| NodeStoreError::WriterPoisoned)?;
+        let ended = self.end(&mut store, id, input, output).await;
+        if ended.is_err() {
+            store.abandon(id);
+        }
+        ended
+    }
+    async fn end(
+        &self,
+        store: &mut NodeStore,
+        id: Digest,
+        input: &PreparedInvocation,
+        output: Result<Vec<OutputEventEnvelope>, BackendFault>,
+    ) -> Result<(), NodeStoreError> {
+        store.settle(self.node.now()).await?;
+        let now = self.node.observed_time(store);
         let (a, phase, observation, completion) = {
             let mut held = self
                 .inner
@@ -878,7 +867,7 @@ impl GrantService {
             let verified = if phase
                 .is_some_and(|p| matches!(p, JobPhase::Running | JobPhase::Streaming))
             {
-                match self.verify_completion(&store, live, id, input, output) {
+                match self.verify_completion(store, live, id, input, output) {
                     Ok(completion) => Some(completion),
                     Err(error) => {
                         tracing::warn!(?id, %error, "grant execution did not produce a verified result");
@@ -897,7 +886,7 @@ impl GrantService {
                 Some((_, _, output)) => {
                     accounting::usage(&live.policy, live.facts, output, reserved)
                 }
-                None => accounting::unverified(live.facts, reserved),
+                None => unread_usage(live.facts.fetch(), reserved),
             };
             // Seal progress before persistence, without holding the RAM lock over I/O.
             live.phase = LivePhase::Completing;
@@ -1141,7 +1130,7 @@ impl GrantService {
             }
         }
     }
-    /// Stop admission and finish accepted work before releasing its journal.
+    /// Stop admission and finish accepted work before releasing the provider.
     pub async fn drain(&self) -> Result<(), NodeStoreError> {
         let _draining = self.draining.lock().await;
         {
@@ -1185,7 +1174,7 @@ impl GrantService {
         .await
     }
 
-    /// Drain physical work, then release a standalone service's journal owner.
+    /// Drain physical work, then release a standalone service's provider.
     /// A host-attached service leaves its writer with the host.
     pub async fn shutdown(&self) -> Result<(), NodeStoreError> {
         let result = self.drain().await;

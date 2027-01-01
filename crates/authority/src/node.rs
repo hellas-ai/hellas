@@ -6,7 +6,7 @@ use commonware_runtime::Clock as _;
 use hellas_admission::Revision;
 use hellas_auth::authority::*;
 use hellas_auth::{Digest, ProducerSigningKey};
-use hellas_channel::endpoint_lock::{EndpointGuard, EndpointLock};
+use hellas_channel::endpoint_lock::{EndpointGuard, EndpointLock, OwnedEndpointGuard};
 use std::sync::Arc;
 mod host;
 pub use host::{
@@ -76,11 +76,11 @@ impl NodeCoordinator {
     /// Close a standalone writer after its services have drained.
     pub async fn close(&self) {
         let _changed = self.store.announce();
-        self.store.lock_for_shutdown().await.close().await;
+        self.store.lock_for_shutdown().await.close();
     }
 
     /// Composition identity: two services must retain the same writer, not
-    /// independently open the same authority journal.
+    /// independently open the same provider.
     pub fn shares_writer(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.store, &other.store)
     }
@@ -124,18 +124,34 @@ impl NodeCoordinator {
         Ok(())
     }
 
+    /// The store, holding what the database does.
     pub(crate) async fn writer(&self) -> Result<EndpointGuard<'_, NodeStore>, NodeStoreError> {
-        self.store
+        let mut store = self
+            .store
             .lock()
             .await
-            .map_err(|_| NodeStoreError::WriterPoisoned)
+            .map_err(|()| NodeStoreError::WriterPoisoned)?;
+        store.settle(self.now()).await?;
+        Ok(store)
+    }
+
+    /// [`Self::writer`] for a wait or a task that outlives this borrow.
+    pub(crate) async fn writer_owned(
+        self,
+    ) -> Result<OwnedEndpointGuard<NodeStore>, NodeStoreError> {
+        let mut store = self
+            .store
+            .lock_owned()
+            .await
+            .map_err(|()| NodeStoreError::WriterPoisoned)?;
+        store.settle(self.now()).await?;
+        Ok(store)
     }
 
     pub(crate) async fn lock(
         &self,
     ) -> Result<(EndpointGuard<'_, NodeStore>, UnixMillis), NodeStoreError> {
         let store = self.writer().await?;
-        store.check_authority()?;
         let now = store.time(self.now())?;
         Ok((store, now))
     }

@@ -46,19 +46,10 @@ impl AuthorityState {
                 revoke.insert(grant.id);
             }
         }
-        revoke.insert(self.root_grant);
-        let previous = &self.grants[&self.root_grant];
-        let receipt = RecoveryRecord {
-            generation,
-            revision: self.revision.next().ok_or(AuthorityError::Capacity)?,
-            at: now,
-            previous_administrator: previous.spec.subject,
-            administrator: command.administrator.subject,
-            revoked: revoke,
-        };
+        let revision = self.revision.next().ok_or(AuthorityError::Capacity)?;
         let root = Grant {
             id: self.root_grant,
-            revision: receipt.revision,
+            revision,
             origin: GrantOrigin::Node {
                 issuer: command.administrator.subject,
             },
@@ -67,66 +58,25 @@ impl AuthorityState {
         };
         // Apply to a candidate so an unknown ID leaves the original state unchanged.
         let mut candidate = self.clone();
-        for id in &receipt.revoked {
+        for id in &revoke {
             let grant = candidate
                 .grants
                 .get_mut(id)
                 .ok_or(AuthorityError::Missing)?;
             if !grant.revoked && *id != self.root_grant {
-                grant.revision = receipt.revision;
+                grant.revision = revision;
                 grant.revoked = true;
             }
         }
         candidate.grants.insert(self.root_grant, root);
-        candidate.generation = receipt.generation;
+        candidate.generation = generation;
         candidate.credentials.clear();
         candidate
             .credentials
             .insert(command.credential.id, command.credential.clone());
-        candidate.revision = receipt.revision;
+        candidate.revision = revision;
         candidate.now = now;
-        candidate.last_recovery = Some(receipt);
         *self = candidate;
         Ok(())
-    }
-
-    pub(super) fn validate_recovery(&self) -> Result<(), AuthorityError> {
-        if self.generation == 0
-            || self.generation > self.revision.0
-            || self
-                .grants
-                .get(&self.root_grant)
-                .is_none_or(|g| g.revision.0 < self.generation)
-            || !matches!(
-                self.grants.get(&self.root_grant).map(|g| g.origin),
-                Some(GrantOrigin::Node { .. })
-            )
-        {
-            return Err(AuthorityError::Invalid);
-        }
-        match &self.last_recovery {
-            None if self.generation == 1 => Ok(()),
-            Some(record)
-                if self.generation > 1
-                    && record.generation == self.generation
-                    && record.revision.0 >= record.generation
-                    && record.revision <= self.revision
-                    && record.at <= self.now
-                    && record.revoked.contains(&self.root_grant)
-                    && record.revoked.len() <= MAX_GRANTS
-                    && record.revoked.iter().all(|id| {
-                        // A pruned ID may name a new grant. Its authority-wide
-                        // revision must be newer than this recovery receipt.
-                        *id == self.root_grant
-                            || self
-                                .grants
-                                .get(id)
-                                .is_none_or(|g| g.revoked || g.revision > record.revision)
-                    }) =>
-            {
-                Ok(())
-            }
-            _ => Err(AuthorityError::Invalid),
-        }
     }
 }

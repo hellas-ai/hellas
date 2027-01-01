@@ -10,7 +10,6 @@ mod inspection;
 mod lifecycle;
 mod recovery;
 mod sessions;
-mod snapshots;
 
 fn resource(n: u8) -> ResourceId {
     ResourceId(Digest::hash(&[n]))

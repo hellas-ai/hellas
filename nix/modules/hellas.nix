@@ -378,7 +378,7 @@ rec {
           "power"
         ];
         default = "crash";
-        description = "Crash survives process crashes; OS crashes or power loss may roll back recent payment and authority commits with no time bound. Power flushes journal commits and content publication.";
+        description = "Crash survives process crashes; OS crashes or power loss may roll back recent payment and authority commits with no time bound. Power flushes database commits and content publication.";
       };
       chain = mkOption {
         type = types.nullOr (types.enum [ "devnet" ]);
@@ -449,7 +449,7 @@ rec {
       home = mkOption {
         type = runtimePath;
         default = "/var/lib/hellas-gateway/.hellas";
-        description = "Gateway home passed as --home. Identity, archives, counters and chain journals live below this directory.";
+        description = "Gateway home passed as --home. Identity, archives, counters, the database and chain state live below this directory.";
       };
       environmentFile = mkOption {
         type = types.nullOr runtimePath;

@@ -25,23 +25,6 @@ mod paid_policy;
 mod pricing;
 mod reservations;
 mod resource_health;
-#[derive(Clone, Copy, Debug)]
-enum PolicyCopy {
-    Catalogue,
-    Current,
-    History,
-}
-impl PolicyCopy {
-    const ALL: [Self; 3] = [Self::Catalogue, Self::Current, Self::History];
-    fn get_mut(self, snapshot: &mut serde_json::Value) -> &mut serde_json::Value {
-        let pointer = match self {
-            Self::Catalogue => "/catalogue/0",
-            Self::Current => "/grants/0/policies/0",
-            Self::History => "/history/0/policies/0",
-        };
-        snapshot.pointer_mut(pointer).unwrap()
-    }
-}
 
 fn standing_query(store: &NodeStore) -> crate::model::grant::standing::StandingLocator {
     use crate::model::grant::standing::*;
@@ -99,7 +82,7 @@ async fn client_reads_back_what_a_cancelled_write_committed() {
     let work = grant_work_id(network(), &a);
     let accepted = provider
         .accept(
-            (&application, JOURNAL_AUTHORIZATION),
+            (&application, STORE_AUTHORIZATION),
             a,
             sig,
             &input,
@@ -130,29 +113,6 @@ async fn client_reads_back_what_a_cancelled_write_committed() {
 }
 
 #[tokio::test]
-async fn acceptance_appends_exactly_one_frame() {
-    use {crate::test_support::ids, hellas_channel::test_support::actors::FRIEND};
-    let directory = tempfile::tempdir().unwrap();
-    let mut node = work_node(directory.path()).build().await;
-    let request = node.proposal(FRIEND, ids::ALLOWANCE, 1);
-    let before = node.store.journal_len();
-    let signature = node
-        .accept(FRIEND, ids::FRIEND_GRANT, &request)
-        .await
-        .unwrap();
-    let after = node.store.journal_len();
-    assert_eq!(after, before + 1);
-    node.now = UnixMillis(1001);
-    assert_eq!(
-        node.accept(FRIEND, ids::FRIEND_GRANT, &request)
-            .await
-            .unwrap(),
-        signature
-    );
-    assert_eq!(node.store.journal_len(), after);
-}
-
-#[tokio::test]
 async fn revising_terms_cannot_reset_spending() {
     use {crate::test_support::ids, hellas_channel::test_support::actors::FRIEND};
     let directory = tempfile::tempdir().unwrap();
@@ -164,12 +124,8 @@ async fn revising_terms_cannot_reset_spending() {
     node.dispatch(FRIEND, ids::FRIEND_GRANT, &first)
         .await
         .unwrap();
-    node.finish(
-        &first,
-        Usage::Observed(Charge([1, 0, 2, 0, 0, 0, 0])),
-        false,
-    )
-    .await;
+    node.finish(&first, Usage::Observed(Charge([1, 0, 2, 0, 0, 0, 0])))
+        .await;
     let mut terms = node.store.state().grant(ids::ALLOWANCE).unwrap().clone();
     terms.revision.0 += 1;
     let mut budget = ledger::definition(node.store.state().ledger(), terms.budget).unwrap();
@@ -228,33 +184,24 @@ fn ask(work: Digest, leaf: BudgetNode, charge: Charge) -> Ask {
     Ask::immediate(HoldId(*work.as_bytes()), leaf.key(), charge)
 }
 
-impl super::State {
-    /// This state after only a clock frame at `now`, as a live service ticks it.
-    pub(crate) fn at(&self, now: UnixMillis) -> Self {
-        let mut state = self.clone();
-        state
-            .apply(
-                &super::state::Frame {
-                    namespace: super::state::JOURNAL_NAMESPACE.into(),
-                    now,
-                    changes: vec![Change::Clock],
-                },
-                false,
-            )
-            .unwrap();
-        state
-    }
+/// The state that the rows of the provider in `home` make up.
+pub(super) async fn saved(home: &std::path::Path) -> super::State {
+    let database = hellas_storage::home::HomeDatabase::at(&StoreLocation::for_test(home));
+    let mut db = database.read().await.unwrap().unwrap();
+    super::State::load(&mut db).await.unwrap().unwrap()
 }
 
-// Raw transitions are test fixtures for journal/accounting invariants, never host APIs.
-use super::state::Change;
+// Raw steps are test fixtures, never host APIs.
 impl NodeStore {
+    pub(crate) async fn tick(&mut self, now: UnixMillis) -> Result<(), NodeStoreError> {
+        self.commit(now, |_, _| Ok(())).await
+    }
     pub(crate) async fn configure_resource(
         &mut self,
         policy: GrantPolicy,
         now: UnixMillis,
     ) -> Result<(), NodeStoreError> {
-        self.commit(now, super::state::Change::Resource(policy), true)
+        self.commit(now, |next, now| next.set_resource(policy, now))
             .await
     }
 
@@ -263,7 +210,8 @@ impl NodeStore {
         definition: BudgetDef,
         now: UnixMillis,
     ) -> Result<(), NodeStoreError> {
-        self.commit(now, Change::Budget(definition), true).await
+        self.commit(now, |next, _| next.set_budget(definition))
+            .await
     }
     pub(crate) async fn configure_machine(
         &mut self,
@@ -272,14 +220,16 @@ impl NodeStore {
         now: UnixMillis,
     ) -> Result<(), NodeStoreError> {
         let definition = machine(self.state().ledger(), limits, concurrent);
-        self.commit(now, Change::Budget(definition), true).await
+        self.commit(now, |next, _| next.set_budget(definition))
+            .await
     }
     pub(crate) async fn define(
         &mut self,
         definition: GrantDef,
         now: UnixMillis,
     ) -> Result<(), NodeStoreError> {
-        self.commit(now, Change::Define(definition), true).await
+        self.commit(now, |next, now| next.define(definition, now))
+            .await
     }
     pub(crate) async fn bump_generation(
         &mut self,
@@ -289,17 +239,20 @@ impl NodeStore {
         let generation = self
             .state()
             .generation(grant)
-            .and_then(|n| n.checked_add(1))
             .ok_or(GrantError::Generation)?;
-        self.commit(now, Change::Generation { grant, generation }, true)
+        self.commit(now, |next, _| next.start_generation(grant, generation))
             .await?;
-        Ok(generation)
+        Ok(generation + 1)
     }
     pub(crate) async fn repair_resource(
         &mut self,
         id: ResourceId,
         now: UnixMillis,
     ) -> Result<(), NodeStoreError> {
-        self.commit(now, Change::RepairResource(id), true).await
+        self.commit(now, |next, _| {
+            let seen = next.resource_health(id).map_or(0, |health| health.revision);
+            next.repair(id, seen)
+        })
+        .await
     }
 }

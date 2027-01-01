@@ -269,11 +269,10 @@ fn challenge_time_overflow_is_refused() {
 #[test]
 fn challenge_creation_respects_the_authority_clock_floor() {
     let connection = Connection::new();
-    let mut advanced = connection.state.snapshot();
+    let mut advanced = connection.state.clone();
     advanced.now = UnixMillis(100);
-    let restored = AuthorityState::restore(advanced).unwrap();
     assert_err!(
-        restored.begin_authentication(binding(), UnixMillis(99)),
+        advanced.begin_authentication(binding(), UnixMillis(99)),
         AuthorityError::Clock
     );
 }
@@ -445,7 +444,7 @@ fn a_daily_session_verifies_only_with_the_bound_node_key() {
 
 #[test]
 fn a_step_up_operation_is_refused_on_a_daily_session() {
-    let connection = Connection::new();
+    let mut connection = Connection::new();
     let pending = connection.pending();
     let proof = connection.passkey(&pending, ROOT);
     let sessions = [
@@ -469,18 +468,18 @@ fn a_step_up_operation_is_refused_on_a_daily_session() {
         assert_err!(
             connection
                 .state
-                .record_administration(daily, command.clone(), UnixMillis(12)),
+                .administer(daily, command.clone(), UnixMillis(12)),
             AuthorityError::StepUp
         );
         connection
             .state
-            .record_administration(passkey, command, UnixMillis(12))
+            .administer(passkey, command, UnixMillis(12))
             .unwrap();
     }
     // The principal's own execution grant is a daily operation.
     connection
         .state
-        .record_administration(
+        .administer(
             daily,
             AdministrationCommand::Grant(GrantCommand::Issue {
                 authorization: ids::ROOT_GRANT,

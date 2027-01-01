@@ -1,5 +1,4 @@
 use super::*;
-use hellas_private::StoreLocation;
 
 #[tokio::test]
 async fn recovered_delivery_returns_durable_status_and_signed_metadata_without_reexecution() {
@@ -35,7 +34,7 @@ async fn recovered_delivery_returns_durable_status_and_signed_metadata_without_r
         let work = grant_work_id(network(), &a);
         store
             .accept(
-                (&application, JOURNAL_AUTHORIZATION),
+                (&application, STORE_AUTHORIZATION),
                 a,
                 sig,
                 &input,
@@ -47,7 +46,7 @@ async fn recovered_delivery_returns_durable_status_and_signed_metadata_without_r
         if step != 0 {
             store
                 .dispatch(
-                    (&application, JOURNAL_AUTHORIZATION),
+                    (&application, STORE_AUTHORIZATION),
                     a.channel_id,
                     work,
                     UnixMillis(now.0 + 1),
@@ -111,16 +110,15 @@ async fn recovered_delivery_returns_durable_status_and_signed_metadata_without_r
                         GrantOutcome::Failed
                     },
                     signed.clone(),
-                    crate::model::grant::budget::UsageObservation::BackendFault,
+                    crate::model::grant::budget::UsageObservation::Unknown,
                     UnixMillis(now.0 + 2),
                 )
                 .await
                 .unwrap();
         }
         drop(store);
-        let location = StoreLocation::for_test(dir.path());
         let store = NodeStore::open(
-            &location,
+            lease(dir.path()),
             network(),
             Some(hellas_channel::test_support::software_enrollment(
                 2, [2; 32],

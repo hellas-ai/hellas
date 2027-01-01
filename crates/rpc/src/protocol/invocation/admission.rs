@@ -266,8 +266,8 @@ impl InvocationPolicy {
         }
         Ok(facts)
     }
-    /// Restore a selection from a validated funding journal. The journal checks
-    /// the co-signed authorization and the original prepared-input digest.
+    /// Restore the selection of accepted work, whose co-signed authorization and
+    /// prepared-input digest were checked when it was accepted.
     pub fn accepted_fetch(
         &self,
         prepared: &PreparedInvocation,
@@ -298,7 +298,7 @@ impl PreparedInvocation {
         self.verify_admitted_output(policy, facts, provider, events)
     }
 
-    /// Verify the result against facts obtained from admission or a validated journal.
+    /// Verify the result against facts obtained from admission or from saved work.
     pub fn verify_admitted_output(
         &self,
         policy: &InvocationPolicy,

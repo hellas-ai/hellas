@@ -1,8 +1,8 @@
 //! A grant channel's rows. Inputs, credentials and output bodies are not among
 //! them.
 use super::*;
+use crate::work_store::grant::codec::{decode, digest, encode, signature};
 use hellas_channel::model::work::PrivateRecord as _;
-use hellas_rpc::protocol::value::{canonical_dag_cbor, decode_dag_cbor};
 use sqlx::{SqliteConnection, query_file};
 
 pub(super) async fn load(
@@ -109,21 +109,4 @@ pub(super) async fn save(
         .await?;
     }
     Ok(())
-}
-
-fn bytes<const N: usize>(stored: Vec<u8>) -> Result<[u8; N], NodeStoreError> {
-    stored.try_into().map_err(|_| NodeStoreError::Malformed)
-}
-fn digest(stored: Vec<u8>) -> Result<Digest, NodeStoreError> {
-    bytes(stored).map(Digest::from_bytes)
-}
-/// A grant channel's client and provider both sign with secp256k1 keys.
-fn signature(stored: Vec<u8>) -> Result<Signature, NodeStoreError> {
-    bytes(stored).map(Signature::Secp256k1)
-}
-fn encode<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, NodeStoreError> {
-    canonical_dag_cbor(value).map_err(|_| NodeStoreError::Malformed)
-}
-fn decode<T: serde::de::DeserializeOwned>(stored: &[u8]) -> Result<T, NodeStoreError> {
-    decode_dag_cbor(stored).map_err(|_| NodeStoreError::Malformed)
 }

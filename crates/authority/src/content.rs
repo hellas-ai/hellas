@@ -352,8 +352,8 @@ impl ContentBinding {
                     async move {
                         let writer = binding
                             .node
-                            .store
-                            .lock_owned()
+                            .clone()
+                            .writer_owned()
                             .await
                             .map_err(|_| hellas_store::content::Error::Denied)?;
                         Ok(move || {

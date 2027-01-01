@@ -112,22 +112,10 @@ impl GrantWork {
     }
     async fn discard_pending_content(&self, job: JobId, reservation: u64) {
         let _changed = self.service.node.store.announce();
-        let Ok(store) = self.service.node.writer().await else {
+        // An acceptance takes the content while it has the writer.
+        let Ok(_store) = self.service.node.store.lock().await else {
             return;
         };
-        // A failed append may have accepted this proposal without applying it
-        // in memory. Its cancelled stream cannot settle that uncertainty.
-        if store.check_authority().is_err() {
-            return;
-        }
-        if store
-            .state()
-            .channel(ChannelId(job.channel))
-            .and_then(|channel| channel.job_book().job_by_id(job.id))
-            .is_some_and(|job| job.provider_signature().is_some())
-        {
-            return;
-        }
         if let Err(error) = self
             .service
             .end_pending(ChannelId(job.channel), job.id, Some(reservation))
@@ -149,8 +137,8 @@ impl GrantWork {
         let mut store = self
             .service
             .node
-            .store
-            .lock_owned()
+            .clone()
+            .writer_owned()
             .await
             .map_err(|_| status("authority writer unavailable"))?;
         let work = self.clone();
@@ -194,9 +182,7 @@ impl GrantWork {
                         })
                         .map(|(job, _, _)| job.clone())
                 };
-                let probe = store
-                    .precheck_acceptance(&a, client, &client_signature, now)
-                    .await;
+                let probe = store.precheck_acceptance(id, &a, client, &client_signature, now);
                 let probe = if prior.is_some() {
                     work.service
                         .finish_proposal(
@@ -216,14 +202,6 @@ impl GrantWork {
                     ));
                 }
                 let prior_cleanup = prior.as_ref().map(|job| work.pending_content_cleanup(job));
-                // Refresh after the durable probe: a new admission past its
-                // acceptance deadline is refused explicitly.
-                if work.service.node.observed_time(&store) > a.acceptance_deadline_ms {
-                    return Err(WireStatus::new(
-                        hellas_wire::WireCode::DeadlineExceeded,
-                        "grant acceptance expired",
-                    ));
-                }
                 let policy = store
                     .state()
                     .policy_for(&a)

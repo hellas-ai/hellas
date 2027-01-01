@@ -182,7 +182,7 @@ impl fmt::Debug for Credential {
     }
 }
 
-/// Pure journal command. As with `GrantCommand`, hosts authenticate the actor
+/// Pure command. As with `GrantCommand`, hosts authenticate the actor
 /// and enforce its credential ceiling before committing through the coordinator.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

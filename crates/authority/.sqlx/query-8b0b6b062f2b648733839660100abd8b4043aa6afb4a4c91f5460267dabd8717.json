@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT definition FROM provider_grant_history;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "definition",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_grant_history",
+            "name": "definition"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "8b0b6b062f2b648733839660100abd8b4043aa6afb4a4c91f5460267dabd8717"
+}

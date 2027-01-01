@@ -1,10 +1,9 @@
-use hellas_private::StoreLocation;
 mod protocol;
 use super::*;
-use hellas_channel::work_store::journal::JournalError;
 
-use crate::test_support as common;
+use crate::test_support::{self as common, lease};
 use hellas_channel::test_support::assert_err;
+use hellas_storage::Transaction as _;
 
 use hellas_channel::test_support::backend::{Backend, Reply};
 async fn start(directory: &std::path::Path, backend: Backend) -> (GrantService, ChannelId, Digest) {
@@ -73,9 +72,8 @@ async fn backend_panic_finishes_the_job_and_does_not_strand_shutdown() {
         .await
         .unwrap();
     drop(service);
-    let location = StoreLocation::for_test(directory.path());
     let reopened = NodeStore::open(
-        &location,
+        lease(directory.path()),
         common::network(),
         Some(hellas_channel::test_support::software_enrollment(
             2, [2; 32],
@@ -98,15 +96,56 @@ async fn backend_panic_finishes_the_job_and_does_not_strand_shutdown() {
     );
 }
 
+/// The provider stays in service. Whoever needs its state next finds the job
+/// ended the way opening again after a crash would end it.
 #[tokio::test]
-async fn failed_writer_waits_for_physical_completion_before_returning_the_error() {
+async fn a_job_whose_ending_cannot_be_saved_is_ended_once_saving_works() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = hellas_private::StoreLocation::for_test(directory.path());
+    let database = hellas_storage::home::HomeDatabase::at(&home);
+    let change = async |sql: &'static str| {
+        let mut tx = database.write().await.unwrap();
+        #[expect(clippy::disallowed_methods, reason = "no checked query adds a trigger")]
+        let change = sqlx::query(sql);
+        change.execute(tx.connection()).await.unwrap();
+        tx.commit().await.unwrap();
+    };
+    let backend = Backend {
+        reply: Reply::Failure { panic: false },
+        ..Backend::default()
+    };
+    let (service, channel, id) = start(directory.path(), backend.clone()).await;
+    backend.started.notified().await;
+    change(
+        "CREATE TRIGGER full BEFORE UPDATE ON provider_job
+        BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+    )
+    .await;
+    backend.finish.release();
+    service.drain().await.unwrap();
+    change("DROP TRIGGER full").await;
+    service
+        .administer(async |store, _| {
+            assert_eq!(store.state().ledger().holds().count(), 0);
+            let book = store.state().channel(channel).unwrap().job_book();
+            assert_eq!(
+                book.terminal_by_id(id).unwrap().outcome.outcome,
+                GrantOutcome::Indeterminate
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_provider_waits_for_physical_completion_before_returning_the_error() {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Failure {
-        Write,
         RuntimePanic,
         StorePanic,
     }
-    for failure_kind in [Failure::Write, Failure::RuntimePanic, Failure::StorePanic] {
+    for failure_kind in [Failure::RuntimePanic, Failure::StorePanic] {
         let directory = tempfile::tempdir().unwrap();
         let backend = Backend {
             reply: Reply::Failure { panic: false },
@@ -120,7 +159,7 @@ async fn failed_writer_waits_for_physical_completion_before_returning_the_error(
                 panic!("writer fixture panic");
             }));
             panic.unwrap_err();
-        } else if failure_kind == Failure::StorePanic {
+        } else {
             let panic = std::panic::AssertUnwindSafe(async {
                 let _held = service.node.store.lock().await.unwrap();
                 panic!("store fixture panic");
@@ -139,13 +178,6 @@ async fn failed_writer_waits_for_physical_completion_before_returning_the_error(
                     .await,
                 NodeStoreError::WriterPoisoned
             );
-        } else {
-            // An administrative write can fail while another execution
-            // still owns capacity. Its typed failure must survive drain.
-            let failure = service.administer::<()>(async |_, _| {
-                Err(JournalError::Io(std::io::Error::other("fsync fixture failure")).into())
-            });
-            assert_err!(failure.await, NodeStoreError::Completion(_));
         }
         let mut draining = std::pin::pin!(service.drain());
         assert!(futures::poll!(&mut draining).is_pending());
@@ -154,14 +186,7 @@ async fn failed_writer_waits_for_physical_completion_before_returning_the_error(
         let NodeStoreError::Completion(source) = draining.await.unwrap_err() else {
             panic!("shutdown lost its durable failure");
         };
-        if failure_kind != Failure::Write {
-            assert!(matches!(source.as_ref(), NodeStoreError::WriterPoisoned));
-        } else {
-            assert!(matches!(
-                source.as_ref(),
-                NodeStoreError::Journal(JournalError::Io(_))
-            ));
-        }
+        assert!(matches!(source.as_ref(), NodeStoreError::WriterPoisoned));
         assert_eq!(backend.slots.available_permits(), 1);
     }
 }

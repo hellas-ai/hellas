@@ -105,15 +105,7 @@ impl NodeCoordinator {
     ) -> Result<(), NodeStoreError> {
         let _changed = self.store.announce();
         let (mut store, now) = self.lock().await?;
-        store
-            .configure(
-                document.revision,
-                document.document,
-                document.secrets,
-                configuration,
-                now,
-            )
-            .await
+        store.configure(document, configuration, now).await
     }
 
     /// A declarative startup may replace both shared resources and their offer.
@@ -190,7 +182,7 @@ impl NodeCoordinator {
         .await
     }
 
-    /// The whole daemon change has one authority check and one durable frame.
+    /// The whole daemon change has one authority check and one transaction.
     pub async fn configure(
         &self,
         caller: &AuthenticatedCaller,
@@ -208,15 +200,7 @@ impl NodeCoordinator {
                 now,
             )?;
             caller.session().step_up()?;
-            store
-                .configure(
-                    document.revision,
-                    document.document,
-                    document.secrets,
-                    configuration,
-                    now,
-                )
-                .await
+            store.configure(document, configuration, now).await
         })
         .await
     }
@@ -295,9 +279,7 @@ impl NodeCoordinator {
                 )?;
                 crate::model::grant::records::verify_provider(&provider)?;
                 let genesis = provider.content_id();
-                store
-                    .bind_provider(caller, authorization, provider, now)
-                    .await?;
+                store.bind_provider(caller, provider, now).await?;
                 Ok(genesis)
             },
         )

@@ -1,8 +1,7 @@
 //! One-shot owner bootstrap on the normal, independently pinned node transport.
 //! The pairing secret is delivered through the authenticated machine console.
 use super::*;
-use hellas_authority::work_store::grant::{NodeStore, PreparedBootstrap};
-use hellas_private::StoreLocation;
+use hellas_authority::work_store::grant::{NodeStore, PreparedBootstrap, ProviderLease};
 use hellas_rpc::ProviderEnrollmentBundle;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -85,15 +84,14 @@ impl Invitation {
 
 /// The caller transfers the already-bound normal node endpoint into the daemon
 /// after success, preserving its pin and direct addresses without rebinding.
-/// The store itself decides whether initialization is allowed; no receipt file
-/// can reset an existing authority. Accepted writes finish despite disconnection.
+/// The store itself refuses to replace an existing authority. Accepted writes finish despite disconnection.
 /// The owner may pair long after the invitation was printed, so the store
 /// initializes at the time of the owner's request, read from `context`.
 /// Pairing ends at the invitation's expiry on `context`'s clock.
 pub async fn accept(
     endpoint: &iroh::Endpoint,
     invitation: &Invitation,
-    directory: &StoreLocation,
+    lease: ProviderLease,
     network: hellas_kernel::NetworkId,
     provider: Option<ProviderEnrollmentBundle>,
     context: &commonware_runtime::tokio::Context,
@@ -188,7 +186,7 @@ pub async fn accept(
             () = context.sleep(HANDSHAKE_TIMEOUT) => {}
         }
         let store = NodeStore::bootstrap_prepared(
-            directory,
+            lease,
             network,
             request.root,
             request.approval,
@@ -305,8 +303,8 @@ fn transport_alpns() -> Vec<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hellas_authority::test_support::lease;
     use hellas_channel::test_support::now;
-    use hellas_private::StoreLocation;
     use {hellas_authority::test_support::common_node, hellas_channel::test_support::actors::ROOT};
 
     #[test]
@@ -444,7 +442,6 @@ mod tests {
         }
         let context = hellas_channel::test_support::context();
         let directory = tempfile::tempdir().unwrap();
-        let store_location = StoreLocation::for_test(directory.path());
         let (server, client) = endpoints().await;
         let invitation = invitation(&server);
         let (root, mut approval, _) = prepared(server.id());
@@ -465,7 +462,7 @@ mod tests {
             accept(
                 &server,
                 &invitation,
-                &store_location,
+                lease(directory.path()),
                 hellas_channel::test_support::network(),
                 None,
                 &context,
@@ -481,14 +478,13 @@ mod tests {
     #[tokio::test]
     async fn owner_approval_cannot_be_retargeted_to_another_machine() {
         let directory = tempfile::tempdir().unwrap();
-        let store_location = StoreLocation::for_test(directory.path());
         let (server, other) = endpoints().await;
         let (root, mut approval, _) = prepared(other.id());
         // Changing the public target cannot adapt the owner's signature.
         approval.target = Some(*server.id().as_bytes());
         assert!(
             NodeStore::bootstrap_prepared(
-                &store_location,
+                lease(directory.path()),
                 hellas_channel::test_support::network(),
                 root,
                 approval,
@@ -498,7 +494,7 @@ mod tests {
             .await
             .is_err()
         );
-        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+        assert!(!lease(directory.path()).is_set_up().await.unwrap());
         server.close().await;
         other.close().await;
     }
@@ -507,7 +503,6 @@ mod tests {
     async fn stalled_bootstrap_does_not_block_a_valid_owner() {
         let context = hellas_channel::test_support::context();
         let directory = tempfile::tempdir().unwrap();
-        let store_location = StoreLocation::for_test(directory.path());
         let (server, client) = endpoints().await;
         let staller = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
             .bind()
@@ -519,7 +514,7 @@ mod tests {
             accept(
                 &server,
                 &invitation,
-                &store_location,
+                lease(directory.path()),
                 hellas_channel::test_support::network(),
                 None,
                 &context,
@@ -572,7 +567,6 @@ mod tests {
     async fn expired_invitation_cannot_initialize_or_send_approval() {
         let context = hellas_channel::test_support::context();
         let directory = tempfile::tempdir().unwrap();
-        let store_location = StoreLocation::for_test(directory.path());
         let (server, client) = endpoints().await;
         let mut invitation = invitation(&server);
         invitation.expires = UnixMillis(0);
@@ -581,7 +575,7 @@ mod tests {
             accept(
                 &server,
                 &invitation,
-                &store_location,
+                lease(directory.path()),
                 hellas_channel::test_support::network(),
                 None,
                 &context,
@@ -594,7 +588,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+        assert!(!lease(directory.path()).is_set_up().await.unwrap());
         client.close().await;
         server.close().await;
     }
@@ -602,7 +596,6 @@ mod tests {
     async fn pairing_commits_the_saved_credential_and_cannot_be_replayed() {
         let context = hellas_channel::test_support::context();
         let directory = tempfile::tempdir().unwrap();
-        let store_location = StoreLocation::for_test(directory.path());
         let (server, client) = endpoints().await;
         let invitation = invitation(&server);
         let (root, approval, secret) = prepared(server.id());
@@ -610,7 +603,7 @@ mod tests {
             accept(
                 &server,
                 &invitation,
-                &store_location,
+                lease(directory.path()),
                 hellas_channel::test_support::network(),
                 None,
                 &context,
@@ -621,7 +614,7 @@ mod tests {
         client_result.unwrap();
         let node = NodeCoordinator::new(
             NodeStore::open(
-                &store_location,
+                lease(directory.path()),
                 hellas_channel::test_support::network(),
                 None,
                 now(),
@@ -636,7 +629,7 @@ mod tests {
         drop(node);
         assert!(
             NodeStore::bootstrap_prepared(
-                &store_location,
+                lease(directory.path()),
                 hellas_channel::test_support::network(),
                 root,
                 approval,
@@ -653,7 +646,6 @@ mod tests {
     async fn wrong_pairing_exhausts_the_invitation_without_creating_authority() {
         let context = hellas_channel::test_support::context();
         let directory = tempfile::tempdir().unwrap();
-        let store_location = StoreLocation::for_test(directory.path());
         let (server, client) = endpoints().await;
         let invitation = invitation(&server);
         let mut wrong: Invitation =
@@ -664,7 +656,7 @@ mod tests {
             accept(
                 &server,
                 &invitation,
-                &store_location,
+                lease(directory.path()),
                 hellas_channel::test_support::network(),
                 None,
                 &context,
@@ -680,7 +672,7 @@ mod tests {
             },
         );
         assert!(result.is_err());
-        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+        assert!(!lease(directory.path()).is_set_up().await.unwrap());
         client.close().await;
         server.close().await;
     }
@@ -688,7 +680,6 @@ mod tests {
     async fn replacement_invitation_refuses_old_secret_and_prebootstrap_authentication() {
         let context = hellas_channel::test_support::context();
         let directory = tempfile::tempdir().unwrap();
-        let store_location = StoreLocation::for_test(directory.path());
         let (server, client) = endpoints().await;
         // Start with the ordinary node's wider protocol set. Pairing must
         // narrow it before handling any incoming request.
@@ -704,7 +695,7 @@ mod tests {
             accept(
                 &server,
                 &current,
-                &store_location,
+                lease(directory.path()),
                 hellas_channel::test_support::network(),
                 None,
                 &context,

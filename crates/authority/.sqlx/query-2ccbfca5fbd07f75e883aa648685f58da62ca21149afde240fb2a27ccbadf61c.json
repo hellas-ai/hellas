@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO provider (\n    id, network, authority, enrollment, configuration_revision, configuration,\n    configuration_secrets, paid_policy\n) VALUES (1, ?, ?, ?, ?, ?, ?, ?)\nON CONFLICT (id) DO UPDATE SET\n    authority = excluded.authority,\n    enrollment = excluded.enrollment,\n    configuration_revision = excluded.configuration_revision,\n    configuration = excluded.configuration,\n    configuration_secrets = excluded.configuration_secrets,\n    paid_policy = excluded.paid_policy;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 7
+    },
+    "nullable": []
+  },
+  "hash": "2ccbfca5fbd07f75e883aa648685f58da62ca21149afde240fb2a27ccbadf61c"
+}

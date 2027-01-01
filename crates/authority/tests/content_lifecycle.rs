@@ -230,19 +230,6 @@ async fn accepted_ram_content_ends_at_physical_completion_and_result_delivery_su
         )),
         "{events:?}"
     );
-    for path in common::all_files(f.root.path()) {
-        let bytes = std::fs::read(path).unwrap();
-        assert!(
-            !bytes
-                .windows(b"never-journal-this-body".len())
-                .any(|window| window == b"never-journal-this-body")
-        );
-        assert!(
-            !bytes
-                .windows(b"private-grant-result".len())
-                .any(|window| window == b"private-grant-result")
-        );
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

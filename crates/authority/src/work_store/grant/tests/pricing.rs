@@ -234,14 +234,6 @@ async fn open_egress_and_bound_operation_reserve_dispatch_and_read_the_signed_pr
             )
             .await
             .unwrap();
-        assert_eq!(
-            node.store
-                .state()
-                .admission(channel, proposal.work())
-                .unwrap()
-                .seller_health(),
-            exchange.health.map(|health| (selected, health))
-        );
     }
 }
 
@@ -341,10 +333,8 @@ async fn a_verified_cut_debits_requests_without_spending_money_after_replay() {
         assert_eq!(node.used(BudgetNode::Machine, Meter::Requests), 1);
         let record = node.store.state().admission(channel, work).unwrap();
         assert_eq!(record.selection, Some(selection));
-        assert_eq!(record.exchange, Some(exchange));
     };
     check(&node);
-    node.store.rotate().await.unwrap();
     check(&node.reopen().await);
 }
 
@@ -413,15 +403,10 @@ async fn settlement_uses_the_signed_price() {
     .await;
 
     // The backend's money field is untrusted; verified token usage is rated locally.
-    node.finish(
-        &request,
-        Usage::Observed(Charge([1, 0, 2, 0, 999, 0, 0])),
-        false,
-    )
-    .await;
+    node.finish(&request, Usage::Observed(Charge([1, 0, 2, 0, 999, 0, 0])))
+        .await;
 
     counters(&node, 4, 0);
-    node.store.rotate().await.unwrap();
     let node = node.reopen().await;
     counters(&node, 4, 0);
     assert_eq!(
@@ -450,53 +435,9 @@ async fn recovery_uses_the_newly_signed_money_bound() {
     );
     counters(&node, 0, 80);
 
-    node.store.rotate().await.unwrap();
     let node = node.reopen().await;
 
     counters(&node, 80, 0);
-}
-
-async fn priced_checkpoint(path: &std::path::Path) -> serde_json::Value {
-    let mut node = priced_node(path, rates()).await;
-    let request = running_request(&mut node, 1).await;
-    prices(
-        &mut node.store,
-        vec![rate(Meter::OutputTokens, 10, 1)],
-        &[ids::ALLOWANCE],
-    )
-    .await;
-    node.finish(
-        &request,
-        Usage::Observed(Charge([1, 0, 2, 0, 0, 0, 0])),
-        false,
-    )
-    .await;
-    serde_json::to_value(node.store.state().snapshot().unwrap()).unwrap()
-}
-
-#[tokio::test]
-async fn checkpoints_require_a_positive_price_revision_in_every_policy_copy() {
-    let directory = tempfile::tempdir().unwrap();
-    let checkpoint = priced_checkpoint(directory.path()).await;
-    for copy in PolicyCopy::ALL {
-        let mut corrupt = checkpoint.clone();
-        copy.get_mut(&mut corrupt)["pricing"]["revision"] = 0.into();
-        assert_err!(
-            super::super::State::restore(serde_json::from_value(corrupt).unwrap()),
-            NodeStoreError::Grant(GrantError::Limits)
-        );
-    }
-}
-
-#[tokio::test]
-async fn checkpoints_bind_the_frozen_money_bound_to_signed_terms() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut corrupt = priced_checkpoint(directory.path()).await;
-    corrupt["admissions"][0][1]["reserved"][4] = 0.into();
-    assert_err!(
-        super::super::State::restore(serde_json::from_value(corrupt).unwrap()),
-        NodeStoreError::Malformed
-    );
 }
 
 #[tokio::test]
@@ -557,12 +498,8 @@ async fn a_verified_money_overflow_saturates_spending() {
     let request = running_request(&mut node, 1).await;
     counters(&node, 0, u64::MAX);
 
-    node.finish(
-        &request,
-        Usage::Observed(Charge([1, 0, 9, 0, 0, 0, 0])),
-        false,
-    )
-    .await;
+    node.finish(&request, Usage::Observed(Charge([1, 0, 9, 0, 0, 0, 0])))
+        .await;
 
     counters(&node, u64::MAX, 0);
     assert!(
@@ -572,7 +509,6 @@ async fn a_verified_money_overflow_saturates_spending() {
             .unwrap()
             .quarantined
     );
-    node.store.rotate().await.unwrap();
     let node = node.reopen().await;
     counters(&node, u64::MAX, 0);
     assert!(

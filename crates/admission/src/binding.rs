@@ -30,7 +30,7 @@ pub struct Pin {
     pub target: Target,
 }
 
-/// The health owner journals the onset of the current outage and publishes
+/// The health owner saves the onset of the current outage and publishes
 /// Ready on recovery, independently of requests. A retry extension keeps its onset.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Availability {
@@ -92,7 +92,7 @@ pub struct SoftAsk {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Selection {
-    /// The hold is installed. Journal its assignment and this pin together.
+    /// The hold is installed. Save its assignment and this pin together.
     Bind(Pin),
     Wait {
         pin: Pin,
@@ -295,7 +295,7 @@ impl PartialEq for Artifact {
 impl Eq for Artifact {}
 
 /// Per authenticated caller, oldest first. A live conflicting registration
-/// stays ambiguous until eviction. Journal the order with the ownership data.
+/// stays ambiguous until eviction. Save the order with the ownership data.
 /// The owner bounds the number of authenticated principals it provisions.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct HardBindings {
@@ -480,7 +480,6 @@ mod tests {
                 let retry_at = Some((10 + wait).min(now + gap + 1));
                 prop_assert_eq!(book.admit_soft(&queue, &ask, now), Ok(Selection::Wait { pin, retry_at }));
                 prop_assert!(book.hold(ask.id).is_none());
-                book = serde_json::from_str(&serde_json::to_string(&book).unwrap()).unwrap();
             }
             book.block(leaf, 10 + wait, 11 + wait, 429).unwrap();
             let Selection::Bind(new) = book.admit_soft(&queue, &ask, 10 + wait).unwrap() else {

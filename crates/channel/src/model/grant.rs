@@ -151,7 +151,7 @@ impl ChannelClient {
             CredentialHolder::Bearer => Err(records::GrantError::Unauthorized),
         }
     }
-    /// The channel client a journaled caller acted as.
+    /// The channel client that a saved caller acted as.
     pub fn recorded(caller: &CallerRecord) -> Result<Self, records::GrantError> {
         match caller.holder() {
             CredentialHolder::Node(node) => Ok(Self {

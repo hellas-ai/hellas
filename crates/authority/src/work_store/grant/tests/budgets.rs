@@ -6,75 +6,6 @@ fn requests(amount: u64) -> Vec<Limit> {
     vec![Limit::new(Meter::Requests, Window::Total, amount)]
 }
 
-#[test]
-fn clock_headroom_bounds_checkpoint_growth() {
-    use hellas_rpc::protocol::value::canonical_dag_cbor;
-    let mut ledger = configured_ledger(vec![], 8);
-    for pool in [PoolId([2; 16]), PoolId([3; 16])] {
-        for definition in common_node::budgets(pool, principal(1).0, vec![], 8) {
-            if ledger.node(definition.node.key()).is_none() {
-                ledger::configure(&mut ledger, definition).unwrap();
-            }
-        }
-    }
-    let maximum = canonical_dag_cbor(&ledger).unwrap().len() + ledger::clock_headroom(&ledger);
-    for time in [1000, 86_400_000, u64::MAX] {
-        ledger.advance(time);
-        assert_eq!(
-            canonical_dag_cbor(&ledger).unwrap().len() + ledger::clock_headroom(&ledger),
-            maximum
-        );
-    }
-    assert_eq!(ledger::clock_headroom(&ledger), 0);
-    let last = ledger.clone();
-    ledger.advance(0);
-    assert_eq!(ledger, last);
-}
-
-#[tokio::test]
-async fn checkpoint_budget_limits_cover_all_retained_policies() {
-    for running_paused in [false, true] {
-        let directory = tempfile::tempdir().unwrap();
-        let (mut store, application) = setup(directory.path()).await;
-        if running_paused {
-            let (a, signature, input) = proposal(&store, 1);
-            accept(&mut store, &application, (a, signature, &input), 1000)
-                .await
-                .unwrap();
-            dispatch(
-                &mut store,
-                &application,
-                (a.channel_id, grant_work_id(network(), &a)),
-                1000,
-            )
-            .await
-            .unwrap();
-            let mut grant = store.state().grant(a.grant_id).unwrap().clone();
-            grant.revision.0 += 1;
-            grant.enabled = false;
-            store.define(grant, UnixMillis(1000)).await.unwrap();
-        }
-        let mut checkpoint = serde_json::to_value(store.state().snapshot().unwrap()).unwrap();
-        let ledger = &mut checkpoint["ledger"];
-        let pool = serde_json::to_value(BudgetNode::Pool(common_node::POOL).key()).unwrap();
-        let node = ledger["nodes"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|n| n[0] == pool)
-            .unwrap();
-        node[1]["spec"]["limits"].as_array_mut().unwrap().push(
-            serde_json::to_value(Limit::new(Meter::DeviceMillis, Window::Total, 1000)).unwrap(),
-        );
-        let result = super::super::State::restore(serde_json::from_value(checkpoint).unwrap());
-        if running_paused {
-            assert_err!(result, NodeStoreError::Grant(GrantError::Limits));
-        } else {
-            assert_err!(result, NodeStoreError::Ledger(LedgerError::InvalidLimits));
-        }
-    }
-}
-
 pub(super) async fn applications(
     store: &mut NodeStore,
     secret: &auth::CredentialSecret,
@@ -101,7 +32,7 @@ pub(super) async fn applications(
         credentials::Issuer::Store(store, now),
         &administrator,
         GrantId([0; 16]),
-        Some(JOURNAL_AUTHORIZATION),
+        Some(STORE_AUTHORIZATION),
         scope,
     )
     .await
@@ -263,30 +194,6 @@ fn a_budget_parent_cannot_change_on_revision() {
         LedgerError::Revision
     );
     assert_eq!(tree.ledger, before);
-}
-
-#[test]
-fn a_restored_reservation_must_cover_its_complete_ancestry() {
-    let mut tree = DeepBudget::new();
-    let work = Digest::hash(b"maximum ancestry");
-    tree.ledger
-        .admit(
-            &hellas_admission::Queue::default(),
-            &ask(work, tree.leaf, Charge([1, 0, 0, 0, 0, 0, 0])),
-            1000,
-        )
-        .unwrap();
-    ledger::validate_reservations(&tree.ledger, [(work, tree.leaf)].into_iter()).unwrap();
-    let mut encoded = serde_json::to_value(&tree.ledger).unwrap();
-    encoded["holds"][0][1]["path"]
-        .as_array_mut()
-        .unwrap()
-        .remove(1);
-    let corrupt: Book = serde_json::from_value(encoded).unwrap();
-    assert_err!(
-        ledger::validate_reservations(&corrupt, [(work, tree.leaf)].into_iter()),
-        LedgerError::InvalidPath
-    );
 }
 
 #[test]

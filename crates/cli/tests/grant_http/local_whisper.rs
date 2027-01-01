@@ -58,7 +58,7 @@ async fn local_gateway_whisper_matches_reference_tokens_without_a_chain() {
         .unwrap();
     let envelopes = hellas_channel::model::work::decode_transcript(
         &transcript,
-        hellas_channel::work_store::journal::MAX_RECORD_BYTES,
+        hellas_wire::frame::MAX_FRAME_BYTES,
     )
     .unwrap();
     assert!(!envelopes.is_empty());

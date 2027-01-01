@@ -5,31 +5,18 @@ mod administration;
 mod credentials;
 mod recovery;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AuthorityState {
-    authority: AuthorityId,
-    revision: Revision,
-    now: UnixMillis,
-    root_grant: GrantId,
-    generation: u64,
-    last_recovery: Option<RecoveryRecord>,
-    grants: BTreeMap<GrantId, Grant>,
-    credentials: BTreeMap<CredentialId, Credential>,
-}
-
-/// Hosts bound the encoded bytes before decoding and validate with `restore`.
-/// A snapshot is persisted state, never authority supplied by a remote caller.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AuthoritySnapshot {
+pub struct AuthorityState {
     pub(super) authority: AuthorityId,
     pub(super) revision: Revision,
     pub(super) now: UnixMillis,
     pub(super) root_grant: GrantId,
     pub(super) generation: u64,
-    pub(super) last_recovery: Option<RecoveryRecord>,
-    pub(super) grants: Vec<Grant>,
-    pub(super) credentials: Vec<Credential>,
+    #[serde(with = "hellas_admission::entries")]
+    pub(super) grants: BTreeMap<GrantId, Grant>,
+    #[serde(with = "hellas_admission::entries")]
+    pub(super) credentials: BTreeMap<CredentialId, Credential>,
 }
 
 impl AuthorityState {
@@ -87,7 +74,6 @@ impl AuthorityState {
             now,
             root_grant: id,
             generation: 1,
-            last_recovery: None,
             credentials: [(credential.id, credential)].into(),
             grants: [(
                 id,
@@ -163,71 +149,11 @@ impl AuthorityState {
     pub const fn root_grant(&self) -> GrantId {
         self.root_grant
     }
-    pub fn last_recovery(&self) -> Option<&RecoveryRecord> {
-        self.last_recovery.as_ref()
-    }
     pub fn grant(&self, id: GrantId) -> Option<&Grant> {
         self.grants.get(&id)
     }
     pub fn grants(&self) -> impl Iterator<Item = &Grant> {
         self.grants.values()
-    }
-
-    pub fn snapshot(&self) -> AuthoritySnapshot {
-        AuthoritySnapshot {
-            authority: self.authority,
-            revision: self.revision,
-            now: self.now,
-            root_grant: self.root_grant,
-            generation: self.generation,
-            last_recovery: self.last_recovery.clone(),
-            grants: self.grants.values().cloned().collect(),
-            credentials: self.credentials.values().cloned().collect(),
-        }
-    }
-
-    pub fn restore(snapshot: AuthoritySnapshot) -> Result<Self, AuthorityError> {
-        if snapshot.grants.is_empty() || snapshot.grants.len() > MAX_GRANTS {
-            return Err(AuthorityError::Invalid);
-        }
-        if snapshot.credentials.is_empty() || snapshot.credentials.len() > MAX_CREDENTIALS {
-            return Err(AuthorityError::Invalid);
-        }
-        let mut credentials = BTreeMap::new();
-        for credential in snapshot.credentials {
-            if credentials.insert(credential.id, credential).is_some() {
-                return Err(AuthorityError::Invalid);
-            }
-        }
-        let mut grants = BTreeMap::new();
-        for grant in snapshot.grants {
-            if grant.spec.authority != snapshot.authority
-                || !grant.spec.validate()
-                || grant.revision.0 == 0
-                || grant.revision > snapshot.revision
-                || grants.insert(grant.id, grant).is_some()
-            {
-                return Err(AuthorityError::Invalid);
-            }
-        }
-        let state = Self {
-            authority: snapshot.authority,
-            revision: snapshot.revision,
-            now: snapshot.now,
-            root_grant: snapshot.root_grant,
-            generation: snapshot.generation,
-            last_recovery: snapshot.last_recovery,
-            grants,
-            credentials,
-        };
-        state.validate_recovery()?;
-        for credential in state.credentials.values() {
-            state.validate_credential(credential)?;
-        }
-        for id in state.grants.keys() {
-            state.lineage(*id)?;
-        }
-        Ok(state)
     }
 
     /// Returns the exact current lineage revisions for the node's admission record.

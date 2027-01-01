@@ -125,9 +125,6 @@ pub struct ShareArgs {
 
 #[derive(clap::Args)]
 pub struct OfflineArgs {
-    /// Exclusively locked node store; the daemon must be stopped.
-    #[arg(long)]
-    pub journal: PathBuf,
     /// JSON GrantSpec for the administrator's exact rights and issuance ceiling.
     #[arg(long)]
     pub administrator: PathBuf,
@@ -152,12 +149,8 @@ pub enum AdminCommand {
     },
     /// Inspect one record or one bounded metadata page using a JSON InspectionQuery.
     Inspect { command: PathBuf },
-    /// Read administration metadata while the daemon is stopped. No passkey needed.
-    InspectOffline {
-        #[arg(long)]
-        journal: PathBuf,
-        command: PathBuf,
-    },
+    /// Read administration metadata from this home's database. No passkey needed.
+    InspectOffline { command: PathBuf },
     /// Read private node status using the profile's selected grant.
     Status,
     /// Bind the provider enrollment of an authority bootstrapped without one.

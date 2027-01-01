@@ -539,7 +539,7 @@ async fn start_provider_for(
     let signer = Arc::new(identity.node_key().clone());
     let enrollment = provider_enrollment(identity);
     let store = hellas_authority::work_store::grant::NodeStore::open(
-        &location.child("provider").child("authority"),
+        hellas_authority::test_support::lease(&location),
         hellas_authority::model::grant::grant_network(),
         Some(enrollment.clone()),
         hellas_channel::test_support::now(),
@@ -1269,7 +1269,7 @@ async fn paid_fixture_with<Q>(
     let location = StoreLocation::for_test(&root.path().join("provider-state"));
     let (store, secret) =
         hellas_authority::test_support::common_node::bootstrap_node_with_credential(
-            &location.child("provider").child("authority"),
+            &location,
             hellas_authority::model::grant::grant_network(),
             Some(provider_enrollment(&identity)),
             now,

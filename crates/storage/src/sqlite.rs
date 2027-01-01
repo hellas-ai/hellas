@@ -58,12 +58,6 @@ impl Database {
 
     pub async fn close(&self) -> Result<(), Error> {
         self.readers.close().await;
-        self.close_writer().await
-    }
-
-    /// A synchronous owner drop must drain the writer before unlocking the
-    /// file. It cannot wait on pool returns scheduled on the same runtime.
-    pub async fn close_writer(&self) -> Result<(), Error> {
         if let Some(writer) = self.writer.lock().await.take() {
             writer.close().await?;
         }

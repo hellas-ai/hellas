@@ -101,9 +101,8 @@ impl From<&NodeStoreError> for WorkRefused {
     fn from(error: &NodeStoreError) -> Self {
         use GrantRefusalCode as C;
         let code = match error {
-            NodeStoreError::Io(_)
-            | NodeStoreError::Uninitialized
-            | NodeStoreError::Journal(_)
+            NodeStoreError::Uninitialized
+            | NodeStoreError::Closed
             | NodeStoreError::Database(_)
             | NodeStoreError::ClockJump
             | NodeStoreError::WriterPoisoned
@@ -122,8 +121,8 @@ impl From<&NodeStoreError> for WorkRefused {
                 _ => C::Malformed,
             },
             NodeStoreError::AlreadyInitialized
+            | NodeStoreError::Network
             | NodeStoreError::MissingProvider
-            | NodeStoreError::MissingMachine
             | NodeStoreError::ProviderBound => C::Malformed,
             NodeStoreError::Grant(error) => match error {
                 GrantError::Unauthorized | GrantError::Signature | GrantError::Audience => {
@@ -151,7 +150,6 @@ impl From<&NodeStoreError> for WorkRefused {
             },
             NodeStoreError::Ledger(error) => match error {
                 LedgerError::Revision => C::StaleRevision,
-                LedgerError::Capacity => C::StateCapacity,
                 _ => C::Malformed,
             },
             NodeStoreError::Resource(error) => match error {
@@ -187,7 +185,7 @@ impl From<&NodeStoreError> for WorkRefused {
                 | ChannelStateError::Terminated { .. }
                 | ChannelStateError::WrongPhase { .. }
                 | ChannelStateError::WrongRole { .. }
-                // Records a grant journal never holds.
+                // Records of paid channels.
                 | ChannelStateError::WrongChannel { .. }
                 | ChannelStateError::Record(_)
                 | ChannelStateError::BadSignature { .. }
@@ -200,9 +198,9 @@ impl From<&NodeStoreError> for WorkRefused {
                 | ChannelStateError::MissingSettlement
                 | ChannelStateError::Malformed => C::Malformed,
             },
-            NodeStoreError::Input(_)
-            | NodeStoreError::PaidResource(_)
-            | NodeStoreError::Malformed => C::Malformed,
+            NodeStoreError::Input(_) | NodeStoreError::PaidResource | NodeStoreError::Malformed => {
+                C::Malformed
+            }
         };
         WorkRefused {
             grant: Some(GrantRefusal {

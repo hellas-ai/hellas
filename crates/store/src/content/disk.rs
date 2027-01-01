@@ -654,7 +654,7 @@ impl DiskStore {
     pub fn durability(&self) -> Durability {
         self.core.disk.as_ref().unwrap().root.durability()
     }
-    /// Set owner_only for callers without an authoritative work-journal census.
+    /// Set owner_only for callers that cannot name every live job.
     /// The monotone ownership fact is checked before scanning or cleanup.
     pub async fn open(
         upper: StoreLocation,
@@ -728,7 +728,7 @@ impl DiskStore {
                 return Ok(());
             }
             // Root-level temporaries are incomplete. Keep only job directories
-            // restored by the host; journaled roots are protected before this gate.
+            // restored by the host; saved roots are protected before this gate.
             for entry in fs::read_dir(disk.root.join("staging"))? {
                 let entry = entry?;
                 if entry.file_type()?.is_file() {
@@ -745,7 +745,7 @@ impl DiskStore {
                 .durability()
                 .sync_directory(&disk.root.join("staging"))?;
             disk.quota.reconcile_used(Disk::owned_bytes(&disk.root)?);
-            // All journal roots and obligations now exist. Keep admission behind
+            // All saved roots and obligations now exist. Keep admission behind
             // this held gate while reclaiming only the cache needed to fit them.
             let result = (|| {
                 core.collect_unpinned(&Scope::Owner, Some(0))?;
@@ -866,7 +866,7 @@ impl DiskStore {
             .effect(&Scope::Owner, move |core| core.end_work(&scope))
             .await
     }
-    /// Restore journal-derived output accounting. Before recovery completes this
+    /// Restore a saved job's output accounting. Before recovery completes this
     /// restores the obligation; on a running node it uses ordinary admission.
     /// `consumed` counts authoritative generated metadata already owned on disk.
     /// An existing allowance is preserved, including any bytes spent since then.
@@ -1044,7 +1044,7 @@ impl FileObject {
     }
 }
 impl DiskStore {
-    /// Reconcile a journal root and optional previous pin name under one effect.
+    /// Reconcile a saved root and optional previous pin name under one effect.
     /// Recovery scopes protect files through persistence and cannot be adopted
     /// by ordinary open_work callers, including after a failed pin commit.
     pub async fn restore_root(

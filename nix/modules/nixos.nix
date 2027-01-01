@@ -349,7 +349,7 @@ in
       }
       {
         assertion = !gateway.enable || lib.all (path: path != "/") gatewayWritablePaths;
-        message = "services.hellas.gateway writable journal paths must not expose the filesystem root as writable.";
+        message = "services.hellas.gateway.home must not expose the filesystem root as writable.";
       }
       {
         assertion = hellas.extraArgsAreSafe lib hellas.protectedServeExtraArgs cfg.extraArgs;

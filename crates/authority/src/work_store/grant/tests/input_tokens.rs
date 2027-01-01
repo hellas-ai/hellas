@@ -49,7 +49,7 @@ async fn overrun(path: &std::path::Path, limit: Limit, name: &str) {
     let first = running(&mut node, 1).await;
     let mut charge = Charge([1, 0, 2, 0, 0, 0, 0]);
     charge.set(limit.meter, 12_807);
-    node.finish(&first, Usage::Observed(charge), false).await;
+    node.finish(&first, Usage::Observed(charge)).await;
     assert_eq!(node.used(budget, limit.meter), 12_807);
     let health = node
         .store
@@ -101,12 +101,8 @@ async fn requests_in_flight_hold_one_input_token_each() {
         })
     );
     for request in [&first, &second] {
-        node.finish(
-            request,
-            Usage::Observed(Charge([1, 50, 2, 0, 0, 0, 0])),
-            false,
-        )
-        .await;
+        node.finish(request, Usage::Observed(Charge([1, 50, 2, 0, 0, 0, 0])))
+            .await;
     }
     // Both requests admitted before the budget ran out are charged in full.
     assert_eq!(node.used(budget, Meter::InputTokens), 100);
@@ -154,37 +150,32 @@ async fn an_input_token_limit_refuses_windows_that_cannot_count_it() {
 
 #[tokio::test]
 async fn crash_recovery_charges_metered_work_once() {
-    for checkpoint in [false, true] {
-        let directory = tempfile::tempdir().unwrap();
-        let mut node = work_node(directory.path()).build().await;
-        let mut jobs = Vec::new();
-        for nonce in 1..=3 {
-            jobs.push(running(&mut node, nonce).await);
-        }
-        if checkpoint {
-            node.store.rotate().await.unwrap();
-        }
-        let expected_input = 3 * crate::test_support::PROPOSAL_BODY.len() as u64;
-        let expected_cached = 0;
+    let directory = tempfile::tempdir().unwrap();
+    let mut node = work_node(directory.path()).build().await;
+    let mut jobs = Vec::new();
+    for nonce in 1..=3 {
+        jobs.push(running(&mut node, nonce).await);
+    }
+    let expected_input = 3 * crate::test_support::PROPOSAL_BODY.len() as u64;
+    let expected_cached = 0;
 
-        for _ in 0..2 {
-            node = node.reopen().await;
-            let budget = node.store.state().grant(ids::ALLOWANCE).unwrap().budget;
-            assert_eq!(node.used(budget, Meter::Requests), 3);
-            assert_eq!(node.used(budget, Meter::InputTokens), expected_input);
-            assert_eq!(node.used(budget, Meter::CachedInputTokens), expected_cached);
-            assert_eq!(node.used(budget, Meter::OutputTokens), 24);
-            for request in &jobs {
-                let terminal = node
-                    .store
-                    .state()
-                    .channel(request.authorization.channel_id)
-                    .unwrap()
-                    .job_book()
-                    .terminal_by_id(request.work())
-                    .unwrap();
-                assert_eq!(terminal.outcome.outcome, GrantOutcome::Indeterminate);
-            }
+    for _ in 0..2 {
+        node = node.reopen().await;
+        let budget = node.store.state().grant(ids::ALLOWANCE).unwrap().budget;
+        assert_eq!(node.used(budget, Meter::Requests), 3);
+        assert_eq!(node.used(budget, Meter::InputTokens), expected_input);
+        assert_eq!(node.used(budget, Meter::CachedInputTokens), expected_cached);
+        assert_eq!(node.used(budget, Meter::OutputTokens), 24);
+        for request in &jobs {
+            let terminal = node
+                .store
+                .state()
+                .channel(request.authorization.channel_id)
+                .unwrap()
+                .job_book()
+                .terminal_by_id(request.work())
+                .unwrap();
+            assert_eq!(terminal.outcome.outcome, GrantOutcome::Indeterminate);
         }
     }
 }
