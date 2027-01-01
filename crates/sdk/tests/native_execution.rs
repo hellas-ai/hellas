@@ -1389,7 +1389,7 @@ async fn paid_fixture_with<Q>(
         hellas_sdk::client_owner::ClientOwner::new(
             approvals.clone(),
             client_settlement().party_key(),
-            &options.config.chain,
+            &options.config,
         )
         .unwrap(),
     );

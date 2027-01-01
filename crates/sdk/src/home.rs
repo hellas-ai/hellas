@@ -248,7 +248,7 @@ impl Home {
                 let owner = Arc::new(crate::client_owner::ClientOwner::new(
                     Arc::new(self.owner()?.clone()),
                     self.settlement.party_key(),
-                    &self.chain,
+                    &options.config,
                 )?);
                 Ok(Target::paid(
                     None,

@@ -1,6 +1,7 @@
 use super::*;
 use hellas_chain::test_support::devnet::{Devnet, DevnetConfig, GenesisOwner, OwnerKind, run};
 use hellas_kernel::{Payout, Secp256k1Signer, SoftPasskey};
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -41,13 +42,29 @@ impl Authenticator for Approval {
 }
 #[derive(Default)]
 struct Gate {
-    approved: AtomicUsize,
+    id: [u8; 16],
+    amount: u64,
     requests: AtomicUsize,
     recovered: AtomicUsize,
 }
+impl Gate {
+    fn new(id: u8, amount: u64) -> Self {
+        Self {
+            id: [id; 16],
+            amount,
+            ..Self::default()
+        }
+    }
+    fn controls(&self) -> FundingControls<'_> {
+        FundingControls {
+            approval: Some(self),
+            before_sign: None,
+        }
+    }
+}
 impl crate::paid_client::FundingApproval for Gate {
     fn reservation(&self, _: NetworkId, _: iroh::EndpointId) -> [u8; 16] {
-        [7; 16]
+        self.id
     }
     fn reserve(
         &self,
@@ -56,9 +73,8 @@ impl crate::paid_client::FundingApproval for Gate {
     ) -> futures::future::BoxFuture<'_, std::result::Result<(), crate::paid_client::PaidClientError>>
     {
         Box::pin(async move {
-            assert_eq!((id, amount), ([7; 16], 200));
+            assert_eq!((id, amount), (self.id, self.amount));
             self.requests.fetch_add(1, Ordering::SeqCst);
-            self.approved.store(1, Ordering::SeqCst);
             Ok(())
         })
     }
@@ -118,20 +134,32 @@ fn delegate() -> Key {
 fn provider(n: u8) -> iroh::EndpointId {
     iroh::SecretKey::from_bytes(&[n; 32]).public()
 }
+fn config(chain: hellas_chain::chain_dir::ChainDir) -> WorkConfig {
+    let database = hellas_storage::home::HomeDatabase::at(chain.home());
+    WorkConfig::from_chain_dir(chain, database).unwrap()
+}
+async fn waiting(owner: &ClientOwner, n: u8) -> Option<FundingSplit> {
+    let peer = PeerId::from_bytes(*provider(n).as_bytes());
+    owner.wallet.waiting(peer).await.unwrap()
+}
 
 #[test]
-fn owner_state_uses_the_consensus_digest() {
-    let home = tempfile::tempdir().unwrap();
+fn an_owner_funds_the_channels_of_its_own_home_and_chain() {
+    let homes = [(); 2].map(|()| tempfile::tempdir().unwrap());
     let network = NetworkId::new("same-sdk-network").unwrap();
-    let first = crate::test_support::chain_dir_with_variant(home.path(), network, 1);
-    let second = crate::test_support::chain_dir_with_variant(home.path(), network, 2);
-    assert_eq!(first.network_id(), second.network_id());
+    let [first, second, elsewhere] = [(0, 1), (0, 2), (1, 1)].map(|(home, variant)| {
+        crate::test_support::chain_dir_with_variant(homes[home].path(), network, variant)
+    });
+    let other = hellas_storage::home::HomeDatabase::at(elsewhere.home());
+    let other = WorkConfig::from_chain_dir(first.clone(), other).unwrap();
+    let configs = [config(first), config(second), other];
     let approval = Arc::new(Approval::new());
-    let a = ClientOwner::new(approval.clone(), delegate(), &first).unwrap();
-    let b = ClientOwner::new(approval, delegate(), &second).unwrap();
-    assert_ne!(a.root, b.root);
-    assert_eq!(a.chain().as_path(), first.as_path());
-    assert_eq!(b.chain().as_path(), second.as_path());
+    for (i, own) in configs.iter().enumerate() {
+        let owner = ClientOwner::new(approval.clone(), delegate(), own).unwrap();
+        for (j, other) in configs.iter().enumerate() {
+            assert_eq!(owner.funds(other), i == j);
+        }
+    }
 }
 // Finish any in-flight block before returning the result.
 async fn sealing<T>(devnet: &mut Devnet, work: impl Future<Output = T>) -> T {
@@ -157,19 +185,26 @@ fn durable_funding_retries_one_signature_and_reserves_other_providers() {
                 },
             )
             .await;
-            let state = crate::test_support::chain_dir_with_genesis(root.path(), devnet.genesis());
+            let state = config(crate::test_support::chain_dir_with_genesis(
+                root.path(),
+                devnet.genesis(),
+            ));
             devnet.seal().await;
             let chain =
                 RemoteLightClient::connect(devnet.light_client_url(0), devnet.proof_verifier())
                     .await
                     .unwrap();
             let approval = Arc::new(Approval::new());
-            let gate = Gate::default();
+            let gate = Gate::new(7, 200);
             let owner = ClientOwner::new(approval.clone(), delegate(), &state).unwrap();
-            assert!(matches!(
-                ClientOwner::new(approval.clone(), delegate(), &state),
-                Err(ClientOwnerError::Locked(_))
-            ));
+            let other = Secp256k1Signer::from_secret_scalar([0x22; 32]).unwrap();
+            assert!(
+                matches!(
+                    ClientOwner::new(approval.clone(), other.party_key(), &state),
+                    Err(ClientOwnerError::Store(_))
+                ),
+                "one at a time plans an owner's coins, whichever key spends them"
+            );
             assert!(
                 owner
                     .fund_with_approval(
@@ -185,42 +220,25 @@ fn durable_funding_retries_one_signature_and_reserves_other_providers() {
                     .is_err()
             );
             assert_eq!(approval.count.load(Ordering::SeqCst), 0);
-            assert!(owner.records().unwrap().is_empty());
+            assert_eq!(waiting(&owner, 3).await, None);
             approval.pause.store(true, Ordering::SeqCst);
             {
-                let funding = owner.fund_with_approval(
-                    &chain,
-                    provider(3),
-                    200,
-                    FundingControls {
-                        approval: Some(&gate),
-                        before_sign: None,
-                    },
-                );
+                let funding = owner.fund_with_approval(&chain, provider(3), 200, gate.controls());
                 tokio::pin!(funding);
                 tokio::select! {
                     result = &mut funding => panic!("funding completed before owner approval: {result:?}"),
                     () = approval.entered.notified() => {},
                 }
             }
-            assert!(owner.records().unwrap().is_empty());
-            assert_eq!(gate.approved.load(Ordering::SeqCst), 1);
+            assert_eq!(waiting(&owner, 3).await, None);
             approval.pause.store(false, Ordering::SeqCst);
             {
-                let funding = owner.fund_with_approval(
-                    &chain,
-                    provider(3),
-                    200,
-                    FundingControls {
-                        approval: Some(&gate),
-                        before_sign: None,
-                    },
-                );
+                let funding = owner.fund_with_approval(&chain, provider(3), 200, gate.controls());
                 tokio::pin!(funding);
                 // The signed approval reaches durable storage before cancellation.
                 tokio::select! {
                     result = &mut funding => panic!("funding completed before a block was sealed: {result:?}"),
-                    () = async { while owner.records().unwrap().is_empty() { tokio::task::yield_now().await; } } => {},
+                    () = async { while waiting(&owner, 3).await.is_none() { tokio::task::yield_now().await; } } => {},
                 }
                 // Let the original signed intent reach the validator, then
                 // finalize it without polling the caller's response.
@@ -228,10 +246,7 @@ fn durable_funding_retries_one_signature_and_reserves_other_providers() {
                     result = &mut funding => panic!("funding completed without finality: {result:?}"),
                     () = async { while !devnet.has_pending_transactions().await { tokio::task::yield_now().await; } } => {},
                 }
-                let (_, _, reshape) = owner.records().unwrap().remove(0);
-                let output =
-                    Reshape::output_ids(devnet.network(), reshape.inputs(), reshape.outputs())
-                        .as_slice()[0];
+                let output = waiting(&owner, 3).await.unwrap().coin;
                 devnet.seal().await;
                 let snapshot = devnet
                     .validator_light_client(0)
@@ -245,84 +260,35 @@ fn durable_funding_retries_one_signature_and_reserves_other_providers() {
                 );
             }
             assert_eq!(approval.count.load(Ordering::SeqCst), 2);
-            let approved = owner.records().unwrap().remove(0).1.reshape;
-            assert_eq!(gate.approved.load(Ordering::SeqCst), 1);
+            let approved = waiting(&owner, 3).await.unwrap();
             assert_eq!(gate.requests.load(Ordering::SeqCst), 2);
-            // Simulate interruption after the signed archive but before
-            // publishing the active record.
-            std::fs::remove_file(owner.path(provider(3))).unwrap();
             drop(owner);
             let owner = ClientOwner::new(approval.clone(), delegate(), &state).unwrap();
-            let network = devnet.network();
+            // An application that restarted names a new attempt. It is asked for
+            // the amount it approved, under the name it had then.
+            let gate = Gate::new(8, 200);
             let first = sealing(
                 &mut devnet,
-                owner.fund_with_approval(
-                    &chain,
-                    provider(3),
-                    200,
-                    FundingControls {
-                        approval: Some(&gate),
-                        before_sign: None,
-                    },
-                ),
+                owner.fund_with_approval(&chain, provider(3), 200, gate.controls()),
             )
             .await
             .unwrap();
+            let landed = waiting(&owner, 3).await.unwrap();
             assert_eq!(
-                owner.records().unwrap().remove(0).1.reshape,
-                approved,
+                landed.split, approved.split,
                 "retry submits the identical durable approval"
             );
+            assert!(landed.seen.0 > approved.seen.0);
             assert_eq!(approval.count.load(Ordering::SeqCst), 2);
-            assert_eq!(gate.approved.load(Ordering::SeqCst), 1);
             assert_eq!(gate.recovered.load(Ordering::SeqCst), 1);
-            let intents = owner.funding_intents().await.unwrap();
-            assert_eq!(intents.len(), 1);
-            assert_eq!(intents[0].reservation, [7; 16]);
-            assert_eq!(intents[0].network, network);
-            assert_eq!(intents[0].provider, provider(3));
-            assert_eq!(intents[0].amount, 200);
-            assert_eq!(intents[0].funding, first);
-            let recovered = owner
-                .recover_funding_intent(
-                    &chain,
-                    provider(3),
-                    [7; 16],
-                    FundingControls {
-                        approval: Some(&gate),
-                        before_sign: None,
-                    },
-                )
-                .await
-                .unwrap();
-            assert_eq!(recovered, first);
-            assert_eq!(gate.approved.load(Ordering::SeqCst), 1);
-            assert_eq!(gate.recovered.load(Ordering::SeqCst), 2);
-            assert_eq!(approval.count.load(Ordering::SeqCst), 2);
+            assert_eq!(approved.reservation, Some([7; 16]));
             let (parallel_a, parallel_b) = tokio::join!(
-                owner.fund_with_approval(
-                    &chain,
-                    provider(3),
-                    200,
-                    FundingControls {
-                        approval: Some(&gate),
-                        before_sign: None,
-                    }
-                ),
-                owner.fund_with_approval(
-                    &chain,
-                    provider(3),
-                    200,
-                    FundingControls {
-                        approval: Some(&gate),
-                        before_sign: None,
-                    }
-                ),
+                owner.fund_with_approval(&chain, provider(3), 200, gate.controls()),
+                owner.fund_with_approval(&chain, provider(3), 200, gate.controls()),
             );
             assert_eq!(parallel_a.unwrap(), first);
             assert_eq!(parallel_b.unwrap(), first);
-            assert_eq!(gate.approved.load(Ordering::SeqCst), 1);
-            assert_eq!(gate.requests.load(Ordering::SeqCst), 2);
+            assert_eq!(gate.requests.load(Ordering::SeqCst), 0);
             assert_eq!(approval.count.load(Ordering::SeqCst), 2);
             let (second, third) = sealing(&mut devnet, async {
                 tokio::join!(
@@ -343,6 +309,17 @@ fn durable_funding_retries_one_signature_and_reserves_other_providers() {
                 "parallel providers receive disjoint exact funding"
             );
             assert_eq!(approval.count.load(Ordering::SeqCst), 4);
+            let more = owner.fund(&chain, provider(6), 500).await;
+            assert!(
+                matches!(
+                    more,
+                    Err(ClientOwnerError::Plan(CoinOwnerError::Insufficient {
+                        available: 400,
+                        ..
+                    }))
+                ),
+                "coins split off for one provider fund no other: {more:?}"
+            );
             let snapshot = chain
                 .get_objects(coins.iter().copied().map(ObjectKey::Coin).collect())
                 .await
@@ -358,13 +335,129 @@ fn durable_funding_retries_one_signature_and_reserves_other_providers() {
     });
 }
 
+/// A buyer that stopped after signing a split comes back to a provider that now
+/// asks for another amount. The balance covers only one of the two.
 #[test]
-fn competing_owner_spend_releases_conflicted_inputs_for_another_provider() {
+fn a_changed_quote_replaces_a_waiting_split() {
     run(|runtime| {
         Box::pin(async move {
             let root = tempfile::tempdir().unwrap();
+            let mut devnet = Devnet::start(
+                runtime,
+                DevnetConfig {
+                    name: "client_wallet_requote",
+                    owners: vec![GenesisOwner {
+                        balance: 300,
+                        ..OWNER
+                    }],
+                    full_nodes: 0,
+                },
+            )
+            .await;
+            let state = config(crate::test_support::chain_dir_with_genesis(
+                root.path(),
+                devnet.genesis(),
+            ));
+            devnet.seal().await;
+            let chain =
+                RemoteLightClient::connect(devnet.light_client_url(0), devnet.proof_verifier())
+                    .await
+                    .unwrap();
+            let approval = Arc::new(Approval::new());
+            let owner = ClientOwner::new(approval.clone(), delegate(), &state).unwrap();
+            let [first, reused, fresh] =
+                [(7, 200), (7, 250), (8, 250)].map(|(id, amount)| Gate::new(id, amount));
+            {
+                let funding =
+                    owner.fund_with_approval(&chain, provider(3), first.amount, first.controls());
+                tokio::pin!(funding);
+                tokio::select! {
+                    result = &mut funding => panic!("funded before a block was sealed: {result:?}"),
+                    () = async { while !devnet.has_pending_transactions().await { tokio::task::yield_now().await; } } => {},
+                }
+            }
+            let other = owner.fund(&chain, provider(4), 1).await;
+            assert!(
+                matches!(
+                    other,
+                    Err(ClientOwnerError::Plan(CoinOwnerError::Insufficient {
+                        available: 0,
+                        ..
+                    }))
+                ),
+                "the split on its way holds the coin it spends: {other:?}"
+            );
+            assert!(matches!(
+                sealing(
+                    &mut devnet,
+                    owner.fund_with_approval(&chain, provider(3), reused.amount, reused.controls())
+                )
+                .await,
+                Err(ClientOwnerError::Refused(_))
+            ));
+            assert_eq!(approval.count.load(Ordering::SeqCst), 1);
+            let funding = sealing(
+                &mut devnet,
+                owner.fund_with_approval(&chain, provider(3), fresh.amount, fresh.controls()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(approval.count.load(Ordering::SeqCst), 2);
+            assert_eq!(fresh.recovered.load(Ordering::SeqCst), 0);
+            let coin = funding.get(hellas_kernel::Side::A).as_slice()[0];
+            let found = chain
+                .get_objects(vec![ObjectKey::Coin(coin)])
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(found.coin(coin).unwrap().unwrap().value, 250);
+            // A split made without an application is not taken up by one.
+            sealing(&mut devnet, owner.fund(&chain, provider(5), 50))
+                .await
+                .unwrap();
+            let asked = Gate::new(9, 50);
+            sealing(
+                &mut devnet,
+                owner.fund_with_approval(&chain, provider(5), 50, asked.controls()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(asked.requests.load(Ordering::SeqCst), 1);
+            // An older block can show coins that a split has spent, so nothing
+            // is planned on one.
+            let ended = waiting(&owner, 5).await.unwrap().coin;
+            let now = chain.get_objects(vec![ObjectKey::Coin(ended)]).await;
+            let height = now.unwrap().unwrap().block.height + 2;
+            let seen = (height, [0; 32]);
+            owner.wallet.checked(ended, seen, true).await.unwrap();
+            sealing(&mut devnet, owner.fund(&chain, provider(5), 50))
+                .await
+                .unwrap();
+            assert!(waiting(&owner, 5).await.unwrap().seen.0 > height);
+            devnet.shutdown().await;
+        })
+    });
+}
+
+#[test]
+fn a_spend_of_one_input_ends_the_split() {
+    competing_spend(1);
+}
+
+/// It gives its first coin the id the wallet waits for, with another value.
+#[test]
+fn another_split_of_the_same_inputs_ends_the_split() {
+    competing_spend(2);
+}
+
+/// The owner spends `taken` of the two inputs elsewhere while it approves the
+/// split. Nothing stays held for the provider the split was for.
+fn competing_spend(taken: usize) {
+    run(move |runtime| {
+        Box::pin(async move {
+            let root = tempfile::tempdir().unwrap();
             let owner_spec = GenesisOwner {
-                balance: 400,
+                balance: 600,
                 ..OWNER
             };
             let mut devnet = Devnet::start(
@@ -376,7 +469,10 @@ fn competing_owner_spend_releases_conflicted_inputs_for_another_provider() {
                 },
             )
             .await;
-            let state = crate::test_support::chain_dir_with_genesis(root.path(), devnet.genesis());
+            let state = config(crate::test_support::chain_dir_with_genesis(
+                root.path(),
+                devnet.genesis(),
+            ));
             devnet.seal().await;
             let chain =
                 RemoteLightClient::connect(devnet.light_client_url(0), devnet.proof_verifier())
@@ -385,11 +481,14 @@ fn competing_owner_spend_releases_conflicted_inputs_for_another_provider() {
             let genesis =
                 hellas_chain::test_support::devnet::genesis_coin(devnet.allocations(), OWNER.key());
             let inputs = List::take([genesis; hellas_kernel::MAX_EDGE_INPUTS], 1);
-            let payouts = List::take([Payout::new(OWNER.key().into_kernel(), 200); 4], 2);
+            let payouts = List::take([Payout::new(OWNER.key().into_kernel(), 200); 4], 3);
             let auth =
                 owner_spec.authorize(Reshape::payload_hash(devnet.network(), &inputs, &payouts));
             let split = Reshape::new(inputs, payouts, auth);
             let ids = Reshape::output_ids(devnet.network(), split.inputs(), split.outputs());
+            // The wallet takes coins of one value in the order of their ids.
+            let mut ids = ids.as_slice().to_vec();
+            ids.sort_by_key(|id| id.to_bytes());
             chain
                 .submit_tx(Transaction::Kernel(Tx::Owner(split)))
                 .await
@@ -405,7 +504,7 @@ fn competing_owner_spend_releases_conflicted_inputs_for_another_provider() {
                 &chain,
                 devnet.network(),
                 OWNER.key().into_kernel(),
-                &ids.as_slice()[..1],
+                &ids[..taken],
                 hellas_kernel::CoinDelegation::Plain(
                     Secp256k1Signer::from_secret_scalar([0x22; 32])
                         .unwrap()
@@ -430,15 +529,9 @@ fn competing_owner_spend_releases_conflicted_inputs_for_another_provider() {
             let funded = funding.await;
             assert!(
                 matches!(funded, Err(ClientOwnerError::InputsSpent)),
-                "missing inputs cannot imply successful funding: {funded:?}"
+                "another spend cannot imply successful funding: {funded:?}"
             );
-            assert!(
-                owner
-                    .records()
-                    .unwrap()
-                    .iter()
-                    .any(|(_, record, _)| record.state == FundingState::Conflicted)
-            );
+            assert_eq!(waiting(&owner, 3).await, None);
             let other = sealing(&mut devnet, owner.fund(&chain, provider(4), 100))
                 .await
                 .unwrap();

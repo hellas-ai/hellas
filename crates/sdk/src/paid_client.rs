@@ -17,7 +17,7 @@ pub(crate) mod offer;
 mod settlement;
 pub use content::recover_content;
 pub use error::PaidClientError;
-pub use funding::{RecoveredFundingChannel, recover_funding_channels, recover_funding_intent};
+pub use funding::{RecoveredFundingChannel, recover_funding_channels};
 pub use offer::{PaidQuote, request_paid_quote};
 #[cfg(test)]
 pub(crate) use settlement::RECORDED_ENROLLMENT;
@@ -89,7 +89,8 @@ pub struct PaidWorkOptions {
 /// reserve idempotently for a stable reservation ID, including after a crash
 /// between approval and persistence of the signed funding intent.
 /// A caller must use a distinct reservation for each deliberate funding
-/// attempt and keep the same ID when recovering that attempt.
+/// attempt. Once the funding is signed and saved, a later attempt takes it up
+/// through `recover`, under the reservation it was approved with.
 pub trait FundingApproval: Send + Sync {
     fn reservation(
         &self,
@@ -794,9 +795,9 @@ impl PaidWorkSession {
         args.validate()?;
         let context = &*args.context;
         let config = &args.config;
-        if owner.chain().as_path() != config.chain.as_path() {
+        if !owner.funds(config) {
             return Err(PaidClientError::InvalidOptions(
-                "funding owner belongs to another chain directory",
+                "funding owner belongs to another home or chain",
             ));
         }
         if owner.delegate() != settlement_key.party_key() {
@@ -875,24 +876,21 @@ impl PaidWorkSession {
         let selected = match setup {
             SessionSetup::Observed(channel) => {
                 drop(_opening);
-                owner.claim(args.provider.node, bundle.funding()).await?;
                 let client = channel.attach(context, &dialer).await?;
                 return Ok(attached(client, channel));
             }
             SessionSetup::Selected(setup) => setup,
         };
         let SelectedSetup { setup, chain } = *selected;
-        let setup = match setup {
+        let (setup, state) = match setup {
             Some(setup) => setup,
             None => {
                 let peer = PeerId::from_bytes(*args.provider.node.as_bytes());
                 let resources = args.setup_resources(&settlement_key);
                 let setups = config.setups(hellas_kernel::Side::A);
-                setups.create(peer, signed.clone(), resources).await?.0
+                setups.create(peer, signed.clone(), resources).await?
             }
         };
-        owner.claim(args.provider.node, bundle.funding()).await?;
-        let state = setup.sign().await?;
         let descriptor = state.descriptor().clone();
         if let Some(channels) = intent.channels {
             let channel = channels.start(
@@ -1808,7 +1806,7 @@ pub(crate) fn check_request(
 
 struct SelectedSetup {
     /// `None` for a new offer, recorded once the session accepts it.
-    setup: Option<SetupDriver>,
+    setup: Option<(SetupDriver, SetupState)>,
     chain: WorkBlocks<RemoteLightClient>,
 }
 
@@ -1836,7 +1834,6 @@ impl OpenIntent<'_> {
             // was read at, and the channel refuses a read below that block.
             // Establish that floor before a source is chosen.
             let setups = offer::RetainedSetups::discover(args).await?;
-            setups.retire_settled(args, owner).await?;
             let ended = self.channels.map_or(0, |channels| channels.floor());
             let floor = setups.floor.unwrap_or(0).max(ended);
             let retained = match setups.floor {
@@ -1848,7 +1845,10 @@ impl OpenIntent<'_> {
                     setups
                         .select(args, settlement_key, &chain)
                         .await?
-                        .map(|(setup, state)| (remote, Some(setup), state.offer().clone()))
+                        .map(|setup| {
+                            let signed = setup.1.offer().clone();
+                            (remote, Some(setup), signed)
+                        })
                 }
                 None => None,
             };

@@ -745,7 +745,7 @@ async fn compute_and_settle_inner(
         hellas_sdk::client_owner::ClientOwner::new(
             Arc::new(FRIEND.passkey()),
             key.party_key(),
-            &options.config.chain,
+            &options.config,
         )
         .unwrap(),
     );
@@ -2234,7 +2234,7 @@ async fn finish(case: Box<Case>) {
         hellas_sdk::client_owner::ClientOwner::new(
             Arc::new(AGENT.passkey()),
             keys[3].party_key(),
-            &fresh_args.config.chain,
+            &fresh_args.config,
         )
         .unwrap(),
     );

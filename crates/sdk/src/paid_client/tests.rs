@@ -774,7 +774,7 @@ async fn gateway_keeps_each_requests_quote_until_session_open() {
         crate::client_owner::ClientOwner::new(
             Arc::new(hellas_kernel::SoftPasskey::from_secret_scalar([0x11; 32]).unwrap()),
             settlement.party_key(),
-            &options.config.chain,
+            &options.config,
         )
         .unwrap(),
     );

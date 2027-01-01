@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n    reservation AS \"reservation!\",\n    split,\n    setup AS \"setup!\"\nFROM paid_funding\nWHERE\n    chain = ?\n    AND owner = ?\n    AND signer = ?\n    AND reservation IS NOT NULL\n    AND setup IS NOT NULL\nORDER BY setup\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "reservation!",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_funding",
+            "name": "reservation"
+          }
+        }
+      },
+      {
+        "name": "split",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_funding",
+            "name": "split"
+          }
+        }
+      },
+      {
+        "name": "setup!",
+        "ordinal": 2,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_funding",
+            "name": "setup"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      true,
+      false,
+      true
+    ]
+  },
+  "hash": "248d1d36d753eab5b117041cfaf8e97118e884f35d837dfea1d867b1a9de1496"
+}

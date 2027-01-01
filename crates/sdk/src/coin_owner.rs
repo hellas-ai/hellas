@@ -49,7 +49,8 @@ pub struct OwnerReshape {
     owner: Key,
     inputs: List<CoinId, MAX_EDGE_INPUTS>,
     outputs: List<Payout, MAX_EDGE_OUTPUTS>,
-    floor: Option<(u64, [u8; 32])>,
+    /// The finalized block it was planned at.
+    planned: (u64, [u8; 32]),
 }
 
 impl OwnerReshape {
@@ -169,7 +170,7 @@ impl OwnerReshape {
             outputs.get(index).cloned().unwrap_or(Payout::new(owner, 0))
         });
         Ok(Self {
-            floor: Some((snapshot.block.height, snapshot.block.payload.into())),
+            planned: (snapshot.block.height, snapshot.block.payload.into()),
             network,
             owner,
             inputs: List::take(inputs, selected.len()),
@@ -193,10 +194,12 @@ impl OwnerReshape {
             need,
             hellas_kernel::CoinDelegation::Plain(delegate),
             &std::collections::BTreeSet::new(),
+            0,
         )
         .await
     }
 
+    /// Plans on block `oldest` or a newer one, without the `reserved` coins.
     pub(crate) async fn split_avoiding<C: LightClient>(
         chain: &C,
         network: NetworkId,
@@ -204,6 +207,7 @@ impl OwnerReshape {
         need: u64,
         delegation: hellas_kernel::CoinDelegation,
         reserved: &std::collections::BTreeSet<CoinId>,
+        oldest: u64,
     ) -> Result<Self, CoinOwnerError> {
         if need == 0 {
             return Err(CoinOwnerError::Split);
@@ -215,6 +219,7 @@ impl OwnerReshape {
             let page = chain
                 .get_holdings(owner.into(), after)
                 .await?
+                .filter(|page| page.block.height >= oldest)
                 .ok_or(CoinOwnerError::NoSnapshot)?;
             eligible.extend(
                 page.owned_coins(owner.into())
@@ -324,12 +329,12 @@ impl OwnerReshape {
             owner,
             inputs,
             outputs,
-            floor: Some((snapshot.block.height, snapshot.block.payload.into())),
+            planned: (snapshot.block.height, snapshot.block.payload.into()),
         })
     }
 
-    pub(crate) const fn floor(&self) -> Option<(u64, [u8; 32])> {
-        self.floor
+    pub(crate) const fn planned(&self) -> (u64, [u8; 32]) {
+        self.planned
     }
 
     #[must_use]
@@ -518,7 +523,7 @@ mod tests {
             ))]
         );
         assert!(reads.iter().all(|batch| batch.len() <= 32));
-        assert_eq!(plan.floor(), Some((7, [6; 32])));
+        assert_eq!(plan.planned(), (7, [6; 32]));
         assert_eq!(plan.outputs().as_slice()[0].value(), 200);
     }
 
@@ -570,7 +575,7 @@ mod tests {
         let owner = Secp256k1Signer::from_secret_scalar([11; 32]).unwrap();
         let node = Secp256k1Signer::from_secret_scalar([12; 32]).unwrap();
         let plan = OwnerReshape {
-            floor: None,
+            planned: (0, [0; 32]),
             network: NetworkId::new("owner-reshape-test").unwrap(),
             owner: owner.party_key(),
             inputs: List::take([CoinId::from_bytes([1; 32]); MAX_EDGE_INPUTS], 1),
@@ -627,7 +632,7 @@ mod tests {
         }
         let owner = NativePrompt(hellas_kernel::SoftPasskey::from_secret_scalar([21; 32]).unwrap());
         let plan = OwnerReshape {
-            floor: None,
+            planned: (0, [0; 32]),
             network: NetworkId::new("owner-passkey-test").unwrap(),
             owner: Key::from_bytes(owner.public_key().unwrap().to_compressed()),
             inputs: List::take([CoinId::from_bytes([1; 32]); MAX_EDGE_INPUTS], 1),

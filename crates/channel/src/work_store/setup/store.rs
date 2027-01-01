@@ -51,6 +51,10 @@ impl Setups {
         &self.database
     }
 
+    pub(super) fn chain(&self) -> &[u8] {
+        &self.chain
+    }
+
     /// The key of everything this side keeps of the channel `id` opens.
     pub(crate) fn key<'a>(&'a self, id: &'a SetupId) -> (&'a [u8], &'static str, &'a [u8]) {
         (&self.chain, self.side_name(), id.as_bytes())
@@ -58,12 +62,11 @@ impl Setups {
 
     /// Every opening, whoever drives it.
     pub async fn all(&self) -> Result<Vec<SetupState>, WorkStoreError> {
-        let Some(mut db) = self.database.read().await? else {
-            return Ok(Vec::new());
-        };
+        // A write transaction waits for a save its caller gave up on.
+        let mut tx = self.database.write().await?;
         let (chain, side) = (self.chain.as_slice(), self.side_name());
         query_file_as!(Row, "queries/paid_setups.sql", chain, side)
-            .fetch_all(&mut *db)
+            .fetch_all(tx.connection())
             .await?
             .into_iter()
             .map(|row| Ok(row.state(self.side)?))
@@ -90,19 +93,26 @@ impl Setups {
         }
     }
 
-    /// Claims the opening an offer begins, recording the offer if it is new.
+    /// Claims the opening an offer begins. A new one is saved with what the
+    /// client adds to it: its signature, and the coins it spends.
     pub async fn create(
         &self,
         peer: PeerId,
         offer: SignedPaidOffer,
         resources: SetupResources,
     ) -> Result<(SetupDriver, SetupState), WorkStoreError> {
-        let state = SetupState::new(self.side, peer, offer)?;
+        let mut state = SetupState::new(self.side, peer, offer)?;
+        if self.side == Side::A {
+            state.sign(&resources.signer)?;
+        }
         let lease = self.lease("setup", state.setup_id())?;
         let mut tx = self.database.write().await?;
         let state = match self.load(tx.connection(), state.setup_id()).await? {
             None => {
                 self.save(tx.connection(), &state).await?;
+                if self.side == Side::A {
+                    self.spend(tx.connection(), &state).await?;
+                }
                 tx.commit().await?;
                 state
             }
@@ -151,7 +161,7 @@ impl Setups {
         }))
     }
 
-    async fn load(
+    pub(super) async fn load(
         &self,
         db: &mut SqliteConnection,
         id: SetupId,
@@ -221,7 +231,7 @@ impl Row {
     }
 }
 
-fn array(stored: Vec<u8>) -> Result<[u8; 32], SetupStateError> {
+pub(super) fn array<const N: usize>(stored: Vec<u8>) -> Result<[u8; N], SetupStateError> {
     stored.try_into().map_err(|_| SetupStateError::Malformed)
 }
 

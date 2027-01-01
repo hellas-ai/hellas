@@ -345,7 +345,7 @@ impl Runtime {
         let owner = Arc::new(crate::client_owner::ClientOwner::new(
             principal,
             self.options.settlement.party_key(),
-            chain,
+            config,
         )?);
         resources.owner = Some(owner.clone());
         Ok((owner, resources.content.clone()))

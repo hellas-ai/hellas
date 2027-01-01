@@ -650,7 +650,7 @@ pub(crate) async fn cached_paid_backend() -> (
         crate::client_owner::ClientOwner::new(
             Arc::new(hellas_kernel::SoftPasskey::from_secret_scalar([0x11; 32]).unwrap()),
             crate::test_support::signer(1).party_key(),
-            &options.config.chain,
+            &options.config,
         )
         .unwrap(),
     );

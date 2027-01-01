@@ -50,8 +50,7 @@ impl PayerChannels {
     ) -> Result<()> {
         let setups = config.setups(Side::A);
         for setup in setups.all().await? {
-            // Nothing of this home's is at stake before it signs.
-            if !setup.signed() || setup.expired() {
+            if setup.expired() {
                 continue;
             }
             let signed = setup.offer().clone();

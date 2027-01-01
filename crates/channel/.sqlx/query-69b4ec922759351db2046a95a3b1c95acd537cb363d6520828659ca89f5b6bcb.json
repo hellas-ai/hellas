@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS(\n    SELECT 1 FROM paid_funding\n    WHERE chain = ? AND owner = ? AND signer = ? AND reservation = ?\n) AS \"reserved: bool\"\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "reserved: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "69b4ec922759351db2046a95a3b1c95acd537cb363d6520828659ca89f5b6bcb"
+}

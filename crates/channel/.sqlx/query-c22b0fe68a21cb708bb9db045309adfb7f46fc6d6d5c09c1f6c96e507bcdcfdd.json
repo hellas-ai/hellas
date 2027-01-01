@@ -1,0 +1,74 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n    coin,\n    reservation,\n    split,\n    seen_height,\n    seen_payload\nFROM paid_funding\nWHERE\n    chain = ?\n    AND owner = ?\n    AND signer = ?\n    AND provider = ?\n    AND setup IS NULL\n    AND dropped = 0\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "coin",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_funding",
+            "name": "coin"
+          }
+        }
+      },
+      {
+        "name": "reservation",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_funding",
+            "name": "reservation"
+          }
+        }
+      },
+      {
+        "name": "split",
+        "ordinal": 2,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_funding",
+            "name": "split"
+          }
+        }
+      },
+      {
+        "name": "seen_height",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "paid_funding",
+            "name": "seen_height"
+          }
+        }
+      },
+      {
+        "name": "seen_payload",
+        "ordinal": 4,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_funding",
+            "name": "seen_payload"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "c22b0fe68a21cb708bb9db045309adfb7f46fc6d6d5c09c1f6c96e507bcdcfdd"
+}

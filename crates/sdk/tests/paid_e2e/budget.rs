@@ -239,8 +239,8 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                 matches!(
                     refused,
                     hellas_sdk::paid_client::PaidClientError::Owner(
-                        hellas_sdk::client_owner::ClientOwnerError::Record(
-                            "application funding denied"
+                        hellas_sdk::client_owner::ClientOwnerError::Refused(
+                            "the application denied the amount"
                         )
                     )
                 ),
