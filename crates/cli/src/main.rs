@@ -255,8 +255,7 @@ fn main() {
     .start(|context| async_main(context, cli));
 }
 
-// All diagnostics and exporters share one exit budget. A blocked sink must
-// not hold the process open after the command has finished.
+// All diagnostics and exporters share one exit budget.
 async fn drain(
     context: &Context,
     tracer: Option<tracing_config::TracerGuard>,
@@ -269,7 +268,7 @@ async fn drain(
     };
     tokio::select! {
         _ = futures::future::join(logs, stdio::flush(error)) => {}
-        () = context.sleep(std::time::Duration::from_secs(1)) => {}
+        () = context.sleep(stdio::EXIT_BUDGET) => {}
     }
 }
 

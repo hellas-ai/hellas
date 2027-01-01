@@ -5,6 +5,9 @@ use tokio::sync::{mpsc, oneshot};
 
 pub(crate) type Sink = Box<dyn FnOnce() -> Result<()> + Send>;
 type Queue = mpsc::Sender<Box<dyn FnOnce() + Send>>;
+/// How long an exit waits for its last output. A blocked sink must not hold
+/// the process open.
+pub(crate) const EXIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
 static OUTPUT: LazyLock<Queue> = LazyLock::new(writer);
 static DIAGNOSTICS: LazyLock<Queue> = LazyLock::new(writer);
 
@@ -62,8 +65,7 @@ pub(crate) async fn flush(error: Option<String>) {
     let _ = written.await;
 }
 
-/// The panic hook has no runtime. Give a healthy writer a brief opportunity
-/// to report the panic, even if another thread is holding the stderr lock.
+/// The panic hook has no runtime, and another thread can hold the stderr lock.
 pub(crate) fn fatal(text: String, trace: Option<std::backtrace::Backtrace>) {
     // Disconnection signals that both workers have released their senders.
     let (done, written) = std::sync::mpsc::channel();
@@ -75,5 +77,5 @@ pub(crate) fn fatal(text: String, trace: Option<std::backtrace::Backtrace>) {
         }
         drop(done);
     }));
-    let _ = written.recv_timeout(std::time::Duration::from_millis(20));
+    let _ = written.recv_timeout(EXIT_BUDGET);
 }
