@@ -987,13 +987,9 @@ async fn dropping_the_response_stream_aborts_the_upstream_request() {
 
 #[tokio::test]
 async fn a_refused_plaintext_connection_reports_the_socket_error() {
-    let (listener, provider, mut request) = plaintext_origin().await;
-    // Bound without listening: it refuses, and no other test can take the port.
-    let address = listener.local_addr().unwrap();
-    drop(listener);
-    let refusing = tokio::net::TcpSocket::new_v4().unwrap();
-    refusing.bind(address).unwrap();
-    request.url.push_str("?token=private");
+    let (_, provider, mut request) = plaintext_origin().await;
+    // Nothing listens on port 1. A Mac drops packets to a port that is only bound.
+    request.url = "http://localhost:1/?token=private".into();
     let error = send(&provider, &request, &[]).await.err().unwrap();
     assert_eq!(
         error.kind(),
