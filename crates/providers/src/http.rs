@@ -40,10 +40,9 @@ pub use oauth::{
 
 const CHUNK_BYTES: usize = 16 * 1024;
 const DNS_TIMEOUT: Duration = Duration::from_secs(10);
-/// Time to final headers and between response chunks.
+/// Time to final headers and between response chunks. The executor bounds
+/// the whole exchange by the admitted job's own deadline.
 const DEFAULT_SILENCE: Duration = Duration::from_secs(10 * 60);
-/// The whole exchange, head and body.
-const TOTAL: Duration = Duration::from_secs(20 * 60);
 
 /// Exact DNS names (not suffixes/wildcards). Empty allows any public host.
 /// Private addresses require an explicit operator opt-in and a nonempty host
@@ -188,7 +187,7 @@ impl HttpFetchProvider {
     /// Override the wait for final response headers and gaps in the body.
     pub fn with_silence_timeout_seconds(mut self, seconds: Option<std::num::NonZeroU32>) -> Self {
         if let Some(seconds) = seconds {
-            self.silence_timeout = Duration::from_secs(seconds.get().into()).min(TOTAL);
+            self.silence_timeout = Duration::from_secs(seconds.get().into());
         }
         self
     }
@@ -335,7 +334,6 @@ impl HttpFetchProvider {
             )))
             .map_err(|_| fault("invalid HTTP request"))?;
         let silence = self.silence_timeout;
-        let deadline = self.context.current() + TOTAL;
         let result = tokio::select! {
             response = client.request(outbound).instrument(trace.span.clone()) => Some(response),
             () = self.context.sleep(silence) => None,
@@ -453,7 +451,6 @@ impl HttpFetchProvider {
                 let next = tokio::select! {
                     next = upstream.next() => Some(next),
                     () = idle => None,
-                    () = context.sleep_until(deadline) => None,
                 };
                 let Some(chunk) = next.ok_or_else(|| fault("HTTP response timed out"))? else {
                     // Hyper reports a read error for a reset or an incomplete TLS close.

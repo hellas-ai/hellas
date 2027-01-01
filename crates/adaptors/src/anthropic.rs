@@ -1,3 +1,4 @@
+use serde::{Deserialize, de::IntoDeserializer};
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
@@ -225,9 +226,6 @@ impl ParsedAnthropicMessageRequest {
             object,
             &["top_k", "output_format", "container", "mcp_servers"],
         )?;
-        if let Some(config) = crate::json::present(object, "output_config") {
-            validate_output_config(config)?;
-        }
         if let Some(edits) = crate::json::present(object, "context_management") {
             validate_context_management(edits)?;
         }
@@ -275,13 +273,19 @@ impl ParsedAnthropicMessageRequest {
             canonical.tool_choice = projected.choice;
             canonical.sampling.parallel_tool_calls = projected.parallel_tool_calls;
         }
-        if let Some(budget_tokens) = crate::json::present(object, "thinking")
+        let budget_tokens = crate::json::present(object, "thinking")
             .map(thinking_budget)
             .transpose()?
-        {
-            canonical.reasoning = budget_tokens.map(|budget_tokens| ReasoningOptions {
-                budget_tokens: Some(budget_tokens),
-                ..ReasoningOptions::default()
+            .flatten();
+        let effort = crate::json::present(object, "output_config")
+            .map(output_effort)
+            .transpose()?
+            .flatten();
+        if effort.is_some() || budget_tokens.is_some() {
+            canonical.reasoning = Some(ReasoningOptions {
+                effort,
+                budget_tokens,
+                summary: None,
             });
         }
         Ok(Self {
@@ -609,10 +613,7 @@ fn thinking_budget(value: &JsonValue) -> AdaptorResult<Option<u32>> {
     }
 }
 
-/// `effort` steers how much a model spends on a response, which a model
-/// without that control cannot honour or violate. Any other output control,
-/// such as a response format, would change the result and is refused.
-fn validate_output_config(value: &JsonValue) -> AdaptorResult<()> {
+fn output_effort(value: &JsonValue) -> AdaptorResult<Option<crate::ReasoningEffort>> {
     let object = value
         .as_object()
         .ok_or_else(|| AdaptorError::invalid_request("`output_config` must be a JSON object"))?;
@@ -623,8 +624,12 @@ fn validate_output_config(value: &JsonValue) -> AdaptorResult<()> {
             )));
         }
     }
-    optional_string(object, "effort")?;
-    Ok(())
+    optional_string(object, "effort")?
+        .map(|effort| crate::ReasoningEffort::deserialize(effort.into_deserializer()))
+        .transpose()
+        .map_err(|err: serde::de::value::Error| {
+            AdaptorError::invalid_request(format!("`output_config.effort`: {err}"))
+        })
 }
 
 /// Re-encoding loses context edits. Only the original Messages body can

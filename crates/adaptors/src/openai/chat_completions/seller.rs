@@ -55,13 +55,16 @@ pub(crate) fn encode(
                 ..
             } => {
                 let call = tool_call_json(id, name, arguments);
-                // Consecutive calls belong to one assistant turn.
+                let next = json!({"role": "assistant", "content": null, "tool_calls": [call]});
+                // New thinking after an answer starts a turn; between two calls it does not.
                 match messages.last_mut() {
-                    Some(last) if last["role"] == "assistant" && last["tool_calls"].is_array() => {
-                        last["tool_calls"].as_array_mut().unwrap().push(call)
+                    Some(last)
+                        if one_turn(last, &next)
+                            && (reasoning_text.is_empty() || last["tool_calls"].is_array()) =>
+                    {
+                        join(last, next)?
                     }
-                    _ => messages
-                        .push(json!({"role": "assistant", "content": null, "tool_calls": [call]})),
+                    _ => messages.push(next),
                 }
             }
             InputItem::ToolResult {

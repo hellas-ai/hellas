@@ -2,8 +2,8 @@
 use crate::seller::{StreamDecoder, ToolCalls, insert_some, items, push_text, refused};
 use crate::{
     AdaptorError, AdaptorResult, CacheBreakpoint, CanonicalExecution, ContentPart, InputItem,
-    Message, OutputEvent, ReasoningItem, ResponseFormat, StopReason, TextChannel, ToolChoice,
-    ToolKind, Usage,
+    Message, OutputEvent, ReasoningEffort, ReasoningItem, ResponseFormat, StopReason, TextChannel,
+    ToolChoice, ToolKind, Usage,
 };
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
@@ -40,8 +40,8 @@ pub(crate) fn encode(
         return Err(refused("a JSON response format"));
     }
     let reasoning = canonical.reasoning.clone().unwrap_or_default();
-    if reasoning.effort.is_some() {
-        return Err(refused("a reasoning effort"));
+    if let Some(effort @ (ReasoningEffort::None | ReasoningEffort::Minimal)) = reasoning.effort {
+        return Err(refused(&format!("the reasoning effort {effort:?}")));
     }
     let mut turns = Turns::default();
     let mut system: Vec<JsonValue> = canonical
@@ -164,6 +164,10 @@ pub(crate) fn encode(
             (
                 "stop_sequences",
                 (!sampling.stop.is_empty()).then(|| json!(sampling.stop)),
+            ),
+            (
+                "output_config",
+                reasoning.effort.map(|effort| json!({"effort": effort})),
             ),
             (
                 "thinking",

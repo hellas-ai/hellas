@@ -132,8 +132,11 @@ account only the operations it is intended to expose; an operation's exact
 
 Set `silence_timeout_seconds` in the HTTP upstream to a positive number of
 seconds (default 600). It limits the wait for final headers and each gap
-between body chunks. The 20-minute total limit and earlier job deadlines
-still apply.
+between body chunks. The admitted job's own deadline, at most the
+`execution_timeout_ms` its policy signs, bounds the whole exchange, so an
+upstream that queues requests before it answers can be given that long. An
+upstream cut for silence before its head counts as unreachable; one cut by the
+job's deadline is a job that timed out.
 
 DNS answers are resolved and checked on every request. Connections are reused
 only for the same origin, DNS address set and TLS roots/pins.
