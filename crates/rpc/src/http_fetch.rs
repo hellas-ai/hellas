@@ -8,7 +8,6 @@ use hellas_fetch::http::{
 
 /// Admission for the advertised raw response ceiling. Its event count is the
 /// largest that fits both the Fetch payload limit and the invocation spool.
-/// Fragmentation is independently bounded; streaming never buffers to EOF.
 pub fn response_bounds()
 -> Result<(crate::protocol::invocation::fetch::FetchLimits, u64), HttpRequestError> {
     use crate::fetch::{MAX_FETCH_OUTPUT_EVENTS, MAX_FETCH_OUTPUT_PAYLOAD_BYTES};

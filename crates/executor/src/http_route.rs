@@ -6,7 +6,7 @@ use crate::http_transport::{
     HttpTransport,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use futures_util::StreamExt;
+use futures_util::{StreamExt, stream::Peekable};
 use hellas_channel::work::Admitted;
 use hellas_fetch::http::{
     HttpFetchRequest, HttpFraming, HttpResponseEvent, check_attested_headers, wire,
@@ -14,8 +14,8 @@ use hellas_fetch::http::{
 use hellas_rpc::{
     ContentId, FetchContract, InputEventEnvelope,
     fetch::{
-        FetchTarget, MAX_FETCH_OUTPUT_EVENTS, MAX_FETCH_OUTPUT_PAYLOAD_BYTES,
-        encode_fetch_event_payload, encode_http_terminal, verify_input_events,
+        FetchTarget, MAX_FETCH_OUTPUT_EVENTS, encode_fetch_event_payload, encode_http_terminal,
+        verify_input_events,
     },
     output::{AdaptorEvent, OutputEvent},
     protocol::{
@@ -27,7 +27,7 @@ use hellas_rpc::{
         value::{CanonicalDecodeError, decode_canonical_dag_cbor},
     },
 };
-use std::sync::Arc;
+use std::{pin::Pin, sync::Arc};
 
 /// The Fetch an executor serves: the service, method and manifest a caller
 /// signs, pinned to the transport that answers them.
@@ -100,19 +100,23 @@ impl BoundHttpRoute {
             return Err(invalid("Fetch credentials differ from the signed target"));
         }
         let http = HttpFetchRequest::decode(input.body.as_bytes())?;
+        // The head and the terminal take one event each.
+        let pieces = (admission.limits.max_output_events as usize)
+            .min(MAX_FETCH_OUTPUT_EVENTS)
+            .saturating_sub(2);
         Ok(AdmittedFetch {
             response: Projection {
                 transport: self.transport.clone(),
                 method: http.method.clone(),
                 body_limit: http.max_response_bytes as usize,
+                pieces,
+                unhurried: pieces.div_ceil(2),
                 credentials: credentials.clone(),
                 stage: Stage::Request(Box::new(CheckedHttpRequest {
                     http,
                     credentials,
                     input_commitment: input.input_commitment,
                 })),
-                events: 0,
-                payload_bytes: 0,
             },
             admission: admission.clone(),
             budget: job.admission().output_budget(facts)?,
@@ -142,10 +146,12 @@ pub(crate) struct Projection {
     transport: Arc<dyn HttpTransport>,
     method: String,
     body_limit: usize,
+    /// Body events the signed limit still allows.
+    pieces: usize,
+    /// Until this few are left, body bytes leave as they arrive.
+    unhurried: usize,
     credentials: Option<CredentialSelection>,
     stage: Stage,
-    events: usize,
-    payload_bytes: usize,
 }
 
 enum Stage {
@@ -153,7 +159,7 @@ enum Stage {
     Body {
         status: u16,
         framing: HttpFraming,
-        stream: FetchProviderStream,
+        stream: Peekable<FetchProviderStream>,
     },
     Ended,
 }
@@ -169,7 +175,7 @@ impl Projection {
     /// The next payload. The caller stops at a terminal or an error.
     pub(crate) async fn next(&mut self) -> Result<Projected, FetchProviderError> {
         let failed = |reason: &str| FetchProviderError::failed(reason);
-        let projected = match std::mem::replace(&mut self.stage, Stage::Ended) {
+        Ok(match std::mem::replace(&mut self.stage, Stage::Ended) {
             Stage::Request(request) => {
                 let FetchProviderResponse { head, stream } = self.transport.run(*request).await?;
                 if !(200..=599).contains(&head.status) {
@@ -187,7 +193,7 @@ impl Projection {
                 self.stage = Stage::Body {
                     status: head.status,
                     framing: head.framing,
-                    stream,
+                    stream: stream.peekable(),
                 };
                 event(HttpResponseEvent::Head {
                     dropped_non_ascii: head.dropped_non_ascii,
@@ -200,7 +206,20 @@ impl Projection {
                 framing,
                 mut stream,
             } => match stream.next().await.transpose()? {
-                Some(bytes) => {
+                Some(mut bytes) => {
+                    // Once half the events are gone, each carries its share
+                    // of the bytes still allowed: however finely the upstream
+                    // writes, the answer never runs out of events first. An
+                    // error stays in the stream for the next pull.
+                    if (1..=self.unhurried).contains(&self.pieces) {
+                        let share = self.body_limit.div_ceil(self.pieces);
+                        while bytes.len() < share
+                            && let Some(Ok(more)) =
+                                Pin::new(&mut stream).next_if(Result::is_ok).await
+                        {
+                            bytes.extend(more);
+                        }
+                    }
                     if bytes.is_empty() || wire::null_body(&self.method, status) {
                         return Err(failed("unexpected HTTP body"));
                     }
@@ -210,6 +229,7 @@ impl Projection {
                                 "HTTP response exceeds signed byte limit",
                             )
                         })?;
+                    self.pieces = self.pieces.saturating_sub(1);
                     self.stage = Stage::Body {
                         status,
                         framing,
@@ -225,19 +245,7 @@ impl Projection {
                 None => return Err(failed("invalid HTTP body end mode")),
             },
             Stage::Ended => return Err(failed("HTTP response already ended")),
-        };
-        // The last event slot is the terminal's.
-        let (payload, slots) = match &projected {
-            Projected::Event(payload) => (payload, MAX_FETCH_OUTPUT_EVENTS - 1),
-            Projected::Terminal(payload) => (payload, MAX_FETCH_OUTPUT_EVENTS),
-        };
-        self.events += 1;
-        self.payload_bytes = self.payload_bytes.saturating_add(payload.len());
-        if self.events > slots || self.payload_bytes > MAX_FETCH_OUTPUT_PAYLOAD_BYTES {
-            self.stage = Stage::Ended;
-            return Err(failed("HTTP response exceeds the Fetch output limit"));
-        }
-        Ok(projected)
+        })
     }
 }
 
