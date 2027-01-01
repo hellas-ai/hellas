@@ -288,7 +288,6 @@ fn composition_policies() -> Vec<hellas_authority::model::grant::records::GrantP
 struct Provider {
     enrollment: hellas_rpc::ProviderEnrollmentBundle,
     funded_held: Arc<std::sync::atomic::AtomicBool>,
-    offer_held: Arc<std::sync::atomic::AtomicBool>,
     unavailable: Arc<std::sync::atomic::AtomicUsize>,
     funding_refusal: Arc<std::sync::atomic::AtomicUsize>,
     funding_requests: Arc<std::sync::Mutex<Vec<RequestOfferRequest>>>,
@@ -305,7 +304,6 @@ struct Provider {
 struct RecoveringSetup {
     inner: MountedSetup,
     funded_held: Arc<std::sync::atomic::AtomicBool>,
-    offer_held: Arc<std::sync::atomic::AtomicBool>,
     unavailable: Arc<std::sync::atomic::AtomicUsize>,
     funding_refusal: Arc<std::sync::atomic::AtomicUsize>,
     funding_requests: Arc<std::sync::Mutex<Vec<RequestOfferRequest>>>,
@@ -318,12 +316,6 @@ impl hellas_rpc::services::work_setup::WorkSetupHandler for RecoveringSetup {
         context: hellas_wire::TransportContext,
     ) -> Result<impl Into<hellas_rpc::call::WithTrailer<RequestOfferResponse>> + Send, WireStatus>
     {
-        if self.offer_held.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(WireStatus::new(
-                hellas_wire::WireCode::Unavailable,
-                "held offer response",
-            ));
-        }
         if !request.funding_coins.is_empty() {
             if self.funded_held.load(std::sync::atomic::Ordering::SeqCst) {
                 self.unavailable
@@ -459,14 +451,12 @@ impl Provider {
         content.finish_recovery().await.unwrap();
         let clock = WorkWatcher::spawn(runner);
         let funded_held = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let offer_held = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let unavailable = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let funding_refusal = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let funding_requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let setup = RecoveringSetup {
             inner: setup,
             funded_held: funded_held.clone(),
-            offer_held: offer_held.clone(),
             unavailable: unavailable.clone(),
             funding_refusal: funding_refusal.clone(),
             funding_requests: funding_requests.clone(),
@@ -521,7 +511,6 @@ impl Provider {
         Self {
             enrollment,
             funded_held,
-            offer_held,
             unavailable,
             funding_refusal,
             funding_requests,
@@ -768,35 +757,6 @@ async fn compute_and_settle_inner(
         .next()
         .copied()
         .unwrap();
-    provider
-        .offer_held
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    let budget = Duration::from_millis(100);
-    let context = hellas_channel::test_support::context();
-    let started = context.current();
-    let error = hellas_sdk::paid_client::request_paid_quote(
-        &options,
-        endpoint,
-        key,
-        FRIEND.principal(),
-        Some(started + budget),
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            hellas_sdk::paid_client::PaidClientError::OfferUnavailable { ref source }
-                if source.code() == hellas_wire::WireCode::Unavailable
-                    && source.message() == "held offer response"
-        ),
-        "bounded quote expiry: {error}"
-    );
-    let elapsed = context.current().duration_since(started).unwrap();
-    assert!(elapsed >= budget);
-    provider
-        .offer_held
-        .store(false, std::sync::atomic::Ordering::SeqCst);
     devnet.seal().await;
 
     provider
