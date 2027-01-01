@@ -3,6 +3,7 @@ use crate::{
     route::RouteExecution,
     routing::{Routing, Selection},
 };
+use futures::FutureExt as _;
 use std::sync::Arc;
 
 pub fn backend(evaluator: Option<String>) -> Vec<BackendInfo> {
@@ -66,6 +67,8 @@ pub fn selection(work: Arc<dyn WorkExecutionBackend>) -> Selection {
             None,
             crate::test_support::job(),
         )
+        .now_or_never()
+        .expect("a slot is free")
         .unwrap()
         .1
 }
@@ -132,6 +135,7 @@ pub(crate) use crate::test_server as server;
 /// Test backends that serve only Compute answer Fetch as unsupported.
 macro_rules! no_fetch {
     () => {
+        crate::test_support::unlimited!();
         fn fetch(
             &self,
             _: &str,
@@ -143,6 +147,16 @@ macro_rules! no_fetch {
     };
 }
 pub(crate) use no_fetch;
+
+/// Any number of requests may run on a test backend at once.
+macro_rules! unlimited {
+    () => {
+        fn slots(&self, _: &str) -> std::sync::Arc<tokio::sync::Semaphore> {
+            tokio::sync::Semaphore::new(tokio::sync::Semaphore::MAX_PERMITS).into()
+        }
+    };
+}
+pub(crate) use unlimited;
 
 /// Test backends that serve only Fetch answer Compute as unsupported.
 macro_rules! no_run {

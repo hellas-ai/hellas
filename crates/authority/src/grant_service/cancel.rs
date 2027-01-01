@@ -17,7 +17,8 @@ impl GrantService {
     /// deadline or revocation would: the executor stops, and the job ends
     /// with the terminal [`GrantService::finish`] records, whose usage is
     /// charged as it says. A job already ended, or already recording its
-    /// terminal, is left alone.
+    /// terminal, is left alone. The answer waits until the job has given
+    /// back its capacity, so its owner may at once propose another.
     pub(super) async fn cancel(
         &self,
         access: &Access,
@@ -67,7 +68,13 @@ impl GrantService {
             }
         }
         .await;
-        match decision.finish_work(result) {
+        let mut result = decision.finish_work(result);
+        if result.is_ok()
+            && let Err(refusal) = self.stopped(&request.work_id).await
+        {
+            result = Err(refusal);
+        }
+        match result {
             Ok(Cancelled::Running) => CancelWorkResponse {
                 outcome: Some(cancel_work_response::Outcome::Cancelled(WorkCancelled {})),
             },
@@ -75,6 +82,27 @@ impl GrantService {
                 outcome: Some(cancel_work_response::Outcome::Ended(WorkEnded {})),
             },
             Err(refusal) => CancelWorkResponse::refused(refusal),
+        }
+    }
+
+    /// Resolves once the job neither runs nor records its terminal.
+    async fn stopped(&self, work: &[u8]) -> Result<(), WorkRefused> {
+        let id = digest(work)?;
+        loop {
+            let changed = self.node.store.changed().notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let held = self
+                    .inner
+                    .lock()
+                    .map_err(|_| refused(GrantRefusalCode::StorageUnavailable))?;
+                held.status.check()?;
+                if !held.live.get(&id).is_some_and(|live| live.phase.active()) {
+                    return Ok(());
+                }
+            }
+            changed.await;
         }
     }
 }

@@ -70,6 +70,12 @@ struct SpeechBackend {
     native_calls: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl hellas_gateway::WorkExecutionBackend for SpeechBackend {
+    fn slots(&self, backend: &str) -> Arc<tokio::sync::Semaphore> {
+        match backend {
+            "mms" => tokio::sync::Semaphore::new(tokio::sync::Semaphore::MAX_PERMITS).into(),
+            _ => self.fetch.slots(backend),
+        }
+    }
     fn backends(&self) -> Vec<hellas_gateway::BackendInfo> {
         let mut backends = self.fetch.backends();
         backends.push(hellas_gateway::BackendInfo {

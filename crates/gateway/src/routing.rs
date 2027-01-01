@@ -1,10 +1,11 @@
 use crate::{
-    BackendInfo, Route, WorkExecutionBackend,
+    BackendInfo, Route, WorkExecutionBackend, WorkGatewayBusy,
     affinity::{Hints, family},
 };
 #[cfg(test)]
 use axum::http::HeaderMap;
 use axum::http::StatusCode;
+use futures::{FutureExt as _, future::select_all};
 use hellas_auth::authority::PrincipalId;
 use hellas_rpc::ContentId;
 use hellas_wire::admission::elapsed_since;
@@ -16,6 +17,7 @@ use std::{
     },
     time::{Duration, SystemTime},
 };
+use tokio::sync::{OwnedSemaphorePermit, watch};
 
 const MAX_BINDINGS: usize = 16_384;
 /// One caller's share of the bindings. A caller at its share gives up its
@@ -31,7 +33,9 @@ pub struct RoutingError(pub String);
 
 struct Binding {
     backend: Option<(String, u64)>,
-    pending: Option<Arc<AtomicBool>>,
+    /// The turn still choosing this binding's backend: whether its proposal
+    /// has left, and a channel that closes once it has settled.
+    pending: Option<(Arc<AtomicBool>, watch::Receiver<()>)>,
     touched: SystemTime,
     connection: Option<Weak<()>>,
 }
@@ -47,6 +51,25 @@ struct State {
 }
 
 impl State {
+    /// The pause the upstream asked of this backend, for all or for `model`:
+    /// the status it gave, and what is left.
+    fn paused(
+        &mut self,
+        backend: &str,
+        instance: u64,
+        model: &Option<String>,
+        now: SystemTime,
+    ) -> Option<(u16, Duration)> {
+        [None, model.clone()]
+            .into_iter()
+            .filter_map(|model| {
+                let scope = (backend.to_owned(), instance, model);
+                let (since, delay, status) = self.cooldown.get_mut(&scope)?;
+                Some((*status, delay.saturating_sub(elapsed_since(since, now))))
+            })
+            .filter(|(_, left)| !left.is_zero())
+            .max_by_key(|(_, left)| *left)
+    }
     /// Makes room for one more binding of `caller`.
     fn make_room(&mut self, caller: Option<PrincipalId>) -> Result<(), Unavailable> {
         let own = (caller, ContentId::from_bytes([0; 32]))
@@ -104,8 +127,9 @@ pub(crate) struct Routing {
 pub(crate) struct Selection {
     pub job: Arc<crate::jobs::Job>,
     routing: Arc<Routing>,
+    /// The backend whose slot the job already holds, until it is tried.
+    first: Option<String>,
     candidates: Vec<String>,
-    cursor: usize,
     caller: Option<PrincipalId>,
     session: Option<BindingKey>,
     pub backend: Option<String>,
@@ -193,6 +217,8 @@ pub(crate) struct Pending {
     routing: Arc<Routing>,
     key: BindingKey,
     proposed: Arc<AtomicBool>,
+    /// Dropped once the binding has settled, which wakes the turns that wait.
+    _settled: watch::Sender<()>,
 }
 impl Drop for Pending {
     fn drop(&mut self) {
@@ -201,7 +227,7 @@ impl Drop for Pending {
             && binding
                 .pending
                 .as_ref()
-                .is_some_and(|p| Arc::ptr_eq(p, &self.proposed))
+                .is_some_and(|(p, _)| Arc::ptr_eq(p, &self.proposed))
         {
             if self.proposed.load(Ordering::Acquire) {
                 binding.pending = None;
@@ -212,9 +238,29 @@ impl Drop for Pending {
     }
 }
 impl Selection {
-    pub fn next(&mut self) -> Option<String> {
-        let id = self.candidates.get(self.cursor)?.clone();
-        self.cursor += 1;
+    /// The next backend to try, once the job holds a slot of it. One with
+    /// room goes first; full ones are waited for.
+    pub async fn next(&mut self) -> Result<Option<String>, WorkGatewayBusy> {
+        let mut slot: Option<Slot> = None;
+        let id = loop {
+            if let Some(id) = self.first.take() {
+                break id;
+            }
+            // Before the wait and after it: a pause can begin meanwhile.
+            self.drop_paused();
+            if let Some((id, slot)) = slot.take()
+                && self.candidates.contains(&id)
+            {
+                self.candidates.retain(|other| *other != id);
+                self.job.hold(Some(slot));
+                break id;
+            }
+            self.job.hold(None);
+            if self.candidates.is_empty() {
+                return Ok(None);
+            }
+            slot = Some(self.routing.slot(&self.candidates, &self.job).await?);
+        };
         self.backend = Some(id.clone());
         self.job
             .backend_data
@@ -239,17 +285,29 @@ impl Selection {
         {
             binding.backend = Some((id.clone(), self.routing.instances[&id]));
         }
-        Some(id)
+        Ok(Some(id))
+    }
+    fn drop_paused(&mut self) {
+        let mut state = self.routing.memory.state.lock().unwrap();
+        self.candidates.retain(|id| {
+            let instance = self.routing.instances[id];
+            let paused = state.paused(id, instance, &self.model, self.job.now());
+            paused.is_none()
+        });
     }
     pub fn accept(&mut self, backend: &str) {
-        let mut state = self.routing.memory.state.lock().unwrap();
-        if let Some(key) = self.session
-            && let Some(binding) = state.bindings.get_mut(&key)
         {
-            binding.backend = Some((backend.into(), self.routing.instances[backend]));
-            binding.pending = None;
+            let mut state = self.routing.memory.state.lock().unwrap();
+            if let Some(key) = self.session
+                && let Some(binding) = state.bindings.get_mut(&key)
+            {
+                binding.backend = Some((backend.into(), self.routing.instances[backend]));
+                binding.pending = None;
+            }
+            state.next = state.next.wrapping_add(1);
         }
-        state.next = state.next.wrapping_add(1);
+        // Wakes the session's other turns, which join this backend.
+        *self.job.binding.lock().unwrap() = None;
     }
     pub fn response_binding(&self, path: &str) -> Option<ResponseBinding> {
         if !family(path).ends_with("/responses") {
@@ -292,6 +350,33 @@ impl Unavailable {
             retry: Some(delay.as_secs().saturating_add(1)),
         }
     }
+}
+/// The wait ended without a slot.
+impl From<WorkGatewayBusy> for Unavailable {
+    fn from(_: WorkGatewayBusy) -> Self {
+        Self::busy(503, Duration::ZERO)
+    }
+}
+
+type Slot = (String, OwnedSemaphorePermit);
+
+enum Choice {
+    Selected(Box<Selection>),
+    /// It needs a slot of one of these backends, in order of preference.
+    Slot(Vec<String>),
+    /// Another turn of the session is still choosing its backend.
+    Turn(watch::Receiver<()>),
+}
+
+/// One request as the routing state sees it.
+struct Ask<'a> {
+    route: &'a Route,
+    model: Option<String>,
+    session: Option<BindingKey>,
+    continuations: Vec<BindingKey>,
+    caller: Option<PrincipalId>,
+    connection: Option<&'a crate::ConnectionId>,
+    job: Arc<crate::jobs::Job>,
 }
 
 impl Routing {
@@ -371,7 +456,27 @@ impl Routing {
             .any(|(p, m, model)| p == path && m == method && model.is_some())
     }
 
-    pub fn select(
+    /// A slot of the first of `backends` with room or, when all are full, the
+    /// first slot one of them frees. Each backend serves those waiting for it
+    /// in arrival order.
+    async fn slot(
+        &self,
+        backends: &[String],
+        job: &crate::jobs::Job,
+    ) -> Result<Slot, WorkGatewayBusy> {
+        let slots = backends
+            .iter()
+            .map(|id| self.work.slots(id).acquire_owned().boxed());
+        let (slot, index, _) = waited(job, select_all(slots)).await?;
+        slot.map(|slot| (backends[index].clone(), slot))
+            .map_err(|_| WorkGatewayBusy)
+    }
+
+    /// Routes one request to a backend it then holds a slot of. When every
+    /// eligible backend is only full, or another turn of its session is still
+    /// choosing one, the request waits here: unrendered, bound to nothing and
+    /// with nothing proposed.
+    pub async fn select(
         self: &Arc<Self>,
         path: &str,
         method: &str,
@@ -410,15 +515,42 @@ impl Routing {
             .as_ref()
             .map(|(kind, id)| key("session", &[family, model, kind, id]))
             .or_else(|| connection.map(|c| key("connection", &[family, model, &c.id.to_string()])));
-        let continuations: Vec<_> = [
+        let continuations = [
             ("response", &hints.previous),
             ("conversation", &hints.conversation),
         ]
         .into_iter()
         .filter_map(|(kind, id)| id.as_ref().map(|id| key(kind, &[family, id])))
         .collect();
+        let ask = Ask {
+            route,
+            model: hints.model,
+            session,
+            continuations,
+            caller,
+            connection,
+            job,
+        };
+        let mut slot = None;
+        loop {
+            // A wait can outlast a cooldown, a binding or this session's pin,
+            // so the choice is made again with the slot in hand.
+            match self.choose(&ask, slot.take())? {
+                Choice::Selected(selection) => return Ok((row, *selection)),
+                Choice::Slot(backends) => slot = Some(self.slot(&backends, &ask.job).await?),
+                Choice::Turn(mut settled) => {
+                    // An error is the channel closing.
+                    let _ = waited(&ask.job, settled.changed()).await?;
+                }
+            }
+        }
+    }
+
+    /// Chooses the backend whose `slot` is given, if `ask` may go there.
+    fn choose(self: &Arc<Self>, ask: &Ask<'_>, slot: Option<Slot>) -> Result<Choice, Unavailable> {
+        let route = ask.route;
         let mut state = self.memory.state.lock().unwrap();
-        let now = job.now();
+        let now = ask.job.now();
         state
             .cooldown
             .retain(|_, (since, delay, _)| elapsed_since(since, now) < *delay);
@@ -427,10 +559,11 @@ impl Routing {
                 && b.connection.as_ref().is_none_or(|c| c.strong_count() > 0)
         });
         let mut pinned = None;
-        for (key, required) in continuations
+        for (key, required) in ask
+            .continuations
             .iter()
             .map(|key| (*key, true))
-            .chain(session.map(|key| (key, false)))
+            .chain(ask.session.map(|key| (key, false)))
         {
             let Some(binding) = state.bindings.get_mut(&key) else {
                 if required {
@@ -440,9 +573,9 @@ impl Routing {
                 }
                 continue;
             };
-            if let Some(proposed) = &binding.pending {
+            if let Some((proposed, settled)) = &binding.pending {
                 if !proposed.load(Ordering::Acquire) {
-                    return Err(Unavailable::busy(503, Duration::ZERO));
+                    return Ok(Choice::Turn(settled.clone()));
                 }
                 binding.pending = None;
             }
@@ -490,72 +623,78 @@ impl Routing {
         candidates.sort_by_cached_key(|(position, b)| order(b, *position, count, state.next));
         let mut unavailable = (503, Duration::ZERO);
         candidates.retain(|(_, backend)| {
-            let remaining = [None, hints.model.clone()]
-                .into_iter()
-                .filter_map(|model| {
-                    state
-                        .cooldown
-                        .get_mut(&(backend.id.clone(), backend.instance, model))
-                        .map(|(since, delay, status)| {
-                            (*status, delay.saturating_sub(elapsed_since(since, now)))
-                        })
-                })
-                .max_by_key(|(_, delay)| *delay);
-            if let Some((status, remaining)) = remaining
-                && !remaining.is_zero()
-            {
-                unavailable = (status, remaining);
-                false
-            } else {
-                backend.in_flight < backend.max_in_flight
-            }
+            let paused = state.paused(&backend.id, backend.instance, &ask.model, now);
+            unavailable = paused.unwrap_or(unavailable);
+            paused.is_none()
         });
         if candidates.is_empty() {
             return Err(Unavailable::busy(unavailable.0, unavailable.1));
         }
-        let pending = if let Some(key) = session.filter(|key| !state.bindings.contains_key(key)) {
-            state.make_room(caller)?;
+        let mut candidates: Vec<_> = candidates.into_iter().map(|(_, b)| b.id.clone()).collect();
+        let Some((first, slot)) = slot.filter(|(id, _)| candidates.contains(id)) else {
+            return Ok(Choice::Slot(candidates));
+        };
+        candidates.retain(|id| *id != first);
+        let pending = if let Some(key) = ask.session.filter(|key| !state.bindings.contains_key(key))
+        {
+            state.make_room(ask.caller)?;
+            let (settled, watching) = watch::channel(());
             state.bindings.insert(
                 key,
                 Binding {
                     backend: None,
-                    pending: Some(job.proposal()),
+                    pending: Some((ask.job.proposal(), watching)),
                     touched: now,
-                    connection: connection.map(|c| Arc::downgrade(&c.alive)),
+                    connection: ask.connection.map(|c| Arc::downgrade(&c.alive)),
                 },
             );
             Some(Pending {
                 routing: self.clone(),
                 key,
-                proposed: job.proposal(),
+                proposed: ask.job.proposal(),
+                _settled: settled,
             })
         } else {
             None
         };
-        *job.binding.lock().unwrap() = pending;
-        Ok((
-            row,
-            Selection {
-                job,
-                caller,
-                routing: self.clone(),
-                candidates: candidates.into_iter().map(|(_, b)| b.id.clone()).collect(),
-                cursor: 0,
-                session,
-                backend: None,
-                affinity: if !continuations.is_empty() {
-                    "continuation"
-                } else if pinned.is_none() {
-                    "new"
-                } else if connection.is_some() {
-                    "connection"
-                } else {
-                    "session"
-                },
-                model: hints.model,
+        *ask.job.binding.lock().unwrap() = pending;
+        ask.job.hold(Some(slot));
+        Ok(Choice::Selected(Box::new(Selection {
+            job: ask.job.clone(),
+            caller: ask.caller,
+            routing: self.clone(),
+            first: Some(first),
+            candidates,
+            session: ask.session,
+            backend: None,
+            affinity: if !ask.continuations.is_empty() {
+                "continuation"
+            } else if pinned.is_none() {
+                "new"
+            } else if ask.connection.is_some() {
+                "connection"
+            } else {
+                "session"
             },
-        ))
+            model: ask.model.clone(),
+        })))
     }
+}
+
+/// `wait`, unless the request is cancelled or the gateway drains first.
+async fn waited<T>(
+    job: &crate::jobs::Job,
+    wait: impl Future<Output = T>,
+) -> Result<T, WorkGatewayBusy> {
+    let value = tokio::select! {
+        biased;
+        () = job.cancelled() => return Err(WorkGatewayBusy),
+        value = wait => value,
+    };
+    if job.jobs().is_closed() {
+        return Err(WorkGatewayBusy);
+    }
+    Ok(value)
 }
 fn order(
     backend: &BackendInfo,

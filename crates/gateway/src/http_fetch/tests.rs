@@ -58,6 +58,7 @@ impl FnBe {
 }
 impl WorkExecutionBackend for FnBe {
     crate::test_support::no_run!();
+    crate::test_support::unlimited!();
     fn backends(&self) -> Vec<crate::BackendInfo> {
         crate::test_support::backend(None)
     }

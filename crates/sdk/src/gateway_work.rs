@@ -1045,11 +1045,12 @@ impl ExecutorGateway {
             .get(id)
             .ok_or(WorkGatewayError::Unsupported)?
             .clone();
-        let permit = inner
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| WorkGatewayError::PreProposal(Box::new(WorkGatewayBusy.into())))?;
+        // Routing waits for the slot. A caller that chose the backend itself
+        // gets a free one or is refused.
+        let permit = request_job
+            .take_slot()
+            .or_else(|| inner.slots.clone().try_acquire_owned().ok())
+            .ok_or_else(|| WorkGatewayError::PreProposal(Box::new(WorkGatewayBusy.into())))?;
         let session_use = inner.use_session();
         let (requester, stream) = Requester::<E, WorkGatewayError>::new(request_job.clone());
         let signer = self.signer.clone();
@@ -1607,6 +1608,9 @@ impl WorkExecutionBackend for ExecutorGateway {
                 }
             })
             .collect()
+    }
+    fn slots(&self, backend: &str) -> Arc<Semaphore> {
+        self.backends[backend].slots.clone()
     }
     fn max_steps<'a>(
         &'a self,

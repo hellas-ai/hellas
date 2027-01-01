@@ -11,7 +11,7 @@ use std::{
     },
     time::{Duration, SystemTime},
 };
-use tokio::sync::broadcast;
+use tokio::sync::{OwnedSemaphorePermit, broadcast};
 mod limits;
 pub use limits::RequestLimit;
 
@@ -191,6 +191,7 @@ impl Jobs {
                 proposed: Arc::new(AtomicBool::new(false)),
                 backend_data: Default::default(),
                 binding: Default::default(),
+                slot: Default::default(),
                 reservation: Mutex::new(reservation.take()),
             });
             let info = Info {
@@ -304,9 +305,21 @@ pub struct Job {
     /// Backend-owned state shared by rendering and admission for this request.
     pub backend_data: Mutex<axum::http::Extensions>,
     pub(crate) binding: Mutex<Option<crate::routing::Pending>>,
+    /// The backend slot routing obtained, until the backend's task owns it.
+    slot: Mutex<Option<OwnedSemaphorePermit>>,
     reservation: Mutex<Option<limits::Hold>>,
 }
 impl Job {
+    /// Hold `slot` for this request, giving back any slot it held before.
+    pub(crate) fn hold(&self, slot: Option<OwnedSemaphorePermit>) {
+        *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = slot;
+    }
+    /// The slot this request holds, for the task that runs it. `None` once its
+    /// backend has been replaced.
+    pub fn take_slot(&self) -> Option<OwnedSemaphorePermit> {
+        let slot = self.slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        slot.filter(|slot| !slot.semaphore().is_closed())
+    }
     pub(crate) fn now(&self) -> SystemTime {
         self.jobs.now()
     }

@@ -260,17 +260,14 @@ async fn dispatch(
         .extensions
         .get::<axum::extract::ConnectInfo<crate::ConnectionId>>()
         .map(|c| &c.0);
-    let (row, selection) = match routing.select(
-        &path,
-        parts.method.as_str(),
-        hints,
-        parts
-            .extensions
-            .get::<hellas_auth::authority::PrincipalId>()
-            .copied(),
-        connection,
-        job,
-    ) {
+    let caller = parts
+        .extensions
+        .get::<hellas_auth::authority::PrincipalId>()
+        .copied();
+    let selected = routing
+        .select(&path, parts.method.as_str(), hints, caller, connection, job)
+        .await;
+    let (row, selection) = match selected {
         Ok(selected) => selected,
         Err(failure) => {
             let mut response = path_error(&path, failure.status, failure.message);
