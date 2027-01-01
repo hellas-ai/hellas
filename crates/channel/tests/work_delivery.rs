@@ -860,6 +860,7 @@ async fn live_prefix_precedes_terminal_and_reserves_delivery_credit() {
             progress: PaidProgress,
         ) -> Result<Vec<OutputEventEnvelope>, hellas_channel::work::BackendFault> {
             let transcript = transcript_for(&input.invocation().request, &ANSWER);
+            self.release.notified().await;
             progress(transcript[0].clone())?;
             // A backend's early terminal cannot escape before the result is durable.
             progress(transcript.last().unwrap().clone())?;
@@ -910,12 +911,19 @@ async fn live_prefix_precedes_terminal_and_reserves_delivery_credit() {
                 Ok(())
             }),
             async {
+                // Waiting for output takes no credit.
+                context().sleep(Duration::from_millis(100)).await;
+                let phase = |state: &hellas_channel::work_store::Channel| {
+                    state.job_by_id(id).map(JobState::phase)
+                };
+                assert_eq!(
+                    service.with_state(phase).await.unwrap(),
+                    Some(JobPhase::Running)
+                );
+                release.notify_one();
                 prefix_seen.notified().await;
                 assert_eq!(
-                    service
-                        .with_state(|state| state.job_by_id(id).map(JobState::phase))
-                        .await
-                        .unwrap(),
+                    service.with_state(phase).await.unwrap(),
                     Some(JobPhase::Streaming)
                 );
                 release.notify_one();

@@ -70,8 +70,8 @@
 //! successful stream status; authenticated verification is durable before a
 //! payment certificate leaves.
 //!
-//! A retry reads the retained spool and repeats the same release marker,
-//! so delivery credit is debited once per job.
+//! A retry reads the retained spool. The marker is already there, so
+//! delivery credit is debited once per job.
 //!
 //! # Paying for it
 //!
@@ -124,8 +124,7 @@ pub use admitted::Admitted;
 mod stream;
 use admission::{AdmissionError, WorkAdmission, WorkPermit};
 pub use stream::{
-    PaidProgress, PaidResultStream, ProgressError, fetch_result_stream, grant_event_bytes,
-    output_budget,
+    PaidProgress, PaidResultStream, fetch_result_stream, grant_event_bytes, output_budget,
 };
 
 mod content;
@@ -148,7 +147,7 @@ use hellas_wire::{StreamTransport, TransportContext, WireStatus};
 
 use prost::Message as _;
 
-use crate::model::setup::{ObservedChannel, ReadyChannel, StreamFrame, WorkSetupError};
+use crate::model::setup::{ObservedChannel, ReadyChannel, WorkSetupError};
 use crate::model::work::encode_kernel;
 use crate::model::work::{
     PaidWorkError, PaymentBindingV1, PrivateRecord, WorkAnchor, WorkAuthorization, WorkResult,
@@ -309,7 +308,7 @@ impl From<PaidWorkError> for Refusal {
 }
 
 impl From<WorkSetupError> for Refusal {
-    /// `check_signable` and `check_releasable` are the two producers on
+    /// `check_signable` and `check_release` are the two producers on
     /// this path. `CursorBehind` is the provider's own lag.
     /// `HorizonPassed`, `TerminalUnreachable`, and `DeliveryUnreachable`
     /// are height-dependent and one-way: no later height makes any of
@@ -966,12 +965,12 @@ impl PaidEndpoint {
         let signature = self
             .signer
             .sign(signing_hash(result_digest(channel, &result)));
-        let delivered = ResultTranscript {
-            result: result.encode(),
-            provider_signature: signature.as_bytes().to_vec(),
-            transcript: Vec::new(),
-        };
-        for frame in stream::result_frames(&delivered, transcript, facts.max_encoded_result_frame) {
+        for frame in stream::result_frames(
+            &result,
+            &signature,
+            transcript,
+            facts.max_encoded_result_frame,
+        ) {
             let frame = frame?;
             if frame.encoded_len() as u64
                 > u64::from(facts.max_encoded_result_frame)
@@ -996,72 +995,6 @@ impl PaidEndpoint {
             )
             .await?;
         Ok((result, signature))
-    }
-
-    /// Authenticate and durably authorize release without copying the result.
-    /// Every streamed frame rechecks this endpoint's current readiness.
-    async fn reserve_ready_release(
-        &mut self,
-        request: &StreamResultRequest,
-        exporter: &[u8; 32],
-        frame: StreamFrame,
-        now: SystemTime,
-    ) -> Result<Digest, DeliverError> {
-        if !request
-            .route
-            .as_ref()
-            .is_some_and(|r| r.selects_payment(self.state().channel().id()))
-        {
-            return Err(DeliverError::Malformed("channel route"));
-        }
-        let work_id = work_id_bytes(&request.work_id).ok_or(DeliverError::Malformed("work id"))?;
-        let signature = signature(&request.client_signature)
-            .ok_or(DeliverError::Malformed("client signature"))?;
-        let channel = self.state().channel();
-        // Who is asking, on this connection. A `work_id` says which job;
-        // it says nothing about who may be handed it, and it travels —
-        // so without this the plaintext goes to whoever learned one, and
-        // the debit for it lands on the client that never asked.
-        if !Secp256k1Verifier::new().verify_sig(
-            signature,
-            channel.signer(self.state().side().other()),
-            signing_hash(delivery_request_digest(channel, work_id, exporter)),
-        ) {
-            return Err(DeliverError::Unbound);
-        }
-        let job = self.state().job_by_id(work_id).ok_or_else(|| {
-            self.state()
-                .terminal_by_id(work_id)
-                .map_or(DeliverError::NoSuchJob, |terminal| {
-                    DeliverError::Terminated {
-                        outcome: terminal.outcome.name(),
-                    }
-                })
-        })?;
-        if self.state().is_closing() {
-            return Err(EndpointError::NotAdmitting.into());
-        }
-        let ready = self.admitting(now)?.clone();
-        if job.result().is_none() {
-            return Err(DeliverError::NoResult { phase: job.phase() });
-        }
-        let terminal_deadline = ready
-            .channel()
-            .deadlines(job.authorization())?
-            .terminal
-            .get();
-
-        bind(&ready, &self.store, &self.signer)?;
-        let (cursor_height, _) = self.state().cursor();
-        ready.check_releasable(cursor_height, terminal_deadline, frame)?;
-
-        self.store
-            .commit(
-                ChannelRecord::PlaintextReleased { work_id },
-                &Secp256k1Verifier::new(),
-            )
-            .await?;
-        Ok(work_id)
     }
 
     /// Admits one client payment, and returns what it credited only once
@@ -1685,9 +1618,8 @@ where
     let facts = input.facts().ok_or(PaidWorkError::Mismatch {
         field: "accepted invocation facts",
     })?;
-    let progress_service = service.clone();
-    let progress: PaidProgress =
-        Arc::new(move |event| progress_service.publish_progress(work_id, &facts, event));
+    let live = service.go_live(work_id, facts);
+    let progress: PaidProgress = Arc::new(move |event| live.publish(event));
 
     let transcript = match execute(backend, input, progress).await {
         Ok(transcript) => transcript,
@@ -1737,12 +1669,6 @@ pub enum DeliverError {
     Terminated {
         /// The terminal's stable diagnostic name, without backend details.
         outcome: &'static str,
-    },
-    /// The job has no signed result, so there is nothing to deliver.
-    #[error("a {phase} job has no result to deliver")]
-    NoResult {
-        /// How far the job has got.
-        phase: JobPhase,
     },
     /// The readiness offered is not this endpoint's own channel.
     #[error(transparent)]
@@ -1796,13 +1722,10 @@ impl From<DeliverError> for Refusal {
     /// What a provider says on the wire when it will not deliver.
     ///
     /// The distinction the client's orchestration turns on is
-    /// retryable-or-not. A job that has been accepted and has not
-    /// finished is `NotReady` — asking again is exactly the right thing
-    /// and is how a client learns the answer exists — while a job this
-    /// channel does not have is `Declined`, because no wait produces
-    /// one. A passed deadline is permanent, a cursor that has not caught
-    /// up is the provider's own lag, and a store that will not take
-    /// the release is the provider's storage.
+    /// retryable-or-not. A job this channel does not have is `Declined`,
+    /// because no wait produces one. A passed deadline is permanent, a
+    /// cursor that has not caught up is the provider's own lag, and a store
+    /// that will not take the release is the provider's storage.
     ///
     /// The client-only arms are mapped so the match is total; a provider
     /// never builds one, and no test claims it does.
@@ -1810,7 +1733,6 @@ impl From<DeliverError> for Refusal {
         let reason = error.to_string();
         let code = match error {
             DeliverError::NoSuchJob | DeliverError::Terminated { .. } => WorkRefusal::Declined,
-            DeliverError::NoResult { .. } => WorkRefusal::NotReady,
             DeliverError::Endpoint(EndpointError::CatchingUp | EndpointError::ObservationStale) => {
                 WorkRefusal::NotReady
             }
@@ -1972,7 +1894,7 @@ async fn end_failed(service: &WorkService, work_id: Digest, fault: RunError) -> 
 #[derive(Clone)]
 pub struct WorkService {
     observer: ChannelObserver,
-    progress: Arc<Mutex<std::collections::BTreeMap<Digest, stream::Progress>>>,
+    live: stream::LiveJobs,
 }
 
 impl Deref for WorkService {
@@ -2348,7 +2270,7 @@ impl WorkService {
                 defense: Arc::new(tokio::sync::Notify::new()),
                 context: Arc::new(context),
             },
-            progress: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+            live: stream::LiveJobs::default(),
         }
     }
 
@@ -2659,16 +2581,10 @@ impl WorkService {
         transcript: &[OutputEventEnvelope],
     ) -> Result<(WorkResult, Sig), RunError> {
         let _changed = self.endpoint.announce();
-        let completed = self
-            .endpoint()
+        self.endpoint()
             .await?
             .record_result(work_id, transcript)
-            .await?;
-        self.progress
-            .lock()
-            .map_err(|_| RunError::Backend(BackendFault::caused_by(ProgressError::Poisoned)))?
-            .remove(&work_id);
-        Ok(completed)
+            .await
     }
 
     /// Ends the open job as this provider's own failure.
@@ -2679,15 +2595,7 @@ impl WorkService {
     /// whatever [`PaidEndpoint::end_run`] raises otherwise.
     pub async fn end_run(&self, work_id: Digest) -> Result<(), RunError> {
         let _changed = self.endpoint.announce();
-        let result = self.endpoint().await?.end_run(work_id).await;
-        let cleanup = self
-            .progress
-            .lock()
-            .map(|mut progress| {
-                progress.remove(&work_id);
-            })
-            .map_err(|_| RunError::Backend(BackendFault::caused_by(ProgressError::Poisoned)));
-        result.and(cleanup)
+        self.endpoint().await?.end_run(work_id).await
     }
 
     /// Ends a job once its released result is a signed failure.
@@ -2698,63 +2606,6 @@ impl WorkService {
             .end_failed_delivery(work_id)
             .await
             .map_err(RunError::Store)
-    }
-
-    /// Releases one job's answer, or says why not.
-    ///
-    /// The exporter comes from `context`, which is the transport's own
-    /// account of the connection this request arrived on. It is never
-    /// read out of the request: a value the caller chooses proves
-    /// nothing about where the caller is.
-    ///
-    /// The readiness it releases against is this service's own, which is
-    /// the endpoint's — the one the channel was configured with, at the
-    /// height it was decided at. Its freshness is the operator's in
-    /// exactly the sense [`ReadyChannel`] documents; what is measured
-    /// against it is the height this endpoint has actually processed
-    /// finalized blocks through.
-    async fn retained_delivery(
-        &self,
-        request: &StreamResultRequest,
-        context: &TransportContext,
-        frame: StreamFrame,
-    ) -> Result<Delivery, Refusal> {
-        let exporter = context
-            .open_exporter
-            .ok_or_else(|| Refusal::from(DeliverError::Unbindable))?;
-        let mut endpoint = self
-            .endpoint()
-            .await
-            .map_err(|e| Refusal::new(endpoint_refusal(e), e.to_string()))?;
-        let now = self.context.current();
-        let work_id = endpoint
-            .reserve_ready_release(request, &exporter, frame, now)
-            .await
-            .map_err(Refusal::from)?;
-        endpoint
-            .store
-            .load_retained_input(work_id)
-            .await
-            .map_err(|e| Refusal::from(DeliverError::from(e)))?;
-        let facts = endpoint.job_facts(work_id, now).map_err(Refusal::from)?;
-        endpoint
-            .store
-            .load_retained_transcript(work_id, facts.max_spool_bytes, false)
-            .await
-            .map_err(|e| Refusal::from(DeliverError::from(e)))?;
-        // The endpoint remains locked from authorization through this snapshot.
-        let job = endpoint
-            .state()
-            .job_by_id(work_id)
-            .ok_or_else(|| Refusal::from(DeliverError::NoSuchJob))?;
-        let (result, signature) = job
-            .result()
-            .ok_or_else(|| Refusal::from(DeliverError::NoResult { phase: job.phase() }))?;
-        Ok(Delivery {
-            result: *result,
-            signature: *signature,
-            transcript: job.transcript.clone(),
-        })
     }
 
     /// Admits one payment, or says why not.

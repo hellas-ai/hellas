@@ -532,26 +532,6 @@ impl Channel<PaymentFunding> {
         }
     }
 
-    /// Whether this record would apply as [`Applied::Redundant`], answered
-    /// without cloning the state. Only checks that stay cheap at the largest
-    /// legal state belong here; anything else falls through to the full
-    /// [`Self::apply`], which decides.
-    pub(super) fn is_redundant(&self, record: &ChannelRecord) -> bool {
-        match record {
-            // The stream replay path commits a release per emitted frame,
-            // and every one after the first is redundant. Detecting that
-            // here keeps a full-state clone — transcript included — off
-            // the per-frame hot path. The arms mirror apply_plaintext:
-            // any doubt falls through to the full apply and its refusal.
-            ChannelRecord::PlaintextReleased { work_id } => {
-                self.book.jobs.get(work_id).is_some_and(|job| {
-                    job.authorization.worker == self.side && job.phase().delivered()
-                })
-            }
-            _ => false,
-        }
-    }
-
     /// Applies one record, or says why it may not be applied. `supplied` is
     /// the job's input when the caller has it at hand and the job does not.
     pub(super) fn apply<V: SigVerifier>(

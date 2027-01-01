@@ -245,7 +245,7 @@ impl JobPhase {
     }
 
     /// Whether reaching this phase means plaintext left the provider.
-    const fn delivered(self) -> bool {
+    pub(crate) const fn delivered(self) -> bool {
         matches!(self, Self::Delivered | Self::Streaming)
     }
 
