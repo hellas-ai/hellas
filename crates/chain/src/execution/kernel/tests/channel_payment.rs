@@ -247,8 +247,8 @@ async fn late_certificates_pay_the_worker_only_when_the_contest_covers_them() {
                 job.client.observe(&read, current()).await.unwrap();
                 let worker = {
                     let mut driver = job.service.drive().unwrap();
-                    let mut journal = driver.store().await.unwrap();
-                    prepare_agreed(&mut journal, &f::provider(), None)
+                    let mut store = driver.store().await.unwrap();
+                    prepare_agreed(&mut store, &f::provider(), None)
                         .await
                         .unwrap()
                 };
@@ -343,23 +343,22 @@ async fn late_certificates_pay_the_worker_only_when_the_contest_covers_them() {
         };
         {
             let mut driver = job.service.drive().unwrap();
-            let mut journal = driver.store().await.unwrap();
-            journal.rotate().await.unwrap();
-            let content = journal.content_store();
-            journal.close().await.unwrap();
+            let mut store = driver.store().await.unwrap();
+            let content = store.content_store();
+            store.close().await.unwrap();
             content.close().await;
         }
-        let journal = f::store_at(
+        let store = f::store_at(
             job.provider_root.path(),
             &job.ready,
             Side::B,
             close_height + 1,
         )
         .await;
-        assert_eq!(journal.state().receipt_settlement(job.id), Some(expected));
-        assert_eq!(journal.state().settlement(), Some(&evidence));
+        assert_eq!(store.state().receipt_settlement(job.id), Some(expected));
+        assert_eq!(store.state().settlement(), Some(&evidence));
         assert_eq!(
-            journal.state().banked_cumulative(Side::A),
+            store.state().banked_cumulative(Side::A),
             lanes[Side::A.index()]
         );
     }

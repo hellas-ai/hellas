@@ -329,9 +329,9 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
                 use hellas_channel::work_close::CloseChannel as _;
                 let worker = session.client.worker();
                 let mut driver = worker.drive().unwrap();
-                let mut journal = driver.store().await.unwrap();
-                let height = journal.state().cursor().0;
-                journal
+                let mut store = driver.store().await.unwrap();
+                let height = store.state().cursor().0;
+                store
                     .commit(
                         hellas_channel::work_store::ChannelRecord::CloseIntent {
                             validity: hellas_kernel::Validity {
@@ -343,7 +343,7 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
                     )
                     .await
                     .unwrap();
-                drop(journal);
+                drop(store);
                 drop(driver);
                 session.needs_recovery = true;
                 let before = rpc_calls.load(Ordering::SeqCst);

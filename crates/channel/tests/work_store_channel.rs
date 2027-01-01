@@ -15,21 +15,20 @@ use hellas_rpc::protocol::invocation::{InvocationRequest, PreparedInvocation};
 
 use hellas_auth::Digest;
 use hellas_channel::model::work::{
-    PaidChannel, PaidChannelPolicy, PaidWorkError, PaymentBindingV1, PrivateRecord as _,
-    WorkAuthorization, WorkResult, decode_transcript, encode_transcript, next_payment,
-    payment_binding_digest, private_policy_commitment, result_digest, work_id,
+    PaidChannel, PaidChannelPolicy, PaidWorkError, PaymentBindingV1, WorkAuthorization, WorkResult,
+    decode_transcript, encode_transcript, next_payment, payment_binding_digest,
+    private_policy_commitment, result_digest, work_id,
 };
 use hellas_channel::work_store::channel::funding::{Clock, FinalizedHeight};
-use hellas_channel::work_store::journal::{Journal, JournalError};
 use hellas_channel::work_store::{
     ChannelRecord, ChannelStateError, ChannelStore, JobPhase, JobState, SetupOrigin,
     TerminalOutcome, WorkStoreError,
 };
 use hellas_kernel::{
-    ChannelTerms, EdgeId, Encode as _, LaneCert, PartyAuth, PayloadHash, Secp256k1Verifier, Side,
-    Sig, TermsHash,
+    ChannelTerms, EdgeId, LaneCert, PartyAuth, PayloadHash, Secp256k1Verifier, Side, TermsHash,
 };
 use hellas_rpc::OutputEventEnvelope;
+use hellas_storage::home::DatabaseError;
 
 mod support;
 use support::temp;
@@ -92,15 +91,7 @@ async fn open_on(
     let content = hellas_channel::test_support::channel::content_store(root).await;
     let origin = origin_of(&channel);
     let location = StoreLocation::for_test(root);
-    let store = match ChannelStore::open(
-        &location,
-        channel,
-        role,
-        origin,
-        content.clone(),
-        &Secp256k1Verifier::new(),
-    )
-    .await
+    let store = match fixture::open_channel(&location, channel, role, origin, content.clone()).await
     {
         Ok(store) => store,
         Err(error) => panic!("the fixture store opens: {error}"),
@@ -277,13 +268,10 @@ fn party_signer(side: Side) -> hellas_kernel::Secp256k1Signer {
 impl Job {
     fn proposed(&self) -> ChannelRecord {
         ChannelRecord::JobProposed {
-            selection: None,
             authorization: self.authorization,
             client_signature: party_signer(self.authorization.worker.other())
                 .sign(self.consents[self.authorization.worker.other().index()]),
             prepared_input: self.input.clone().into(),
-
-            retained_tree: None,
         }
     }
 
@@ -292,8 +280,6 @@ impl Job {
             work_id: self.work_id,
             provider_signature: party_signer(self.authorization.worker)
                 .sign(self.consents[self.authorization.worker.index()]),
-
-            retained_tree: None,
         }
     }
 
@@ -304,8 +290,6 @@ impl Job {
             provider_signature: party_signer(self.authorization.worker)
                 .sign(payload(result_digest(channel, &self.result))),
             transcript: spool(&self.transcript).into(),
-
-            retained_tree: None,
         }
     }
 
@@ -313,7 +297,6 @@ impl Job {
         ChannelRecord::JobTerminated {
             work_id: self.work_id,
             outcome: TerminalOutcome::Certified {
-                settlement: None,
                 signed_result: Box::new((
                     self.result,
                     party_signer(self.authorization.worker)
@@ -350,7 +333,7 @@ async fn provider_sequence(channel: &PaidChannel, job: &Job) -> Vec<ChannelRecor
 ///
 /// It opens with a cursor because a client records a receipt against a
 /// finalized height: the terminal deadline is what a late delivery is
-/// late against, and a journal with no processed block cannot say.
+/// late against, and a store with no processed block cannot say.
 async fn client_sequence(channel: &PaidChannel, job: &Job) -> Vec<ChannelRecord> {
     vec![
         job.proposed(),
@@ -386,12 +369,12 @@ async fn advance(store: &mut ChannelStore, height: u64) {
 }
 
 // Funding tests stage their actual fixtures through the common upload engine
-// before asking the real journal to validate and commit the transition.
-async fn commit_with_content<'a, V: hellas_kernel::SigVerifier>(
-    store: &'a mut ChannelStore,
+// before asking the real store to validate and commit the transition.
+async fn commit_with_content(
+    store: &mut ChannelStore,
     record: ChannelRecord,
-    verifier: &V,
-) -> Result<&'a hellas_channel::work_store::Channel, WorkStoreError> {
+    verifier: &Secp256k1Verifier,
+) -> Result<(), WorkStoreError> {
     if let ChannelRecord::JobProposed {
         authorization,
         prepared_input,
@@ -400,7 +383,13 @@ async fn commit_with_content<'a, V: hellas_kernel::SigVerifier>(
     {
         fixture::seed_content(store, *authorization, prepared_input.clone()).await;
     }
-    store.commit(record, verifier).await
+    let taken = store.commit(record, verifier).await.map(drop);
+    // Taken or refused, the database holds exactly what the store does.
+    assert_eq!(
+        store.stored_for_test().await.unwrap(),
+        durable_state(store.state())
+    );
+    taken
 }
 
 fn durable_state(
@@ -424,7 +413,7 @@ async fn commit_all(store: &mut ChannelStore, records: &[ChannelRecord]) {
 }
 
 #[tokio::test]
-async fn both_payers_reuse_a_nonce_and_keep_independent_certificates_after_rotation() {
+async fn both_payers_reuse_a_nonce_and_keep_independent_certificates_after_reopening() {
     let mut policy = channel_policy();
     policy.b = policy.a;
     let mut terms = *channel().payment_terms();
@@ -438,7 +427,6 @@ async fn both_payers_reuse_a_nonce_and_keep_independent_certificates_after_rotat
     let work_a = job_for(&channel, Side::A, 1, 2 * PRICE, 0);
     commit_all(&mut store, &provider_sequence(&channel, &work_b).await).await;
     commit_all(&mut store, &client_sequence(&channel, &work_a).await).await;
-    store.rotate().await.unwrap();
     store.content_store().close().await;
     drop(store);
     let store = open_on(root.path(), channel, Side::B).await;
@@ -564,15 +552,8 @@ fn answer(ch: &PaidChannel, rec: &hellas_kernel::ChannelRecord) -> hellas_kernel
     }
 }
 
-struct AcceptAll;
-impl hellas_kernel::SigVerifier for AcceptAll {
-    fn verify_sig(&self, _: Sig, _: hellas_kernel::Key, _: PayloadHash) -> bool {
-        true
-    }
-}
-
 #[tokio::test]
-async fn metadata_journal_never_leaks_payloads_and_credits_after_restart() {
+async fn a_jobs_bodies_never_reach_the_database_and_it_is_credited_after_reopening() {
     let (ch, v) = (channel(), Secp256k1Verifier::new());
     let job = ephemeral_job_at(&ch, 1, 0);
     let seq = provider_sequence(&ch, &job).await;
@@ -585,13 +566,11 @@ async fn metadata_journal_never_leaks_payloads_and_credits_after_restart() {
     if let ChannelRecord::JobProposed { prepared_input, .. } = &mut bad {
         prepared_input.clear();
     }
-    assert!(commit_with_content(&mut s, bad, &v).await.is_err() && s.is_empty());
+    assert!(commit_with_content(&mut s, bad, &v).await.is_err());
     for rec in &seq[..5] {
         commit_with_content(&mut s, rec.clone(), &v).await.unwrap();
         assert_no_payloads(dir.path(), &needles);
     }
-    s.rotate().await.unwrap();
-    assert_no_payloads(dir.path(), &needles);
     s.content_store().close().await;
     drop(s);
 
@@ -601,7 +580,6 @@ async fn metadata_journal_never_leaks_payloads_and_credits_after_restart() {
     commit_with_content(&mut s, job.paid(&ch), &v)
         .await
         .unwrap();
-    s.rotate().await.unwrap();
     assert_no_payloads(dir.path(), &needles);
     s.content_store().close().await;
     drop(s);
@@ -618,11 +596,9 @@ async fn transcript_result_binding_and_restart_recovery() {
     let c_sig = client().sign(job.consents[0]);
     for bad in [bundle_bytes(2), vec![0xff; 8]] {
         let rec = ChannelRecord::JobProposed {
-            selection: None,
             authorization: job.authorization,
             client_signature: c_sig,
             prepared_input: bad.into(),
-            retained_tree: None,
         };
         let err = commit_with_content(&mut s, rec, &v).await;
         assert!(matches!(ch_err(err), ChannelStateError::Record(_)));
@@ -650,7 +626,6 @@ async fn transcript_result_binding_and_restart_recovery() {
             result,
             provider_signature,
             transcript: spool(&tr).into(),
-            retained_tree: None,
         };
         let err = commit_with_content(&mut s, rec, &v).await;
         assert!(matches!(
@@ -691,7 +666,7 @@ async fn deadlines_cursor_and_verdict_gates() {
         payload: payload_at(a),
     };
     let loc = StoreLocation::for_test(dir.path().join("x").as_path());
-    let err = ChannelStore::open(&loc, ch.clone(), Side::A, bad, s.content_store(), &v).await;
+    let err = fixture::open_channel(&loc, ch.clone(), Side::A, bad, s.content_store()).await;
     assert!(matches!(
         ch_err(err),
         ChannelStateError::WrongChannel { .. }
@@ -796,11 +771,10 @@ async fn deadlines_cursor_and_verdict_gates() {
             .is_err()
     );
     commit_all(&mut cs, &cseq[4..5]).await;
-    let before = cs.len();
     commit_with_content(&mut cs, ver, &v).await.unwrap();
     assert_eq!(
-        (cs.len(), cs.state().jobs().next().map(JobState::phase)),
-        (before, Some(JobPhase::Verified))
+        cs.state().jobs().next().map(JobState::phase),
+        Some(JobPhase::Verified)
     );
     advance(&mut cs, dl.payment.get() + 1).await;
     assert!(matches!(
@@ -920,12 +894,8 @@ async fn concurrent_jobs_credit_and_restart_indeterminacy() {
         g.paid(&ch),
     ];
     commit_all(&mut s, &steps).await;
-    let before = s.len();
     commit_with_content(&mut s, g.paid(&ch), &v).await.unwrap();
-    assert_eq!(
-        (s.len(), s.state().banked_cumulative(Side::A)),
-        (before, 2 * PRICE)
-    );
+    assert_eq!(s.state().banked_cumulative(Side::A), 2 * PRICE);
     let through =
         ch.deadlines(&f.authorization).unwrap().terminal.get() + ch.payment_terms().timing.evidence;
     commit_all(&mut s, &[cursor_at(through + 1)]).await;
@@ -966,8 +936,7 @@ async fn only_released_work_left_unpaid_uses_up_the_clients_credit() {
         TerminalOutcome::Expired { .. }
     ));
 
-    // The debt outlives a compacted journal and a restart.
-    s.rotate().await.unwrap();
+    // The debt outlives a restart.
     s.content_store().close().await;
     drop(s);
     let mut s = open(root.path(), Side::B).await;
@@ -987,7 +956,7 @@ async fn only_released_work_left_unpaid_uses_up_the_clients_credit() {
 }
 
 #[tokio::test]
-async fn signatures_payment_mismatches_replay_and_lock() {
+async fn signatures_payment_mismatches_and_the_lease() {
     let (ch, v) = (channel(), Secp256k1Verifier::new());
     let job = job_at(&ch, 1, 0);
     let sig_res = provider().sign(payload(result_digest(&ch, &job.result)));
@@ -995,15 +964,13 @@ async fn signatures_payment_mismatches_replay_and_lock() {
 
     // Wrong-party proposal, wrong-channel proposal, and wrong-role step refused.
     let forged = ChannelRecord::JobProposed {
-        selection: None,
         authorization: job.authorization,
         client_signature: provider().sign(job.consents[0]),
         prepared_input: bundle_bytes(1).into(),
-        retained_tree: None,
     };
     let (_d, mut s) = open_tmp(ch.clone(), Side::B).await;
     assert!(matches!(
-        commit_with_content(&mut s, forged.clone(), &v).await,
+        commit_with_content(&mut s, forged, &v).await,
         Err(WorkStoreError::Channel(
             ChannelStateError::BadSignature { .. }
         ))
@@ -1047,7 +1014,6 @@ async fn signatures_payment_mismatches_replay_and_lock() {
         let (_d, mut s) = open_tmp(ch.clone(), Side::B).await;
         commit_all(&mut s, &p5).await;
         let out = TerminalOutcome::Certified {
-            settlement: None,
             signed_result: Box::new((job.result, sig_res)),
             certificate: cert,
             binding: Box::new(binding),
@@ -1064,100 +1030,35 @@ async fn signatures_payment_mismatches_replay_and_lock() {
         );
     }
 
-    // Reopen rechecks signatures; lock rejects second owner; no counterparty journal exists.
-    let dir = temp();
+    // One handle at a time, and none takes a step after it closed.
+    let (dir, mut held) = open_tmp(ch.clone(), Side::B).await;
     let loc = StoreLocation::for_test(dir.path());
-    {
-        let content = fixture::content_store(dir.path()).await;
-        let mut cred = ChannelStore::open(
-            &loc,
-            ch.clone(),
-            Side::B,
-            origin_of(&ch),
-            content,
-            &AcceptAll,
-        )
-        .await
-        .unwrap();
-        cred.content_store().finish_recovery().await.unwrap();
-        commit_with_content(&mut cred, forged, &AcceptAll)
-            .await
-            .unwrap();
-        cred.content_store().close().await;
-    }
-    let content = fixture::content_store(dir.path()).await;
-    let err = ChannelStore::open(&loc, ch.clone(), Side::B, origin_of(&ch), content, &v).await;
-    assert!(matches!(
-        ch_err(err),
-        ChannelStateError::BadSignature { .. }
-    ));
-
-    let (dir, held) = open_tmp(ch.clone(), Side::B).await;
-    let loc = StoreLocation::for_test(dir.path());
-    let err = ChannelStore::open(
+    let err = fixture::open_channel(
         &loc,
         ch.clone(),
         Side::B,
         origin_of(&ch),
         held.content_store(),
-        &v,
     )
     .await;
     assert!(matches!(
         err,
-        Err(WorkStoreError::Journal(JournalError::Locked { .. }))
+        Err(WorkStoreError::Database(DatabaseError::Locked { .. }))
     ));
-    let stems = Journal::stems(&loc).unwrap();
-    assert!(
-        stems.iter().any(|n| n.starts_with("channel-"))
-            && !stems.iter().any(|n| n.starts_with("counterparty"))
-    );
+    held.close().await.unwrap();
+    let next = cursor_at(held.state().cursor().0 + 1);
+    assert!(matches!(
+        held.commit(next, &v).await,
+        Err(WorkStoreError::Stale)
+    ));
 }
 
 #[tokio::test]
-async fn codec_terminals_close_contest_and_rotation() {
-    use hellas_channel::work_store::journal::{MAX_ACTIVE_FRAMES, MAX_ACTIVE_JOURNAL_BYTES};
+async fn a_closing_channel_and_an_unanswered_proposal_reopen_as_they_were() {
     let (ch, v) = (channel(), Secp256k1Verifier::new());
     let job = job_at(&ch, 1, 0);
 
-    // Codec exactness & malformed rejection.
-    assert_eq!(WorkResult::decode(&job.result.encode()), Ok(job.result));
-    let contest = fixture::contest_at(ch.edge(), RECEIPT_HEIGHT);
-    let ans = answer(&ch, &contest);
-    let mut raw = vec![0; ans.encoded_size()];
-    ans.write_to(&mut raw);
-    let resp = ChannelRecord::CloseResponded {
-        answer: Box::new(ans),
-    };
-    assert_eq!(resp.encode(), [&[11][..], &raw].concat());
-    let run = ChannelRecord::JobRunning {
-        work_id: job.work_id,
-    };
-    let fail = ChannelRecord::JobTerminated {
-        work_id: job.work_id,
-        outcome: TerminalOutcome::Failed { code: 9 },
-    };
-    for rec in [
-        cursor_at(7),
-        resp,
-        job.proposed(),
-        job.result_record(&ch),
-        run,
-        job.paid(&ch),
-        fail,
-    ] {
-        assert_eq!(ChannelRecord::decode(&rec.encode()), Ok(rec));
-    }
-    let paid = job.paid(&ch).encode();
-    let over = [&paid[..], &[0]].concat();
-    for bad in [&over[..], &paid[..paid.len() - 1], &[12], &[]] {
-        assert_eq!(
-            ChannelRecord::decode(bad),
-            Err(ChannelStateError::Malformed)
-        );
-    }
-
-    // Close cutoff, terminal refusal, contest idempotence, and bounded repeated rotation.
+    // Close cutoff, terminal refusal and contest idempotence.
     let dir = temp();
     let mut s = open(dir.path(), Side::B).await;
     commit_all(&mut s, &[cursor_at(RECEIPT_HEIGHT)]).await;
@@ -1194,9 +1095,7 @@ async fn codec_terminals_close_contest_and_rotation() {
     )
     .await;
     s.commit(r.clone(), &v).await.unwrap();
-    let len = s.len();
     s.commit(r, &v).await.unwrap();
-    assert_eq!(s.len(), len);
     commit_all(
         &mut s,
         &[ChannelRecord::EdgeConsumed {
@@ -1205,60 +1104,29 @@ async fn codec_terminals_close_contest_and_rotation() {
         }],
     )
     .await;
-    let start = s.state().cursor().0;
-    advance(&mut s, start + 2 * MAX_ACTIVE_FRAMES + 32).await;
+    assert_eq!(s.state().cursor().0, h + 20);
     let exp = durable_state(s.state());
     s.content_store().close().await;
     drop(s);
-    let bytes: u64 = hellas_channel::test_support::all_files(dir.path())
-        .iter()
-        .map(|p| std::fs::metadata(p).unwrap().len())
-        .sum();
-    assert!(bytes < MAX_ACTIVE_JOURNAL_BYTES);
     let reopened = open(dir.path(), Side::B).await;
     assert_eq!(durable_state(reopened.state()), exp);
     assert!(
         reopened.state().edge_consumed().is_some() && reopened.state().close_responded().is_none()
     );
 
-    // ProposalExchange survives rotation; mutated invalid checkpoint rejected on reopen.
+    // A proposal without an answer still holds the only place for one.
     let dir = temp();
     let mut s = open(dir.path(), Side::A).await;
     commit_with_content(&mut s, job.proposed(), &v)
         .await
         .unwrap();
-    let ex = ChannelRecord::ProposalExchange {
-        work_id: job.work_id,
-        pending: true,
-    };
-    commit_with_content(&mut s, ex, &v).await.unwrap();
-    let mut bad = durable_state(s.state());
-    s.rotate().await.unwrap();
+    let held = durable_state(s.state());
     s.content_store().close().await;
     drop(s);
     let mut s = open(dir.path(), Side::A).await;
-    assert_eq!(durable_state(s.state()), bad);
+    assert_eq!(durable_state(s.state()), held);
     assert!(
         commit_with_content(&mut s, job_at(&ch, 2, 0).proposed(), &v)
-            .await
-            .is_err()
-    );
-    s.content_store().close().await;
-    drop(s);
-    bad.book.pending_proposal = Some(Digest::from_bytes([0xff; 32]));
-    let loc = StoreLocation::for_test(dir.path());
-    let stem = Journal::stems(&loc)
-        .unwrap()
-        .into_iter()
-        .find(|n| n.starts_with("channel-"))
-        .unwrap();
-    let (id, _) = Journal::inspect(&loc, &stem).await.unwrap();
-    let (mut j, _) = Journal::open_existing(&loc, &stem, id).await.unwrap();
-    j.rotate(&bad.checkpoint()).await.unwrap();
-    drop(j);
-    let content = fixture::content_store(dir.path()).await;
-    assert!(
-        ChannelStore::open(&loc, ch, Side::A, origin_of(&channel()), content, &v)
             .await
             .is_err()
     );

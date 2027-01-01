@@ -5,33 +5,33 @@ payment certificate, and settlement flow with Compute. A Fetch channel's
 `InvocationPolicy` admits Fetch; the admission commits to its route, contract and
 resource limits. The payment policy binds the price. The signed payment terms
 commit the block margins for each job, the response window for closing the
-channel, the evidence maturity window and the minimum filing opportunity. Both profiles use
-SQLite channel journals.
+channel, the evidence maturity window and the minimum filing opportunity. The channels
+and jobs of both are rows in the home's database.
 
-Paid HTTP Fetch pays for any complete response that verifies against the
-signed job terms, whatever its HTTP status ([why](../../docs/paid-gateway.md#buy)).
+The [outcome table](../fetch/src/outcome.md) says which HTTP responses a paid
+Fetch pays for.
 
 Canonical paid-work and grant records, prepared inputs, and usage accounting live in
 `hellas_channel::model` and `hellas_authority::model`. RPC owns generated messages and signed-transcript codecs.
 
 ## Provider storage
 
-The Fetch profile requires `Retention::Ephemeral`. Every channel journal is
-metadata-only; content is retained separately per job. Live requests and responses are
-fully verified before their accounting records are committed.
+The Fetch profile requires `Retention::Ephemeral`. Live requests and responses are
+fully verified before the steps that account for them are committed.
 
-The journal persists authorizations, signatures, request/result digests, running
-and delivery markers, payment certificates, ledger state, and close state.
-It omits prepared requests and output transcripts from both append records and
-rotation checkpoints. Those bodies exist in memory while the job is active.
+The database keeps authorizations, signatures, request and result digests, how far
+each job came, payment certificates, credit, and close state. It never keeps
+prepared requests or output transcripts. Those exist in memory while the job is
+active, and in the content store when a job's retention asks for it.
 The paid executor invokes the configured Fetch route directly, without passing
 through a separate transcript store or replay cache. Upstream and projection
 faults are reduced to fixed error messages before they reach the paid-work
 driver's logs.
 
-Fetch channels open metadata-only journals on both endpoints: a client
-restart cannot reconstruct a lost request or replay a received response,
-though a delivered result's retained evidence still settles payment.
+After a restart the channel can neither reconstruct a lost request nor deliver a
+response again, though a delivered result's retained evidence still settles
+payment. A named attempt keeps its verified result in a private file of its own
+([jobs](../../docs/jobs.md)).
 This policy covers application-managed storage; it does not establish the
 upstream API's retention policy or replace host memory/swap/crash-dump
 controls.
@@ -44,7 +44,7 @@ controls.
 | Running | Outcome is indeterminate; do not invoke again |
 | Result recorded | Signed result metadata survives; response body cannot be delivered or replayed |
 | Already delivered | Client can still submit its signed payment; duplicate submissions are idempotent |
-| Paid | Payment and settlement recovery continue from durable metadata |
+| Paid | Payment and settlement recovery continue from the database |
 
 Existing deadline and close rules still apply to jobs whose bodies were lost.
 The records release reserved credit at every terminal. Credit is charged only
@@ -53,8 +53,7 @@ then passed its payment deadline unpaid. A disconnect can prevent the payer from
 receiving the complete terminal after the worker releases it. The local credit
 policy records the unpaid release without inferring receipt by the payer.
 
-A paid journal records its stable side A or B. Each signed job selects its worker and its opposite payer. The two payer lanes keep independent nonce high-water marks, reservations, credit and durable cumulative certificates. Opening a
-journal as another kind fails.
+A home keeps each channel by the side it is on, A or B. Each signed job selects its worker and its opposite payer. The two payer lanes keep independent nonce high-water marks, reservations, credit and durable cumulative certificates.
 
 ## CLI
 
@@ -70,7 +69,7 @@ hellas transact --settle --provider ENROLLMENT_ID@NODE_ID
 The helper runs under the Fetch contract its caller names and calls the same
 transaction as a raw folder; a quote that does not admit it is refused. The provider's owner-approved
 `PaidPolicy` fixes its contract, route, price and resource limits. Chain
-configuration holds chain pins and journal locations. See the
+configuration holds the chain's pins. See the
 [paid gateway guide](../../docs/paid-gateway.md) for provider and wallet setup.
 
 The route must also exist in the provider's Fetch route configuration.
@@ -118,7 +117,7 @@ rejects a weaker output scheme.
 
 `hellas-sdk` is the application boundary for both CLI and signed hosts:
 
-- `paid_client::PaidWorkSession` authenticates the provider, resumes journaled
+- `paid_client::PaidWorkSession` authenticates the provider, resumes recorded
   jobs, verifies results and pays. A standalone session owns its payer observer.
   The daemon observes each funded channel across requests and configuration changes,
   and its gateway sessions attach to that channel. `hellas_sdk::transact` executes folders and helper-built jobs.
@@ -149,22 +148,20 @@ Both funding paths reserve a `WorkPermit` before entering the executor queue.
 `AdmittedWork` carries that permit into `RunningWork`, which owns it until the
 physical invocation ends. Live Grant and Paid acceptance reserve their selected backend before co-signing;
 recovered paid obligations wait for capacity. Grant execution and gateway tasks are
-joined at shutdown, including after a journal failure. Provider and gateway
+joined at shutdown, including after a failed write. Provider and gateway
 shutdown return errors after cleanup, so callers must handle the result.
 
-A session serializes its jobs. After cancellation, recover the journal before
-admitting another job. Compute step loops deliver one signed, chained event per
-step; Fetch currently returns a complete bounded response. Fetch journals are
-metadata-only on both endpoints.
+A session serializes its jobs. After cancellation, resume the open job before
+admitting another. Compute step loops deliver one signed, chained event per
+step; Fetch currently returns a complete bounded response.
 
 Apple App Attest requires a provisioned, signed macOS host. The
 `apple-app-attest` assurance setting requires that provider root.
 `producer-signed` also accepts software roots. The Apple policy applies
 whenever the provider presents a Secure Enclave root.
 
-Tests inspect provider journal files after each commit and rotation, reopen
-them after simulated process loss, verify payment recovery without bodies,
-and cover both signed result schemes. Local TLS tests exercise roots, pins,
+Tests compare the database with the channel after each step, reopen it after
+simulated process loss, verify payment recovery without bodies, and cover both signed result schemes. Local TLS tests exercise roots, pins,
 wrong hostnames, redirects, address restrictions and response bounds. Portable
 App Attest tests cover connection/service binding and replay counters. They do
 not contact a paid upstream or enroll a real Apple device.

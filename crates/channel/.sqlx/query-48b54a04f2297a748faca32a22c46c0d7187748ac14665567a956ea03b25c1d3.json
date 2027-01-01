@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO paid_channel (\n    chain,\n    side,\n    setup,\n    cursor_height,\n    cursor_payload,\n    client_signed,\n    client_banked,\n    client_unpaid,\n    client_nonce,\n    provider_signed,\n    provider_banked,\n    provider_unpaid,\n    provider_nonce,\n    pending_proposal,\n    contest,\n    close_intent,\n    agreed_consent,\n    close_prepared,\n    close_responded,\n    edge_consumed,\n    settlement,\n    client_violation,\n    provider_violation\n)\nVALUES (\n    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?\n)\nON CONFLICT (chain, side, setup) DO UPDATE SET\n    cursor_height = excluded.cursor_height,\n    cursor_payload = excluded.cursor_payload,\n    client_signed = excluded.client_signed,\n    client_banked = excluded.client_banked,\n    client_unpaid = excluded.client_unpaid,\n    client_nonce = excluded.client_nonce,\n    provider_signed = excluded.provider_signed,\n    provider_banked = excluded.provider_banked,\n    provider_unpaid = excluded.provider_unpaid,\n    provider_nonce = excluded.provider_nonce,\n    pending_proposal = excluded.pending_proposal,\n    contest = excluded.contest,\n    close_intent = excluded.close_intent,\n    agreed_consent = excluded.agreed_consent,\n    close_prepared = excluded.close_prepared,\n    close_responded = excluded.close_responded,\n    edge_consumed = excluded.edge_consumed,\n    settlement = excluded.settlement,\n    client_violation = excluded.client_violation,\n    provider_violation = excluded.provider_violation\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 23
+    },
+    "nullable": []
+  },
+  "hash": "48b54a04f2297a748faca32a22c46c0d7187748ac14665567a956ea03b25c1d3"
+}

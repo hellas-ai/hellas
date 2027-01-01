@@ -6,7 +6,7 @@
 //! ([`TxSink`]). [`WorkBlocks`] is the one type that pairs them over a
 //! light client, so the read and the submission cannot be pointed at two
 //! different chains, and it refuses any read older than what the
-//! journal it serves already holds.
+//! channel it serves already holds.
 
 use hellas_channel::work::WorkService;
 use hellas_channel::work_close::{BlockSourceError, CatchUpError, CloseProgress, TxSink};
@@ -38,7 +38,7 @@ impl<C: LightClient> WorkBlocks<C> {
         }
     }
 
-    /// A persisted journal must never interpret absence at an earlier root.
+    /// A retained channel must never interpret absence at an earlier root.
     #[must_use]
     pub fn with_min_height(mut self, height: u64) -> Self {
         self.min_height = self.min_height.max(height);
@@ -57,10 +57,10 @@ impl From<QueryError> for BlockSourceError {
     }
 }
 
-/// Drives the journal's expiry, turn and settlement duties against this finalized read.
+/// Drives the channel's expiry, turn and settlement duties against this finalized read.
 ///
 /// # Errors
-/// Returns a journal, proof or submission error from the close driver.
+/// Returns a store, proof or submission error from the close driver.
 pub async fn advance_paid_work_clock<T: TxSink + ?Sized + Sync>(
     service: &WorkService,
     snapshot: &WorkChannelSnapshot,
@@ -79,7 +79,7 @@ impl<C: LightClient + FinalizedWorkView> FinalizedWorkView for WorkBlocks<C> {
         let snapshot = self.client.work_channel_snapshot(query).await?;
         if snapshot.as_ref().map_or(0, |value| value.block().height) < self.min_height {
             return Err(QueryError::StateUnavailable(format!(
-                "chain is behind persisted journal height {}",
+                "chain is behind the channel's height {}",
                 self.min_height
             )));
         }
@@ -269,7 +269,7 @@ mod tests {
     }
 
     #[test]
-    fn signed_open_recovers_and_mounts_both_journals_at_one_finalized_root() {
+    fn signed_open_recovers_and_mounts_both_channels_at_one_finalized_root() {
         run_qmdb(|runtime| async move {
             let mut chain = Chain::start(runtime, "paid_setup_recovery").await;
             chain.seal().await;
@@ -322,11 +322,11 @@ mod tests {
             };
             for store in [&payer, &worker] {
                 let advance = store.advance(&read, &blocks, current()).await.unwrap();
-                let SetupAdvance::Mounted { origin, channel } = advance else {
+                let SetupAdvance::Mounted(channel) = advance else {
                     panic!("the live channel is mounted")
                 };
-                assert_eq!(origin, expected);
                 let state = store.state().await.unwrap();
+                assert_eq!(state.origin(), Some(expected));
                 assert_eq!(channel.state().side(), state.side());
                 let ready = state.descriptor().check_ready(&read.observed_channel());
                 assert!(ready.is_ok());

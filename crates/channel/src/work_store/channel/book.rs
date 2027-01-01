@@ -2,7 +2,7 @@
 use super::funding::{Clock, JobAuthorization, JobOutcome};
 use super::*;
 
-/// Job lifecycle shared by the channel and authority journals. Each journal
+/// Job lifecycle shared by the channel and authority stores. Each store
 /// checks signatures and funding before it can publish a transition.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobBook<F: Funding> {
@@ -61,11 +61,8 @@ impl<F: Funding> JobBook<F> {
         pending: bool,
     ) -> Result<Applied, ChannelStateError> {
         let job = self.open_job(id, "recording proposal exchange")?;
-        if job.phase != JobPhase::HalfSigned {
-            return Err(ChannelStateError::WrongPhase {
-                step: "recording proposal exchange",
-                phase: job.phase.name(),
-            });
+        if job.stage != JobStage::HalfSigned {
+            return Err(job.wrong_phase("recording proposal exchange"));
         }
         if self.pending_proposal.is_some_and(|held| held != id) {
             return Err(ChannelStateError::Conflict {
@@ -78,25 +75,6 @@ impl<F: Funding> JobBook<F> {
         }
         self.pending_proposal = next;
         Ok(Applied::Changed)
-    }
-
-    pub fn revalidate_exchange(&self, role: Role) -> Result<(), ChannelStateError> {
-        if let Some(id) = self.pending_proposal {
-            if role != Role::Client {
-                return Err(ChannelStateError::WrongRole {
-                    step: "pending proposal",
-                    expected: "client",
-                });
-            }
-            let job = self.open_job(id, "replaying pending proposal")?;
-            if job.phase != JobPhase::HalfSigned {
-                return Err(ChannelStateError::WrongPhase {
-                    step: "replaying pending proposal",
-                    phase: job.phase.name(),
-                });
-            }
-        }
-        Ok(())
     }
 
     pub(in crate::work_store) fn open_job(
@@ -180,17 +158,13 @@ impl<F: Funding> JobBook<F> {
         signature: F::Signature,
     ) -> Result<Applied, ChannelStateError> {
         let job = self.open_job_mut(id, "co-signing a job")?;
-        if job.provider_signature == Some(signature) {
+        if job.provider_signature() == Some(signature) {
             return Ok(Applied::Redundant);
         }
-        if job.phase != JobPhase::HalfSigned {
-            return Err(ChannelStateError::WrongPhase {
-                step: "co-signing a job",
-                phase: job.phase.name(),
-            });
+        if job.stage != JobStage::HalfSigned {
+            return Err(job.wrong_phase("co-signing a job"));
         }
-        job.provider_signature = Some(signature);
-        job.phase = JobPhase::Accepted;
+        job.stage = JobStage::Accepted(signature);
         if self.pending_proposal == Some(id) {
             self.pending_proposal = None;
         }
@@ -203,23 +177,18 @@ impl<F: Funding> JobBook<F> {
         deadline: F::Clock,
     ) -> Result<Applied, ChannelStateError> {
         let job = self.open_job_mut(id, "a running marker")?;
-        match job.phase {
-            JobPhase::Running | JobPhase::Streaming => return Ok(Applied::Redundant),
-            JobPhase::Accepted => {}
-            phase => {
-                return Err(ChannelStateError::WrongPhase {
-                    step: "a running marker",
-                    phase: phase.name(),
-                });
-            }
-        }
+        let consent = match job.stage {
+            JobStage::Running(_) | JobStage::Streaming(_) => return Ok(Applied::Redundant),
+            JobStage::Accepted(consent) => consent,
+            _ => return Err(job.wrong_phase("a running marker")),
+        };
         if now > deadline {
             return Err(ChannelStateError::DispatchLate {
                 now: now.diagnostic(),
                 deadline: deadline.diagnostic(),
             });
         }
-        job.phase = JobPhase::Running;
+        job.stage = JobStage::Running(consent);
         Ok(Applied::Changed)
     }
     pub fn record_result(
@@ -233,22 +202,18 @@ impl<F: Funding> JobBook<F> {
             return Err(ChannelStateError::Indeterminate);
         }
         let job = self.open_job_mut(id, "recording a result")?;
-        if !matches!(
-            job.phase,
-            JobPhase::Accepted | JobPhase::Running | JobPhase::Streaming
-        ) {
-            return Err(ChannelStateError::WrongPhase {
-                step: "recording a result",
-                phase: job.phase.name(),
-            });
-        }
-        job.result = Some((result, signature));
-        job.transcript = transcript;
-        job.phase = if job.phase == JobPhase::Streaming {
-            JobPhase::Delivered
-        } else {
-            JobPhase::Ready
+        let answer = |provider_signature| JobAnswer {
+            provider_signature,
+            result: Box::new((result, signature)),
         };
+        job.stage = match job.stage {
+            JobStage::Accepted(consent) | JobStage::Running(consent) => {
+                JobStage::Ready(answer(consent))
+            }
+            JobStage::Streaming(consent) => JobStage::Delivered(answer(consent)),
+            _ => return Err(job.wrong_phase("recording a result")),
+        };
+        job.transcript = transcript;
         Ok(Applied::Changed)
     }
     pub(in crate::work_store) fn mark_verified(
@@ -256,17 +221,11 @@ impl<F: Funding> JobBook<F> {
         id: Digest,
     ) -> Result<Applied, ChannelStateError> {
         let job = self.open_job_mut(id, "recording a verified result")?;
-        match job.phase {
-            JobPhase::Verified => return Ok(Applied::Redundant),
-            JobPhase::Ready => {}
-            phase => {
-                return Err(ChannelStateError::WrongPhase {
-                    step: "recording a verified result",
-                    phase: phase.name(),
-                });
-            }
-        }
-        job.phase = JobPhase::Verified;
+        job.stage = match &job.stage {
+            JobStage::Verified(_) => return Ok(Applied::Redundant),
+            JobStage::Ready(answer) => JobStage::Verified(answer.clone()),
+            _ => return Err(job.wrong_phase("recording a verified result")),
+        };
         Ok(Applied::Changed)
     }
     pub(in crate::work_store) fn release(
@@ -274,18 +233,11 @@ impl<F: Funding> JobBook<F> {
         id: Digest,
     ) -> Result<Applied, ChannelStateError> {
         let job = self.open_job_mut(id, "releasing plaintext")?;
-        if job.phase.delivered() {
-            return Ok(Applied::Redundant);
-        }
-        job.phase = match job.phase {
-            JobPhase::Running => JobPhase::Streaming,
-            JobPhase::Ready => JobPhase::Delivered,
-            phase => {
-                return Err(ChannelStateError::WrongPhase {
-                    step: "releasing plaintext",
-                    phase: phase.name(),
-                });
-            }
+        job.stage = match &job.stage {
+            JobStage::Streaming(_) | JobStage::Delivered(_) => return Ok(Applied::Redundant),
+            JobStage::Running(consent) => JobStage::Streaming(*consent),
+            JobStage::Ready(answer) => JobStage::Delivered(answer.clone()),
+            _ => return Err(job.wrong_phase("releasing plaintext")),
         };
         Ok(Applied::Changed)
     }

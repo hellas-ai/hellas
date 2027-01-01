@@ -5,7 +5,7 @@ use crate::test_support::{BODY, PRICE, PaidFixture, signer};
 use hellas_auth::Digest;
 use hellas_channel::model::{bundle::ChannelSetup, offer::*};
 use hellas_channel::work_open::FinalizedSetup;
-use hellas_channel::work_store::{JournalError, WorkStoreError};
+use hellas_channel::work_store::{ChannelStore, WorkStoreError};
 use hellas_kernel::{CoinDelegation, Key, Parties, PartyKeys, Side};
 use std::sync::Arc;
 #[path = "../../../../attestation/tests/fixtures/apple.rs"]
@@ -76,7 +76,6 @@ async fn replay_and_settlement_share_the_jobs_apple_app() {
     };
     let resources = hellas_channel::work_store::SetupResources {
         signer: signer(1),
-        journals: options.journal_root(),
         content: options.content.clone(),
     };
     let peer = hellas_wire::peers::PeerId::from_bytes([7; 32]);
@@ -93,8 +92,18 @@ async fn replay_and_settlement_share_the_jobs_apple_app() {
         record: None,
         funded: false,
     };
-    opening.observe(&live).await.unwrap();
+    let origin = opening.observe(&live).await.unwrap().origin().unwrap();
     drop(opening);
+    // Another process holds the channel, so settlement goes no further than this.
+    let held = ChannelStore::open(
+        &setups,
+        descriptor.channel().clone(),
+        origin,
+        options.content.clone(),
+        &hellas_kernel::Secp256k1Verifier::new(),
+    )
+    .await
+    .unwrap();
 
     let job = Job::fetch(
         hellas_rpc::fetch::FetchTarget::Generic,
@@ -115,13 +124,15 @@ async fn replay_and_settlement_share_the_jobs_apple_app() {
     )
     .unwrap();
     let path = crate::transact::PaidAttemptPath::new(
-        &options.config.chain,
+        &options.config,
         options.provider,
         owner.principal(),
         job.digest(),
     );
     let work = Digest::hash(b"work");
-    let mut attempt = ExecutionAttempt::open_paid(&path, job.input(), PRICE).unwrap();
+    let mut attempt = ExecutionAttempt::open_paid(&path, job.input(), PRICE)
+        .await
+        .unwrap();
     attempt
         .bind_target(ExecutionTarget {
             network,
@@ -134,7 +145,7 @@ async fn replay_and_settlement_share_the_jobs_apple_app() {
     purchase
         .begin(channel_id, setup_id, 1, Digest::hash(b"request"))
         .unwrap();
-    purchase.paid(work).unwrap();
+    purchase.hold(work, crate::transact::PurchaseState::Paid);
     attempt
         .complete(
             work,
@@ -182,16 +193,18 @@ async fn replay_and_settlement_share_the_jobs_apple_app() {
             ),
         )
         .await;
-    // Settlement accepted the provider and went on to the channel journal,
-    // which this fixture leaves out.
+    // Settlement accepted the provider and went on to claim the channel.
     let error = settled.err().unwrap();
-    let ExecutionError::Paid(PaidClientError::Store(WorkStoreError::Journal(
-        JournalError::Missing { directory },
-    ))) = &error
-    else {
-        panic!("{error:?}");
-    };
-    assert!(directory.parent().unwrap().ends_with("client/channels"));
+    assert!(
+        matches!(
+            error,
+            ExecutionError::Paid(PaidClientError::Store(WorkStoreError::Database(
+                hellas_storage::home::DatabaseError::Locked { .. }
+            )))
+        ),
+        "{error:?}"
+    );
+    drop(held);
     assert_eq!(delivered, 1);
     endpoint.close().await;
 }

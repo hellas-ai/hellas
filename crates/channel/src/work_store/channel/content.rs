@@ -1,9 +1,17 @@
 use super::*;
+use crate::content::tree::JobTree;
 use crate::content::{channel_pin, job_tree, read, stage, tree_reservation};
 use hellas_store::content::{
     ContentStore, DiskStore, Error, JobContent, JobId, LocalStore, PinValue, Scope, ScopeKind,
     Target, Tree,
 };
+
+/// The tree that keeps a job's content, before a step that needs it is saved.
+pub(super) struct StagedTree {
+    pub(super) work: Digest,
+    scope: Scope,
+    tree: JobTree,
+}
 
 impl ChannelStore {
     pub(crate) async fn discard_unaccepted_content(
@@ -15,11 +23,9 @@ impl ChannelStore {
         if !self.has_content_scope(work, reservation) {
             return Ok(());
         }
-        if self
-            .state()
-            .job_by_id(work)
-            .is_some_and(|job| job.provider_signature().is_some())
-        {
+        if self.state().job_by_id(work).is_some_and(|job| {
+            job.provider_signature().is_some() || job.authorization.worker != self.state().side()
+        }) {
             return Ok(());
         }
         if let Some(job) = self.state.book.jobs.get_mut(&work) {
@@ -220,70 +226,35 @@ impl ChannelStore {
         Ok(())
     }
 
-    pub(super) fn prepare_record(
+    /// The tree this step has to keep, unless it is the one already kept.
+    pub(super) fn prepare_tree(
         &self,
-        record: &mut ChannelRecord,
-    ) -> Result<Option<(Scope, crate::content::tree::JobTree)>, WorkStoreError> {
-        let (work, transcript, given) = match record {
-            ChannelRecord::JobProposed {
-                authorization,
-                retained_tree,
-                ..
-            } if authorization.retention.should_retain()
-                && authorization.worker != self.state().side =>
+        record: &ChannelRecord,
+    ) -> Result<Option<StagedTree>, WorkStoreError> {
+        let retains = |work: &Digest| {
+            let job = self.state().job_by_id(*work);
+            job.is_some_and(|job| job.authorization().retention.should_retain())
+        };
+        let (work, transcript) = match record {
+            ChannelRecord::JobProposed { authorization, .. }
+                if authorization.retention.should_retain()
+                    && authorization.worker != self.state().side =>
             {
-                (
-                    work_id(self.state().channel(), authorization),
-                    None,
-                    retained_tree,
-                )
+                (work_id(self.state().channel(), authorization), None)
             }
-            ChannelRecord::JobAccepted {
-                work_id,
-                retained_tree,
-                ..
-            } if self
-                .state()
-                .job_by_id(*work_id)
-                .is_some_and(|job| job.authorization().retention.should_retain()) =>
-            {
-                (*work_id, None, retained_tree)
-            }
+            ChannelRecord::JobAccepted { work_id, .. } if retains(work_id) => (*work_id, None),
             ChannelRecord::JobResult {
                 work_id,
                 transcript,
-                retained_tree,
                 ..
-            } if self
-                .state()
-                .job_by_id(*work_id)
-                .is_some_and(|job| job.authorization().retention.should_retain()) =>
-            {
-                (*work_id, Some(&transcript[..]), retained_tree)
-            }
+            } if retains(work_id) => (*work_id, Some(&transcript[..])),
             _ => return Ok(None),
         };
-        if self.state().terminal_by_id(work).is_some() {
-            return Ok(None);
-        }
-        // Earlier-record retries must keep the newer authoritative result tree.
-        if transcript.is_none()
-            && self
-                .state()
-                .job_by_id(work)
-                .is_some_and(|job| job.result().is_some())
+        // A step retried late must not replace the tree that holds the result.
+        let answered = |job: &JobState| job.result().is_some();
+        if self.state().terminal_by_id(work).is_some()
+            || self.state().job_by_id(work).is_some_and(answered)
         {
-            return Ok(None);
-        }
-        if transcript.is_some()
-            && self
-                .state()
-                .job_by_id(work)
-                .is_some_and(|job| job.result().is_some())
-        {
-            if given.is_none() {
-                *given = self.state().retained_roots().get(&work).copied();
-            }
             return Ok(None);
         }
         let (_, scope) = self.invocation_content(work)?;
@@ -291,31 +262,28 @@ impl ChannelStore {
             return Err(Error::Denied.into());
         };
         let tree = job_tree(closure, transcript.map(ContentRef::for_bytes))?;
-        if given.is_some_and(|given| given != tree.root) {
-            return Err(Error::Invalid("retained tree differs from staged closure").into());
+        match self.state().retained_roots().get(&work) {
+            Some(held) if *held == tree.root => Ok(None),
+            Some(_) if transcript.is_none() => Err(ChannelStateError::Conflict {
+                what: "retained content tree",
+            }
+            .into()),
+            _ => Ok(Some(StagedTree { work, scope, tree })),
         }
-        *given = Some(tree.root);
-        if self.state().retained_roots().get(&work) == Some(&tree.root) {
-            return Ok(None);
-        }
-        Ok(Some((scope, tree)))
     }
 
-    pub(super) async fn stage_record(
+    pub(super) async fn stage_tree(
         &self,
         record: &ChannelRecord,
-        prepared: Option<(Scope, crate::content::tree::JobTree)>,
-    ) -> Result<(), WorkStoreError> {
-        let Some((scope, tree)) = prepared else {
-            return Ok(());
-        };
+        staged: &StagedTree,
+    ) -> Result<ContentRef, WorkStoreError> {
         if let ChannelRecord::JobResult { transcript, .. } = record {
-            stage(&self.content, &scope, transcript).await?;
+            stage(&self.content, &staged.scope, transcript).await?;
         }
-        for (_, bytes) in &tree.objects {
-            stage(&self.content, &scope, bytes).await?;
+        for (_, bytes) in &staged.tree.objects {
+            stage(&self.content, &staged.scope, bytes).await?;
         }
-        Ok(())
+        Ok(staged.tree.root)
     }
 
     fn proposal_pin(&self, work: Digest) -> bool {
@@ -324,11 +292,11 @@ impl ChannelStore {
         })
     }
 
-    pub(crate) async fn reconcile_content(
+    /// Pins the content the state names, and lets go of the rest.
+    pub(super) async fn reconcile_content(
         &mut self,
         recovering: bool,
     ) -> Result<(), WorkStoreError> {
-        self.check_authority()?;
         let channel = self.state().channel().id();
         let existing =
             hellas_store::content::owner_pins(&self.content, &format!("channel/{channel}/"))

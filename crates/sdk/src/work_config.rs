@@ -11,7 +11,7 @@ type Result<T> = std::result::Result<T, WorkConfigError>;
 use hellas_chain::chain_dir::ChainDir;
 use hellas_chain::genesis::{ChainProfile, CustomChainFile};
 
-/// One process chain, where its journals live, and the home database that
+/// One process chain, where its attempts live, and the home database that
 /// keeps its channels' openings. How often channels are read and how old a
 /// read may be are the channel crate's, derived from the kernel's response
 /// window, not settings.

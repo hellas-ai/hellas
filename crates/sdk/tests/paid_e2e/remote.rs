@@ -19,7 +19,6 @@ pub(super) struct Source {
     pub connections: Arc<AtomicUsize>,
     /// Latency injected into source selection only.
     pub delay: std::time::Duration,
-    observation_gate: Arc<std::sync::Mutex<Option<ObservationGate>>>,
 }
 
 impl Source {
@@ -45,17 +44,6 @@ impl Source {
         }
         Ok(block)
     }
-}
-
-// A retained opener takes one proof read to select its channel, one for its
-// completed setup, then one for the channel's initial observation; the gate
-// holds every read from the third on.
-#[derive(Clone)]
-struct ObservationGate {
-    reads: Arc<AtomicUsize>,
-    first_blocked: Arc<AtomicUsize>,
-    entered: Arc<tokio::sync::Semaphore>,
-    release: Arc<tokio::sync::Semaphore>,
 }
 
 macro_rules! forward {
@@ -151,20 +139,6 @@ impl hellas_chain::LightClient for Source {
         request: hellas_rpc::pb::chain::GetObjectProofsRequest,
     ) -> Result<hellas_rpc::pb::chain::GetObjectProofsResponse, QueryError> {
         self.attempts.fetch_add(1, Ordering::SeqCst);
-        let gate = self.observation_gate.lock().unwrap().clone();
-        if let Some(gate) = gate {
-            let read = gate.reads.fetch_add(1, Ordering::SeqCst) + 1;
-            if read >= 3 {
-                let _ = gate.first_blocked.compare_exchange(
-                    0,
-                    read,
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                );
-                gate.entered.add_permits(1);
-                let _ = gate.release.acquire().await;
-            }
-        }
         if self.unavailable.load(Ordering::SeqCst) {
             // Before the owner index has applied its first block, a holdings
             // request succeeds with no snapshot.
@@ -248,7 +222,6 @@ impl Relays {
             forged: Arc::new(AtomicBool::new(false)),
             connections: Arc::new(AtomicUsize::new(0)),
             delay,
-            observation_gate: Default::default(),
         };
         let (disconnect, _) = tokio::sync::watch::channel(0);
         let closing = hellas_chain::test_support::closing::Closing::default();
@@ -352,7 +325,7 @@ impl Drop for Relays {
 
 /// Source selection must agree with the caller's own height guard.
 ///
-/// A peer that authenticates promptly but is behind the retained journal is
+/// A peer that authenticates promptly but is behind the retained channel is
 /// refused, because the caller's guard would reject its state anyway and a
 /// reconnect policy that keeps choosing it never recovers while healthy peers
 /// sit configured beside it. The same peers are selected once they can serve
@@ -371,7 +344,7 @@ pub(super) async fn stale_source_selection(runtime: commonware_runtime::tokio::C
     devnet.seal().await;
     devnet.seal().await;
     let mut relays = Relays::start(&devnet).await;
-    let mut config = work_config(&devnet, root.path().join("journal"));
+    let mut config = work_config(&devnet, root.path().join("attempts"));
     config.chain = config.chain.with_validators(relays.urls.clone()).unwrap();
     let tip = devnet.height();
     assert!(tip > 1, "the fixture finalizes more than one block");
@@ -383,11 +356,11 @@ pub(super) async fn stale_source_selection(runtime: commonware_runtime::tokio::C
             connect_within(&config, Duration::from_millis(300), tip).await,
             Err(QueryError::ReadUnavailableTimeout { .. })
         ),
-        "a responsive source below the journal height is not selected"
+        "a responsive source below the required height is not selected"
     );
     let selected = connect_within(&config, Duration::from_secs(5), behind)
         .await
-        .expect("a source that serves the journal height is selected");
+        .expect("a source that serves the required height is selected");
     assert_eq!(
         selected.get_latest_block().await.unwrap().unwrap().height,
         tip
@@ -438,7 +411,7 @@ fn finalized_waits_share_a_replacement_at_the_last_verified_height() {
             .store(true, Ordering::SeqCst);
         // One route accepts TCP but never completes the WebSocket handshake.
         let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut config = work_config(&devnet, root.path().join("journal"));
+        let mut config = work_config(&devnet, root.path().join("attempts"));
         config.chain = config
             .chain
             .with_validators(vec![
@@ -562,7 +535,7 @@ fn a_read_refused_by_a_closing_source_moves_with_its_subscription() {
         devnet.seal().await;
         let mut closing = Relays::start(&devnet).await;
         let mut current = Relays::start(&devnet).await;
-        let mut config = work_config(&devnet, root.path().join("journal"));
+        let mut config = work_config(&devnet, root.path().join("attempts"));
         config.chain = config
             .chain
             .with_validators(vec![closing.urls[0].clone()])
@@ -652,21 +625,14 @@ fn a_paid_open_at_height_two_succeeds_when_blocks_arrive() {
     });
 }
 
-/// Paid startup establishes the retained journal's height floor before it
-/// selects a source. A fast validator below that floor is skipped in favour
-/// of a slower configured validator that is current, because recovery's own
-/// reads would refuse the stale one anyway.
-///
-/// The opening is not the only retained floor: a completed one
-/// stops advancing while the channel journal it mounted keeps observing.
-/// A source that satisfies the setup floor can therefore be behind the
-/// channel cursor by the time the channel is mounted, and startup must
-/// reselect at that cursor rather than keep the fast stale source.
+/// A retained channel refuses a read older than the last block it was read
+/// at. Paid startup therefore never asks a fast validator that is past the
+/// opening's block but behind the channel's, and waits for a slower current one.
 pub(super) async fn paid_startup_uses_the_retained_floor(
     runtime: commonware_runtime::tokio::Context,
 ) {
     let mut case = paid_fixture(runtime).await;
-    // Retain a complete channel journal through the real opening path.
+    // Retain a channel through the real opening path.
     let mut session = sealing_while(
         &mut case.devnet,
         Duration::from_millis(100),
@@ -683,19 +649,19 @@ pub(super) async fn paid_startup_uses_the_retained_floor(
     .unwrap();
     let setup_id = session.setup_id();
     // The opening stops at the height that completed the handshake;
-    // the channel journal continues to observe. Seal well past that setup
-    // floor so the two retained cursors separate before the restart.
+    // the channel continues to observe. Seal well past that height so the two
+    // separate before the restart.
     let setup_height = case.devnet.height();
     assert!(
         setup_height < 50,
-        "the setup floor stays below the stale relay's replay height",
+        "the opening stays below the stale relay's height",
     );
     case.devnet.seal_through(100).await;
-    // The retained channel journal observes the sealed blocks.
+    // The retained channel observes the sealed blocks.
     while session
         .with_state(|state| state.cursor().0)
         .await
-        .expect("the session journal is readable")
+        .expect("the session's channel is readable")
         < 80
     {
         hellas_channel::test_support::context()
@@ -705,10 +671,8 @@ pub(super) async fn paid_startup_uses_the_retained_floor(
     session.shutdown().await;
     drop(session);
 
-    // The fast relays are above the setup floor but below the channel
-    // cursor; the current relays take longer to report their identity, so
-    // selection must reject the fast ones on height, first at the setup
-    // floor and then again at the mounted channel's cursor.
+    // The fast relays are past the opening's block but behind the channel's;
+    // the current relays take longer to report their identity.
     let mut stale = Relays::start_at(&case.devnet, 50, Duration::ZERO).await;
     let mut current = Relays::start_at(&case.devnet, 0, Duration::from_millis(200)).await;
     let mut options = case.options.clone();
@@ -741,8 +705,13 @@ pub(super) async fn paid_startup_uses_the_retained_floor(
         ),
     )
     .await
-    .expect("startup selects a source that serves the retained journal");
+    .expect("startup selects a source that serves the retained channel");
     assert_eq!(session.setup_id(), setup_id);
+    assert_eq!(
+        stale.source.attempts.load(Ordering::SeqCst),
+        0,
+        "a source behind the channel is never asked about it"
+    );
     session.shutdown().await;
     drop(session);
 
@@ -769,7 +738,7 @@ pub(super) async fn proofs(runtime: commonware_runtime::tokio::Context) {
     .await;
     devnet.seal().await;
     let mut relays = Relays::start(&devnet).await;
-    let mut config = work_config(&devnet, root.path().join("journal"));
+    let mut config = work_config(&devnet, root.path().join("attempts"));
     config.chain = config.chain.with_validators(relays.urls.clone()).unwrap();
     let client = connect_within(&config, Duration::from_secs(5), 0)
         .await
@@ -902,7 +871,7 @@ pub(super) async fn proofs(runtime: commonware_runtime::tokio::Context) {
     assert_eq!(
         unfloored.block().height,
         latest.snapshot.height,
-        "the live certified root really proves absence before applying the journal floor"
+        "the live certified root really proves absence before applying the height floor"
     );
     let behind = hellas_chain::WorkBlocks::new(client.clone())
         .with_min_height(latest.snapshot.height + 1)
@@ -994,11 +963,21 @@ pub(super) async fn proofs(runtime: commonware_runtime::tokio::Context) {
     devnet.shutdown().await;
 }
 
-pub(super) async fn opening_cancellation_releases_the_mounted_client_journal(
+pub(super) async fn a_cancelled_opening_releases_its_channel(
     runtime: commonware_runtime::tokio::Context,
 ) {
-    use hellas_channel::work_store::{ChannelStore, WorkStoreError, journal::JournalError};
+    use hellas_storage::home::DatabaseError;
     let mut case = paid_fixture(runtime).await;
+    let retained = |options: &PaidWorkOptions| {
+        PaidWorkSession::open(
+            options.clone(),
+            case.endpoint.clone(),
+            client_settlement(),
+            case.owner.clone(),
+            SessionOpenMode::Retained,
+            SessionFundingOptions::default(),
+        )
+    };
     let mut session = sealing_while(
         &mut case.devnet,
         Duration::from_millis(100),
@@ -1013,113 +992,49 @@ pub(super) async fn opening_cancellation_releases_the_mounted_client_journal(
     )
     .await
     .unwrap();
-    let descriptor = session.descriptor().clone();
-    // Reopening against a replayed tip must anchor nothing new, so every
-    // retained journal has to stop at that tip: halt the chain for this part.
+    let setup_id = session.setup_id();
+    // A channel becomes ready only on a block newer than its last one, so with
+    // the chain halted an opening goes no further than its initial observation.
     case.devnet.stop_certifying().await;
     let height = case.devnet.height();
-    async {
-        while session.with_state(|state| state.cursor().0).await.unwrap() < height {
-            hellas_channel::test_support::context()
-                .sleep(hellas_channel::work::OBSERVATION_SETUP_POLL)
-                .await;
-        }
+    while session.with_state(|state| state.cursor().0).await.unwrap() < height {
+        hellas_channel::test_support::context()
+            .sleep(hellas_channel::work::OBSERVATION_SETUP_POLL)
+            .await;
     }
-    .await;
-    let expected = session
-        .with_state(|state| state.checkpoint())
-        .await
-        .unwrap();
+    let expected = session.with_state(Clone::clone).await.unwrap();
     session.shutdown().await;
     drop(session);
-    case.relays
-        .source
-        .archive_replay
-        .store(height, Ordering::SeqCst);
-    case.relays
-        .source
-        .applied_replay
-        .store(height, Ordering::SeqCst);
-    {
-        let options = case.options.clone();
-        let gate = ObservationGate {
-            reads: Arc::new(AtomicUsize::new(0)),
-            first_blocked: Arc::new(AtomicUsize::new(0)),
-            entered: Arc::new(tokio::sync::Semaphore::new(0)),
-            release: Arc::new(tokio::sync::Semaphore::new(0)),
-        };
-        *case.relays.source.observation_gate.lock().unwrap() = Some(gate.clone());
-        let mut opening = Box::pin(PaidWorkSession::open(
-            options,
-            case.endpoint.clone(),
-            client_settlement(),
-            case.owner.clone(),
-            SessionOpenMode::Retained,
-            SessionFundingOptions::default(),
-        ));
-        async {
-            tokio::select! {
-                result = &mut opening => panic!("opening ended before initial observation: {:?}; applied reads {}, first blocked {}", result.err(), gate.reads.load(Ordering::SeqCst), gate.first_blocked.load(Ordering::SeqCst)),
-                permit = gate.entered.acquire() => permit.unwrap().forget(),
-            }
-        }.await;
-        assert_eq!(
-            gate.first_blocked.load(Ordering::SeqCst),
-            3,
-            "the read after the mount is the channel's initial observation"
-        );
-        assert!(matches!(
-            ChannelStore::recover(
-                &case.options.journal_root(),
-                descriptor.channel().clone(),
-                hellas_kernel::Side::A,
-                case.options.content.clone(),
-                &hellas_kernel::Secp256k1Verifier::new()
-            )
-            .await,
-            Err(WorkStoreError::Journal(JournalError::Locked { .. }))
-        ));
-        drop(opening);
-        let mut recovered = ChannelStore::recover(
-            &case.options.journal_root(),
-            descriptor.channel().clone(),
-            hellas_kernel::Side::A,
-            case.options.content.clone(),
-            &hellas_kernel::Secp256k1Verifier::new(),
-        )
-        .await
+    let lease = std::fs::read_dir(case.options.config.database.home().join("locks"))
         .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .find(|name| name.starts_with("channel-client-"))
         .unwrap();
-        assert_eq!(recovered.state().checkpoint(), expected);
-        assert_eq!(
-            gate.release.available_permits(),
-            0,
-            "the network gate is still blocked during canonical reopen"
-        );
-        recovered.close().await.unwrap();
-        drop(recovered);
-        *case.relays.source.observation_gate.lock().unwrap() = None;
-        gate.release.close();
-        case.relays.source.archive_replay.store(0, Ordering::SeqCst);
-        case.relays.source.applied_replay.store(0, Ordering::SeqCst);
-        case.devnet.keep_certifying();
-        let mut reopened = PaidWorkSession::open(
-            case.options.clone(),
-            case.endpoint.clone(),
-            client_settlement(),
-            case.owner.clone(),
-            SessionOpenMode::Retained,
-            SessionFundingOptions::default(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            reopened.descriptor().channel().id(),
-            descriptor.channel().id()
-        );
-        reopened.shutdown().await;
-        drop(reopened);
+    {
+        let mut opening = Box::pin(retained(&case.options));
+        // The opening stands still while its claim is tried, so this cannot take
+        // the channel from under it.
+        while !matches!(
+            case.options
+                .config
+                .database
+                .lease(lease.trim_end_matches(".lock")),
+            Err(DatabaseError::Locked { .. })
+        ) {
+            tokio::select! {
+                result = &mut opening => panic!("the opening ended: {:?}", result.err()),
+                () = hellas_channel::test_support::context().sleep(Duration::from_millis(5)) => {}
+            }
+        }
     }
+    let released = claim(&case.options, setup_id).await.unwrap();
+    assert_eq!(released.state(), &expected);
+    drop(released);
+    case.devnet.keep_certifying();
+    let mut reopened = retained(&case.options).await.unwrap();
+    assert_eq!(reopened.setup_id(), setup_id);
+    reopened.shutdown().await;
+    drop(reopened);
     case.endpoint.close().await;
     case.provider.shutdown().await.unwrap();
     case.provider_content.close().await;

@@ -286,7 +286,6 @@ crate::test_support::PRICE, hellas_rpc::FetchContract::http().unwrap(), "openai"
                 on_output.lock().unwrap().push(None);
                 Ok(())
             })),
-            ..Default::default()
         };
         let result = crate::transact::transact(&mut session, &job, &ProducerSigningKey::from_secret_bytes([1; 32]).unwrap(), options).await.unwrap();
         assert_eq!(received_hints.try_recv().unwrap(), hints.encode());

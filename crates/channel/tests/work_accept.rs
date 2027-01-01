@@ -1,7 +1,7 @@
 //! The bilateral acceptance exchange: what each side has on its disk
 //! before it releases a signature, and what it answers when it will not.
 //!
-//! Replay reopens the actual journals after releasing their writers;
+//! A restart reopens the actual channels after releasing them;
 //! abrupt process-loss coverage is in the SDK lifecycle target. The happy
 //! path runs over a real multiplexed
 //! transport, so the request is framed, routed by method id, decoded,
@@ -66,13 +66,12 @@ fn ready_with_descriptor(descriptor: WorkChannelDescriptor) -> ReadyChannel {
 async fn store(root: &std::path::Path, role: hellas_kernel::Side) -> ChannelStore {
     let content = hellas_channel::test_support::channel::content_store(root).await;
     let location = StoreLocation::for_test(root);
-    let store = match ChannelStore::open(
+    let store = match hellas_channel::test_support::channel::open_channel(
         &location,
         ready().channel().clone(),
         role,
         origin(),
         content.clone(),
-        &Secp256k1Verifier::new(),
     )
     .await
     {
@@ -114,8 +113,8 @@ fn provider_from_store(store: ChannelStore) -> WorkService {
     WorkService::new(context(), endpoint)
 }
 
-// In-process replay must finish SQLite pool shutdown before opening another
-// writer. This changes no journal records; process-loss tests use SIGKILL.
+// The channel must be released before the same process opens it again.
+// This changes no rows; process-loss tests use SIGKILL.
 async fn close_client(endpoint: &mut impl hellas_channel::work::ClientChannel) {
     endpoint
         .client()
@@ -441,7 +440,7 @@ async fn one_observer_per_endpoint_wakes_both_lanes_on_a_duplex_connection() {
 async fn an_accepted_exchange_leaves_both_signatures_on_both_disks() {
     let client_root = temp();
     let provider_root = temp();
-    // Open both journals before stamping the fixed observations.
+    // Open both channels before stamping the fixed observations.
     let provider_store = store_at_cursor(provider_root.path(), hellas_kernel::Side::B).await;
     let content = hellas_channel::test_support::channel::program_content().await;
     let mut endpoint = client_endpoint(client_root.path()).await;
@@ -462,7 +461,7 @@ async fn an_accepted_exchange_leaves_both_signatures_on_both_disks() {
         panic!("the fixture exchange completes: {accepted:?}");
     };
 
-    // Both endpoints let go of their journals before anything reopens
+    // Both endpoints let go of their channels before anything reopens
     // them: the exclusive lock is the store's, and a live server still
     // holds one.
     close_client(&mut endpoint).await;
@@ -489,7 +488,7 @@ async fn an_accepted_exchange_leaves_both_signatures_on_both_disks() {
         ("provider", provider_store.state()),
     ] {
         let Some(job) = state.jobs().next() else {
-            panic!("the {side} journal holds the accepted job");
+            panic!("the {side} store holds the accepted job");
         };
         assert_eq!(job.work_id(), work_id, "{side} names the same job");
         assert_eq!(job.phase(), JobPhase::Accepted, "{side} is accepted");
@@ -561,8 +560,8 @@ async fn a_retained_compute_proposal_resumes_after_an_interrupted_preacceptance_
     close_client(&mut endpoint).await;
     drop(endpoint);
 
-    // The reopened journal can rebuild the exact upload closure from its
-    // own store, so the same signed proposal is retryable.
+    // The reopened channel can rebuild the exact upload closure from its
+    // own content store, so the same signed proposal is retryable.
     let store = store_at_cursor(client_root.path(), hellas_kernel::Side::A).await;
     let content = store
         .recoverable_content(id)
@@ -641,13 +640,12 @@ async fn a_missing_retained_proposal_root_blocks_recovery_and_collection() {
     )
     .unwrap();
     let content = hellas_channel::test_support::channel::content_store(root.path()).await;
-    let recovered = ChannelStore::open(
+    let recovered = hellas_channel::test_support::channel::open_channel(
         &hellas_private::StoreLocation::for_test(root.path()),
         ready().channel().clone(),
         hellas_kernel::Side::A,
         origin(),
         content.clone(),
-        &Secp256k1Verifier::new(),
     )
     .await;
     assert!(matches!(
@@ -662,10 +660,10 @@ async fn a_missing_retained_proposal_root_blocks_recovery_and_collection() {
     ));
 }
 
-/// A journaled proposal whose body did not survive replay must not occupy
+/// A committed proposal whose body did not survive a restart must not occupy
 /// the channel's one proposal slot forever.
 ///
-/// Ephemeral input is never written to the journal, so metadata-only
+/// Ephemeral input is never written to disk, so metadata-only
 /// recovery cannot rebuild the request. The job stays half-signed — a late
 /// acceptance is still evidence — but the durable exchange marker is
 /// released, and the next proposal takes a strictly higher nonce rather
@@ -717,7 +715,7 @@ async fn an_unreconstructable_proposal_releases_the_channel_for_a_fresh_nonce() 
     close_client(&mut endpoint).await;
     drop(endpoint);
 
-    // Metadata-only replay: the authorization survives, the body does not.
+    // Metadata-only reopening: the authorization survives, the body does not.
     let store = hellas_channel::test_support::channel::store_at(
         root.path(),
         &ready,
@@ -814,7 +812,7 @@ async fn one_channel_has_one_cursor_driver_whatever_a_second_caller_names() {
     );
     assert!(
         service.with_state(|state| state.cursor().0).await.is_ok(),
-        "and the one driver does not strand brief journal work",
+        "and the one driver does not strand brief store work",
     );
     drop(held);
     assert!(
@@ -839,7 +837,7 @@ fn the_service_catalogue_names_the_work_service() {
 // ── What the client puts on its disk, and when ────────────────────────
 
 #[tokio::test]
-async fn a_client_journals_its_signature_before_the_request_leaves() {
+async fn a_client_commits_its_signature_before_the_request_leaves() {
     let root = temp();
     let mut endpoint = client_endpoint(root.path()).await;
     let Ok(request) = endpoint
@@ -857,7 +855,7 @@ async fn a_client_journals_its_signature_before_the_request_leaves() {
 
     let reopened = store(root.path(), hellas_kernel::Side::A).await;
     let Some(job) = reopened.state().jobs().next() else {
-        panic!("the journal holds the proposal the caller was handed");
+        panic!("the store holds the proposal the caller was handed");
     };
     assert_eq!(job.phase(), JobPhase::HalfSigned);
     assert_eq!(
@@ -868,7 +866,7 @@ async fn a_client_journals_its_signature_before_the_request_leaves() {
     assert_eq!(job.authorization().encode(), request.authorization);
     assert!(
         job.prepared_input().is_empty(),
-        "replay keeps only retained references until the body is used"
+        "reopening keeps only retained references until the body is used"
     );
     assert_eq!(
         hellas_rpc::protocol::content::encode_reference(hellas_channel::model::work::rpc_content(
@@ -971,10 +969,10 @@ async fn a_retained_proposal_survives_restart_expiry_and_policy_change() {
     let response = accept_seeded(&provider_service, &first).await;
     {
         let mut client = endpoint.client().await.unwrap();
-        let mut journal = client.store().await.unwrap();
-        let content = journal.content_store();
+        let mut store = client.store().await.unwrap();
+        let content = store.content_store();
         let before = content.stats().unwrap();
-        journal.close().await.unwrap();
+        store.close().await.unwrap();
         assert_eq!(
             content.stats().unwrap().outstanding,
             before.outstanding,
@@ -982,7 +980,7 @@ async fn a_retained_proposal_survives_restart_expiry_and_policy_change() {
         );
     }
     close_client(&mut endpoint).await;
-    drop(endpoint); // The provider response was lost before journaling.
+    drop(endpoint); // The provider response was lost before committing.
 
     let mut policy = work_policy();
     policy.admissions[0] =
@@ -1264,7 +1262,7 @@ async fn a_lost_reply_blocks_new_nonces_across_restart_and_malformed_replies() {
     close_client(&mut endpoint).await;
     drop(endpoint);
     let mut reopened = client_endpoint(root.path()).await;
-    // The retained share is journaled before the request can leave; replay
+    // The retained share is committed before the request can leave; reopening
     // preserves the uncertain exchange until retry or a conclusive response.
     assert_eq!(
         reopened
@@ -1544,14 +1542,14 @@ async fn the_co_signature_is_on_the_disk_before_it_is_answered() {
 
     let reopened = store(root.path(), hellas_kernel::Side::B).await;
     let Some(job) = reopened.state().jobs().next() else {
-        panic!("the journal holds the job it answered for");
+        panic!("the store holds the job it answered for");
     };
     assert_eq!(job.phase(), JobPhase::Accepted);
     assert_eq!(job.provider_signature(), Some(signature));
 }
 
 #[tokio::test]
-async fn nothing_is_journaled_for_a_proposal_that_is_refused() {
+async fn nothing_is_committed_for_a_proposal_that_is_refused() {
     let root = temp();
     let endpoint = provider_service(root.path()).await;
     let before = endpoint
@@ -1588,17 +1586,17 @@ async fn nothing_is_journaled_for_a_proposal_that_is_refused() {
     );
 }
 
-/// A proposal the journal's own rules would take, refused by the rules
+/// A proposal the store's own rules would take, refused by the rules
 /// that run before it.
 ///
 /// `apply_proposed` checks the channel, the bundle digest, the client
 /// signature, and the nonce. It does not check the price, the policy
-/// digest, or the deadline order, because nothing in a journal knows
+/// digest, or the deadline order, because nothing in the store knows
 /// what a policy fixed. So this is the case that separates the two: with
-/// the acceptance checks removed, these bytes are journaled, credited,
+/// the acceptance checks removed, these bytes are committed, credited,
 /// and co-signed.
 #[tokio::test]
-async fn a_price_the_policy_does_not_fix_is_refused_before_anything_is_journaled() {
+async fn a_price_the_policy_does_not_fix_is_refused_before_anything_is_committed() {
     let root = temp();
     let endpoint = provider_service(root.path()).await;
     let mut overpriced = authorization(1, 1);
@@ -1653,7 +1651,7 @@ async fn a_retry_after_the_deadline_still_returns_the_retained_signature() {
             None,
         )
         .await
-        .expect("the client journals its proposal");
+        .expect("the client stores its proposal");
     let endpoint = provider_service(root.path()).await;
     let first = accepted_signature(&accept_seeded(&endpoint, &request).await);
     close_provider(endpoint).await;
@@ -1668,7 +1666,7 @@ async fn a_retry_after_the_deadline_still_returns_the_retained_signature() {
     )
     .await;
     let service = WorkService::close_only(context(), CloseEndpoint::new(late, provider()).unwrap());
-    let checkpoint = service.with_state(Channel::checkpoint).await.unwrap();
+    let before = service.with_state(Channel::clone).await.unwrap();
     let mut caller = client_endpoint(client_root.path()).await;
     assert_eq!(
         phase_of(caller.client().await.unwrap().state()),
@@ -1702,10 +1700,7 @@ async fn a_retry_after_the_deadline_still_returns_the_retained_signature() {
         "an answer already given is not unsaid by a passing height",
     );
     assert_eq!(accept_uploaded_service(&service, &resumed).await, again);
-    assert_eq!(
-        service.with_state(Channel::checkpoint).await.unwrap(),
-        checkpoint
-    );
+    assert_eq!(service.with_state(Channel::clone).await.unwrap(), before);
     assert_eq!(
         caller
             .client()
@@ -1745,7 +1740,7 @@ async fn a_retry_after_the_deadline_still_returns_the_retained_signature() {
         .unwrap();
     let service =
         WorkService::close_only(context(), CloseEndpoint::new(ended, provider()).unwrap());
-    let checkpoint = service.with_state(Channel::checkpoint).await.unwrap();
+    let before = service.with_state(Channel::clone).await.unwrap();
     assert_eq!(
         refusal_code(&service.accept(&forged, None).await.unwrap()),
         WorkRefusalCode::Invalid
@@ -1754,16 +1749,13 @@ async fn a_retry_after_the_deadline_still_returns_the_retained_signature() {
         refusal_code(&service.accept(&resumed, None).await.unwrap()),
         WorkRefusalCode::Conflict
     );
-    assert_eq!(
-        service.with_state(Channel::checkpoint).await.unwrap(),
-        checkpoint
-    );
+    assert_eq!(service.with_state(Channel::clone).await.unwrap(), before);
 }
 
 #[tokio::test]
 async fn a_crash_between_the_two_commits_co_signs_on_retry() {
     let root = temp();
-    // A provider that journaled the proposal and died before signing.
+    // A provider that committed the proposal and died before signing.
     let mut store = store_at_cursor(root.path(), hellas_kernel::Side::B).await;
     let authorization = authorization(1, 1);
     let signature = client().sign(ready().channel().job_consent(
@@ -1773,12 +1765,9 @@ async fn a_crash_between_the_two_commits_co_signs_on_retry() {
     hellas_channel::test_support::channel::commit(
         &mut store,
         ChannelRecord::JobProposed {
-            selection: None,
             authorization,
             client_signature: signature,
             prepared_input: bundle_bytes(1).into(),
-
-            retained_tree: None,
         },
     )
     .await;
@@ -1904,7 +1893,7 @@ async fn expired_upload_returns_the_typed_refusal_and_preserves_the_signed_propo
             .ends_with(&format!("/proposal/{id}"))
     );
     // Clear the resumed exchange through the same real expired provider, then
-    // reopen the journal to prove the refusal was durable without abandonment.
+    // reopen the store to prove the refusal was durable without abandonment.
     let response = service.accept(&signed, None).await.unwrap();
     assert!(matches!(
         endpoint.client().await.unwrap().accepted(&response).await,
@@ -1972,7 +1961,7 @@ async fn an_authorization_past_its_acceptance_deadline_expires() {
         context(),
         CloseEndpoint::new(store(root.path(), hellas_kernel::Side::B).await, provider()).unwrap(),
     );
-    let checkpoint = service.with_state(Channel::checkpoint).await.unwrap();
+    let before = service.with_state(Channel::clone).await.unwrap();
     let expired = signed_request(1, 1);
     assert_eq!(
         refusal_code(&service.accept(&expired, None).await.unwrap()),
@@ -2004,10 +1993,7 @@ async fn an_authorization_past_its_acceptance_deadline_expires() {
         refusal_code(&accept_uploaded_service(&service, &fresh).await),
         WorkRefusalCode::NotReady
     );
-    assert_eq!(
-        service.with_state(Channel::checkpoint).await.unwrap(),
-        checkpoint
-    );
+    assert_eq!(service.with_state(Channel::clone).await.unwrap(), before);
 }
 
 #[tokio::test]
@@ -2036,7 +2022,7 @@ async fn a_bundle_that_is_not_the_committed_one_is_invalid() {
 /// The digest binding is not the same rule as the envelope: a client is
 /// free to commit to whatever it likes, and what makes a proposal
 /// runnable is that the committed graph fits inside the bounds both
-/// parties fixed. Nothing in a journal can see that.
+/// parties fixed. Nothing in the store can see that.
 fn overlong_bundle() -> PreparedInvocation {
     let mut input = bundle(1);
     let mut plan = hellas_channel::test_support::channel::plan();
@@ -2187,46 +2173,31 @@ async fn a_proposal_cannot_name_a_different_payload_at_the_current_height() {
 
 #[tokio::test]
 async fn a_recovered_worker_accepts_the_opening_anchor_and_refuses_the_preceding_block() {
-    use hellas_channel::test_support::channel::{anchor_at, content_store};
+    use hellas_channel::test_support::channel::{anchor_at, content_store, open_channel};
     use hellas_kernel::Side;
 
     let root = temp();
     let location = StoreLocation::for_test(root.path());
     let opened = CURSOR - 1;
-    let content = content_store(root.path()).await;
-    let mut journal = ChannelStore::open(
-        &location,
-        ready().channel().clone(),
-        Side::B,
-        SetupOrigin {
+    let open = async || {
+        let content = content_store(root.path()).await;
+        let channel = ready().channel().clone();
+        let origin = SetupOrigin {
             height: opened,
             payload: payload_at(opened),
             ..origin()
-        },
-        content.clone(),
-        &Secp256k1Verifier::new(),
-    )
-    .await
-    .unwrap();
-    content.finish_recovery().await.unwrap();
-    advance(&mut journal, CURSOR).await;
-    journal.rotate().await.unwrap();
-    journal.close().await.unwrap();
-    content.close().await;
-    drop(journal);
+        };
+        let store = open_channel(&location, channel, Side::B, origin, content.clone()).await;
+        content.finish_recovery().await.unwrap();
+        store.unwrap()
+    };
+    let mut store = open().await;
+    advance(&mut store, CURSOR).await;
+    store.close().await.unwrap();
+    store.content_store().close().await;
+    drop(store);
 
-    let content = content_store(root.path()).await;
-    let recovered = ChannelStore::recover(
-        &location,
-        ready().channel().clone(),
-        Side::B,
-        content.clone(),
-        &Secp256k1Verifier::new(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    content.finish_recovery().await.unwrap();
+    let recovered = open().await;
     let worker = WorkService::new(context(), endpoint(ready(), recovered, provider()).unwrap());
     let before = signed_request_with(1, 1, anchor_at(opened - 1));
     let at_open = signed_request_with(1, 1, anchor_at(opened));
@@ -2316,7 +2287,7 @@ async fn an_endpoint_needs_its_own_store_settlement_role_and_key() {
     );
     assert!(
         matches!(wrong_role, Err(EndpointError::WrongKey { .. })),
-        "a client journal is not a provider endpoint, got {wrong_role:?}",
+        "a client store is not a provider endpoint, got {wrong_role:?}",
     );
 
     let other = temp();
@@ -2345,13 +2316,12 @@ async fn an_endpoint_needs_its_own_store_settlement_role_and_key() {
         ..origin()
     };
     let location = StoreLocation::for_test(fourth.path());
-    let Ok(other_store) = ChannelStore::open(
+    let Ok(other_store) = hellas_channel::test_support::channel::open_channel(
         &location,
         elsewhere,
         hellas_kernel::Side::B,
         other_origin,
         hellas_channel::test_support::channel::content_store(fourth.path()).await,
-        &Secp256k1Verifier::new(),
     )
     .await
     else {
@@ -2360,7 +2330,7 @@ async fn an_endpoint_needs_its_own_store_settlement_role_and_key() {
     let wrong_channel = endpoint(ready(), other_store, provider());
     assert!(
         matches!(wrong_channel, Err(EndpointError::WrongChannel)),
-        "another channel's journal is not this channel's, got {wrong_channel:?}",
+        "another channel's store is not this channel's, got {wrong_channel:?}",
     );
 
     let fifth = temp();
@@ -2523,7 +2493,7 @@ async fn shared_client_can_follow_blocks_while_waiting_for_provider_acceptance()
 async fn managed_observers_start_closed_and_repeated_tip_cannot_restore_suspended_admission() {
     let client_root = temp();
     let provider_root = temp();
-    // The journals are caught up, but neither managed source has published readiness yet.
+    // The stores are caught up, but neither managed source has published readiness yet.
     let provider_store = store_at_cursor(provider_root.path(), hellas_kernel::Side::B).await;
     let mut client = ClientService::new(context(), raw_client_endpoint(client_root.path()).await);
     let provider = provider_from_store(provider_store);

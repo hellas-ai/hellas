@@ -32,6 +32,7 @@ use hellas_rpc::protocol::invocation::{
     PreparedInvocation, compute, output,
 };
 use hellas_rpc::{Assurance, JsonBytes, OutputEventEnvelope, ProgramManifest};
+use hellas_storage::{Transaction as _, home::HomeDatabase};
 
 pub const HORIZON: u64 = 500;
 pub const PRICE: u64 = 10;
@@ -193,7 +194,7 @@ pub async fn refresh(
         .expect("a fresh read restores provider admission");
 }
 
-/// Moves the journal's cursor to `height` with one fresh certified read of
+/// Moves the channel's cursor to `height` with one fresh certified read of
 /// the live, uncontested fixture channel, through the production observer.
 pub async fn advance(store: &mut crate::work_store::ChannelStore, height: u64) {
     if store.state().cursor().0 >= height {
@@ -663,7 +664,7 @@ pub async fn client_service(
     service
 }
 
-/// The host restores every journal before calling finish_recovery.
+/// The host reopens every channel before calling finish_recovery.
 pub async fn content_store(root: &std::path::Path) -> hellas_store::content::DiskStore {
     hellas_store::content::DiskStore::open(
         hellas_private::StoreLocation::for_test(root).child("content"),
@@ -675,6 +676,25 @@ pub async fn content_store(root: &std::path::Path) -> hellas_store::content::Dis
     )
     .await
     .unwrap()
+}
+
+/// Opens a channel that has no opening of its own, in the home at `location`.
+pub async fn open_channel(
+    location: &StoreLocation,
+    channel: crate::model::work::PaidChannel,
+    side: Side,
+    origin: SetupOrigin,
+    content: hellas_store::content::DiskStore,
+) -> Result<ChannelStore, crate::work_store::WorkStoreError> {
+    let setups = Setups::new(HomeDatabase::at(location), SALT, side);
+    let id = channel.edge().into();
+    let (chain, side, setup) = setups.key(&id);
+    let mut tx = setups.database().write().await?;
+    sqlx::query_file!("queries/test_paid_setup.sql", chain, side, setup)
+        .execute(tx.connection())
+        .await?;
+    tx.commit().await?;
+    ChannelStore::open(&setups, channel, origin, content, &Secp256k1Verifier::new()).await
 }
 
 pub async fn store_at(
@@ -694,19 +714,11 @@ pub async fn store_for_channel(
 ) -> ChannelStore {
     let content = content_store(root).await;
     let location = StoreLocation::for_test(root);
-    let mut store = match ChannelStore::open(
-        &location,
-        channel.clone(),
-        side,
-        origin(),
-        content.clone(),
-        &Secp256k1Verifier::new(),
-    )
-    .await
-    {
-        Ok(store) => store,
-        Err(error) => panic!("the fixture store opens: {error}"),
-    };
+    let mut store =
+        match open_channel(&location, channel.clone(), side, origin(), content.clone()).await {
+            Ok(store) => store,
+            Err(error) => panic!("the fixture store opens: {error}"),
+        };
     content.finish_recovery().await.unwrap();
     advance(&mut store, height).await;
     store
@@ -795,7 +807,7 @@ pub fn authorization() -> WorkAuthorization {
     }
 }
 
-/// Puts one accepted job on both journals, and returns its `work_id`.
+/// Puts one accepted job in both stores, and returns its `work_id`.
 ///
 /// The acceptance exchange has its own file; these tests are about what
 /// happens after both signatures exist.
@@ -810,12 +822,9 @@ pub async fn accept(stores: &mut [&mut ChannelStore]) -> Digest {
         commit(
             store,
             ChannelRecord::JobProposed {
-                selection: None,
                 authorization,
                 client_signature: client().sign(ready.channel().job_consent(id, Side::A)),
                 prepared_input: prepared_input.clone().into(),
-
-                retained_tree: None,
             },
         )
         .await;
@@ -824,8 +833,6 @@ pub async fn accept(stores: &mut [&mut ChannelStore]) -> Digest {
             ChannelRecord::JobAccepted {
                 work_id: id,
                 provider_signature: provider().sign(ready.channel().job_consent(id, Side::B)),
-
-                retained_tree: None,
             },
         )
         .await;
@@ -896,8 +903,8 @@ pub async fn run_to_result(service: &WorkService, ready: &ReadyChannel, id: Dige
 /// Stops one serving task and waits for it to be gone.
 ///
 /// Awaited rather than merely cancelled: the task holds a handle to the
-/// provider's endpoint, and a test that reopens that journal from its
-/// files needs the process to have actually let go of it.
+/// provider's endpoint, and a test that reopens that channel
+/// needs the process to have actually let go of it.
 pub async fn stop(serving: tokio::task::JoinHandle<()>) {
     serving.abort();
     let _ = serving.await;
@@ -1045,7 +1052,7 @@ pub fn ready_of(descriptor: &WorkChannelDescriptor, height: u64) -> ReadyChannel
 
 /// The openings one side keeps in the home at `root`.
 pub fn setups(root: &std::path::Path, side: Side) -> Setups {
-    let home = hellas_storage::home::HomeDatabase::at(&StoreLocation::for_test(root));
+    let home = HomeDatabase::at(&StoreLocation::for_test(root));
     Setups::new(home, SALT, side)
 }
 
@@ -1053,7 +1060,6 @@ pub fn setups(root: &std::path::Path, side: Side) -> Setups {
 pub async fn setup_resources(root: &std::path::Path, signer: Secp256k1Signer) -> SetupResources {
     SetupResources {
         signer,
-        journals: StoreLocation::for_test(root),
         content: content_store(root).await,
     }
 }

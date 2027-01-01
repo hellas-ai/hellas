@@ -1,22 +1,5 @@
 use super::*;
 
-fn check_selection(
-    auth: &WorkAuthorization,
-    selection: Option<FetchSelection>,
-) -> Result<(), ChannelStateError> {
-    let route = match selection {
-        Some(selection) => selection.commitment().map_err(PaidWorkError::from)?,
-        None => hellas_auth::hash_tuple(
-            "hellas.work.compute-route.v1",
-            &[auth.environment_commitment.as_bytes()],
-        ),
-    };
-    if route != auth.route_commitment {
-        return Err(ChannelStateError::Malformed);
-    }
-    Ok(())
-}
-
 impl Channel<PaymentFunding> {
     pub(crate) fn accepted_facts(
         &self,
@@ -72,20 +55,12 @@ impl Channel<PaymentFunding> {
         job: &JobState,
         result: &WorkResult,
         transcript: &[u8],
-        replaying: bool,
         supplied: Option<&PreparedInvocation>,
     ) -> Result<(), ChannelStateError> {
         if result.work_id != job.work_id || result.violates(&job.authorization) {
             return Err(ChannelStateError::WrongChannel {
                 field: "result work_id",
             });
-        }
-        if replaying {
-            return if transcript.is_empty() {
-                Ok(())
-            } else {
-                Err(ChannelStateError::Malformed)
-            };
         }
         let decoded;
         let input = match supplied {
@@ -130,324 +105,22 @@ impl Channel<PaymentFunding> {
                 cursor: (origin.height, origin.payload),
                 pending: None,
                 close_prepared: None,
-                unpaid_through: 0,
                 close_intent: None,
                 agreed_consent: None,
                 close_responded: None,
                 edge_consumed: None,
                 settlement: None,
                 retained_roots: BTreeMap::new(),
-                pruned_losses: [0; 2],
                 result_witnesses: BTreeMap::new(),
                 violation: [None, None],
             },
             side,
             ledger: Default::default(),
-            book: JobBook::default(),
+            book: JobBook {
+                proposal_nonces: Side::ALL.map(|payer| (payer, 0)).into(),
+                ..JobBook::default()
+            },
         }
-    }
-
-    /// Reads a checkpoint and reruns every rule replay would have run to
-    /// reach it.
-    ///
-    /// # Errors
-    ///
-    /// Whatever [`Self::decode_checkpoint`] refuses about the bytes, and
-    /// whatever [`Self::revalidate`] refuses about the state.
-    pub(super) fn from_checkpoint<V: SigVerifier>(
-        bytes: &[u8],
-        channel: PaidChannel,
-        side: Side,
-        verifier: &V,
-    ) -> Result<Self, ChannelStateError> {
-        let state = Self::decode_checkpoint(bytes, channel, side)?;
-        state.revalidate(verifier, true)?;
-        Ok(state)
-    }
-
-    /// Refuses a checkpoint whose stored fields are not the ones its own
-    /// contents produce.
-    ///
-    /// Every signature this journal ever verified is verified again,
-    /// against the party the channel names and over the same digest —
-    /// the client's authorization, the provider's co-signature, the
-    /// provider's result, and the client's binding and certificate. The
-    /// live result is authenticated against its complete transcript by
-    /// [`crate::job::paid_terminal_result`]. Metadata replay verifies the signed
-    /// receipt and its job binding; retained bodies are independently checked
-    /// when the content store recovers them. The retained close start is checked against this channel and
-    /// this role, and the fixed answer is re-derived from the contest
-    /// and the certificate that determine it.
-    ///
-    /// What cannot be rerun is the height each of those steps was legal
-    /// at: a checkpoint is the state a replay reached, not the blocks it
-    /// crossed, and judging an old step by the cursor the checkpoint
-    /// carries would refuse a journal that was legal at every step. That
-    /// is the one thing this does not claim, and it is the reason the
-    /// deadline rules stay where they are — on the records, at the
-    /// heights they were taken.
-    fn revalidate<V: SigVerifier>(
-        &self,
-        verifier: &V,
-        metadata_only: bool,
-    ) -> Result<(), ChannelStateError> {
-        if let Some(id) = self.book.pending_proposal {
-            let job = self.book.open_job(id, "replaying pending proposal")?;
-            self.book
-                .revalidate_exchange(self.job_role(job.authorization.worker))?;
-        }
-        if let Some(pending) = self.funding.pending {
-            self.check_pending(&pending)?;
-        }
-        // The one number consensus sees, against the one terminal that
-        // could have moved it. A ledger the terminal does not produce is
-        // a channel that would credit a second payment.
-        if [Side::A, Side::B].into_iter().any(|payer| {
-            self.ledger(payer).credited_cumulative() > self.highest_signed_cumulative(payer)
-                || (self.settlement().is_none()
-                    && self.ledger(payer).credited_cumulative() != 0
-                    && !self
-                        .book
-                        .terminals
-                        .values()
-                        .filter_map(Self::payment_from_terminal)
-                        .any(|payment| {
-                            payment.certificate.payer == payer
-                                && payment.certificate.cumulative
-                                    == self.ledger(payer).credited_cumulative()
-                        }))
-        }) {
-            return Err(ChannelStateError::WrongChannel {
-                field: "credited cumulative against the terminal",
-            });
-        }
-        for job in self.book.jobs.values() {
-            if job.work_id != work_id(&self.funding.channel, &job.authorization) {
-                return Err(ChannelStateError::WrongChannel { field: "work_id" });
-            }
-            self.check_authorization(&job.authorization, &job.prepared_input, metadata_only)?;
-            check_selection(&job.authorization, job.selection)?;
-            if job
-                .phase
-                .only_role()
-                .is_some_and(|role| role != self.job_role(job.authorization.worker))
-                || job.provider_signature.is_some() != (job.phase != JobPhase::HalfSigned)
-                || job.result.is_some() != job.phase.has_result()
-            {
-                return Err(ChannelStateError::WrongPhase {
-                    step: "replaying a checkpoint",
-                    phase: job.phase.name(),
-                });
-            }
-            if !verifier.verify_sig(
-                job.client_signature,
-                self.channel().signer(job.authorization.worker.other()),
-                self.channel()
-                    .job_consent(job.work_id, job.authorization.worker.other()),
-            ) {
-                return Err(ChannelStateError::BadSignature {
-                    slot: "authorization",
-                    party: "the client",
-                });
-            }
-            if let Some(provider_signature) = job.provider_signature
-                && !verifier.verify_sig(
-                    provider_signature,
-                    self.channel().signer(job.authorization.worker),
-                    self.channel()
-                        .job_consent(job.work_id, job.authorization.worker),
-                )
-            {
-                return Err(ChannelStateError::BadSignature {
-                    slot: "authorization",
-                    party: "the provider",
-                });
-            }
-            if let Some((result, provider_signature)) = &job.result {
-                if job.phase == JobPhase::Verified && result.outcome != WorkResultOutcome::Finished
-                {
-                    return Err(ChannelStateError::WrongChannel {
-                        field: "verified failed result",
-                    });
-                }
-                self.check_result_payload(job, result, &job.transcript, metadata_only, None)?;
-                if !verifier.verify_sig(
-                    *provider_signature,
-                    self.channel().signer(job.authorization.worker),
-                    signing_hash(result_digest(&self.funding.channel, result)),
-                ) {
-                    return Err(ChannelStateError::BadSignature {
-                        slot: "result",
-                        party: "the provider",
-                    });
-                }
-            }
-        }
-        let mut losses = self.funding.pruned_losses;
-        for (id, terminal) in &self.book.terminals {
-            let proposal = &terminal.proposal;
-            let auth = &proposal.authorization;
-            let payer = auth.worker.other();
-            self.check_authorization(auth, &[], true)?;
-            check_selection(auth, terminal.proposal.selection)?;
-            if work_id(self.channel(), auth) != *id
-                || ((terminal.phase != JobPhase::HalfSigned) != proposal.worker_signature.is_some())
-                || !verifier.verify_sig(
-                    proposal.payer_signature,
-                    self.channel().signer(payer),
-                    self.channel().job_consent(*id, payer),
-                )
-                || proposal.worker_signature.is_some_and(|sig| {
-                    !verifier.verify_sig(
-                        sig,
-                        self.channel().signer(auth.worker),
-                        self.channel().job_consent(*id, auth.worker),
-                    )
-                })
-            {
-                return Err(ChannelStateError::Malformed);
-            }
-        }
-        for signed in self.funding.result_witnesses.values() {
-            self.check_result_witness(signed, verifier)?;
-        }
-        for side in Side::ALL {
-            if let Some(evidence) = &self.funding.violation[side.index()]
-                && (evidence.authorization.worker != side
-                    || !self.valid_violation(evidence, verifier))
-            {
-                return Err(ChannelStateError::Malformed);
-            }
-        }
-        if (self.funding.edge_consumed.is_some() && !self.funding.retained_roots.is_empty())
-            || self.funding.retained_roots.values().any(|root| {
-                root.bytes() == 0 || root.bytes() > hellas_store::content::MAX_TREE_BYTES as u64
-            })
-        {
-            return Err(ChannelStateError::Malformed);
-        }
-        for terminal in self.book.terminals.values() {
-            if self.book.jobs.contains_key(&terminal.work_id) {
-                return Err(ChannelStateError::Terminated {
-                    step: "replaying a checkpoint with a job still open",
-                    outcome: terminal.outcome.name(),
-                });
-            }
-            if let TerminalOutcome::ReleasedUnpaid { payer, price, .. } = &terminal.outcome {
-                if terminal.phase != JobPhase::Delivered
-                    || terminal.proposal.authorization.price != *price
-                {
-                    return Err(ChannelStateError::Malformed);
-                }
-                losses[payer.index()] = losses[payer.index()].saturating_add(*price);
-            }
-            if let TerminalOutcome::Certified {
-                settlement: _,
-                signed_result,
-                certificate,
-                binding,
-                binding_signature,
-                certificate_signature,
-            } = &terminal.outcome
-            {
-                let (result, signature) = **signed_result;
-                let certificate_digest = certificate.digest(self.network());
-                let received_result = result_digest(self.channel(), &result);
-                if certificate.edge != self.channel().edge()
-                    || certificate.terms_hash != self.channel().payment_terms_hash()
-                    || certificate.cumulative < terminal.proposal.authorization.price
-                    || certificate.payer != terminal.proposal.authorization.worker.other()
-                    || result.outcome != WorkResultOutcome::Finished
-                    || result.work_id != terminal.work_id
-                    || binding.work_id != terminal.work_id
-                    || binding.result_digest != received_result
-                    || binding.certificate_digest != certificate_digest
-                    || !verifier.verify_sig(
-                        signature,
-                        self.channel().signer(certificate.payer.other()),
-                        signing_hash(received_result),
-                    )
-                {
-                    return Err(ChannelStateError::WrongChannel {
-                        field: "certified success receipt",
-                    });
-                }
-                for (slot, signature, hash) in [
-                    (
-                        "binding",
-                        *binding_signature,
-                        signing_hash(payment_binding_digest(&self.funding.channel, binding)),
-                    ),
-                    ("certificate", *certificate_signature, certificate_digest),
-                ] {
-                    if !verifier.verify_sig(
-                        signature,
-                        self.channel().signer(certificate.payer),
-                        hash,
-                    ) {
-                        return Err(ChannelStateError::BadSignature {
-                            slot,
-                            party: "the client",
-                        });
-                    }
-                }
-            }
-        }
-        if matches!(
-            self.funding.settlement.as_deref(),
-            Some(Settlement::Unverifiable)
-        ) {
-            if self.edge_consumed().is_none()
-                || self.book.terminals.values().any(|job| {
-                    matches!(&job.outcome, TerminalOutcome::Certified { settlement, .. }
-                        if *settlement != Some(ReceiptSettlement::Unverifiable))
-                })
-            {
-                return Err(ChannelStateError::Malformed);
-            }
-        } else if let Some(evidence) = self.settlement() {
-            if self.edge_consumed().is_none()
-                || evidence.edge != self.channel().edge()
-                || evidence.height > self.cursor().0
-                || self
-                    .receipt_outcomes(evidence)
-                    .into_iter()
-                    .any(|(id, outcome)| self.receipt_settlement(id) != Some(outcome))
-                || Side::ALL.into_iter().any(|payer| {
-                    self.banked_cumulative(payer)
-                        != self
-                            .highest_signed_cumulative(payer)
-                            .min(evidence.lanes[payer.index()])
-                })
-            {
-                return Err(ChannelStateError::Malformed);
-            }
-        } else if self
-            .book
-            .terminals
-            .keys()
-            .any(|id| self.receipt_settlement(*id).is_some())
-        {
-            return Err(ChannelStateError::Malformed);
-        }
-        if losses != self.ledger.each_ref().map(CreditLedger::released_unpaid) {
-            return Err(ChannelStateError::Malformed);
-        }
-
-        if let Some(consent) = self.agreed_consent()
-            && (consent.side != self.side
-                || !consent.check(self.channel(), verifier)
-                || self.funding.close_intent != Some(consent.validity))
-        {
-            return Err(ChannelStateError::Malformed);
-        }
-        if let Some(start) = &self.funding.close_prepared {
-            self.check_close_start(start, verifier)?;
-        }
-        if let Some(answer) = &self.funding.close_responded {
-            self.check_answer(answer, verifier)?;
-        }
-        Ok(())
     }
 
     /// Returns the channel every record here is bound to.
@@ -466,44 +139,8 @@ impl Channel<PaymentFunding> {
     pub fn retained_roots(&self) -> &BTreeMap<Digest, ContentRef> {
         &self.funding.retained_roots
     }
-    fn validate_root(
-        &self,
-        work: Digest,
-        retention: hellas_rpc::Retention,
-        tree: Option<ContentRef>,
-        replace: bool,
-    ) -> Result<(), ChannelStateError> {
-        if let Some(tree) = tree {
-            if retention != hellas_rpc::Retention::Retain
-                || tree.bytes() == 0
-                || tree.bytes() > hellas_store::content::MAX_TREE_BYTES as u64
-            {
-                return Err(ChannelStateError::Malformed);
-            }
-            if !replace
-                && self
-                    .funding
-                    .retained_roots
-                    .get(&work)
-                    .is_some_and(|old| *old != tree)
-            {
-                return Err(ChannelStateError::Conflict {
-                    what: "retained content tree",
-                });
-            }
-        }
-        Ok(())
-    }
-    fn record_root(&mut self, work: Digest, tree: Option<ContentRef>, applied: Applied) -> Applied {
-        if let Some(tree) = tree
-            && self.funding.retained_roots.insert(work, tree) != Some(tree)
-        {
-            return Applied::Changed;
-        }
-        applied
-    }
 
-    /// Returns which half of the channel this journal is.
+    /// Returns which half of the channel this endpoint is.
     #[must_use]
     pub const fn side(&self) -> Side {
         self.side
@@ -533,7 +170,7 @@ impl Channel<PaymentFunding> {
         self.book.jobs.values()
     }
 
-    /// Open jobs authorized by this payer, independent of which side owns the journal.
+    /// Open jobs authorized by this payer, independent of which side this endpoint is.
     pub fn jobs_paid_by(&self, payer: Side) -> impl Iterator<Item = &JobState> {
         self.jobs()
             .filter(move |job| job.authorization.worker.other() == payer)
@@ -740,21 +377,22 @@ impl Channel<PaymentFunding> {
         terms.timing.deadlines(height, terms.horizon).is_some()
     }
 
+    /// Refuses while the provider can still claim a job this side bought.
     pub(crate) fn check_drained(&self) -> Result<(), ChannelStateError> {
-        if self.funding.unpaid_through != 0 && self.cursor().0 <= self.funding.unpaid_through {
-            return Err(ChannelStateError::WrongPhase {
-                step: "draining payer jobs",
-                phase: "unpaid",
-            });
-        }
-        for job in self
+        let open = self
             .jobs()
-            .filter(|j| j.authorization().worker != self.side)
-        {
-            if self.channel().deadlines(job.authorization())?.payment.get() >= self.cursor().0 {
+            .map(|job| (job.authorization(), job.phase().name()));
+        let unpaid = self
+            .terminals()
+            .filter(|job| !matches!(job.outcome, TerminalOutcome::Certified { .. }))
+            .map(|job| (&job.proposal.authorization, "unpaid"));
+        for (authorization, phase) in open.chain(unpaid) {
+            if authorization.worker != self.side
+                && self.channel().deadlines(authorization)?.payment.get() >= self.cursor().0
+            {
                 return Err(ChannelStateError::WrongPhase {
                     step: "draining payer jobs",
-                    phase: job.phase().name(),
+                    phase,
                 });
             }
         }
@@ -811,11 +449,28 @@ impl Channel<PaymentFunding> {
         self.funding.settlement.is_some()
     }
 
+    /// What the channel's close paid of the receipt for `work`. `None` while
+    /// the channel has not ended.
     pub fn receipt_settlement(&self, work: Digest) -> Option<ReceiptSettlement> {
-        match &self.book.terminals.get(&work)?.outcome {
-            TerminalOutcome::Certified { settlement, .. } => *settlement,
-            _ => None,
-        }
+        let job = self.book.terminals.get(&work)?;
+        let TerminalOutcome::Certified { certificate, .. } = &job.outcome else {
+            return None;
+        };
+        let Settlement::Verified(evidence) = self.funding.settlement.as_deref()? else {
+            return Some(ReceiptSettlement::Unverifiable);
+        };
+        let price = job.proposal.authorization.price;
+        let paid = evidence.lanes[certificate.payer.index()]
+            .saturating_sub(certificate.cumulative - price)
+            .min(price);
+        Some(if paid == price {
+            ReceiptSettlement::Paid { amount: price }
+        } else {
+            ReceiptSettlement::SettledShort {
+                paid,
+                shortfall: price - paid,
+            }
+        })
     }
 
     /// Returns the banked certificate, with the client signature that makes
@@ -890,33 +545,20 @@ impl Channel<PaymentFunding> {
             // any doubt falls through to the full apply and its refusal.
             ChannelRecord::PlaintextReleased { work_id } => {
                 self.book.jobs.get(work_id).is_some_and(|job| {
-                    job.authorization.worker == self.side && job.phase.delivered()
+                    job.authorization.worker == self.side && job.phase().delivered()
                 })
             }
             _ => false,
         }
     }
 
-    /// Applies one record, or says why it may not be applied.
-    ///
-    /// Every rule this endpoint has is here, and replay runs it too, so
-    /// a journal that could not have been written a record at a time is
-    /// not read back whole.
+    /// Applies one record, or says why it may not be applied. `supplied` is
+    /// the job's input when the caller has it at hand and the job does not.
     pub(super) fn apply<V: SigVerifier>(
         &mut self,
         record: &ChannelRecord,
-        verifier: &V,
-        metadata_only: bool,
-    ) -> Result<Applied, ChannelStateError> {
-        self.apply_with_input(record, verifier, metadata_only, None)
-    }
-
-    pub(super) fn apply_with_input<V: SigVerifier>(
-        &mut self,
-        record: &ChannelRecord,
-        verifier: &V,
-        metadata_only: bool,
         supplied: Option<&PreparedInvocation>,
+        verifier: &V,
     ) -> Result<Applied, ChannelStateError> {
         match record {
             ChannelRecord::ProposalExchange { work_id, pending } => {
@@ -930,104 +572,32 @@ impl Channel<PaymentFunding> {
                 pending,
             } => self.apply_anchored(*height, payload, *pending, *recent),
             ChannelRecord::JobProposed {
-                selection,
                 authorization,
                 client_signature,
                 prepared_input,
-                retained_tree,
-            } => {
-                let work = work_id(&self.funding.channel, authorization);
-                let later = self
-                    .book
-                    .jobs
-                    .get(&work)
-                    .is_some_and(|job| job.result.is_some());
-                self.validate_root(
-                    work,
-                    hellas_rpc::Retention::from(authorization.retention.should_retain()),
-                    *retained_tree,
-                    later,
-                )?;
-                if retained_tree.is_some() && authorization.worker == self.side {
-                    return Err(ChannelStateError::Malformed);
-                }
-                let applied = self.apply_proposed(
-                    authorization,
-                    *client_signature,
-                    prepared_input,
-                    *selection,
-                    verifier,
-                    metadata_only,
-                )?;
-                Ok(if later {
-                    applied
-                } else {
-                    self.record_root(work, *retained_tree, applied)
-                })
-            }
+            } => self.apply_proposed(authorization, *client_signature, prepared_input, verifier),
             ChannelRecord::JobAccepted {
                 work_id,
                 provider_signature,
-                retained_tree,
-            } => {
-                let Some(job) = self.book.jobs.get(work_id) else {
-                    return self.apply_accepted(*work_id, *provider_signature, verifier);
-                };
-                let later = job.result.is_some();
-                self.validate_root(
-                    *work_id,
-                    hellas_rpc::Retention::from(job.authorization.retention.should_retain()),
-                    *retained_tree,
-                    later,
-                )?;
-                let applied = self.apply_accepted(*work_id, *provider_signature, verifier)?;
-                Ok(if later {
-                    applied
-                } else {
-                    self.record_root(*work_id, *retained_tree, applied)
-                })
-            }
+            } => self.apply_accepted(*work_id, *provider_signature, verifier),
             ChannelRecord::JobRunning { work_id } => self.apply_running(*work_id),
             ChannelRecord::JobResult {
                 work_id,
                 result,
                 provider_signature,
                 transcript,
-                retained_tree,
-            } => {
-                let Some(job) = self.book.jobs.get(work_id) else {
-                    return self.apply_result(
-                        *work_id,
-                        (result, *provider_signature),
-                        transcript,
-                        verifier,
-                        metadata_only,
-                        supplied,
-                    );
-                };
-                self.validate_root(
-                    *work_id,
-                    hellas_rpc::Retention::from(job.authorization.retention.should_retain()),
-                    *retained_tree,
-                    job.result.is_none(),
-                )?;
-                let applied = self.apply_result(
-                    *work_id,
-                    (result, *provider_signature),
-                    transcript,
-                    verifier,
-                    metadata_only,
-                    supplied,
-                )?;
-                Ok(self.record_root(*work_id, *retained_tree, applied))
-            }
+            } => self.apply_result(
+                *work_id,
+                (result, *provider_signature),
+                transcript,
+                supplied,
+                verifier,
+            ),
             ChannelRecord::PlaintextReleased { work_id } => self.apply_plaintext(*work_id),
             ChannelRecord::ResultWitnessed { signed } => {
                 self.apply_result_witness(*signed, verifier)
             }
-            ChannelRecord::ResultVerified { work_id } => {
-                self.apply_verified(*work_id, metadata_only, supplied)
-            }
+            ChannelRecord::ResultVerified { work_id } => self.apply_verified(*work_id, supplied),
             ChannelRecord::JobTerminated { work_id, outcome }
             | ChannelRecord::ReceiptRetained { work_id, outcome } => {
                 let defer = matches!(record, ChannelRecord::ReceiptRetained { .. });
@@ -1181,17 +751,9 @@ impl Channel<PaymentFunding> {
             match &terminal.outcome {
                 // Higher receipts must remain available for Raise or Agreed until covered.
                 TerminalOutcome::Certified { certificate, .. }
-                    if certificate.cumulative >= banked[certificate.payer.index()] =>
-                {
-                    continue;
-                }
-                TerminalOutcome::ReleasedUnpaid { payer, price, .. } => {
-                    let loss = &mut self.funding.pruned_losses[payer.index()];
-                    *loss = loss.saturating_add(*price);
-                }
-                _ => {}
+                    if certificate.cumulative >= banked[certificate.payer.index()] => {}
+                _ => expired.push(id),
             }
-            expired.push(id);
         }
         for id in expired {
             self.book.terminals.remove(&id);
@@ -1199,8 +761,7 @@ impl Channel<PaymentFunding> {
         Ok(())
     }
 
-    /// Whether a certified read at `height` may move this journal's
-    /// cursor.
+    /// Whether a certified read at `height` may move the cursor.
     ///
     /// Forward only, and to any later height: a certified read is a fact
     /// about the chain's state, so nothing between the cursor and it has
@@ -1388,7 +949,7 @@ impl Channel<PaymentFunding> {
         {
             return Err(ChannelStateError::Malformed);
         }
-        if self.edge_consumed().is_none() || evidence.height >= self.cursor().0 {
+        if self.edge_consumed().is_none() {
             self.anchoring(evidence.height, &evidence.payload)?;
         }
         Ok(())
@@ -1406,26 +967,12 @@ impl Channel<PaymentFunding> {
         if self.edge_consumed().is_none() {
             self.apply_edge_consumed(evidence.height, evidence.payload)?;
         }
-        for (work, outcome) in self.receipt_outcomes(evidence) {
-            if let TerminalOutcome::Certified { settlement, .. } = &mut self
-                .book
-                .terminals
-                .get_mut(&work)
-                .ok_or(ChannelStateError::Malformed)?
-                .outcome
-            {
-                *settlement = Some(outcome);
-            }
-        }
         for payer in Side::ALL {
             let covered = self
                 .highest_signed_cumulative(payer)
                 .min(evidence.lanes[payer.index()]);
             self.ledger[payer.index()] =
                 CreditLedger::restore(covered, self.ledger(payer).released_unpaid());
-        }
-        if evidence.height > self.cursor().0 {
-            self.funding.cursor = (evidence.height, evidence.payload);
         }
         self.funding.pending = None;
         self.funding.close_responded = None;
@@ -1449,44 +996,14 @@ impl Channel<PaymentFunding> {
             None => {}
         }
         self.refuse_open_job("ending an unverifiable settlement")?;
-        for job in self.book.terminals.values_mut() {
-            if let TerminalOutcome::Certified { settlement, .. } = &mut job.outcome {
-                *settlement = Some(ReceiptSettlement::Unverifiable);
-            }
-        }
         self.funding.pending = None;
         self.funding.close_responded = None;
         self.funding.settlement = Some(Box::new(Settlement::Unverifiable));
         Ok(Applied::Changed)
     }
 
-    fn receipt_outcomes(&self, evidence: &SettlementEvidence) -> Vec<(Digest, ReceiptSettlement)> {
-        self.book
-            .terminals
-            .values()
-            .filter_map(|job| {
-                let TerminalOutcome::Certified { certificate, .. } = &job.outcome else {
-                    return None;
-                };
-                let price = job.proposal.authorization.price;
-                let paid = evidence.lanes[certificate.payer.index()]
-                    .saturating_sub(certificate.cumulative - price)
-                    .min(price);
-                let outcome = if paid == price {
-                    ReceiptSettlement::Paid { amount: price }
-                } else {
-                    ReceiptSettlement::SettledShort {
-                        paid,
-                        shortfall: price - paid,
-                    }
-                };
-                Some((job.work_id, outcome))
-            })
-            .collect()
-    }
-
-    /// Applied before the read that proved absence moves the cursor, so the
-    /// cursor and contest are still the journal's last live read.
+    /// Keeps the last live read, and moves the cursor to the read that proved
+    /// absence.
     fn apply_edge_consumed(
         &mut self,
         height: u64,
@@ -1510,28 +1027,18 @@ impl Channel<PaymentFunding> {
         });
         self.funding.result_witnesses.clear();
         self.funding.retained_roots.clear();
+        self.apply_anchored(height, &payload, None, false)?;
         Ok(Applied::Changed)
     }
 
     fn refuse_open_job(&self, step: &'static str) -> Result<(), ChannelStateError> {
         match self.book.jobs.values().next() {
-            Some(job) => Err(ChannelStateError::WrongPhase {
-                step,
-                phase: job.phase.name(),
-            }),
+            Some(job) => Err(job.wrong_phase(step)),
             None => Ok(()),
         }
     }
 
-    /// Checks one authorization and its inputs against the channel this
-    /// journal is.
-    ///
-    /// One spelling, asked when the proposal arrives and again when a
-    /// checkpoint carrying the open job is opened. The rest of the
-    /// authorization's rules — the policy digest, the deadlines, the
-    /// price against the finalized height — are `check_authorization`'s,
-    /// and a second spelling of them here would be a second chance to
-    /// spell them differently.
+    /// A job may only be anchored at a block this side has read its channel at.
     fn check_job_anchor(&self, anchor: hellas_kernel::WorkAnchor) -> Result<(), ChannelStateError> {
         let height = anchor.height.get();
         let (cursor, payload) = self.cursor();
@@ -1546,11 +1053,12 @@ impl Channel<PaymentFunding> {
         Ok(())
     }
 
+    /// Checks one authorization and its inputs against this channel, and
+    /// returns the Fetch route it selects.
     fn check_authorization(
         &self,
         authorization: &WorkAuthorization,
         prepared_input: &[u8],
-        replaying: bool,
     ) -> Result<Option<FetchSelection>, ChannelStateError> {
         if authorization.channel_id != self.funding.channel.id() {
             return Err(ChannelStateError::WrongChannel {
@@ -1559,13 +1067,6 @@ impl Channel<PaymentFunding> {
         }
         self.check_job_anchor(authorization.anchor)?;
         self.funding.channel.deadlines(authorization)?;
-        if replaying {
-            return if prepared_input.is_empty() {
-                Ok(None)
-            } else {
-                Err(ChannelStateError::Malformed)
-            };
-        }
         let input = PreparedInvocation::from_canonical_bytes(
             prepared_input,
             crate::content::MAX_CONTENT_BYTES,
@@ -1635,9 +1136,7 @@ impl Channel<PaymentFunding> {
         authorization: &WorkAuthorization,
         client_signature: Sig,
         prepared_input: &bytes::Bytes,
-        selection: Option<FetchSelection>,
         verifier: &V,
-        metadata_only: bool,
     ) -> Result<Applied, ChannelStateError> {
         let work_id = work_id(&self.funding.channel, authorization);
         if let Some(job) = self.book.jobs.get(&work_id) {
@@ -1645,15 +1144,12 @@ impl Channel<PaymentFunding> {
                 && job.client_signature == client_signature
                 && (job.prepared_input == prepared_input || job.prepared_input.is_empty())
             {
-                if job.prepared_input.is_empty() && !metadata_only {
-                    self.check_authorization(authorization, prepared_input, false)?;
+                if job.prepared_input.is_empty() {
+                    self.check_authorization(authorization, prepared_input)?;
                 }
                 return Ok(Applied::Redundant);
             }
-            return Err(ChannelStateError::WrongPhase {
-                step: "proposing a job",
-                phase: job.phase.name(),
-            });
+            return Err(job.wrong_phase("proposing a job"));
         }
         self.book.refuse_if_terminated(work_id, "proposing a job")?;
         // A closing channel takes no new work. The close is built from
@@ -1661,9 +1157,7 @@ impl Channel<PaymentFunding> {
         // whose payment no close could carry.
         self.refuse_if_closing("proposing a job")?;
 
-        let checked = self.check_authorization(authorization, prepared_input, metadata_only)?;
-        let selection = if metadata_only { selection } else { checked };
-        check_selection(authorization, selection)?;
+        let selection = self.check_authorization(authorization, prepared_input)?;
         if !verifier.verify_sig(
             client_signature,
             self.channel().signer(authorization.worker.other()),
@@ -1688,15 +1182,8 @@ impl Channel<PaymentFunding> {
 
         self.book.propose(
             JobState {
-                authorization: *authorization,
-                work_id,
-                selection,
                 prepared_input: prepared_input.clone(),
-                client_signature,
-                provider_signature: None,
-                phase: JobPhase::HalfSigned,
-                result: None,
-                transcript: bytes::Bytes::new(),
+                ..JobState::proposed(*authorization, work_id, selection, client_signature)
             },
             self.job_role(authorization.worker),
         )
@@ -1709,14 +1196,11 @@ impl Channel<PaymentFunding> {
         verifier: &V,
     ) -> Result<Applied, ChannelStateError> {
         let job = self.book.open_job(work_id, "co-signing a job")?;
-        if job.provider_signature == Some(provider_signature) {
+        if job.provider_signature() == Some(provider_signature) {
             return Ok(Applied::Redundant);
         }
-        if job.phase != JobPhase::HalfSigned {
-            return Err(ChannelStateError::WrongPhase {
-                step: "co-signing a job",
-                phase: job.phase.name(),
-            });
+        if job.stage != JobStage::HalfSigned {
+            return Err(job.wrong_phase("co-signing a job"));
         }
         let (height, _) = self.funding.cursor;
         let acceptance = self
@@ -1725,7 +1209,7 @@ impl Channel<PaymentFunding> {
             .deadlines(&job.authorization)?
             .acceptance
             .get();
-        // The provider must journal its signature before the deadline. The
+        // The provider must save its signature before the deadline. The
         // client may recover that already released signature after a lost
         // response; recording evidence does not authorize new provider work.
         if self.side == job.authorization.worker && height > acceptance {
@@ -1767,40 +1251,32 @@ impl Channel<PaymentFunding> {
     /// Records the provider's signed result and the transcript it
     /// summarises.
     ///
-    /// The rule that makes this more than a signature check is the
-    /// authenticated check below: [`crate::job::paid_terminal_result`] is handed the stored
-    /// events and this job's own authorization, and what it builds must
-    /// be the result byte for byte. That establishes, on commit and on
-    /// every replay, that the events are one verified signed chain for
-    /// the request both parties authorized, under the key this channel
-    /// calls the provider, and that both digests in the result are that
-    /// chain's own.
-    ///
-    /// It subsumes a separate `result.work_id == job.work_id` check,
-    /// which is why there is not one: the work id is a field of what is
-    /// rebuilt, so a result naming another job cannot equal it.
+    /// The rule that makes this more than a signature check is
+    /// [`Self::check_result_payload`]: the result must be the one this job's
+    /// own authorization and these events produce, byte for byte. So the
+    /// events are one verified signed chain for the request both parties
+    /// authorized, under the key this channel calls the provider, and both
+    /// digests in the result are that chain's own.
     fn apply_result<V: SigVerifier>(
         &mut self,
         work_id: Digest,
         signed: (&WorkResult, Sig),
         transcript: &bytes::Bytes,
-        verifier: &V,
-        metadata_only: bool,
         supplied: Option<&PreparedInvocation>,
+        verifier: &V,
     ) -> Result<Applied, ChannelStateError> {
         let (result, provider_signature) = signed;
         let job = self.book.open_job(work_id, "recording a result")?;
-        if let Some((held, signature)) = &job.result {
+        if let Some((held, signature)) = job.result() {
             if held == result && *signature == provider_signature && job.transcript == transcript {
                 return Ok(Applied::Redundant);
             }
             if self.side != job.authorization.worker
-                && !metadata_only
                 && held == result
                 && *signature == provider_signature
                 && job.transcript.is_empty()
             {
-                self.check_result_payload(&job, result, transcript, false, supplied)?;
+                self.check_result_payload(&job, result, transcript, supplied)?;
                 self.book
                     .jobs
                     .get_mut(&work_id)
@@ -1822,27 +1298,22 @@ impl Channel<PaymentFunding> {
         // marked; the client never sees that marker, and records the
         // result it was sent against the job it accepted.
         let expected = match self.job_role(job.authorization.worker) {
-            Role::Provider => JobPhase::Running,
-            Role::Client => JobPhase::Accepted,
+            Role::Provider => matches!(job.stage, JobStage::Running(_) | JobStage::Streaming(_)),
+            Role::Client => matches!(job.stage, JobStage::Accepted(_)),
         };
-        if job.phase != expected
-            && !(self.side == job.authorization.worker && job.phase == JobPhase::Streaming)
-        {
-            return Err(ChannelStateError::WrongPhase {
-                step: "recording a result",
-                phase: job.phase.name(),
-            });
+        if !expected {
+            return Err(job.wrong_phase("recording a result"));
         }
 
         // A result is owed by a height, and both roles are bounded by
-        // it. The height is this journal's own cursor, so what it
+        // it. The height is this endpoint's own cursor, so what it
         // measures is when this endpoint had *processed* a block, not
         // when a peer said one existed; how fresh that cursor is stays
         // the caller's, in the sense `ReadyChannel` already documents.
         //
         // The provider is bounded here for the reason the client is,
         // read from the other side: a result recorded past the terminal
-        // deadline is one the client's own journal will refuse a
+        // deadline is one the client's own store will refuse a
         // receipt for, so it can never be paid for — and recording it
         // anyway would make it a result the ending ledger charges this
         // client for. Late compute is the provider's own loss, and this
@@ -1858,7 +1329,7 @@ impl Channel<PaymentFunding> {
             return Err(ChannelStateError::ReceiptLate { height, deadline });
         }
 
-        self.check_result_payload(&job, result, transcript, metadata_only, supplied)?;
+        self.check_result_payload(&job, result, transcript, supplied)?;
         if !verifier.verify_sig(
             provider_signature,
             self.channel().signer(job.authorization.worker),
@@ -1872,33 +1343,27 @@ impl Channel<PaymentFunding> {
         self.book
             .record_result(work_id, *result, provider_signature, transcript.clone())
     }
-    /// Full verification precedes a new durable verification decision. Replay
-    /// keeps the prior decision without requiring ephemeral bodies to survive.
+
+    /// Full verification precedes a new durable verification decision.
     fn apply_verified(
         &mut self,
         work_id: Digest,
-        replaying: bool,
         supplied: Option<&PreparedInvocation>,
     ) -> Result<Applied, ChannelStateError> {
         self.require_role(work_id, "recording a verified result", Role::Client)?;
         let job = self.book.open_job(work_id, "recording a verified result")?;
-        let Some((result, _)) = &job.result else {
-            return Err(ChannelStateError::WrongPhase {
-                step: "recording a verified result",
-                phase: job.phase.name(),
-            });
+        let Some((result, _)) = job.result() else {
+            return Err(job.wrong_phase("recording a verified result"));
         };
         if result.outcome != WorkResultOutcome::Finished {
             return Err(ChannelStateError::WrongChannel {
                 field: "verified failed result",
             });
         }
-        if job.phase == JobPhase::Verified {
+        if job.phase() == JobPhase::Verified {
             return Ok(Applied::Redundant);
         }
-        if !replaying {
-            self.check_result_payload(&job, result, &job.transcript, false, supplied)?;
-        }
+        self.check_result_payload(&job, result, &job.transcript, supplied)?;
         self.book.mark_verified(work_id)
     }
 
@@ -1947,7 +1412,7 @@ impl Channel<PaymentFunding> {
                 .contains(&authorization.anchor.height.get())
     }
     fn signed_job(job: &JobState) -> Option<(WorkAuthorization, [Sig; 2])> {
-        let worker = job.provider_signature?;
+        let worker = job.provider_signature()?;
         let payer = job.client_signature;
         Some((
             job.authorization,
@@ -2044,13 +1509,12 @@ impl Channel<PaymentFunding> {
     }
 
     /// A worker can still receive a signed certificate for a released result
-    /// while the edge is live, including after reopening a contested journal.
+    /// while the edge is live, including after reopening a contested channel.
     pub(crate) fn awaiting_contest_receipt(&self, job: &JobState) -> bool {
         self.pending().is_some()
             && self.edge_consumed().is_none()
             && job.authorization().worker == self.side
             && job.phase() == JobPhase::Delivered
-            && job.result().is_some()
     }
 
     /// The local unpaid-release terminal for a job whose payment deadline a timely
@@ -2062,10 +1526,12 @@ impl Channel<PaymentFunding> {
         height: u64,
         payload: [u8; 32],
     ) -> Option<TerminalOutcome> {
-        let (result, _) = job.result.as_ref()?;
+        let JobStage::Delivered(answer) = &job.stage else {
+            return None;
+        };
+        let (result, _) = &*answer.result;
         (self.side == job.authorization.worker
             && !self.is_closing()
-            && job.phase == JobPhase::Delivered
             && result.outcome == WorkResultOutcome::Finished
             && !result.violates(&job.authorization))
         .then_some(TerminalOutcome::ReleasedUnpaid {
@@ -2079,14 +1545,8 @@ impl Channel<PaymentFunding> {
     fn apply_plaintext(&mut self, work_id: Digest) -> Result<Applied, ChannelStateError> {
         self.require_role(work_id, "releasing plaintext", Role::Provider)?;
         let job = self.book.open_job(work_id, "releasing plaintext")?;
-        if job.phase.delivered() {
+        if job.phase().delivered() {
             return Ok(Applied::Redundant);
-        }
-        if !matches!(job.phase, JobPhase::Ready | JobPhase::Running) {
-            return Err(ChannelStateError::WrongPhase {
-                step: "releasing plaintext",
-                phase: job.phase.name(),
-            });
         }
         self.check_delivery_limit(job.authorization.worker.other(), job.authorization.price)?;
         self.book.release(work_id)
@@ -2127,25 +1587,15 @@ impl Channel<PaymentFunding> {
                 field: "binding work_id",
             });
         }
-        if matches!(
-            outcome,
-            TerminalOutcome::Certified {
-                settlement: Some(_),
-                ..
-            }
-        ) {
-            return Err(ChannelStateError::Malformed);
-        }
         let job = self.book.open_job(work_id, "terminating the job")?;
         match outcome {
             TerminalOutcome::Certified {
-                settlement: _,
                 signed_result,
                 certificate,
                 binding,
                 binding_signature,
                 certificate_signature,
-            } => self.terminate_certified(
+            } => self.credit_payment(
                 &job,
                 signed_result,
                 certificate,
@@ -2153,24 +1603,16 @@ impl Channel<PaymentFunding> {
                 *binding_signature,
                 *certificate_signature,
                 verifier,
-            ),
+            )?,
             TerminalOutcome::Rejected {
                 result_digest: named,
                 ..
             } => {
                 self.require_role(work_id, "refuting a result", Role::Client)?;
-                if job.phase != JobPhase::Ready {
-                    return Err(ChannelStateError::WrongPhase {
-                        step: "refuting a result",
-                        phase: job.phase.name(),
-                    });
-                }
-                let Some((result, _)) = &job.result else {
-                    return Err(ChannelStateError::WrongPhase {
-                        step: "refuting a result",
-                        phase: job.phase.name(),
-                    });
+                let JobStage::Ready(answer) = &job.stage else {
+                    return Err(job.wrong_phase("refuting a result"));
                 };
+                let (result, _) = &*answer.result;
                 // Rejection evidence identifies the provider-signed result
                 // already authenticated by delivery.
                 if named.as_bytes() != result_digest(&self.funding.channel, result).as_bytes() {
@@ -2178,8 +1620,6 @@ impl Channel<PaymentFunding> {
                         field: "rejected result_digest",
                     });
                 }
-                self.rest_unpaid(&job, outcome.clone())?;
-                Ok(Applied::Changed)
             }
             TerminalOutcome::ReleasedUnpaid {
                 payer: _,
@@ -2197,44 +1637,27 @@ impl Channel<PaymentFunding> {
                     });
                 }
                 self.ledger[job.authorization.worker.other().index()].charge_unpaid_release(*price);
-                self.rest_unpaid(&job, outcome.clone())?;
-                Ok(Applied::Changed)
             }
             TerminalOutcome::Expired { .. }
             | TerminalOutcome::Failed { .. }
-            | TerminalOutcome::Indeterminate => {
-                self.rest_unpaid(&job, outcome.clone())?;
-                Ok(Applied::Changed)
-            }
+            | TerminalOutcome::Indeterminate => {}
         }
-    }
-
-    /// Removes the open reservation at an unpaid terminal.
-    fn rest_unpaid(
-        &mut self,
-        job: &JobState,
-        outcome: TerminalOutcome,
-    ) -> Result<(), ChannelStateError> {
-        if job.authorization.worker.other() == self.side {
-            let deadline = self.channel().deadlines(&job.authorization)?.payment.get();
-            self.funding.unpaid_through = self.funding.unpaid_through.max(deadline);
-        }
+        // Ending the job releases what it reserved.
         self.book.rest_at(JobTerminal {
-            proposal: job.into(),
-            work_id: job.work_id,
-            phase: job.phase,
-            outcome,
+            proposal: (&job).into(),
+            work_id,
+            phase: job.phase(),
+            outcome: outcome.clone(),
         });
-        Ok(())
+        Ok(Applied::Changed)
     }
 
-    /// Credits one client payment and rests the job at a certified
-    /// terminal.
+    /// Credits one client payment.
     #[expect(
         clippy::too_many_arguments,
         reason = "The receipt, payment binding and certificate are checked together."
     )]
-    fn terminate_certified<V: SigVerifier>(
+    fn credit_payment<V: SigVerifier>(
         &mut self,
         job: &JobState,
         signed_result: &(WorkResult, Sig),
@@ -2243,7 +1666,7 @@ impl Channel<PaymentFunding> {
         binding_signature: Sig,
         certificate_signature: Sig,
         verifier: &V,
-    ) -> Result<Applied, ChannelStateError> {
+    ) -> Result<(), ChannelStateError> {
         // A provider credits only output it released. A client must durably
         // verify the complete signed invocation result before issuing payment.
         if job.authorization.worker.other() == self.side && self.signatures_frozen() {
@@ -2251,27 +1674,13 @@ impl Channel<PaymentFunding> {
                 step: "certifying a job",
             });
         }
-        let payable = match self.job_role(job.authorization.worker) {
-            Role::Provider => job.phase == JobPhase::Delivered,
-            Role::Client => job.phase == JobPhase::Verified,
-        };
-        if !payable {
-            return Err(ChannelStateError::WrongPhase {
-                step: "crediting a payment",
-                phase: job.phase.name(),
-            });
-        }
-        let Some((result, result_signature)) = job.result else {
-            // Unreachable: both phases above are phases a result was
-            // recorded to reach. It is a refusal rather than an `expect`
-            // because nothing here panics on stored state.
-            return Err(ChannelStateError::WrongPhase {
-                step: "crediting a payment",
-                phase: job.phase.name(),
-            });
+        let answer = match (self.job_role(job.authorization.worker), &job.stage) {
+            (Role::Provider, JobStage::Delivered(answer))
+            | (Role::Client, JobStage::Verified(answer)) => answer,
+            _ => return Err(job.wrong_phase("crediting a payment")),
         };
 
-        if signed_result != &(result, result_signature) {
+        if *signed_result != *answer.result {
             return Err(ChannelStateError::WrongChannel {
                 field: "certified receipt",
             });
@@ -2321,33 +1730,19 @@ impl Channel<PaymentFunding> {
         }
 
         // The rule that joins the private evidence to the one number
-        // consensus sees. It runs here, on commit and on replay both,
-        // over the job this journal itself recorded.
+        // consensus sees, over the job this endpoint itself recorded.
         let payer = job.authorization.worker.other();
         crate::model::work::validate_payment(
             &self.funding.channel,
             self.highest_signed_cumulative(payer),
             &job.authorization,
-            &result,
+            &signed_result.0,
             binding,
             certificate,
         )?;
 
-        self.book.rest_at(JobTerminal {
-            proposal: job.into(),
-            work_id: job.work_id,
-            phase: job.phase,
-            outcome: TerminalOutcome::Certified {
-                settlement: None,
-                signed_result: Box::new(*signed_result),
-                certificate: *certificate,
-                binding: Box::new(*binding),
-                binding_signature,
-                certificate_signature,
-            },
-        });
         self.funding.highest_signed[payer.index()] = certificate.cumulative;
-        Ok(Applied::Changed)
+        Ok(())
     }
 
     /// Reserves this job's price against the edge's funded
@@ -2387,7 +1782,7 @@ impl Channel<PaymentFunding> {
         reserve(
             "delivery",
             self.ledger(payer).released_unpaid(),
-            self.reserved(payer, |job| job.phase.delivered()),
+            self.reserved(payer, |job| job.phase().delivered()),
             price,
             limit,
         )
@@ -2430,7 +1825,7 @@ mod tests {
     use hellas_rpc::protocol::invocation::output::{FailureReason, InvocationOutput, Outcome};
 
     #[tokio::test]
-    async fn signed_failed_receipts_remain_unpayable_after_metadata_rotation_and_replay() {
+    async fn signed_failed_receipts_remain_unpayable_after_reopening() {
         let root = tempfile::tempdir().unwrap();
         let ready = fixture::ready();
         let mut store =
@@ -2463,13 +1858,11 @@ mod tests {
                     transcript: crate::model::work::encode_transcript(&events)
                         .unwrap()
                         .into(),
-                    retained_tree: None,
                 },
                 &hellas_kernel::Secp256k1Verifier::new(),
             )
             .await
             .unwrap();
-        store.rotate().await.unwrap();
         store.content_store().close().await;
         drop(store);
         let mut store =
@@ -2485,7 +1878,6 @@ mod tests {
                 .outcome,
             WorkResultOutcome::Failed
         );
-        let before = store.len();
         assert!(
             store
                 .commit(
@@ -2494,18 +1886,6 @@ mod tests {
                 )
                 .await
                 .is_err()
-        );
-        assert_eq!(store.len(), before);
-        let mut forged = store.state().clone();
-        forged.book.jobs.get_mut(&id).unwrap().phase = JobPhase::Verified;
-        assert!(
-            Channel::from_checkpoint(
-                &forged.checkpoint_for_storage(),
-                ready.channel().clone(),
-                hellas_kernel::Side::A,
-                &hellas_kernel::Secp256k1Verifier::new()
-            )
-            .is_err()
         );
         let mut endpoint = fixture::endpoint(ready, store, fixture::client()).unwrap();
         let now = crate::test_support::current();
@@ -2518,250 +1898,5 @@ mod tests {
             0
         );
         assert!(endpoint.state().payment(id).is_none());
-    }
-    #[tokio::test]
-    async fn checkpoint_rejects_a_witness_for_a_different_job() {
-        let checked = fixture::checked_job().await;
-        let mut state = checked.client.state().clone();
-        let ready = checked.ready;
-        let verifier = hellas_kernel::Secp256k1Verifier::new();
-        let restore = |state: &Channel| {
-            Channel::from_checkpoint(
-                &state.checkpoint_for_storage(),
-                ready.channel().clone(),
-                hellas_kernel::Side::A,
-                &verifier,
-            )
-        };
-        assert!(restore(&state).is_ok());
-
-        let signed = state.funding.result_witnesses.get_mut(&checked.id).unwrap();
-        signed.result.work_id = Digest::from_bytes([0xd7; 32]);
-        signed.signature =
-            fixture::provider().sign(signing_hash(result_digest(ready.channel(), &signed.result)));
-
-        assert!(matches!(restore(&state), Err(ChannelStateError::Malformed)));
-    }
-
-    #[tokio::test]
-    async fn certified_checkpoint_rechecks_the_provider_signed_success_receipt() {
-        let checked = fixture::checked_job().await;
-        let mut endpoint = checked.client;
-        let now = crate::test_support::current();
-        endpoint.pay(checked.id, now).await.unwrap();
-        let ready = checked.ready;
-        let mut state = endpoint.state().clone();
-        let input = fixture::bundle(1);
-        let authorization = fixture::authorization();
-        let events = InvocationOutput {
-            outcome: Outcome::Failed(FailureReason::Execution),
-            artifacts: vec![],
-            metadata: hellas_rpc::JsonBytes(vec![]),
-        }
-        .sign(&input.request, &fixture::provider_producer(), 1024)
-        .unwrap();
-        let failed = crate::job::paid_terminal_result(
-            ready.channel(),
-            &authorization,
-            ready.invocation_policy(),
-            &input,
-            &events,
-        )
-        .unwrap();
-        let TerminalOutcome::Certified {
-            signed_result,
-            binding,
-            binding_signature,
-            ..
-        } = &mut state.book.terminals.get_mut(&checked.id).unwrap().outcome
-        else {
-            panic!("certified terminal");
-        };
-        **signed_result = (
-            failed,
-            fixture::provider().sign(signing_hash(result_digest(ready.channel(), &failed))),
-        );
-        binding.result_digest = result_digest(ready.channel(), &failed);
-        *binding_signature = fixture::client().sign(signing_hash(payment_binding_digest(
-            ready.channel(),
-            binding,
-        )));
-        assert!(
-            Channel::from_checkpoint(
-                &state.checkpoint_for_storage(),
-                ready.channel().clone(),
-                hellas_kernel::Side::A,
-                &hellas_kernel::Secp256k1Verifier::new()
-            )
-            .is_err()
-        );
-    }
-}
-
-#[cfg(test)]
-mod retained_tests {
-    use super::*;
-    use crate::test_support::channel as fixture;
-    use hellas_rpc::protocol::invocation::output::{FailureReason, InvocationOutput, Outcome};
-
-    fn setup(role: hellas_kernel::Side) -> (Channel, WorkAuthorization, Vec<u8>, ContentRef) {
-        let ready = fixture::ready();
-        let state = Channel::new(ready.channel().clone(), role, fixture::origin());
-        let mut authorization = fixture::authorization();
-        authorization.anchor = fixture::anchor_at(0);
-        let bytes = fixture::bundle(fixture::NONCE).canonical_bytes().unwrap();
-        let closure = crate::job::content_closure(
-            &fixture::work_policy(),
-            &fixture::manifest(),
-            &fixture::environment().canonical_bytes().unwrap(),
-            crate::model::work::rpc_content(authorization.input_content),
-        )
-        .unwrap();
-        let tree = crate::content::job_tree(&closure, None).unwrap().root;
-        (state, authorization, bytes, tree)
-    }
-    #[test]
-    fn retained_root_survives_result_terminal_and_bodyless_checkpoint_then_finalized_close_releases_it()
-     {
-        for role in [hellas_kernel::Side::B, hellas_kernel::Side::A] {
-            let (mut state, authorization, input, root) = setup(role);
-            let verifier = hellas_kernel::Secp256k1Verifier::new();
-            let id = work_id(state.channel(), &authorization);
-            let proposed = ChannelRecord::JobProposed {
-                selection: None,
-                authorization,
-                client_signature: fixture::client()
-                    .sign(fixture::job_consent(id, hellas_kernel::Side::A)),
-                prepared_input: input.into(),
-                retained_tree: (role == hellas_kernel::Side::A).then_some(root),
-            };
-            let accepted = ChannelRecord::JobAccepted {
-                work_id: id,
-                provider_signature: fixture::provider()
-                    .sign(fixture::job_consent(id, hellas_kernel::Side::B)),
-                retained_tree: Some(root),
-            };
-            state.apply(&proposed, &verifier, false).unwrap();
-            state.apply(&accepted, &verifier, false).unwrap();
-            if role == hellas_kernel::Side::B {
-                state
-                    .apply(&ChannelRecord::JobRunning { work_id: id }, &verifier, false)
-                    .unwrap();
-            }
-            let input = fixture::bundle(fixture::NONCE);
-            let events = InvocationOutput {
-                outcome: Outcome::Failed(FailureReason::Execution),
-                artifacts: vec![],
-                metadata: hellas_rpc::JsonBytes(vec![]),
-            }
-            .sign(&input.request, &fixture::provider_producer(), 1024)
-            .unwrap();
-            let result = crate::job::paid_terminal_result(
-                state.channel(),
-                &authorization,
-                &fixture::work_policy(),
-                &input,
-                &events,
-            )
-            .unwrap();
-            let transcript = crate::model::work::encode_transcript(&events).unwrap();
-            let closure = crate::job::content_closure(
-                &fixture::work_policy(),
-                &fixture::manifest(),
-                &fixture::environment().canonical_bytes().unwrap(),
-                crate::model::work::rpc_content(authorization.input_content),
-            )
-            .unwrap();
-            let finished =
-                crate::content::job_tree(&closure, Some(ContentRef::for_bytes(&transcript)))
-                    .unwrap()
-                    .root;
-            let record = ChannelRecord::JobResult {
-                work_id: id,
-                result,
-                provider_signature: fixture::provider()
-                    .sign(signing_hash(result_digest(state.channel(), &result))),
-                transcript: transcript.into(),
-                retained_tree: Some(finished),
-            };
-            let durable = ChannelRecord::decode(&record.encode_for_storage()).unwrap();
-            assert!(
-                matches!(durable, ChannelRecord::JobResult { retained_tree: Some(tree), ref transcript, .. } if tree == finished && transcript.is_empty())
-            );
-            state.apply(&record, &verifier, false).unwrap();
-            assert_eq!(
-                state.apply(&accepted, &verifier, false).unwrap(),
-                Applied::Redundant
-            );
-            if role == hellas_kernel::Side::A {
-                assert_eq!(
-                    state.apply(&proposed, &verifier, false).unwrap(),
-                    Applied::Redundant
-                );
-            }
-            assert_eq!(state.retained_roots().get(&id), Some(&finished));
-            let mut conflicting_result = record.clone();
-            if let ChannelRecord::JobResult { retained_tree, .. } = &mut conflicting_result {
-                *retained_tree = Some(root);
-            }
-            assert!(state.apply(&conflicting_result, &verifier, false).is_err());
-            assert_eq!(state.retained_roots().get(&id), Some(&finished));
-            state
-                .apply(
-                    &ChannelRecord::JobTerminated {
-                        work_id: id,
-                        outcome: TerminalOutcome::Failed { code: 0 },
-                    },
-                    &verifier,
-                    false,
-                )
-                .unwrap();
-            assert!(state.job_by_id(id).is_none());
-            let ready = fixture::ready();
-            let mut reopened = Channel::from_checkpoint(
-                &state.checkpoint_for_storage(),
-                ready.channel().clone(),
-                role,
-                &verifier,
-            )
-            .unwrap();
-            assert_eq!(reopened.retained_roots().get(&id), Some(&finished));
-            reopened
-                .apply_edge_consumed(fixture::CURSOR, fixture::payload_at(fixture::CURSOR))
-                .unwrap();
-            assert!(reopened.retained_roots().is_empty());
-        }
-    }
-    #[test]
-    fn unaccepted_client_proposal_root_is_removed_on_refusal() {
-        let (mut state, authorization, input, root) = setup(hellas_kernel::Side::A);
-        let verifier = hellas_kernel::Secp256k1Verifier::new();
-        let id = work_id(state.channel(), &authorization);
-        state
-            .apply(
-                &ChannelRecord::JobProposed {
-                    selection: None,
-                    authorization,
-                    client_signature: fixture::client()
-                        .sign(fixture::job_consent(id, hellas_kernel::Side::A)),
-                    prepared_input: input.into(),
-                    retained_tree: Some(root),
-                },
-                &verifier,
-                false,
-            )
-            .unwrap();
-        assert_eq!(state.retained_roots().get(&id), Some(&root));
-        state
-            .apply(
-                &ChannelRecord::JobTerminated {
-                    work_id: id,
-                    outcome: TerminalOutcome::Failed { code: 0 },
-                },
-                &verifier,
-                false,
-            )
-            .unwrap();
-        assert!(state.retained_roots().is_empty());
     }
 }

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "CREATE TRIGGER refuse_cosign BEFORE UPDATE ON paid_job\nWHEN new.phase = 1\nBEGIN\n    SELECT raise(ABORT, 'refused');\nEND\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "78c2773c312553cc65f43605b67ab9b51e35c47e2cc6156fcba419f83a9f9d5b"
+}

@@ -19,7 +19,7 @@ use hellas_wire::StreamTransport;
 /// # Errors
 ///
 /// [`PaymentError`] if the result is not payable, the deadline passed, the
-/// journal rejects the transition, or the acknowledgement names another amount.
+/// channel rejects the transition, or the acknowledgement names another amount.
 pub async fn pay_for_result<T>(
     transport: T,
     endpoint: &mut ClientService,

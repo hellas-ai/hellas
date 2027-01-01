@@ -1,4 +1,4 @@
-//! Cooperative settlement. Each participant freezes its own journal before signing.
+//! Cooperative settlement. Each participant freezes its own channel before signing.
 use super::*;
 use crate::model::work::encode_kernel;
 use hellas_kernel::{Cursor, PayloadHash, agreed_digest, consent_digest, verify_party};

@@ -464,13 +464,14 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
             assert!(case.approvals.0.lock().unwrap().is_empty());
             // A crash after target binding cannot authorize fresh funding on reopen.
             let path = hellas_sdk::transact::PaidAttemptPath::new(
-                &case.options.config.chain,
+                &case.options.config,
                 case.options.provider,
                 case.owner.principal(),
                 job.digest(),
             );
             let mut attempt =
                 hellas_sdk::execution::ExecutionAttempt::open_paid(&path, job.input(), PRICE)
+                    .await
                     .unwrap();
             attempt
                 .bind_target(hellas_sdk::execution::ExecutionTarget {
@@ -484,6 +485,7 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
                 job.input(),
                 PRICE,
             )
+            .await
             .unwrap();
             assert!(
                 open_attempt(
@@ -528,14 +530,12 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
             );
             assert_eq!(case.approvals.0.lock().unwrap().len(), 1);
             let setup_id = session.setup_id();
-            let channel = session.descriptor().channel().clone();
             session.shutdown().await;
             drop(session);
             // Select another authenticated chain under the same home, then
-            // return to the funded one. Its retained journal must be found
+            // return to the funded one. Its retained channel must be found
             // only after selecting A again.
             let a_chain = case.options.config.chain.clone();
-            let a_journals = case.options.journal_root();
             let mut b_genesis = a_chain.genesis().clone();
             b_genesis.allocations[0].balance += 1;
             let b_genesis_json = serde_json::to_string(&b_genesis).unwrap();
@@ -551,13 +551,13 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
             .unwrap();
             case.options.config.chain =
                 hellas_chain::chain_dir::ChainDir::open(a_chain.home(), &b_profile).unwrap();
-            assert_ne!(case.options.journal_root(), a_journals);
             let mut cross_chain_attempt =
                 hellas_sdk::execution::ExecutionAttempt::open_existing_paid(
                     &path,
                     job.input(),
                     PRICE,
                 )
+                .await
                 .unwrap();
             assert!(matches!(
                 open_attempt(
@@ -659,37 +659,6 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
             assert_eq!(case.approvals.0.lock().unwrap().len(), 1);
             retained.shutdown().await;
             drop(retained);
-            let journals = case.options.journal_root().join("journals");
-            let journal = std::fs::read_dir(&journals)
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .find(|path| {
-                    path.file_name()
-                        .unwrap()
-                        .to_string_lossy()
-                        .starts_with("channel-")
-                        && path
-                            .extension()
-                            .is_some_and(|extension| extension == "sqlite")
-                })
-                .unwrap();
-            let hidden = journal.with_extension("saved");
-            std::fs::rename(&journal, &hidden).unwrap();
-            assert!(
-                hellas_sdk::paid_client::settle_channel(
-                    &case.options,
-                    setup_id,
-                    case.owner.principal(),
-                    &client_settlement(),
-                )
-                .await
-                .is_err()
-            );
-            assert!(
-                !journal.exists(),
-                "settlement never creates replacement accounting"
-            );
-            std::fs::rename(hidden, &journal).unwrap();
             assert!(
                 hellas_sdk::paid_client::settle_channel(
                     &case.options,
@@ -730,20 +699,12 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
                 ) => panic!("settlement ended before its cancellation: {result:?}"),
                 () = case.relays.source.close_submitted.notified() => {}
             }
-            let stem = journal.file_stem().unwrap().to_str().unwrap();
-            let (_, replay) = hellas_channel::work_store::journal::Journal::inspect(
-                &case.options.journal_root(),
-                stem,
-            )
-            .await
-            .unwrap();
+            let channel = claim(&case.options, setup_id).await.unwrap();
             assert!(
-                replay.records.iter().any(|bytes| matches!(
-                    hellas_channel::work_store::ChannelRecord::decode(bytes).unwrap(),
-                    hellas_channel::work_store::ChannelRecord::ClosePrepared { .. }
-                )),
+                channel.state().close_prepared().is_some(),
                 "cancellation retains the signed close intent"
             );
+            drop(channel);
             let closed = sealing_while(
                 &mut case.devnet,
                 Duration::from_millis(100),
@@ -778,54 +739,6 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
             assert_eq!(receipt.funding_value, CLIENT_FUNDING);
             assert_eq!(receipt.client_returned, CLIENT_FUNDING);
             assert_eq!(receipt.provider_payout, 0);
-            // A channel journal another handle holds is never read as "not
-            // settled". Recovery, which no session may overlap, names it. A
-            // session open treats its setup as live, as its writer owns the
-            // settlement: the chain shows the channel gone, so nothing is
-            // reopened, and the funding is not retired behind the writer.
-            let mut held = hellas_channel::work_store::ChannelStore::recover(
-                &case.options.journal_root(),
-                channel.clone(),
-                hellas_kernel::Side::A,
-                case.options.content.clone(),
-                &hellas_kernel::Secp256k1Verifier::new(),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            let busy = |error: &hellas_sdk::paid_client::PaidClientError| {
-                matches!(
-                    error,
-                    hellas_sdk::paid_client::PaidClientError::JournalBusy { path }
-                        if *path == journal
-                )
-            };
-            let recovered =
-                hellas_sdk::paid_client::recover_funding_channels(&case.options, &case.owner).await;
-            assert!(
-                matches!(&recovered, Err(error) if busy(error)),
-                "{recovered:?}"
-            );
-            let reopen = PaidWorkSession::open(
-                case.options.clone(),
-                case.endpoint.clone(),
-                client_settlement(),
-                case.owner.clone(),
-                SessionOpenMode::Retained,
-                SessionFundingOptions::default(),
-            )
-            .await;
-            assert!(
-                matches!(
-                    reopen,
-                    Err(hellas_sdk::paid_client::PaidClientError::NoRetainedChannel)
-                ),
-                "{:?}",
-                reopen.err()
-            );
-            assert!(archived.exists(), "a live writer's funding stays reserved");
-            held.close().await.unwrap();
-            drop(held);
             case.relays
                 .source
                 .unavailable
@@ -1072,31 +985,12 @@ fn cli_settles_paid_channel_without_provider() {
                 ) => panic!("settlement ended before its cancellation: {result:?}"),
                 () = case.relays.source.close_submitted.notified() => {}
             }
-            let journal = std::fs::read_dir(case.options.journal_root().join("journals"))
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .find(|path| {
-                    path.file_name()
-                        .unwrap()
-                        .to_string_lossy()
-                        .starts_with("channel-")
-                        && path.extension().is_some_and(|ext| ext == "sqlite")
-                })
-                .unwrap();
-            let stem = journal.file_stem().unwrap().to_str().unwrap();
-            let (_, replay) = hellas_channel::work_store::journal::Journal::inspect(
-                &case.options.journal_root(),
-                stem,
-            )
-            .await
-            .unwrap();
+            let channel = claim(&case.options, setup_id).await.unwrap();
             assert!(
-                replay.records.iter().any(|bytes| matches!(
-                    hellas_channel::work_store::ChannelRecord::decode(bytes).unwrap(),
-                    hellas_channel::work_store::ChannelRecord::ClosePrepared { .. }
-                )),
+                channel.state().close_prepared().is_some(),
                 "CLI must resume an already prepared close"
             );
+            drop(channel);
             let mut command = tokio::process::Command::new(&binary);
             command
                 .arg("--home")
@@ -1141,7 +1035,7 @@ fn cli_settles_paid_channel_without_provider() {
                 "settlement reads the channel by proof"
             );
             // A different owner must not close this channel, even when the
-            // journal is present and the provider cannot be contacted.
+            // channel is retained and the provider cannot be contacted.
             let wrong_passkey = case.root.path().join("wrong-passkey");
             hellas_private::write_atomically(&wrong_passkey, ".writing", &[0x11; 32]).unwrap();
             let mut wrong = tokio::process::Command::new(&binary);
@@ -1468,7 +1362,7 @@ fn a_client_understatement_is_answered_by_the_provider_clock_within_the_window()
             case.devnet.seal().await;
             let deadline = case.devnet.height() + channel.payment_terms().timing.response;
 
-            // Keep finalizing blocks until the provider answers from its own journal.
+            // Keep finalizing blocks until the provider answers from its own records.
             let query = hellas_chain::work_view::WorkChannelQuery {
                 edge: channel.edge(),
                 funding: Default::default(),
@@ -1805,7 +1699,7 @@ fn cli_gateway_buys_paid_fetch_through_a_model_on_a_paid_backend() {
 }
 
 /// Opens a channel, buys one job, then kills the buyer: no shutdown, no
-/// close, and its home (journals and funding records) is deleted.
+/// close, and its home (channels and funding records) is deleted.
 async fn buyer_dies_after_one_job(
     case: &mut PaidScenario<()>,
 ) -> hellas_channel::model::work::PaidChannel {
@@ -1916,7 +1810,7 @@ fn the_provider_settles_a_dead_buyers_channel_at_the_horizon() {
 /// is still open. It is served at once on a new channel, and the old
 /// channel still settles; each signed job is paid exactly once.
 #[test]
-fn a_buyer_that_lost_its_journal_is_served_while_its_old_channel_settles() {
+fn a_buyer_that_lost_its_home_is_served_while_its_old_channel_settles() {
     run(|runtime| {
         Box::pin(async move {
             let mut case = paid_fixture(runtime).await;

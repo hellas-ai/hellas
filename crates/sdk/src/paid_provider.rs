@@ -1,6 +1,5 @@
 //! Shared provider routing and certified-read clock for paid work.
 use commonware_runtime::{Clock as _, Supervisor as _};
-use hellas_private::StoreLocation;
 use hellas_rpc::pb::work::Refusable;
 
 mod offers;
@@ -36,7 +35,6 @@ use hellas_wire::{TransportContext, WireStatus};
 use offers::{AutomaticOffers, OfferAllocator};
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
     sync::{Arc, Mutex},
 };
 use tokio::sync::oneshot;
@@ -50,8 +48,6 @@ pub enum PaidProviderError {
     Store(#[from] hellas_channel::work_store::WorkStoreError),
     #[error("the opening was offered with another settlement key")]
     InvalidOffer,
-    #[error("no opening names this channel journal: {}", path.display())]
-    UnmatchedChannel { path: PathBuf },
     #[error("paid-work observer task failed")]
     Task(#[from] tokio::task::JoinError),
     #[error(transparent)]
@@ -72,16 +68,13 @@ pub struct WorkRunnerConfig {
     pub work: crate::work_config::WorkConfig,
     /// The key every settlement this node signs is signed with.
     pub settlement_key: Secp256k1Signer,
-    /// The runtime the journals' channels, setups and offers are timed on.
+    /// The runtime the channels, setups and offers are timed on.
     pub context: Arc<commonware_runtime::tokio::Context>,
 }
 
 impl WorkRunnerConfig {
     pub fn network(&self) -> NetworkId {
         self.work.network()
-    }
-    pub fn journal_root(&self) -> StoreLocation {
-        self.work.chain.provider_journals()
     }
     /// The openings of the channels this home sells work on.
     pub fn setups(&self) -> Setups {
@@ -90,7 +83,6 @@ impl WorkRunnerConfig {
     pub(crate) fn setup_resources(&self, content: DiskStore) -> SetupResources {
         SetupResources {
             signer: self.settlement_key.clone(),
-            journals: self.journal_root(),
             content,
         }
     }
@@ -574,7 +566,7 @@ impl MountedWork {
         self.mounted_changed.send_replace(false);
     }
 
-    /// Returns a specific local payment service for journal inspection.
+    /// Returns a specific local payment service for inspection.
     pub fn service(
         &self,
         context: &TransportContext,
@@ -585,7 +577,7 @@ impl MountedWork {
             .map(|mounted| mounted.service))
     }
 
-    /// Stops admission, finishes accepted work, then closes the journals.
+    /// Stops admission, finishes accepted work, then closes the channels.
     /// Cancellation retains the mounts so shutdown can resume.
     pub async fn clear_all(&self) -> Result<(), MountError> {
         let _changes = self.changes.lock().await;
@@ -825,7 +817,7 @@ enum Driven {
 }
 
 /// A driven channel recovers accepted jobs even without a peer route.
-/// Live acceptance and recovery use the same journaled running marker.
+/// Live acceptance and recovery use the same committed running marker.
 struct DrivenChannel {
     service: WorkService,
     mounted: bool,
@@ -842,13 +834,8 @@ impl DrivenChannel {
         config: &WorkRunnerConfig,
         descriptor: WorkChannelDescriptor,
         mount: &MountedWork,
-        origin: hellas_channel::work_store::SetupOrigin,
     ) -> Result<Self, PaidProviderError> {
-        debug!(
-            channel = ?descriptor.channel().id(),
-            height = origin.height,
-            "the channel journal starts at its first sighting"
-        );
+        debug!(channel = ?descriptor.channel().id(), "the channel's clock starts");
         let service = WorkService::close_only(
             config.context.child("paid_channel"),
             CloseEndpoint::new(store, config.settlement_key.clone())?,
@@ -938,7 +925,7 @@ async fn drive_channel<T: TxSink + Sync>(
 }
 
 /// Opens this provider's close of a live, uncontested channel before its
-/// horizon, as the payer's close step does: the journal signs the Start, or
+/// horizon, as the payer's close step does: the endpoint signs the Start, or
 /// returns the one it holds while that can still be included, and the clock
 /// resubmits a retained Start on later reads. Returns whether a Start is now
 /// in flight.
@@ -1002,7 +989,7 @@ impl SetupClock {
         query
     }
 
-    /// Advances the journal from one certified read of it; returns false
+    /// Advances the channel from one certified read of it; returns false
     /// when the read or a submission failed, so the caller redials.
     async fn tick<T>(
         &mut self,
@@ -1023,10 +1010,9 @@ impl SetupClock {
                 let descriptor = (**descriptor).clone();
                 let now = config.context.current();
                 match self.opening.advance(&read, sink, now).await {
-                    Ok(SetupAdvance::Mounted { origin, channel }) => {
-                        let channel = Box::pin(DrivenChannel::new(
-                            *channel, config, descriptor, work_mount, origin,
-                        ));
+                    Ok(SetupAdvance::Mounted(channel)) => {
+                        let channel =
+                            Box::pin(DrivenChannel::new(*channel, config, descriptor, work_mount));
                         let channel = match channel.await {
                             Ok(channel) => channel,
                             Err(error) => {
@@ -1105,7 +1091,7 @@ impl SetupClock {
     }
 }
 
-/// The clock, over every paid-work journal this node owns.
+/// The clock, over every paid channel this node owns.
 pub struct WorkRunner {
     health: hellas_channel::work::SourceHealth,
     /// Every validator a missing close history may be asked of; `None` for
@@ -1138,39 +1124,16 @@ impl WorkRunner {
 
 impl WorkRunner {
     /// Takes up every opening and channel this provider has on the chain. An
-    /// unreadable channel, or one no opening names, fails startup before
-    /// content recovery can permit collection.
+    /// unreadable channel fails startup before content recovery can permit
+    /// collection.
     pub async fn discover(
         config: WorkRunnerConfig,
         work_mount: MountedWork,
         setup_mount: MountedSetup,
     ) -> Result<Self, PaidProviderError> {
         crate::chain_home::bind_provider_content(&config.work.chain, &setup_mount.content)?;
-        let journal_root = config.journal_root();
-        // Every initialized channel must be claimed before the global disk
-        // recovery barrier can permit collection or new reservations.
-        use hellas_channel::work_store::journal::{Journal, JournalKind};
-        let mut unmatched = BTreeMap::new();
-        for stem in Journal::stems(&journal_root)
-            .map_err(hellas_channel::work_store::WorkStoreError::from)?
-        {
-            if !stem.starts_with("channel-") {
-                continue;
-            }
-            let (identity, replay) = Journal::inspect(&journal_root, &stem)
-                .await
-                .map_err(hellas_channel::work_store::WorkStoreError::from)?;
-            if identity.kind != JournalKind::Channel
-                || stem != format!("channel-{}", hex::encode(identity.key))
-            {
-                return Err(PaidProviderError::UnmatchedChannel {
-                    path: Journal::path(&journal_root, &stem),
-                });
-            }
-            if replay.checkpoint.is_some() || !replay.records.is_empty() {
-                unmatched.insert(identity.key, Journal::path(&journal_root, &stem));
-            }
-        }
+        // Every channel must be claimed before the global disk recovery
+        // barrier can permit collection or new reservations.
         let mut clocks = Vec::new();
         let setups = config.setups();
         for listed in setups.all().await? {
@@ -1185,34 +1148,29 @@ impl WorkRunner {
             }
             let descriptor = state.descriptor();
             let channel = match state.origin() {
-                Some(origin) => Box::pin(ChannelStore::recover(
-                    &journal_root,
-                    descriptor.channel().clone(),
-                    hellas_kernel::Side::B,
-                    setup_mount.content.clone(),
-                    &Secp256k1Verifier::new(),
-                ))
-                .await?
-                .map(|channel| (channel, origin)),
+                Some(origin) => {
+                    let channel = Box::pin(ChannelStore::open(
+                        &setups,
+                        descriptor.channel().clone(),
+                        origin,
+                        setup_mount.content.clone(),
+                        &Secp256k1Verifier::new(),
+                    ))
+                    .await?;
+                    if channel.state().is_settled() {
+                        continue;
+                    }
+                    Some(channel)
+                }
                 None => None,
             };
-            if let Some((channel, _)) = &channel {
-                unmatched.remove(&ChannelStore::journal_key(channel.state().channel()));
-                if channel.state().is_settled() {
-                    continue;
-                }
-            }
             let mut clock = setup_mount.openings.adopt(opening, &state)?;
-            if let Some((channel, origin)) = channel {
+            if let Some(channel) = channel {
                 let descriptor = descriptor.clone();
-                let channel =
-                    DrivenChannel::new(channel, &config, descriptor, &work_mount, origin).await?;
+                let channel = DrivenChannel::new(channel, &config, descriptor, &work_mount).await?;
                 clock.route(channel, &work_mount).await;
             }
             clocks.push(clock);
-        }
-        if let Some((_, path)) = unmatched.into_iter().next() {
-            return Err(PaidProviderError::UnmatchedChannel { path });
         }
         work_mount
             .openings
@@ -1233,8 +1191,8 @@ impl WorkRunner {
         })
     }
 
-    /// One poll: every journal's read in as few proof reads as the key
-    /// limit allows, then one step of each journal from its own read.
+    /// One poll: every channel's read in as few proof reads as the key
+    /// limit allows, then one step of each channel from its own read.
     /// Returns false when the chain did not answer, or answered too old,
     /// so the caller redials another validator.
     pub async fn tick<S>(&mut self, source: &S) -> bool
@@ -1399,7 +1357,7 @@ impl WorkRunner {
         }
     }
 
-    /// Drives every journal over whatever `dial` connects to, redialling
+    /// Drives every channel over whatever `dial` connects to, redialling
     /// when a poll fails.
     ///
     /// The shortest due channel interval determines the next shared poll.
@@ -1488,7 +1446,7 @@ impl WorkRunner {
         while self.adopt.try_recv().is_ok() {}
         self.close_requests.close();
         let result = self.unmount_all().await;
-        info!("the paid-work clock stopped, and its journals are closed");
+        info!("the paid-work clock stopped, and its channels are closed");
         result
     }
 
@@ -1541,9 +1499,9 @@ impl WorkRunner {
     }
 }
 
-/// The chain a journal step submits to, until the deadline of the poll's read.
+/// The chain a channel step submits to, until the deadline of the poll's read.
 ///
-/// One loop drives every journal, so a submission the source never answers
+/// One loop drives every channel, so a submission the source never answers
 /// would stall every channel's watcher behind it. A source that does not
 /// answer before the poll's deadline is a failed source: the step reports it
 /// and the loop redials.

@@ -11,13 +11,8 @@ use hellas_channel::{
         Admitted, BackendFault, ClientChannel as _, JobProposal, RunOutcome, WorkBackend,
         WorkService, fetch_result_stream, propose_work,
     },
-    work_close::CloseChannel as _,
-    work_store::{
-        ChannelStore,
-        journal::test_support::{table_names, truncate_wal},
-    },
+    work_store::journal::test_support::{table_names, truncate_wal},
 };
-use hellas_kernel::Secp256k1Verifier;
 use hellas_rpc::{
     Assurance, Retention,
     protocol::invocation::{Admission, InvocationPolicy, PreparedInvocation},
@@ -514,28 +509,6 @@ async fn child(root: &Path, funding: &str, phase: &str, seed: &str) -> ! {
             .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         scan(root, &canaries).await.unwrap();
-        if phase == "checkpoint" {
-            client
-                .client()
-                .await
-                .unwrap()
-                .store()
-                .await
-                .unwrap()
-                .rotate()
-                .await
-                .unwrap();
-            service
-                .drive()
-                .unwrap()
-                .store()
-                .await
-                .unwrap()
-                .rotate()
-                .await
-                .unwrap();
-            scan(root, &canaries).await.unwrap();
-        }
         ready(root, None);
         std::future::pending().await
     }
@@ -552,12 +525,8 @@ async fn ephemeral_process_loss_keeps_large_paid_and_grant_payloads_out_of_every
         )
         .await;
     }
-    // A paid channel's journal can also be rotated into a checkpoint.
-    for (funding, phases) in [
-        ("paid", &["accepted", "success", "checkpoint"][..]),
-        ("grant", &["accepted", "success"][..]),
-    ] {
-        for phase in phases {
+    for funding in ["paid", "grant"] {
+        for phase in ["accepted", "success"] {
             async {
                 let root = tempfile::tempdir().unwrap();
                 let data = root.path().join("data"); std::fs::create_dir(&data).unwrap();
@@ -600,9 +569,9 @@ async fn ephemeral_process_loss_keeps_large_paid_and_grant_payloads_out_of_every
                         let node_root = hellas_private::StoreLocation::for_test(&root.path().join(name));
                         let content = DiskStore::open(node_root.child("content"),vec![],IndexMode::Resume,None,Reservations::ram(hellas_channel::content::DEFAULT_MAX_STAGING_BYTES), false,).await.unwrap();
                         assert!(content.collect(&Scope::Owner).await.is_err());
-                        let journal = ChannelStore::recover(&node_root,channel.channel().clone(),role,content.clone(),&Secp256k1Verifier::new()).await.unwrap().unwrap();
-                        for job in journal.state().jobs() {assert!(job.prepared_input().is_empty() && job.transcript().is_empty());}
-                        assert!(journal.state().retained_roots().is_empty());
+                        let store = fixture::open_channel(&node_root,channel.channel().clone(),role,fixture::origin(),content.clone()).await.unwrap();
+                        for job in store.state().jobs() {assert!(job.prepared_input().is_empty() && job.transcript().is_empty());}
+                        assert!(store.state().retained_roots().is_empty());
                         content.finish_recovery().await.unwrap(); content.collect(&Scope::Owner).await.unwrap();
                         assert_eq!(content.ram_pool().held(),0); assert_eq!(content.stats().unwrap().used,0); assert_eq!(content.stats().unwrap().outstanding,0);
                         scan(root.path(),&canaries).await.unwrap();

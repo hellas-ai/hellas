@@ -15,16 +15,16 @@
 //! signature leaves the process.** Power mode also flushes the commit.
 //!
 //! The client reserves its nonce, builds and signs the authorization,
-//! and journals the signature — all before the request is handed to a
-//! transport. The provider journals the client's proposal, which is what
-//! reserves its compute credit, then signs, then journals its own
+//! and commits the signature — all before the request is handed to a
+//! transport. The provider commits the client's proposal, which is what
+//! reserves its compute credit, then signs, then commits its own
 //! signature, and only then answers. A crash anywhere in either sequence
 //! costs a round trip and at most one burnt proposal nonce: the retry
 //! finds the durable record, returns the retained bytes, and reserves no
 //! credit twice.
 //!
 //! The one thing neither endpoint can promise is delivery. A provider
-//! that crashes after its journal commits and before its reply reaches
+//! that crashes after its commit and before its reply reaches
 //! the client has co-signed a job the client does not know is accepted;
 //! the client's retry is what resolves that, and the acceptance deadline
 //! is what bounds how long it may try.
@@ -42,18 +42,18 @@
 //! [`run_accepted_work`] is the second half, and it obeys the same rule
 //! in the one place it matters most: the running marker is committed
 //! before the backend is called. It is not a wire exchange — there is no
-//! Run RPC here — but it is the same journal, the same channel, and the
+//! Run RPC here — but it is the same store, the same channel, and the
 //! same `work_id`, so it lives beside the acceptance that authorised it.
 //!
 //! The property it exists for: **for one `work_id`, at most one call in
-//! the lifetime of one journal ever invokes the backend.** Two durable
+//! the lifetime of one home database ever invokes the backend.** Two durable
 //! facts carry it, and neither alone does. The provider burns each
 //! proposal nonce it sees, so one `work_id` opens at most one job, ever
-//! — ending a job does not give its nonce back. And the journal takes a
+//! — ending a job does not give its nonce back. And the store takes a
 //! running marker only from the accepted phase, so one job crosses into
 //! running at most once; every later call reads that phase and answers
-//! from it instead of invoking. Deleting the journal file forfeits both,
-//! which is why the claim is scoped to one journal's life and not to one
+//! from it instead of invoking. Deleting the home database forfeits both,
+//! which is why the claim is scoped to one database's life and not to one
 //! `work_id`'s.
 //!
 //! A third durable fact is about the crash rather than the count. A
@@ -138,7 +138,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use crate::endpoint_lock::{EndpointGuard, EndpointLock};
+use crate::endpoint_lock::{EndpointGuard, EndpointLock, OwnedEndpointGuard};
 
 use hellas_kernel::{
     Decode as _, LaneCert, Move, Secp256k1Signer, Secp256k1Verifier, Side, Sig, SigVerifier as _,
@@ -354,14 +354,9 @@ impl From<WorkStoreError> for Refusal {
 /// and each has a test: a nested record rule, a bad client signature, a
 /// job already in flight, and a nonce this channel has already spent.
 ///
-/// `OverCredit` is reachable but not from a test here: it bites once
-/// open reservations plus what earlier jobs lost reach a limit, which
-/// takes a journal rather than a request. What it is on the wire — a
-/// decline, not a fault — is decided here; that it bites at all is
-/// `compute_credit_bounds_what_may_be_co_signed`'s, that losses never
-/// refill it is `unpaid_endings_are_lost_and_never_refill_the_credit_limits`'s,
-/// and that a channel which has reached its limit still *opens* is
-/// `a_journal_accepted_a_record_at_a_time_reopens_whole`'s.
+/// `OverCredit` takes a channel's history rather than a request: it
+/// bites once open reservations plus what earlier jobs lost reach a
+/// limit. On the wire it is a decline, not a fault.
 ///
 /// The rest belong to steps this phase does not carry — a result, a
 /// payment, a cursor, a job whose ending is already on the disk — and
@@ -402,7 +397,7 @@ pub enum EndpointError {
     /// The background observer has not confirmed recent finalized progress.
     #[error("channel observation is stale; awaiting finalized progress")]
     ObservationStale,
-    /// The journal is another channel's.
+    /// The store is another channel's.
     #[error("the store's channel is not the one this readiness decided")]
     WrongChannel,
     /// The signer does not hold the settlement key this endpoint signs
@@ -420,6 +415,9 @@ pub enum EndpointError {
     /// A handler panicked while holding the endpoint.
     #[error("the endpoint lock is poisoned")]
     Poisoned,
+    /// The last write was interrupted, and what it saved could not be read.
+    #[error("the channel could not be read again after an interrupted write")]
+    Unsettled,
     /// Another lifecycle step currently owns this endpoint.
     #[error("another lifecycle step is still catching this endpoint up")]
     CatchingUp,
@@ -448,7 +446,7 @@ fn bind(
 /// of the same channel.
 ///
 /// The two disagreements a readiness decision has nothing to say about.
-/// A journal carries the channel and the role it was opened at, so these
+/// A store carries the channel and the role it was opened at, so these
 /// are answerable without one — which is what lets a close capability be
 /// built for a channel no readiness decision could be made for.
 fn bind_store(store: &ChannelStore, signer: &Secp256k1Signer) -> Result<(), EndpointError> {
@@ -464,14 +462,14 @@ fn bind_store(store: &ChannelStore, signer: &Secp256k1Signer) -> Result<(), Endp
 
 // ── The provider ──────────────────────────────────────────────────────
 
-/// Drives settlement for the journal's local side even after admission closes.
+/// Drives settlement for the store's local side even after admission closes.
 #[derive(Debug)]
 pub struct CloseEndpoint {
     store: ChannelStore,
     signer: Secp256k1Signer,
 }
 
-/// A local channel can accept work and purchase work against the same two-lane journal.
+/// A local channel can accept work and purchase work against the same two-lane channel.
 #[derive(Debug)]
 pub struct PaidEndpoint {
     store: ChannelStore,
@@ -484,7 +482,7 @@ pub struct PaidEndpoint {
 }
 
 impl CloseEndpoint {
-    /// Binds the journal to the local side's settlement key.
+    /// Binds the store to the local side's settlement key.
     ///
     /// # Errors
     ///
@@ -653,7 +651,6 @@ impl PaidEndpoint {
     ) -> Result<(Digest, Sig), Refusal> {
         let (authorization, client_signature, work_id) = proposal;
         if let Some(retained) = self.prior_acceptance(&authorization, work_id)? {
-            self.store.reconcile_content(false).await?;
             return Ok((work_id, retained));
         }
         if !self.accepting {
@@ -740,12 +737,9 @@ impl PaidEndpoint {
         self.store
             .commit(
                 ChannelRecord::JobProposed {
-                    selection: None,
                     authorization,
                     client_signature,
                     prepared_input: prepared_input.clone(),
-
-                    retained_tree: None,
                 },
                 &Secp256k1Verifier::new(),
             )
@@ -761,8 +755,6 @@ impl PaidEndpoint {
                 ChannelRecord::JobAccepted {
                     work_id,
                     provider_signature: signature,
-
-                    retained_tree: None,
                 },
                 &Secp256k1Verifier::new(),
             )
@@ -798,7 +790,7 @@ impl PaidEndpoint {
     /// running, a job whose result is already signed, or a job whose
     /// marker was found by a process that did not write it. A job that
     /// was never co-signed is refused rather than answered. A job whose
-    /// input a metadata-only journal no longer holds is
+    /// input a metadata-only store no longer holds is
     /// [`RunAdmission::Indeterminate`]: it must not be executed again.
     ///
     /// `ready` is a *fresh* readiness decision, and the freshness is the
@@ -922,7 +914,7 @@ impl PaidEndpoint {
     ///
     /// The transcript is the provider's own: [`crate::job::paid_terminal_result`] refuses
     /// events that are not one verified chain for this authorization's
-    /// request under the channel's provider key, and the journal refuses
+    /// request under the channel's provider key, and the store refuses
     /// the record unless the job is running, is not indeterminate, and
     /// the result names it. Nothing here accepts a commitment chosen by
     /// anyone else, because nothing here takes one.
@@ -934,7 +926,7 @@ impl PaidEndpoint {
     /// terminal transcript, [`RunError::Record`] when the transcript is
     /// larger than the signed policy's spool or the delivery it would
     /// become is larger than the signed frame, and [`RunError::Store`]
-    /// when the journal refuses the record — which is what it does for a
+    /// when the store refuses the record — which is what it does for a
     /// job that is not running, or one left indeterminate by a crash.
     pub async fn record_result(
         &mut self,
@@ -999,8 +991,6 @@ impl PaidEndpoint {
                     result,
                     provider_signature: signature,
                     transcript: spool.into(),
-
-                    retained_tree: None,
                 },
                 &Secp256k1Verifier::new(),
             )
@@ -1082,7 +1072,7 @@ impl PaidEndpoint {
     /// that admits the certificate, and both happen before the caller
     /// has an answer to acknowledge with. A crash before the commit
     /// releases nothing and credits nothing: the client re-sends the
-    /// bytes its own journal retained. A crash after it leaves the
+    /// bytes its own store retained. A crash after it leaves the
     /// payment durable, and the re-send is recognised as the same
     /// payment and answered with the same number.
     ///
@@ -1096,7 +1086,7 @@ impl PaidEndpoint {
     /// [`PaymentError::Malformed`] when a field is not the record or
     /// signature it must be, [`PaymentError::Record`] when the
     /// certificate does not decode, and [`PaymentError::Store`] for
-    /// every rule the journal applies — the client's two signatures, the
+    /// every rule the store applies — the client's two signatures, the
     /// binding and certificate against the ledger, and the phase this
     /// job is in.
     pub async fn admit(
@@ -1158,7 +1148,6 @@ impl PaidEndpoint {
                 )
             })?;
         let outcome = TerminalOutcome::Certified {
-            settlement: self.state().receipt_settlement(work_id),
             signed_result: Box::new(signed_result),
             certificate,
             binding: Box::new(binding),
@@ -1285,7 +1274,7 @@ impl CloseEndpoint {
 
     /// Drains outstanding payer jobs and persists a Start for both lane balances.
     /// A retry returns identical bytes until the signed inclusion window expires.
-    /// A certificate received after signing remains in the journal.
+    /// A certificate received after signing remains in the store.
     ///
     /// # Errors
     ///
@@ -1300,7 +1289,7 @@ impl CloseEndpoint {
     ///
     /// # Errors
     ///
-    /// [`CatchUpError`] when the journal refuses the read or the sink
+    /// [`CatchUpError`] when the store refuses the read or the sink
     /// will not take the transaction.
     pub async fn advance_close<T>(
         &mut self,
@@ -1382,6 +1371,15 @@ impl CloseChannel for CloseEndpoint {
 
     async fn fix_answer(&mut self, start_id: StartId) -> Result<Option<Tx>, CatchUpError> {
         Ok(self.fix_close_answer(start_id).await?)
+    }
+}
+
+impl PaidEndpoint {
+    async fn settle(&mut self) -> Result<(), EndpointError> {
+        self.store.settle().await.map_err(|error| {
+            tracing::warn!(%error, "an interrupted write could not be read back");
+            EndpointError::Unsettled
+        })
     }
 }
 
@@ -1530,7 +1528,7 @@ async fn execute<B: WorkBackend>(
 #[derive(Debug)]
 pub enum RunAdmission {
     /// The marker is durable and the backend has not been called.
-    /// Invoke exactly once, with this journaled input.
+    /// Invoke exactly once, with this retained input.
     Invoke(Box<Admitted<PreparedInvocation>>),
     /// This process marked the job and has not recorded its result.
     Running,
@@ -1551,7 +1549,7 @@ pub enum RunAdmission {
 /// [`Self::Completed`] is returned by at most one call per `work_id`,
 /// ever: it is the answer of the call that invoked the backend. It is
 /// *at most* rather than exactly one because that call can still fault —
-/// a backend that refuses, or a journal that will not take the result,
+/// a backend that refuses, or a store that will not take the result,
 /// leaves a job whose `Completed` never comes.
 ///
 /// Neither variant carries the transcript, and no caller needs one to:
@@ -1616,13 +1614,13 @@ pub enum RunError {
     /// The backend produced no transcript.
     #[error(transparent)]
     Backend(BackendFault),
-    /// The journal refused the step, or could not take it.
+    /// The store refused the step, or could not take it.
     #[error(transparent)]
     Store(#[from] WorkStoreError),
 }
 
 /// Reserve execution after input validation, then start it after durable acceptance.
-/// Both callbacks run under the same journal writer, owned by the acceptance task.
+/// Both callbacks run under the same endpoint lock, owned by the acceptance task.
 pub type AcceptExecution = Box<
     dyn FnOnce(
             &PreparedInvocation,
@@ -1635,9 +1633,9 @@ pub type AcceptExecution = Box<
 /// Runs one accepted job on a real backend, at most once, ever.
 ///
 /// The order, and the whole of why it is this order: the running marker
-/// is journaled while the endpoint lock is held, the lock is then
+/// is committed while the endpoint lock is held, the lock is then
 /// released, and only then is the backend called. Releasing the lock is
-/// deliberate — the journal must not be held across an
+/// deliberate — the store must not be held across an
 /// invocation that takes minutes — and it is safe because the marker on
 /// the disk, not the lock, is what excludes a second call. A concurrent
 /// call finds the job running; a call after a restart finds it
@@ -1652,7 +1650,7 @@ pub type AcceptExecution = Box<
 /// [`RunError::Backend`] for a backend fault and [`RunError::Transcript`]
 /// for events that are not this job's terminal transcript — in both
 /// cases after the job has been ended. If *that* ending cannot be
-/// journaled, the journal's error is returned in place of the fault:
+/// committed, the store's error is returned in place of the fault:
 /// a job left running by a store that will not take its ending is the
 /// more urgent fact, and it is the one an operator must see. Whatever
 /// [`PaidEndpoint::begin_run`] and [`PaidEndpoint::record_result`]
@@ -1774,7 +1772,7 @@ pub enum DeliverError {
     /// A private-record rule refused the delivered bytes.
     #[error(transparent)]
     Record(#[from] PaidWorkError),
-    /// The journal refused the step, or could not take it.
+    /// The store refused the step, or could not take it.
     #[error(transparent)]
     Store(#[from] WorkStoreError),
     /// The provider refused to deliver.
@@ -1803,7 +1801,7 @@ impl From<DeliverError> for Refusal {
     /// and is how a client learns the answer exists — while a job this
     /// channel does not have is `Declined`, because no wait produces
     /// one. A passed deadline is permanent, a cursor that has not caught
-    /// up is the provider's own lag, and a journal that will not take
+    /// up is the provider's own lag, and a store that will not take
     /// the release is the provider's storage.
     ///
     /// The client-only arms are mapped so the match is total; a provider
@@ -1816,9 +1814,9 @@ impl From<DeliverError> for Refusal {
             DeliverError::Endpoint(EndpointError::CatchingUp | EndpointError::ObservationStale) => {
                 WorkRefusal::NotReady
             }
-            DeliverError::Endpoint(EndpointError::NotAdmitting | EndpointError::Poisoned) => {
-                WorkRefusal::Unavailable
-            }
+            DeliverError::Endpoint(
+                EndpointError::NotAdmitting | EndpointError::Poisoned | EndpointError::Unsettled,
+            ) => WorkRefusal::Unavailable,
             DeliverError::Unbound => WorkRefusal::Invalid,
             DeliverError::Setup(setup) => return Refusal::from(setup),
             DeliverError::Store(store) => return Refusal::from(store),
@@ -1872,7 +1870,7 @@ pub enum PaymentError {
     /// A private-record rule refused the bytes.
     #[error(transparent)]
     Record(#[from] PaidWorkError),
-    /// The journal refused the step, or could not take it.
+    /// The store refused the step, or could not take it.
     #[error(transparent)]
     Store(#[from] WorkStoreError),
     /// The peer refused.
@@ -1907,7 +1905,7 @@ impl From<PaymentError> for Refusal {
     /// A job this channel does not have is `Declined`: no wait produces
     /// one. A job with no result yet is `NotReady`, because that is the
     /// one answer asking again can change. Everything else about this
-    /// call is a rule over bytes the caller sent, and the journal's own
+    /// call is a rule over bytes the caller sent, and the store's own
     /// mapping is what grades those.
     ///
     /// Three arms are a client's own and no provider builds them: a
@@ -1958,11 +1956,11 @@ async fn end_failed(service: &WorkService, work_id: Digest, fault: RunError) -> 
 /// The generated `Work` handler over one provider endpoint.
 ///
 /// Cheap to clone and shared by every connection a node serves, because
-/// one channel has one journal however many peers dial it.
+/// one channel has one store however many peers dial it.
 ///
-/// The lock is the endpoint's, not the journal's: the journal already
+/// The lock is the endpoint's, not the store's: the store already
 /// refuses a second *process*, and this is what serialises the
-/// concurrent calls of one. Acquiring it yields to other tasks. Journal I/O
+/// concurrent calls of one. Acquiring it yields to other tasks. Store I/O
 /// may await under the guard; chain, transport and backend waits must release it.
 ///
 /// One type carries both halves because one handler answers the wire,
@@ -1996,6 +1994,28 @@ pub struct ChannelObserver {
     pub(super) context: Arc<commonware_runtime::tokio::Context>,
 }
 
+impl EndpointLock<PaidEndpoint> {
+    /// Takes the lock. The last holder may have been cancelled during a write,
+    /// so nobody sees the channel before it is as the database has it.
+    pub(super) async fn settled(&self) -> Result<EndpointGuard<'_, PaidEndpoint>, EndpointError> {
+        let mut held = self.lock().await.map_err(|()| EndpointError::Poisoned)?;
+        held.settle().await?;
+        Ok(held)
+    }
+
+    /// [`Self::settled`] for a task that outlives its caller.
+    pub(super) async fn settled_owned(
+        &self,
+    ) -> Result<OwnedEndpointGuard<PaidEndpoint>, EndpointError> {
+        let mut held = self
+            .lock_owned()
+            .await
+            .map_err(|()| EndpointError::Poisoned)?;
+        held.settle().await?;
+        Ok(held)
+    }
+}
+
 impl ChannelObserver {
     /// Wakes the exclusive watcher when new signed evidence needs to reach the chain.
     pub async fn defense_requested(&self) {
@@ -2003,10 +2023,7 @@ impl ChannelObserver {
     }
 
     async fn endpoint(&self) -> Result<EndpointGuard<'_, PaidEndpoint>, EndpointError> {
-        self.endpoint
-            .lock()
-            .await
-            .map_err(|_| EndpointError::Poisoned)
+        self.endpoint.settled().await
     }
 
     /// Reads local state without holding it across an await.
@@ -2101,7 +2118,7 @@ impl ChannelDriver<'_> {
     /// below what this endpoint holds.
     ///
     /// The same one step [`PaidEndpoint::advance_close`] is, in the
-    /// borrow shape a served channel has: the journal is taken for the
+    /// borrow shape a served channel has: the store is taken for the
     /// read and for the record that fixes the answer, and it is not held
     /// across the sink's wait. So a close drives while this channel's
     /// requests keep being answered.
@@ -2129,7 +2146,7 @@ impl ChannelDriver<'_> {
     ///
     /// # Errors
     ///
-    /// Returns [`CatchUpError`] if the journal cannot prepare the Start or the sink fails.
+    /// Returns [`CatchUpError`] if the store cannot prepare the Start or the sink fails.
     pub async fn close_after_last_job<T: TxSink + ?Sized>(
         &mut self,
         sink: &T,
@@ -2155,7 +2172,7 @@ impl ChannelDriver<'_> {
     }
 }
 
-/// A journal projection that retains endpoint ownership and panic handling.
+/// A store projection that retains endpoint ownership and panic handling.
 struct ChannelStoreGuard<'a>(EndpointGuard<'a, PaidEndpoint>);
 
 impl Deref for ChannelStoreGuard<'_> {
@@ -2200,7 +2217,7 @@ impl ChannelObserver {
         Ok(())
     }
 
-    /// Publishes readiness decided from the read the journal's cursor
+    /// Publishes readiness decided from the read the store's cursor
     /// holds. A repeated height keeps its original local age.
     ///
     /// # Errors
@@ -2261,7 +2278,7 @@ impl ChannelObserver {
     ///
     /// Channel-wide and service-owned: the slot is this service's own
     /// flag, so no caller-supplied name buys a second one. Ordinary brief
-    /// journal operations do not contend on it, so a completed backend
+    /// store operations do not contend on it, so a completed backend
     /// transcript waits for the endpoint lock and is never dropped merely
     /// because a watcher poll is running.
     ///
@@ -2359,7 +2376,7 @@ impl WorkService {
         Self::new(context, PaidEndpoint::close_only(endpoint))
     }
 
-    /// Finish provider unaccepted content cleanup and release the journal
+    /// Finish provider unaccepted content cleanup and release the channel
     /// after request execution and observation have drained.
     pub async fn close(&self) -> Result<(), WorkStoreError> {
         let _changed = self.endpoint.announce();
@@ -2373,7 +2390,7 @@ impl WorkService {
         Ok(())
     }
 
-    /// Ends admission and delivery while retaining the journal and close duties.
+    /// Ends admission and delivery while retaining the channel and close duties.
     pub async fn stop(&self) -> Result<(), EndpointError> {
         let _changed = self.endpoint.announce();
         self.endpoint().await?.stop_work();
@@ -2498,10 +2515,10 @@ impl WorkService {
             let changed = self.endpoint.changed().notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            let endpoint = self.endpoint.lock_owned().await;
+            let endpoint = self.endpoint.settled_owned().await;
             let ready = endpoint
                 .as_ref()
-                .map_err(|_| EndpointError::Poisoned)
+                .map_err(|error| *error)
                 .and_then(|endpoint| endpoint.admitting(self.context.current()).cloned());
             let waiting = matches!(ready, Err(EndpointError::ObservationStale))
                 && endpoint.as_ref().is_ok_and(|endpoint| {
@@ -2531,14 +2548,14 @@ impl WorkService {
                             // Recheck under the writer so a concurrent acceptance wins
                             // and any completed upload for this opening is freed.
                             break (
-                                self.endpoint.lock_owned().await,
+                                self.endpoint.settled_owned().await,
                                 Err(Refusal::invalid("proposal anchor is not a certified block")),
                             );
                         }
                         AnchorCertification::Unavailable => {
                             // Another call may have committed while the lookup ran.
                             break (
-                                self.endpoint.lock_owned().await,
+                                self.endpoint.settled_owned().await,
                                 Err(Refusal::new(
                                     WorkRefusal::NotReady,
                                     "no certified source could check the proposal anchor",
@@ -2552,7 +2569,7 @@ impl WorkService {
                             Ok(false) => return Err(anchor_timeout()),
                             Err(error) => {
                                 break (
-                                    self.endpoint.lock_owned().await,
+                                    self.endpoint.settled_owned().await,
                                     Err(Refusal::new(endpoint_refusal(error), error.to_string())),
                                 );
                             }
@@ -2571,7 +2588,7 @@ impl WorkService {
             Ok(mut endpoint) => {
                 let (request, changed) = (request.clone(), self.endpoint.announce());
                 // Acceptance, publication and RAM transfer retain the writer even
-                // when the RPC drops its response after a journal append started.
+                // when the RPC drops its response after a commit started.
                 tokio::spawn(async move {
                     let _changed = changed;
                     // Use the readiness captured under this same writer; neither
@@ -2590,7 +2607,7 @@ impl WorkService {
                 .await
                 .map_err(|_| EndpointError::Poisoned)
             }
-            Err(_) => Err(EndpointError::Poisoned),
+            Err(error) => Err(error),
         };
         Ok(match result {
             Ok(response) => response,
@@ -2602,7 +2619,7 @@ impl WorkService {
         })
     }
 
-    /// Admits one accepted job for a real invocation, and journals the
+    /// Admits one accepted job for a real invocation, and commits the
     /// running marker before it says so.
     ///
     /// # Errors
@@ -2630,7 +2647,7 @@ impl WorkService {
         result
     }
 
-    /// Signs and journals the result of one invocation's transcript.
+    /// Signs and commits the result of one invocation's transcript.
     ///
     /// # Errors
     ///
@@ -2748,7 +2765,7 @@ impl WorkService {
     async fn credit(&self, request: &AdmitCertificateRequest) -> AdmitCertificateResponse {
         // Announced when the call ends, so its own wait never wakes it.
         let _changed = self.endpoint.announce();
-        // One bound across every notification. A journal append that has
+        // One bound across every notification. A commit that has
         // already started is outside it.
         let deadline = self.context.current() + OBSERVATION_MAX_AGE;
         let outcome = loop {
@@ -3005,7 +3022,7 @@ pub enum ProposeError {
     /// A readiness rule refused the proposal.
     #[error(transparent)]
     Setup(#[from] WorkSetupError),
-    /// The journal refused the step, or could not take it.
+    /// The store refused the step, or could not take it.
     #[error(transparent)]
     Store(#[from] WorkStoreError),
     /// The call did not complete.
@@ -3015,7 +3032,7 @@ pub enum ProposeError {
 
 /// The client half of the acceptance exchange.
 ///
-/// It owns one channel's journal and proposes on that channel alone.
+/// It owns one channel's store and proposes on that channel alone.
 impl PaidEndpoint {
     /// Reopens accounting and close duties without requiring an open channel.
     pub fn recover(store: ChannelStore, signer: Secp256k1Signer) -> Result<Self, EndpointError> {
@@ -3023,7 +3040,7 @@ impl PaidEndpoint {
     }
 
     /// Reconstructs the upload content a retained job still needs from this
-    /// journal's durable upload store.
+    /// channel's durable upload store.
     ///
     /// `None` when the job is not retained or its upload never completed.
     /// That is unresolved work, not an empty program: a caller must report
@@ -3048,9 +3065,9 @@ impl PaidEndpoint {
     /// Returns the request that proposes this job, making it durable
     /// first.
     ///
-    /// The signature is journaled before this returns it — in the same
+    /// The signature is committed before this returns it — in the same
     /// record that burns the nonce carrying it — so a request in the
-    /// caller's hand is a request the journal already accounts for. A
+    /// caller's hand is a request the store already accounts for. A
     /// crash before that commit leaves nothing: nothing was released,
     /// so the nonce was never spent, and the retry proposes the same
     /// job at the same number.
@@ -3063,7 +3080,7 @@ impl PaidEndpoint {
     ///
     /// [`ProposeError::JobInFlight`] once a job is past
     /// proposal, [`ProposeError::Conflict`] when a different proposal is
-    /// outstanding, and the record, readiness, and journal errors the
+    /// outstanding, and the record, readiness, and store errors the
     /// proposal itself raises.
     async fn propose_owned(
         &mut self,
@@ -3076,7 +3093,6 @@ impl PaidEndpoint {
         proposed: Option<&AtomicBool>,
         now: SystemTime,
     ) -> Result<AcceptWorkRequest, ProposeError> {
-        self.store.check_authority()?;
         self.observation.check(now)?;
         let (cursor_height, payload) = self.state().cursor();
         let ready = self
@@ -3188,11 +3204,9 @@ impl PaidEndpoint {
             self.store
                 .commit(
                     ChannelRecord::JobProposed {
-                        selection: None,
                         authorization,
                         client_signature: signature,
                         prepared_input: prepared_input.clone().into(),
-                        retained_tree: None,
                     },
                     &Secp256k1Verifier::new(),
                 )
@@ -3201,13 +3215,13 @@ impl PaidEndpoint {
         }
         .await;
         if result.is_err()
-            && self.store.check_authority().is_ok()
+            && self.store.settle().await.is_ok()
             && self.state().job_by_id(work_id).is_none()
             && let Ok((_, scope)) = self.store.invocation_content(work_id)
             && let hellas_store::content::ScopeKind::Work { reservation, .. } = scope.kind
         {
             // The owned endpoint writer excludes any successor until cleanup
-            // finishes. An ambiguous journal write instead stays for replay.
+            // finishes.
             self.store
                 .discard_unaccepted_content(work_id, reservation)
                 .await?;
@@ -3258,7 +3272,7 @@ impl PaidEndpoint {
             .await
     }
 
-    /// Resend a half-signed proposal exactly as journaled, including the
+    /// Resend a half-signed proposal exactly as retained, including the
     /// original policy and deadlines. No nonce or new signature is created.
     ///
     /// # Errors
@@ -3308,7 +3322,7 @@ impl PaidEndpoint {
 
     /// Applies one provider answer, and returns the accepted `work_id`.
     ///
-    /// The co-signature is journaled before this returns, and the store
+    /// The co-signature is committed before this returns, and the store
     /// is what verifies it against the provider key over the retained
     /// job's own digest. A crash before that commit leaves the proposal
     /// half-signed and the client's retry re-sends the retained request;
@@ -3320,7 +3334,7 @@ impl PaidEndpoint {
     /// with nothing outstanding, [`ProposeError::Malformed`] for a
     /// response this service does not define, and
     /// [`ProposeError::Store`] when the signature is not the provider's
-    /// or the journal will not take it.
+    /// or the store will not take it.
     pub async fn accepted(
         &mut self,
         response: &AcceptWorkResponse,
@@ -3371,8 +3385,6 @@ impl PaidEndpoint {
                 ChannelRecord::JobAccepted {
                     work_id,
                     provider_signature: signature,
-
-                    retained_tree: None,
                 },
                 &Secp256k1Verifier::new(),
             )
@@ -3402,14 +3414,14 @@ impl PaidEndpoint {
     /// client's to verify and pay, so it keeps the channel open.
     ///
     /// Everything else is [`PaidEndpoint::prepare_close`]'s: the
-    /// journal takes the bytes before they are returned, a start that
+    /// store takes the bytes before they are returned, a start that
     /// can still be included is offered again rather than replaced,
     /// and the record is what shuts this channel to new work.
     ///
     /// # Errors
     ///
     /// [`CloseError::Store`] when a job holding a result is still open, a
-    /// contest is already live, or the journal refuses the record, and the
+    /// contest is already live, or the store refuses the record, and the
     /// window errors [`close_start`] raises.
     pub async fn prepare_close(&mut self) -> Result<Move, CloseError> {
         crate::work_close::prepare_start(&mut self.store, &self.signer).await
@@ -3420,7 +3432,7 @@ impl PaidEndpoint {
     ///
     /// # Errors
     ///
-    /// [`CatchUpError`] when the journal refuses the read or the sink
+    /// [`CatchUpError`] when the store refuses the read or the sink
     /// will not take the transaction.
     pub async fn advance_close<T>(
         &mut self,
@@ -3500,8 +3512,6 @@ impl PaidEndpoint {
                     result,
                     provider_signature: signature,
                     transcript: delivered.transcript.clone().into(),
-
-                    retained_tree: None,
                 },
                 Some(input),
                 &Secp256k1Verifier::new(),
@@ -3519,7 +3529,7 @@ impl PaidEndpoint {
     ///
     /// Nothing durable is written and nothing is spent: the signature
     /// says who is asking and where, and it authorises a release the
-    /// provider journals for itself. Made again on the same connection
+    /// provider commits for itself. Made again on the same connection
     /// it is the same bytes; made on another it is a different request,
     /// because the exporter it covers is that connection's.
     ///
@@ -3597,7 +3607,7 @@ impl PaidEndpoint {
     }
 
     // Choose under the same lock that signs the next payment. A cancelled
-    // commit can have advanced the journal even when its caller got no result.
+    // commit can have advanced the channel even when its caller got no result.
     fn next_to_admit(&self, work_id: Digest) -> Digest {
         let state = self.state();
         let payer = state.side();
@@ -3622,10 +3632,10 @@ impl PaidEndpoint {
     /// signed cumulative and the price its own authorization fixed.
     /// There is nothing here a provider quoted.
     ///
-    /// The journal then runs [`crate::model::work::validate_payment`]
+    /// The store then runs [`crate::model::work::validate_payment`]
     /// over the job it recorded itself, so the two signatures below are
-    /// made before the journal has agreed and released after it has — a
-    /// certificate the journal refuses is one whose bytes never leave.
+    /// made before the store has agreed and released after it has — a
+    /// certificate the store refuses is one whose bytes never leave.
     ///
     /// Called again for a job this channel has already paid for, it
     /// returns the retained bytes rather than signing a second
@@ -3637,10 +3647,10 @@ impl PaidEndpoint {
     /// [`PaymentError::NoSuchJob`] when no open job carries this
     /// `work_id` and no retained payment does either,
     /// [`PaymentError::NotPayable`] before the result exists, and — from
-    /// the journal — before this client's own match is durable,
+    /// the store — before this client's own match is durable,
     /// [`PaymentError::Record`] when the payment would exceed what this
     /// edge can settle, and [`PaymentError::Store`] for every rule the
-    /// journal applies — including a payment signed past its deadline.
+    /// store applies — including a payment signed past its deadline.
     pub async fn pay(
         &mut self,
         work_id: Digest,
@@ -3683,7 +3693,6 @@ impl PaidEndpoint {
                 ChannelRecord::JobTerminated {
                     work_id,
                     outcome: TerminalOutcome::Certified {
-                        settlement: None,
                         signed_result: Box::new((result, result_signature)),
                         certificate,
                         binding: Box::new(binding),
@@ -3791,7 +3800,7 @@ impl PaidEndpoint {
 ///
 /// Before signing for another job, this endpoint replays its latest
 /// outgoing certificate unless it has checked the acknowledgement.
-/// The journal lock is released before each RPC.
+/// The store lock is released before each RPC.
 ///
 /// # Errors
 ///
@@ -3831,8 +3840,8 @@ where
 
 /// Proposes one job over a live transport and applies the answer.
 ///
-/// The whole exchange, in the order the durability rule fixes: journal,
-/// send, journal. Nothing between the two commits is retried here — a
+/// The whole exchange, in the order the durability rule fixes: commit,
+/// send, commit. Nothing between the two commits is retried here — a
 /// transport fault leaves a durable half-signed proposal, and calling
 /// this again with the same proposal re-sends the retained bytes.
 ///
@@ -3861,7 +3870,7 @@ where
     content::transfer_proposal(transport, endpoint, request, content, hints).await
 }
 
-/// Resend a retained proposal over a live transport and journal its answer.
+/// Resend a retained proposal over a live transport and commit its answer.
 ///
 /// # Errors
 /// Returns transport errors and errors from [`PaidEndpoint::resume_proposal`]

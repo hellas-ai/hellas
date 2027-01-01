@@ -49,7 +49,7 @@ enum SetupStage {
     Expired,
 }
 
-/// Where this endpoint first saw the channel live. Its channel journal starts
+/// Where this endpoint first saw the channel live. Its channel starts
 /// there, so the two endpoints may have different origins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SetupOrigin {

@@ -1,0 +1,134 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n    work,\n    phase,\n    authorization,\n    selection,\n    client_signature,\n    provider_signature,\n    result,\n    root,\n    witness,\n    outcome\nFROM paid_job\nWHERE chain = ? AND side = ? AND setup = ?\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "work",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_job",
+            "name": "work"
+          }
+        }
+      },
+      {
+        "name": "phase",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "paid_job",
+            "name": "phase"
+          }
+        }
+      },
+      {
+        "name": "authorization",
+        "ordinal": 2,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_job",
+            "name": "authorization"
+          }
+        }
+      },
+      {
+        "name": "selection",
+        "ordinal": 3,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_job",
+            "name": "selection"
+          }
+        }
+      },
+      {
+        "name": "client_signature",
+        "ordinal": 4,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_job",
+            "name": "client_signature"
+          }
+        }
+      },
+      {
+        "name": "provider_signature",
+        "ordinal": 5,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_job",
+            "name": "provider_signature"
+          }
+        }
+      },
+      {
+        "name": "result",
+        "ordinal": 6,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_job",
+            "name": "result"
+          }
+        }
+      },
+      {
+        "name": "root",
+        "ordinal": 7,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_job",
+            "name": "root"
+          }
+        }
+      },
+      {
+        "name": "witness",
+        "ordinal": 8,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_job",
+            "name": "witness"
+          }
+        }
+      },
+      {
+        "name": "outcome",
+        "ordinal": 9,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_job",
+            "name": "outcome"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "6ce11cdbaf01ae9e80945f2d206f2dfde9779356e84e1bbef0c631021791f342"
+}

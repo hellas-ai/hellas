@@ -15,7 +15,7 @@ use hellas_auth::{Digest, ProducerSigningKey, PublicKey, Signature};
 use hellas_channel::job::WorkContext;
 use hellas_channel::model::work::WorkResultOutcome;
 use hellas_channel::work_store::channel::funding::GrantFunding;
-use hellas_channel::work_store::{ChannelStateError, JobBook, JobPhase, JobState, Role};
+use hellas_channel::work_store::{ChannelStateError, JobBook, JobPhase, JobStage, JobState, Role};
 use hellas_private::FileLock;
 use hellas_rpc::OutputEventEnvelope;
 use hellas_rpc::protocol::invocation::fetch::FetchSelection;
@@ -259,17 +259,7 @@ impl GrantClientStore {
                 state.forget(|job| matches!(job.phase(), JobPhase::HalfSigned | JobPhase::Ready));
             }
             state.book.propose(
-                JobState {
-                    selection,
-                    authorization,
-                    work_id,
-                    prepared_input: bytes::Bytes::new(),
-                    client_signature,
-                    provider_signature: None,
-                    phase: JobPhase::HalfSigned,
-                    result: None,
-                    transcript: bytes::Bytes::new(),
-                },
+                JobState::proposed(authorization, work_id, selection, client_signature),
                 Role::Client,
             )?;
             Ok(())

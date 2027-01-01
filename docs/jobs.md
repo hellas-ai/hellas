@@ -21,7 +21,8 @@ FILE`) is an explicit request to execute again and consume the allowance.
 `run`, `image`, `transcribe`, `speak`, `decide`, `text` and `fetch` accept `--access FILE` as the
 alternative to `--pay`; they save a zero-price job and use this same route.
 The jobs a home asks for under grants are recorded in `<home>/hellas.sqlite`, and
-their attempts live under `<home>/grants`; paid execution lives under
+their attempts live under `<home>/grants`. Paid channels and jobs are recorded in
+the same database, and paid attempts live under
 `<home>/chains/<full consensus digest>/`.
 Grant Compute uses ephemeral provider retention for job payloads. Compiled
 programs are cached independently of payload retention. A signed failed result
@@ -112,7 +113,7 @@ wallet/channel metadata, and chain reads use authenticated validator RPCs.
 Within a connection, requester clones share a verified object view in memory.
 The first read downloads a certified state snapshot; later reads verify only
 new operation ranges, rebuilding the view if pruning overtakes its cursor.
-Signing keys and funding/channel recovery journals remain durable.
+Signing keys and funding/channel recovery state remain durable.
 
 ```sh
 hellas faucet
@@ -170,11 +171,9 @@ Fetch's encoded-input size check uses the largest purchase-nonce encoding,
 reserving up to 32 bytes more than a particular purchase needs. One owner
 approval funds the quoted channel amount; later jobs reuse its balance.
 `--settle` closes the channel after the job. With no `--job`, it discovers
-retained channels from signed local journals, keyed by their paid edge IDs, and
+the channels retained in `<home>/hellas.sqlite` and
 closes them using verified finalized blocks. This path resumes an interrupted close without
 contacting the provider, reading live object proofs or requesting new funding.
-Missing, corrupt or mismatched journals stop settlement rather than being
-silently replaced.
 
 ## What each application proves
 
@@ -202,7 +201,7 @@ it does not authenticate a running binary.
 
 Work is the execution protocol for payment-funded channels and owner, principal
 and delegated grants, including gateways and Fetch. Accepted
-paid inputs and results remain in the channel's recovery/evidence journal,
+paid inputs and results remain in the channel's recovery evidence,
 independently of gateway archive settings.
 
 ## Results
@@ -523,26 +522,24 @@ retry.
 Unknown keys, missing files, absolute paths, parent traversal and symlinks are
 refused. File sizes are bounded before decoding or signing.
 
-Reusing an unfinished folder resumes its signed authorization and work ID. A
-successfully reported result finishes that purchase; invoking the folder again
-buys a new job. A durable purchase marker retains only identifiers, price,
-nonce and completion state. It contains no request or response payload.
+Reusing an unfinished folder resumes its signed authorization and work ID.
+Invoking a finished one again prints its saved result. A durable purchase marker
+retains only identifiers, price and nonce. It contains no request or response
+payload.
 
-If payment succeeded but output was lost before reporting, retry prints
-`already paid (work …, price …), result lost` and refuses another charge.
-`--buy-again` explicitly buys another result. It preserves the identity of an
+If the job was paid for but its output is gone, a retry says so and refuses
+another charge. `--buy-again` explicitly buys another result. It preserves the identity of an
 unfinished unpaid purchase. `transact --settle --provider ENROLLMENT_ID@NODE_ID` still closes
 the original channel. A contested close returns the deposits after accounting
 for recorded violations, proven understatements and unreturned turns. A payment interrupted before acknowledgement is resolved against
-the existing signed channel journal.
+the existing signed channel state.
 
-Paid HTTP Fetch pays for any complete response that verifies against the
-signed job terms, whatever its HTTP status ([why](paid-gateway.md#buy)).
+The [outcome table](../crates/fetch/src/outcome.md) says which HTTP responses a
+paid Fetch pays for.
 
-Request and response bodies stay in memory during paid Fetch.
-An explicitly saved job folder retains caller-owned input, and selected output
-files retain the caller's result. A paid Fetch result lost with the process
-cannot be replayed from those journals.
+The channel keeps no request or response bodies of a paid Fetch. An explicitly
+saved job folder retains caller-owned input, and the attempt keeps the verified
+result in a private file beside its marker.
 
 ## Tracked native execution
 
@@ -559,27 +556,28 @@ Fresh funding checks the actual quote and approval before owner signing. Grant c
 intentional execution; an existing path binds the original input, target and
 terms and cannot be used to buy again.
 
-After interruption, use `open_existing`, inspect the local facts, and call
+After interruption, use `open_existing` (`open_existing_paid` for a paid
+attempt), inspect the local facts, and call
 `recover` on the bound session. Recovery does not propose another job or fund
 another channel. Acceptance, terminal evidence, payment, result availability
 and delivery acknowledgement are separate facts. A grant can be accepted while
 still pending; a paid job can be complete even if its output is unavailable.
-Neither situation authorizes a replacement execution. Call `retain_results(true)`
-when opening the attempt to opt into private result retention; after delivering a
-verified retained result, call `reported`. The acknowledgement survives result
-removal and does not erase the terminal status. Without retained bytes, callers
+Neither situation authorizes a replacement execution. The attempt keeps its
+verified result until `purge_result`; after delivering it, call `reported`. The
+acknowledgement survives result removal and does not erase the terminal status.
+Without retained bytes, callers
 must handle unavailable output independently from execution and payment status.
-Paid tracked markers store a stable per-attempt nonce and the expected request
-commitment, without request payloads. Recovery can use the channel's signed
-acceptance to restore a work ID lost between the channel journal commit and the
-caller marker update. It preserves the original nonce and does not execute or
-fetch the job again. A missing acceptance or a proposal without the provider's
-signature leaves acceptance unknown and payment pending.
+Paid tracked markers store a stable per-attempt nonce, the channel nonce the
+attempt was proposed at and the expected request commitment, without request
+payloads. Whether the job was accepted and paid is read from the row the channel
+writes together with the job itself. Recovery preserves the original nonce and
+does not execute or fetch the job again. A proposal without the provider's
+signature leaves acceptance unknown and payment pending until the proposal
+expires. It can no longer be paid for then, and is reported as not accepted.
 
-The attempt nonce is part of the signed request commitment, so an acceptance
-at a reused channel nonce for identical input is not mistaken for this
-attempt's. A marker without its attempt nonce, or a proposed marker without its
-request commitment, is refused rather than recovered.
+The attempt nonce is part of the signed request commitment. When the channel
+nonce went to another job, even one with identical input, this attempt was never
+sent, and it is reported as not accepted.
 
 The executable [native grant example](../crates/sdk/tests/native_execution/grant.rs)
 and [paid tracked regressions](../crates/sdk/tests/paid_e2e/tracked.rs)

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO paid_job (\n    chain,\n    side,\n    setup,\n    work,\n    phase,\n    authorization,\n    selection,\n    client_signature,\n    provider_signature,\n    result,\n    root,\n    witness,\n    outcome\n)\nVALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\nON CONFLICT (chain, side, setup, work) DO UPDATE SET\n    phase = excluded.phase,\n    provider_signature = excluded.provider_signature,\n    result = excluded.result,\n    root = excluded.root,\n    witness = excluded.witness,\n    outcome = excluded.outcome\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 13
+    },
+    "nullable": []
+  },
+  "hash": "c98c85ad0ac4ee8930890c3eb1973c8ac21f4673f9a9933c5e59a74fbfbda8e4"
+}

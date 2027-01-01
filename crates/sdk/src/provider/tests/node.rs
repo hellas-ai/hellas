@@ -477,9 +477,9 @@ async fn two_vouched_peers_receive_their_distinct_configured_offers() {
         setup_mount.clone(),
     )
     .await
-    .expect("both owned provider journals are discovered");
+    .expect("both owned provider channels are discovered");
     content.finish_recovery().await.unwrap();
-    assert_eq!(runner.clock_count(), 2, "both journals keep a clock");
+    assert_eq!(runner.clock_count(), 2, "both channels keep a clock");
 
     let alpn = <WorkSetup as ServiceMarker>::ALPN.as_bytes();
     let server = Endpoint::builder(presets::Minimal)
@@ -530,12 +530,12 @@ async fn two_vouched_peers_receive_their_distinct_configured_offers() {
     assert_eq!(
         first_bundle.parties().get(Side::A).signer(),
         first.client().party_key(),
-        "the first peer reaches the journal configured for its client",
+        "the first peer reaches the channel configured for its client",
     );
     assert_eq!(
         second_bundle.parties().get(Side::A).signer(),
         second.client().party_key(),
-        "the second peer reaches the journal configured for its client",
+        "the second peer reaches the channel configured for its client",
     );
 
     assert!(
@@ -672,7 +672,7 @@ async fn completion_mounts_only_the_completing_route() {
 
     assert!(
         runner.tick(&source).await,
-        "both journal steps are answered"
+        "both channel steps are answered"
     );
     assert!(
         work_mount
@@ -764,7 +764,7 @@ async fn requests_use_local_observation_and_one_contested_route_does_not_disable
         )
         .unwrap()
         .unwrap();
-    let checkpoint = service.with_state(Channel::checkpoint).await.unwrap();
+    let before = service.with_state(Channel::clone).await.unwrap();
     // Block the observer's read, not a request. Existing local evidence still
     // permits replies, and those replies cannot initiate validator I/O.
     let entered = Arc::new(Semaphore::new(0));
@@ -814,10 +814,7 @@ async fn requests_use_local_observation_and_one_contested_route_does_not_disable
     assert!(matches!(response.outcome,
         Some(accept_work_response::Outcome::Refused(refusal))
             if refusal.code == WorkRefusalCode::Expired as i32));
-    assert_eq!(
-        service.with_state(Channel::checkpoint).await.unwrap(),
-        checkpoint
-    );
+    assert_eq!(service.with_state(Channel::clone).await.unwrap(), before);
     release.add_permits(1);
     assert!(observing.await.unwrap());
 
@@ -858,10 +855,10 @@ async fn requests_use_local_observation_and_one_contested_route_does_not_disable
 }
 
 /// Connections are irrelevant to close duty. With neither peer dialled,
-/// one tick still advances every owned journal and submits both unrelated
+/// one tick still advances every owned channel and submits both unrelated
 /// permissionless closes that their coherent snapshots make due.
 #[tokio::test]
-async fn one_tick_drives_every_owned_journal_without_connected_clients() {
+async fn one_tick_drives_every_owned_channel_without_connected_clients() {
     let dir = temp();
     let first = OfferFixture::first();
     let second = OfferFixture::second();
@@ -948,7 +945,7 @@ async fn one_tick_drives_every_owned_journal_without_connected_clients() {
     assert_eq!(
         runner.clock_count(),
         2,
-        "both journals remain on the clock without a client",
+        "both channels remain on the clock without a client",
     );
 }
 
@@ -997,8 +994,8 @@ async fn unmounted_work_refuses_every_method_as_bounded_retryable_not_ready() {
 
 // ── The clock's fixture ───────────────────────────────────────────
 //
-// Real journals under a real root, replayed by their own stores, and
-// a chain a test writes down. Nothing here is a double for a journal
+// Real channels in a real home database, opened by their own stores, and
+// a chain a test writes down. Nothing here is a double for a channel
 // or for the kernel: what is stood in for is consensus, which is one
 // finalized read and one sink that keeps what it was handed.
 
@@ -1103,7 +1100,7 @@ fn client_config(root: &Path) -> WorkConfig {
     }
 }
 
-// ── The handshake this journal retains ────────────────────────────
+// ── The handshake this channel retains ────────────────────────────
 
 fn proposed() -> ChannelSetup {
     OfferFixture::first().proposed()
@@ -1134,10 +1131,6 @@ async fn seeding(home: &Path) -> hellas_store::content::DiskStore {
     hellas_channel::test_support::channel::content_store(&root).await
 }
 
-fn provider_journals(home: &Path) -> std::path::PathBuf {
-    provider_config(home).journal_root().into_path_buf()
-}
-
 /// A provider's completed opening, recording where its channel begins, which
 /// is exactly what a restarting node finds.
 pub(crate) async fn write_setup(root: &Path) -> SetupState {
@@ -1146,16 +1139,12 @@ pub(crate) async fn write_setup(root: &Path) -> SetupState {
         .await
 }
 
-/// Reopens the channel journal the mount opens, under exactly the
-/// channel, settlement, role and origin the descriptor fixes.
+/// The channel of the opening [`write_setup`] wrote, claimed as the mount does.
 pub(crate) async fn open_channel(root: &Path) -> ChannelStore {
     let content = hellas_channel::test_support::channel::content_store(root).await;
-    let journals = provider_journals(root);
-    let location = StoreLocation::for_test(&journals);
     let store = ChannelStore::open(
-        &location,
+        &provider_config(root).setups(),
         descriptor().channel().clone(),
-        Side::B,
         origin(),
         content.clone(),
         &Secp256k1Verifier::new(),
@@ -1203,7 +1192,7 @@ fn answer_transcript() -> Vec<OutputEventEnvelope> {
 }
 
 /// The executor-side seam in the node proof. The paid gate still
-/// rebuilds the request from its journal; this backend supplies only
+/// rebuilds the request from its store; this backend supplies only
 /// the terminal that a real executor would stream back.
 #[derive(Clone)]
 struct AnsweringPaidBackend {
@@ -1307,7 +1296,7 @@ async fn commit(store: &mut ChannelStore, record: ChannelRecord) {
     hellas_channel::test_support::channel::commit(store, record).await;
 }
 
-/// The two records every provider journal holds before work runs.
+/// The two records every provider channel holds before work runs.
 async fn propose_and_accept(store: &mut ChannelStore) -> Digest {
     let channel = descriptor().channel().clone();
     let job = authorization();
@@ -1315,15 +1304,12 @@ async fn propose_and_accept(store: &mut ChannelStore) -> Digest {
     commit(
         store,
         ChannelRecord::JobProposed {
-            selection: None,
             authorization: job,
             client_signature: client().sign(channel.job_consent(id, Side::A)),
             prepared_input: match bundle().canonical_bytes() {
                 Ok(bytes) => bytes.into(),
                 Err(error) => panic!("the fixture bundle encodes: {error}"),
             },
-
-            retained_tree: None,
         },
     )
     .await;
@@ -1332,15 +1318,13 @@ async fn propose_and_accept(store: &mut ChannelStore) -> Digest {
         ChannelRecord::JobAccepted {
             work_id: id,
             provider_signature: provider().sign(channel.job_consent(id, Side::B)),
-
-            retained_tree: None,
         },
     )
     .await;
     id
 }
 
-/// The provider journal a process can find after crashing between its
+/// The provider channel a process can find after crashing between its
 /// durable acceptance and the detached backend task's first poll.
 pub(crate) async fn write_accepted_channel(root: &Path) -> Digest {
     let mut store = open_channel(root).await;
@@ -1349,7 +1333,7 @@ pub(crate) async fn write_accepted_channel(root: &Path) -> Digest {
     work
 }
 
-/// The channel journal a restarted provider finds: one job it
+/// The channel a restarted provider finds: one job it
 /// delivered and holds a signed certificate for, and a finalized
 /// contest opened below that certificate.
 ///
@@ -1382,8 +1366,6 @@ async fn write_contested_channel(root: &Path) -> StartId {
                 Ok(bytes) => bytes.into(),
                 Err(error) => panic!("the fixture transcript encodes: {error}"),
             },
-
-            retained_tree: None,
         },
     )
     .await;
@@ -1397,7 +1379,6 @@ async fn write_contested_channel(root: &Path) -> StartId {
         ChannelRecord::JobTerminated {
             work_id: id,
             outcome: TerminalOutcome::Certified {
-                settlement: None,
                 signed_result: Box::new((
                     result,
                     provider().sign(signing_hash(result_digest(&channel, &result))),
@@ -1955,18 +1936,14 @@ impl OfferFixture {
         self.complete(&config.setups(), resources, peer).await
     }
 
-    /// The buyer's opening of the same channel, and its journal's place.
-    async fn write_completed_client_setup(self, config: &WorkConfig) -> StoreLocation {
-        let provider = hellas_client::ProviderAddress::of(&self.offer().offer().provider).unwrap();
-        let journals = config.chain.client_journals(&provider.to_string());
+    /// The buyer's opening of the same channel.
+    async fn write_completed_client_setup(self, config: &WorkConfig) {
         let resources = SetupResources {
             signer: self.client(),
-            journals: journals.clone(),
             content: seeding(config.chain.home().as_ref()).await,
         };
         self.complete(&config.setups(Side::A), resources, first_route_peer())
             .await;
-        journals
     }
 
     /// Signs one side's opening and shows it the live channel at `ORIGIN`.
@@ -2663,7 +2640,7 @@ async fn paid_setup_and_accept_reach_the_mounted_services_over_the_advertised_al
 /// the deadline, without a single library call from this file.
 ///
 /// Nothing in the runner names a contest, builds a response, or reads
-/// a deadline: the journal on the disk holds the contest and the
+/// a deadline: the channel on the disk holds the contest and the
 /// certificate, and one tick is the whole of what this file adds.
 #[tokio::test]
 async fn a_restart_with_an_open_contest_is_answered_on_the_clock() {
@@ -2982,7 +2959,7 @@ async fn the_clock_serves_work_from_the_channel_it_was_handed() {
         after.reason,
     );
 
-    // And the setup is not driven again, so no second journal is
+    // And the setup is not driven again, so no second channel is
     // opened on the file the first mount holds.
     assert_eq!(runner.channel_count(), 1);
     assert!(
@@ -2993,7 +2970,7 @@ async fn the_clock_serves_work_from_the_channel_it_was_handed() {
 }
 
 /// Discovery must resume the obligation already recorded by an Accepted
-/// journal; no client retries a request and no transient executor state is
+/// channel; no client retries a request and no transient executor state is
 /// present after this simulated process restart.
 #[test]
 fn the_clock_resumes_an_accepted_job_after_restart() {
@@ -3054,7 +3031,7 @@ fn the_clock_resumes_an_accepted_job_after_restart() {
         assert_eq!(
             calls.load(Ordering::SeqCst),
             1,
-            "a ready journal is never invoked again"
+            "a ready job is never invoked again"
         );
 
         // Deterministically retain a channel handle in an unfinished task, as the
@@ -3088,7 +3065,7 @@ fn the_clock_resumes_an_accepted_job_after_restart() {
     });
     // Ready is durable before the detached execution future necessarily drops
     // its channel handle. End the old process's tasks and file locks before
-    // discovering journals again, as a real process restart would.
+    // discovering channels again, as a real process restart would.
     drop(first_process);
 
     // A second restart finds a result, not an Accepted job to resume. It must
@@ -3356,9 +3333,9 @@ async fn the_clock_does_not_starve_the_request_path() {
 }
 
 /// Told to stop, the clock stops between two steps and leaves both
-/// journals openable and replayable.
+/// channels openable.
 #[tokio::test]
-async fn a_clean_shutdown_leaves_a_replayable_journal() {
+async fn a_clean_shutdown_leaves_every_channel_openable() {
     let dir = temp();
     write_setup(dir.path()).await;
     let start_id = write_contested_channel(dir.path()).await;
@@ -3400,7 +3377,7 @@ async fn a_clean_shutdown_leaves_a_replayable_journal() {
     };
 
     // The loop is running and has answered the contest at least
-    // once, so both journals are open and held.
+    // once, so both channels are open and held.
     for _ in 0..2_000_u32 {
         if !chain.submitted().is_empty() {
             break;
@@ -3452,13 +3429,12 @@ async fn open_fixture_payer(root: &Path) -> hellas_channel::work::ClientService 
 
     let content = hellas_channel::test_support::channel::content_store(root).await;
     let desc = descriptor();
-    let store = ChannelStore::open(
+    let store = hellas_channel::test_support::channel::open_channel(
         &StoreLocation::for_test(root),
         desc.channel().clone(),
         Side::A,
         origin(),
         content.clone(),
-        &Secp256k1Verifier::new(),
     )
     .await
     .unwrap();
@@ -3584,7 +3560,7 @@ async fn a_held_read_is_abandoned_at_the_age_bound_and_every_channel_advances() 
         runner
             .run_over(stopped, move |_| {
                 if dials.fetch_add(1, Ordering::SeqCst) == 1 {
-                    // Resume before sampling the new tip or touching the journals.
+                    // Resume before sampling the new tip or touching the channels.
                     tokio::time::resume();
                     for offer in [first, second] {
                         source.set_snapshot(offer.ready_snapshot(recovered_height, None));
@@ -3651,7 +3627,7 @@ fn fixed_price() -> u64 {
 }
 
 #[tokio::test]
-async fn one_peer_routes_distinct_channels_without_crossing_journals() {
+async fn one_peer_routes_distinct_channels_without_crossing_them() {
     use hellas_rpc::pb::work::{FundingKind, WorkRoute};
     let root = temp();
     let first = OfferFixture::first();
@@ -3693,8 +3669,8 @@ async fn one_peer_routes_distinct_channels_without_crossing_journals() {
             Some(accept_work_response::Outcome::Accepted(_))
         ));
     }
-    let before_a = a.with_state(Channel::checkpoint).await.unwrap();
-    let before_b = b.with_state(Channel::checkpoint).await.unwrap();
+    let before_a = a.with_state(Channel::clone).await.unwrap();
+    let before_b = b.with_state(Channel::clone).await.unwrap();
     let mut wrong = first.signed_accept_request();
     wrong.route = Some(WorkRoute::payment(second.descriptor().channel().id()));
     let response = accept_mounted_route(&mounted, peer, wrong).await;
@@ -3771,8 +3747,8 @@ async fn one_peer_routes_distinct_channels_without_crossing_journals() {
             .unwrap()
             .is_none()
     );
-    assert_eq!(a.with_state(Channel::checkpoint).await.unwrap(), before_a);
-    assert_eq!(b.with_state(Channel::checkpoint).await.unwrap(), before_b);
+    assert_eq!(a.with_state(Channel::clone).await.unwrap(), before_a);
+    assert_eq!(b.with_state(Channel::clone).await.unwrap(), before_b);
 }
 
 #[tokio::test]
@@ -3965,7 +3941,7 @@ async fn grant_and_paid_work_share_a_peer_but_never_a_journal() {
         }
     }
     .await;
-    let before_paid = paid.with_state(Channel::checkpoint).await.unwrap();
+    let before_paid = paid.with_state(Channel::clone).await.unwrap();
     let mut context = vouched_context(peer);
     context.open_exporter = Some([7; 32]);
     let (request, uploads) = hellas_channel::test_support::grant_upload_requests(
@@ -3999,10 +3975,7 @@ async fn grant_and_paid_work_share_a_peer_but_never_a_journal() {
     }
     .await;
     assert_eq!(calls.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        paid.with_state(Channel::checkpoint).await.unwrap(),
-        before_paid
-    );
+    assert_eq!(paid.with_state(Channel::clone).await.unwrap(), before_paid);
     let before_grant = admin.used(id, BudgetNode::Machine, Meter::Requests).await;
     assert_eq!(before_grant, 1);
     let mut crossed = request.clone();
@@ -4029,10 +4002,7 @@ async fn grant_and_paid_work_share_a_peer_but_never_a_journal() {
         response.response.outcome,
         Some(accept_work_response::Outcome::Refused(_))
     ));
-    assert_eq!(
-        paid.with_state(Channel::checkpoint).await.unwrap(),
-        before_paid
-    );
+    assert_eq!(paid.with_state(Channel::clone).await.unwrap(), before_paid);
     assert_eq!(
         admin.used(id, BudgetNode::Machine, Meter::Requests).await,
         before_grant
@@ -4061,86 +4031,41 @@ async fn grant_and_paid_work_share_a_peer_but_never_a_journal() {
 
 #[tokio::test]
 async fn offline_startup_restores_retained_pins_and_output_before_the_global_barrier() {
-    use hellas_channel::work_store::journal::{Journal, JournalId, JournalKind};
     use hellas_store::content::{
-        ContentStore as _, Cursor, DiskStore, IndexMode, Reservations, Scope, Target, Tree,
+        ContentStore as _, Cursor, DiskStore, IndexMode, Reservations, Scope, Target,
     };
     let root = temp();
-    let journals = StoreLocation::for_test(&provider_journals(root.path()));
     let offer = OfferFixture::first();
     offer.write_completed_setup(root.path()).await;
-    let descriptor = offer.descriptor();
-    let channel = descriptor.channel().clone();
+    let channel = offer.descriptor().channel().clone();
     let payment = offer.live_payment();
-    let node = hellas_channel::test_support::channel::content_store(root.path()).await;
-    let mut journal = ChannelStore::open(
-        &journals,
-        channel.clone(),
-        Side::B,
-        origin(),
-        node.clone(),
-        &Secp256k1Verifier::new(),
-    )
-    .await
-    .unwrap();
-    node.finish_recovery().await.unwrap();
+    let mut store = open_channel(root.path()).await;
+    let node = store.content_store();
     let authorization = offer.authorization(ORIGIN);
     let work = work_id(&channel, &authorization);
-    let prepared = offer.prepared_bundle();
-    let input = prepared.canonical_bytes().unwrap();
-    hellas_channel::test_support::channel::seed_content(
-        &mut journal,
-        authorization,
-        input.clone().into(),
+    let input = offer.prepared_bundle().canonical_bytes().unwrap();
+    commit(
+        &mut store,
+        ChannelRecord::JobProposed {
+            authorization,
+            client_signature: offer.client().sign(channel.job_consent(work, Side::A)),
+            prepared_input: input.clone().into(),
+        },
     )
     .await;
-    journal
-        .commit(
-            ChannelRecord::JobProposed {
-                selection: None,
-                authorization,
-                client_signature: offer
-                    .client()
-                    .sign(offer.descriptor().channel().job_consent(work, Side::A)),
-                prepared_input: input.clone().into(),
-                retained_tree: None,
-            },
-            &Secp256k1Verifier::new(),
-        )
-        .await
-        .unwrap();
-    let environment = hellas_channel::test_support::channel::program_root(&prepared);
-    let closure = hellas_channel::job::content_closure(
-        &work_policy(),
-        prepared.manifest(),
-        &environment,
-        hellas_channel::model::work::rpc_content(authorization.input_content),
-    )
-    .unwrap();
-    let tree = Tree::new(
-        closure
-            .iter()
-            .map(|object| (object.id().to_string(), Target::Object(*object)))
-            .collect(),
-    )
-    .unwrap()
-    .bytes();
-    let tree_ref = hellas_rpc::ContentRef::for_bytes(&tree);
-    let (_, scope) = journal
-        .open_content(
-            work,
-            hellas_rpc::Retention::from(authorization.retention.should_retain()),
-            closure,
-            work_policy().limits.max_upload_bytes,
-        )
-        .await
-        .unwrap();
-    let mut upload = node.stage_output(&scope, tree_ref).await.unwrap();
-    upload
-        .copy_from(std::io::Cursor::new(tree), &node.ram_pool())
-        .await
-        .unwrap();
-    drop(upload);
+    // The process dies once the acceptance is saved, while the job's tree and
+    // input are still private staging: recovery must publish them before cleanup.
+    let (saving, release) = store.pause_next_commit_for_test().await;
+    let accepted = ChannelRecord::JobAccepted {
+        work_id: work,
+        provider_signature: provider().sign(channel.job_consent(work, Side::B)),
+    };
+    let verifier = Secp256k1Verifier::new();
+    tokio::select! {
+        _ = store.commit(accepted, &verifier) => panic!("the commit is paused"),
+        started = saving => started.unwrap(),
+    }
+    release.send(()).unwrap();
     assert!(
         node.pins(&Scope::Owner, "channel/", Cursor::default())
             .await
@@ -4150,37 +4075,9 @@ async fn offline_startup_restores_retained_pins_and_output_before_the_global_bar
     );
     let outstanding = node.stats().unwrap().outstanding;
     assert!(outstanding > 0);
-    drop(journal);
+    drop(store);
     node.close().await;
     drop(node);
-    // Persist acceptance at the real journal boundary while its tree and input
-    // are still private staging: recovery must publish them before cleanup.
-    let key = ChannelStore::journal_key(&channel);
-    let stem = format!("channel-{}", hex::encode(key));
-    let (mut journal, _) = Journal::open_existing(
-        &journals,
-        &stem,
-        JournalId {
-            kind: JournalKind::Channel,
-            side: hellas_kernel::Side::B,
-            key,
-        },
-    )
-    .await
-    .unwrap();
-    journal
-        .append(
-            &ChannelRecord::JobAccepted {
-                work_id: work,
-                provider_signature: provider().sign(channel.job_consent(work, Side::B)),
-                retained_tree: Some(tree_ref),
-            }
-            .encode(),
-        )
-        .await
-        .unwrap();
-    journal.close().await;
-    drop(journal);
     let node = DiskStore::open(
         StoreLocation::for_test(root.path()).child("content"),
         vec![],
@@ -4205,13 +4102,17 @@ async fn offline_startup_restores_retained_pins_and_output_before_the_global_bar
         .pins(&Scope::Owner, "channel/", Cursor::default())
         .await
         .unwrap();
-    assert_eq!(pins.pins.len(), 1);
-    assert_eq!(pins.pins[0].1.target, Target::Tree(tree_ref));
-    assert!(node.stats().unwrap().outstanding > 0);
     let service = mounted
         .service(&vouched_context(first_route_peer()), channel.id())
         .unwrap()
         .unwrap();
+    let tree = service
+        .with_state(|state| state.retained_roots()[&work])
+        .await
+        .unwrap();
+    assert_eq!(pins.pins.len(), 1);
+    assert_eq!(pins.pins[0].1.target, Target::Tree(tree));
+    assert!(node.stats().unwrap().outstanding > 0);
     assert!(service.readiness().await.is_err());
     node.finish_recovery().await.unwrap();
     assert_eq!(node.collect(&Scope::Owner).await.unwrap().objects, 0);
@@ -4251,39 +4152,20 @@ async fn offline_startup_restores_retained_pins_and_output_before_the_global_bar
     drop(runner);
     node.close().await;
     drop(node);
-    let canonical = Journal::path(&journals, &stem);
-    let duplicate = Journal::path(&journals, "channel-duplicate");
-    std::fs::copy(&canonical, &duplicate).unwrap();
-    let node = hellas_channel::test_support::channel::content_store(root.path()).await;
-    let duplicate_result = WorkRunner::discover(
-        provider_config(root.path()),
-        MountedWork::default(),
-        MountedSetup::new(node.clone()),
-    )
-    .await;
-    assert!(
-        matches!(duplicate_result, Err(crate::paid_provider::PaidProviderError::UnmatchedChannel { path }) if path == duplicate)
-    );
-    assert!(node.collect(&Scope::Owner).await.is_err());
-    node.close().await;
-    drop(node);
-    std::fs::remove_file(duplicate).unwrap();
 }
 
 async fn write_half_signed_client_job(
     offer: OfferFixture,
     config: &WorkConfig,
     node: &hellas_store::content::DiskStore,
-) -> StoreLocation {
-    let verifier = Secp256k1Verifier::new();
-    let journals = offer.write_completed_client_setup(config).await;
-    let mut journal = ChannelStore::open(
-        &journals,
+) {
+    offer.write_completed_client_setup(config).await;
+    let mut store = ChannelStore::open(
+        &config.setups(Side::A),
         offer.descriptor().channel().clone(),
-        Side::A,
         offer.origin(),
         node.clone(),
-        &verifier,
+        &Secp256k1Verifier::new(),
     )
     .await
     .unwrap();
@@ -4292,34 +4174,22 @@ async fn write_half_signed_client_job(
         authorization.retention,
         hellas_kernel::WorkRetention::Retain
     );
-    let input = offer.prepared_bundle().canonical_bytes().unwrap();
-    hellas_channel::test_support::channel::seed_content(
-        &mut journal,
-        authorization,
-        input.clone().into(),
+    let work = work_id(store.state().channel(), &authorization);
+    commit(
+        &mut store,
+        ChannelRecord::JobProposed {
+            authorization,
+            client_signature: offer
+                .client()
+                .sign(offer.descriptor().channel().job_consent(work, Side::A)),
+            prepared_input: offer.prepared_bundle().canonical_bytes().unwrap().into(),
+        },
     )
     .await;
-    let work = work_id(journal.state().channel(), &authorization);
-    journal
-        .commit(
-            ChannelRecord::JobProposed {
-                selection: None,
-                authorization,
-                client_signature: offer
-                    .client()
-                    .sign(offer.descriptor().channel().job_consent(work, Side::A)),
-                prepared_input: input.into(),
-                retained_tree: None,
-            },
-            &verifier,
-        )
-        .await
-        .unwrap();
     assert_eq!(
-        journal.state().job_by_id(work).unwrap().phase(),
+        store.state().job_by_id(work).unwrap().phase(),
         hellas_channel::work_store::JobPhase::HalfSigned
     );
-    journals
 }
 
 #[tokio::test]
@@ -4357,48 +4227,19 @@ async fn offline_clients_restore_all_half_signed_obligations_before_collection()
     assert_eq!(node.collect(&Scope::Owner).await.unwrap().bytes, 0);
     // The offline handles are gone. Reopening a channel online reuses its
     // reservations rather than doubling them.
-    let verifier = Secp256k1Verifier::new();
-    let mut journals = None;
-    for opening in config.setups(Side::A).all().await.unwrap() {
-        let root = crate::paid_client::journal_root(&config, &opening).unwrap();
-        let journal = ChannelStore::open_existing(
-            &root,
+    let setups = config.setups(Side::A);
+    for opening in setups.all().await.unwrap() {
+        ChannelStore::open(
+            &setups,
             opening.descriptor().channel().clone(),
-            Side::A,
             opening.origin().unwrap(),
             node.clone(),
-            &verifier,
+            &Secp256k1Verifier::new(),
         )
         .await
         .unwrap();
         assert_eq!(node.stats().unwrap().outstanding, before);
-        drop(journal);
-        journals = Some(root);
     }
-    node.close().await;
-    drop(node);
-    let orphan = OfferFixture {
-        client_seed: 0x25,
-        provider_coin: 0xa3,
-        payment_coin: 0xb3,
-    };
-    let node = content_store(root.path()).await;
-    let journal = ChannelStore::open(
-        &journals.unwrap(),
-        orphan.descriptor().channel().clone(),
-        Side::A,
-        orphan.origin(),
-        node.clone(),
-        &verifier,
-    )
-    .await
-    .unwrap();
-    drop(journal);
-    assert!(matches!(
-        crate::paid_client::recover_content(&config, &node).await,
-        Err(crate::paid_client::PaidClientError::UnmatchedChannel { .. })
-    ));
-    assert!(node.collect(&Scope::Owner).await.is_err());
     node.close().await;
 }
 

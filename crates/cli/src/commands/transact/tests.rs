@@ -147,8 +147,8 @@ async fn an_expired_command_closes_the_endpoint_it_bound() {
     assert!(endpoint.is_closed());
 }
 
-#[test]
-fn repurchase_uses_a_new_attempt_and_missing_records_do_not_reexecute() {
+#[tokio::test]
+async fn repurchase_uses_a_new_attempt_and_missing_records_do_not_reexecute() {
     let request = fetch_args(&[]).request().unwrap();
     let job = Job::fetch(
         hellas_rpc::fetch::FetchTarget::Generic,
@@ -161,9 +161,9 @@ fn repurchase_uses_a_new_attempt_and_missing_records_do_not_reexecute() {
     )
     .unwrap();
     let root = tempfile::tempdir().unwrap();
-    let chain = hellas_chain::chain_dir::ChainDir::open(
+    let config = hellas_sdk::work_config::WorkConfig::for_chain(
+        hellas_chain::genesis::ChainProfile::known(hellas_chain::genesis::Chain::Devnet),
         &StoreLocation::from_home(root.path(), Crash),
-        &hellas_chain::genesis::ChainProfile::known(hellas_chain::genesis::Chain::Devnet),
     )
     .unwrap();
     let passkey = hellas_kernel::SoftPasskey::from_secret_scalar([1; 32]).unwrap();
@@ -171,34 +171,32 @@ fn repurchase_uses_a_new_attempt_and_missing_records_do_not_reexecute() {
         passkey.party_key().to_bytes(),
     ))
     .unwrap();
-    let legacy = PaidAttemptPath::new(&chain, provider().parse().unwrap(), owner, job.digest());
-    let pointer = legacy.as_path().with_extension("latest");
-    drop(select_attempt(&legacy, &job, false).unwrap());
+    let path = PaidAttemptPath::new(&config, provider().parse().unwrap(), owner, job.digest());
+    let pointer = path.as_path().with_extension("latest");
+    drop(select_attempt(&path, &job, false).await.unwrap());
     let first = std::fs::read_to_string(&pointer).unwrap();
-    drop(select_attempt(&legacy, &job, false).unwrap());
+    drop(select_attempt(&path, &job, false).await.unwrap());
     assert_eq!(std::fs::read_to_string(&pointer).unwrap(), first);
     std::fs::remove_file(&pointer).unwrap();
-    assert!(select_attempt(&legacy, &job, false).is_err());
+    assert!(select_attempt(&path, &job, false).await.is_err());
     std::fs::write(&pointer, &first).unwrap();
-    drop(select_attempt(&legacy, &job, true).unwrap());
+    drop(select_attempt(&path, &job, true).await.unwrap());
     let second = std::fs::read_to_string(&pointer).unwrap();
     assert_ne!(first, second);
     assert!(
-        legacy
-            .as_path()
+        path.as_path()
             .parent()
             .unwrap()
             .join(format!("{}.{}.json", job.digest(), first))
             .exists()
     );
     let second_path =
-        legacy
-            .as_path()
+        path.as_path()
             .parent()
             .unwrap()
             .join(format!("{}.{}.json", job.digest(), second));
     std::fs::remove_file(second_path).unwrap();
-    assert!(select_attempt(&legacy, &job, false).is_err());
+    assert!(select_attempt(&path, &job, false).await.is_err());
     assert_eq!(std::fs::read_to_string(&pointer).unwrap(), second);
 }
 

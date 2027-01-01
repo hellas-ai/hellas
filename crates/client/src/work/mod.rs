@@ -60,7 +60,7 @@ pub enum CollectResultError {
         "the result became stale at certified height {height}; payment deadline was {deadline}"
     )]
     Stale {
-        /// Certified height the client's journal holds after delivery.
+        /// Certified height the client's channel holds after delivery.
         height: u64,
         /// Payment deadline both parties authorized.
         deadline: u64,
@@ -71,7 +71,7 @@ pub enum CollectResultError {
 /// independent re-execution.
 ///
 /// The delivery path verifies the provider signature, rebuilds the
-/// result from the signed transcript, and journals it before returning.
+/// result from the signed transcript, and commits it before returning.
 /// This function then refuses a result whose payment window the client's
 /// own certified cursor has already passed; the channel's observer keeps
 /// that cursor current. A caller may

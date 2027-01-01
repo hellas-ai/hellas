@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "-- An opening nobody reads back, for a channel a test makes by itself.\nINSERT INTO paid_setup (chain, side, setup, peer, offer, bundle, expired)\nVALUES (?, ?, ?, zeroblob(32), x'', x'', 0)\nON CONFLICT DO NOTHING\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "1fb5afc9cdb04fcff23648c0a297158940569bdb7f97c47d592a2c129e0a0368"
+}

@@ -266,7 +266,7 @@ impl hellas_executor::catena::driver::Device for HostScalarDevice {
     }
 }
 
-/// Only the device is a double. Setup, Work, journals, clocks and owner
+/// Only the device is a double. Setup, Work, channels, clocks and owner
 /// signatures use the native services and the six-validator chain.
 fn composition_policies() -> Vec<hellas_authority::model::grant::records::GrantPolicy> {
     let mut compute = hellas_authority::test_support::compute::Compute.policy();
@@ -759,7 +759,6 @@ async fn compute_and_settle_inner(
     );
     let resources = hellas_channel::work_store::SetupResources {
         signer: key.clone(),
-        journals: options.journal_root(),
         content: options.content.clone(),
     };
     let setups = options.config.setups(Side::A);
@@ -856,7 +855,7 @@ async fn compute_and_settle_inner(
         0
     );
     assert_eq!(session.setup_id(), original.offer().proposal.setup_id());
-    // An open channel is resumed from the client's journal. Asking again
+    // An open channel is resumed from the client's database. Asking again
     // quotes a new channel, which the consumed payment coin cannot fund.
     refused(
         request(
@@ -873,7 +872,7 @@ async fn compute_and_settle_inner(
         OfferRefusalCode::NeedsFunding,
     );
     // The sealing driver finishes its last block even when setup wins the
-    // race. Reopen from journals on that stable tip before testing payment.
+    // race. Reopen on that stable tip before testing payment.
     session.shutdown().await;
     drop(session);
     let mut session = PaidWorkSession::open(
@@ -895,13 +894,14 @@ async fn compute_and_settle_inner(
     let first_job = job.clone();
     let terms = hellas_sdk::execution::ExecutionTerms::Paid { price: job.price() };
     let attempt_path = hellas_sdk::transact::PaidAttemptPath::new(
-        &options.config.chain,
+        &options.config,
         options.provider,
         owner.principal(),
         job.digest(),
     );
     let mut attempt =
         hellas_sdk::execution::ExecutionAttempt::open_paid(&attempt_path, job.input(), job.price())
+            .await
             .unwrap();
     attempt
         .bind_target(hellas_sdk::execution::ExecutionTarget {
@@ -950,20 +950,14 @@ async fn compute_and_settle_inner(
     assert_eq!(compute.calls(), 1);
     // A paid marker whose receipt was never written remains paid, with no
     // locally deliverable output, and cannot authorize another execution.
-    let paid_without_receipt: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(attempt_path.as_path()).unwrap()).unwrap();
     let paid_without_receipt_path = attempt_path.with_nonce([1; 16]);
-    hellas_private::write_atomically(
-        paid_without_receipt_path.as_path(),
-        ".writing",
-        &serde_json::to_vec(&paid_without_receipt).unwrap(),
-    )
-    .unwrap();
+    std::fs::copy(attempt_path.as_path(), paid_without_receipt_path.as_path()).unwrap();
     let mut paid_without_receipt = hellas_sdk::execution::ExecutionAttempt::open_existing_paid(
         &paid_without_receipt_path,
         job.input(),
         job.price(),
     )
+    .await
     .unwrap();
     let facts = paid_without_receipt.inspect().unwrap();
     assert_eq!(facts.payment, hellas_sdk::execution::Payment::Paid);
@@ -977,40 +971,6 @@ async fn compute_and_settle_inner(
             &client_key,
             Default::default(),
             Some(&mut paid_without_receipt)
-        )
-        .await,
-        Err(hellas_sdk::execution::ExecutionError::RecoveryRequired)
-    ));
-    assert_eq!(compute.calls(), 1);
-    // A persisted proposal nonce survives an interrupted caller. Even if the
-    // attempt has no recorded acceptance, it may only be recovered.
-    let mut interrupted_record: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(attempt_path.as_path()).unwrap()).unwrap();
-    interrupted_record["proposal"]
-        .as_object_mut()
-        .unwrap()
-        .remove("outcome");
-    let interrupted_path = attempt_path.with_nonce([2; 16]);
-    hellas_private::write_atomically(
-        interrupted_path.as_path(),
-        ".writing",
-        &serde_json::to_vec(&interrupted_record).unwrap(),
-    )
-    .unwrap();
-    let mut interrupted_attempt = hellas_sdk::execution::ExecutionAttempt::open_existing_paid(
-        &interrupted_path,
-        job.input(),
-        job.price(),
-    )
-    .unwrap();
-    assert!(matches!(
-        execute(
-            hellas_sdk::execution::ExecutionSession::Paid(&mut session),
-            job.input().clone(),
-            terms,
-            &client_key,
-            Default::default(),
-            Some(&mut interrupted_attempt)
         )
         .await,
         Err(hellas_sdk::execution::ExecutionError::RecoveryRequired)
@@ -1160,6 +1120,7 @@ async fn compute_and_settle_inner(
         first_job.input(),
         first_job.price(),
     )
+    .await
     .unwrap();
     second
         .bind_target(hellas_sdk::execution::ExecutionTarget {

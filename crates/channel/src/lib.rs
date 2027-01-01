@@ -2,7 +2,7 @@
 //!
 //! Canonical paid-work and grant records live in [`model`]; generated RPC
 //! interfaces and signed-transcript codecs remain in [`hellas_rpc`].
-//! This crate owns the endpoint workflow, durable journals, recovery, and
+//! This crate owns the endpoint workflow, durable channel state, recovery, and
 //! settlement drivers used by both clients and providers.
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]

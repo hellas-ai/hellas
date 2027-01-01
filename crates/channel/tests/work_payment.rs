@@ -4,11 +4,11 @@
 //!
 //! One call, over a real multiplexed transport, so the request is
 //! framed, routed by method id, decoded and answered rather than handed
-//! to a function. Replay closes the in-process writers before reopening
-//! their files; the SDK process tests separately exercise abrupt loss.
+//! to a function. A restart releases the in-process channels before reopening
+//! them; the SDK process tests separately exercise abrupt loss.
 //!
 //! What is not re-proved here. The transition rules themselves belong to
-//! the journal and are pinned in `work_store_channel.rs` — that a
+//! the store and are pinned in `work_store_channel.rs` — that a
 //! payment past its deadline is refused, that a paid job is not paid for
 //! again after a restart. The record arithmetic belongs to
 //! `paid_work_vectors.rs`. These tests are about the two endpoints and
@@ -68,7 +68,7 @@ async fn close_provider_content(service: &WorkService) {
 
 // ── Driving the call ──────────────────────────────────────────────────
 
-/// One `AdmitCertificate` over a live transport: signed, journaled,
+/// One `AdmitCertificate` over a live transport: signed, committed,
 /// sent, and acknowledged.
 async fn pay_over_wire(
     service: &WorkService,
@@ -143,8 +143,8 @@ fn certificate_bytes(certificate: &LaneCert) -> Vec<u8> {
 /// at the same number.
 ///
 /// The record counts at the end are what say nothing was written twice:
-/// the call was made a second time, and the journals a process that saw
-/// none of it reopens are the same length as before.
+/// the call was made a second time, and the channel a process that saw
+/// none of it reopens is the same as before.
 #[tokio::test]
 async fn one_certificate_pays_for_one_job() {
     let mut fixture = checked_job().await;
@@ -234,13 +234,7 @@ async fn one_certificate_pays_for_one_job() {
         CURSOR,
     )
     .await;
-    // Retiring a job checkpoints its accounting and removes its payload frames.
     for (store, role) in [(&client_store, "client"), (&provider_store, "provider")] {
-        assert_eq!(
-            store.len(),
-            0,
-            "the {role} journal retired the paid job's records"
-        );
         let state = store.state();
         assert!(state.jobs().next().is_none(), "the {role} job is closed");
         assert_eq!(
@@ -515,7 +509,7 @@ async fn an_uncomputed_job_is_not_paid_for() {
     );
 
     // And a well-formed, correctly signed payment for that same job is
-    // refused by the provider, whose journal has no result to price
+    // refused by the provider, whose store has no result to price
     // either.
     let channel = ready.channel();
     let certificate = LaneCert {
@@ -1019,7 +1013,7 @@ async fn client_close_recovery_does_not_require_new_work_readiness() {
 }
 
 #[tokio::test]
-async fn observed_close_and_payment_have_one_journal_order() {
+async fn observed_close_and_payment_have_one_order() {
     use hellas_channel::work::{ClientChannel as _, ClientService};
 
     for payment_first in [false, true] {

@@ -10,7 +10,7 @@ pub(crate) mod tree;
 pub(crate) use tree::{job_tree, tree_reservation};
 
 pub const MAX_PROGRAM_ROOT_BYTES: usize = 1 << 20;
-pub const MAX_CONTENT_BYTES: usize = crate::work_store::journal::MAX_ACTIVE_JOURNAL_BYTES as usize;
+pub const MAX_CONTENT_BYTES: usize = 64 << 20;
 pub const DEFAULT_MAX_STAGING_BYTES: u64 = MAX_CONTENT_BYTES as u64;
 
 /// The paid router and both funding services open the first frame exactly once.

@@ -2,7 +2,7 @@
 use crate::gateway_work::WorkRequest;
 use crate::job::{Job, JobInput};
 use crate::paid_client::{PaidWorkOptions, PaidWorkResult, PaidWorkSession};
-use crate::transact::{PaidAttemptPath, Purchase, PurchaseTarget};
+use crate::transact::{PaidAttemptPath, Purchase, PurchaseState, PurchaseTarget};
 use commonware_runtime::Clock as _;
 use hellas_auth::{Digest, ProducerSigningKey, authority::ResourceId};
 use hellas_authority::work_store::grant::{GrantClientStore, GrantWorkStatus};
@@ -261,38 +261,30 @@ pub struct ExecutionAttempt {
     newly_bound: bool,
 }
 impl ExecutionAttempt {
+    /// Open an attempt at granted work, or start one.
     pub fn open(path: &Path, input: &JobInput, terms: ExecutionTerms) -> Result<Self> {
-        if matches!(terms, ExecutionTerms::Paid { .. }) {
-            return Err(ExecutionError::Identity);
-        }
-        Self::open_inner(path, None, input, terms, true)
+        Self::open_grant(path, input, terms, true)
     }
 
     /// Open only an existing attempt, failing closed if its record was lost.
     pub fn open_existing(path: &Path, input: &JobInput, terms: ExecutionTerms) -> Result<Self> {
-        if matches!(terms, ExecutionTerms::Paid { .. }) {
-            return Err(ExecutionError::Identity);
-        }
-        Self::open_inner(path, None, input, terms, false)
+        Self::open_grant(path, input, terms, false)
     }
 
-    pub fn open_paid(path: &PaidAttemptPath, input: &JobInput, price: u64) -> Result<Self> {
-        Self::open_inner(
-            path.as_path(),
-            Some(path),
-            input,
-            ExecutionTerms::Paid { price },
-            true,
-        )
+    pub async fn open_paid(path: &PaidAttemptPath, input: &JobInput, price: u64) -> Result<Self> {
+        Self::check_path(path.as_path())?;
+        let job = Job::from_input(price, input.clone())?;
+        let purchase = Purchase::open_tracked(path, &job).await?;
+        Ok(Self::paid(path, input.tracking_digest(), price, purchase))
     }
 
-    pub fn open_existing_paid(
+    pub async fn open_existing_paid(
         path: &PaidAttemptPath,
         input: &JobInput,
         price: u64,
     ) -> Result<Self> {
         let job = Job::from_input(price, input.clone())?;
-        Self::reopen_paid(path, job.digest(), input.tracking_digest(), price)
+        Self::reopen_paid(path, job.digest(), input.tracking_digest(), price).await
     }
 
     /// Reopen an existing paid attempt after its input has been purged.
@@ -300,20 +292,25 @@ impl ExecutionAttempt {
     /// before deleting the input. A missing or mismatched purchase is refused.
     /// Reconcile through `ExecutionSession::recover` on a retained session;
     /// reopening neither creates an attempt nor proposes work.
-    pub fn reopen_paid(
+    pub async fn reopen_paid(
         path: &PaidAttemptPath,
         job: Digest,
         input: Digest,
         price: u64,
     ) -> Result<Self> {
         Self::check_path(path.as_path())?;
-        Ok(Self {
+        let purchase = Purchase::open_existing_tracked(path, job, price).await?;
+        Ok(Self::paid(path, input, price, purchase))
+    }
+
+    fn paid(path: &PaidAttemptPath, input: Digest, price: u64, purchase: Purchase) -> Self {
+        Self {
             path: path.as_path().to_owned(),
             input,
             terms: ExecutionTerms::Paid { price },
-            record: AttemptRecord::Paid(Purchase::open_existing_tracked(path, job, price)?),
+            record: AttemptRecord::Paid(purchase),
             newly_bound: false,
-        })
+        }
     }
 
     fn check_path(path: &Path) -> Result<()> {
@@ -328,89 +325,76 @@ impl ExecutionAttempt {
         Ok(())
     }
 
-    fn open_inner(
+    fn open_grant(
         path: &Path,
-        paid_path: Option<&PaidAttemptPath>,
         input: &JobInput,
         terms: ExecutionTerms,
         create: bool,
     ) -> Result<Self> {
+        let ExecutionTerms::Grant { resource } = terms else {
+            return Err(ExecutionError::Identity);
+        };
         Self::check_path(path)?;
         let digest = input.tracking_digest();
-        let record = match terms {
-            ExecutionTerms::Paid { price } => {
-                let job = Job::from_input(price, input.clone())?;
-                let paid_path = paid_path.ok_or(ExecutionError::Identity)?;
-                AttemptRecord::Paid(Purchase::open_tracked(paid_path, &job)?)
-            }
-            ExecutionTerms::Grant { resource } => {
-                let parent = path.parent().ok_or(ExecutionError::Identity)?;
-                hellas_private::create_dir_all_durable(parent)?;
-                let lock = FileLock::try_acquire(hellas_private::open_lock_beside(path)?)
-                    .map_err(|_| crate::transact::PurchaseError::Busy)?;
-                let (record, created) = match hellas_private::read_bounded_regular_file(path, 4096)
-                {
-                    Ok(bytes) => (serde_json::from_slice::<GrantRecord>(&bytes)?, false),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound && create => (
-                        GrantRecord {
-                            format: GRANT_ATTEMPT_FORMAT.into(),
-                            input: *digest.as_bytes(),
-                            resource,
-                            target: None,
-                            channel: None,
-                            authorization: None,
-                            work: None,
-                            rejected: false,
-                        },
-                        true,
-                    ),
-                    Err(error) => return Err(error.into()),
-                };
-                if record.format != GRANT_ATTEMPT_FORMAT
-                    || record.input != *digest.as_bytes()
-                    || record.resource != resource
-                    || record.authorization.is_some() != record.work.is_some()
-                    || (record.rejected && record.work.is_none())
-                {
-                    return Err(ExecutionError::Identity);
-                }
-                if let Some(encoded) = &record.authorization {
-                    let authorization =
-                        hellas_channel::model::grant::GrantJobAuthorizationV1::decode(encoded)
-                            .map_err(|_| ExecutionError::Identity)?;
-                    let target = record.target.as_ref().ok_or(ExecutionError::Identity)?;
-                    let network =
-                        NetworkId::new(&target.network).ok_or(ExecutionError::Identity)?;
-                    if record.channel != Some(authorization.channel_id)
-                        || record.resource != authorization.resource_id
-                        || record.work
-                            != Some(
-                                *hellas_channel::model::grant::grant_work_id(
-                                    network,
-                                    &authorization,
-                                )
-                                .as_bytes(),
-                            )
-                    {
-                        return Err(ExecutionError::Identity);
-                    }
-                }
-                let mut attempt = GrantAttempt {
-                    path: path.to_owned(),
-                    _lock: lock,
-                    record,
-                };
-                if created {
-                    attempt.save(attempt.record.clone())?;
-                }
-                AttemptRecord::Grant(attempt)
-            }
+        let parent = path.parent().ok_or(ExecutionError::Identity)?;
+        hellas_private::create_dir_all_durable(parent)?;
+        let lock = FileLock::try_acquire(hellas_private::open_lock_beside(path)?)
+            .map_err(|_| crate::transact::PurchaseError::Busy)?;
+        let (record, created) = match hellas_private::read_bounded_regular_file(path, 4096) {
+            Ok(bytes) => (serde_json::from_slice::<GrantRecord>(&bytes)?, false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && create => (
+                GrantRecord {
+                    format: GRANT_ATTEMPT_FORMAT.into(),
+                    input: *digest.as_bytes(),
+                    resource,
+                    target: None,
+                    channel: None,
+                    authorization: None,
+                    work: None,
+                    rejected: false,
+                },
+                true,
+            ),
+            Err(error) => return Err(error.into()),
         };
+        if record.format != GRANT_ATTEMPT_FORMAT
+            || record.input != *digest.as_bytes()
+            || record.resource != resource
+            || record.authorization.is_some() != record.work.is_some()
+            || (record.rejected && record.work.is_none())
+        {
+            return Err(ExecutionError::Identity);
+        }
+        if let Some(encoded) = &record.authorization {
+            let authorization =
+                hellas_channel::model::grant::GrantJobAuthorizationV1::decode(encoded)
+                    .map_err(|_| ExecutionError::Identity)?;
+            let target = record.target.as_ref().ok_or(ExecutionError::Identity)?;
+            let network = NetworkId::new(&target.network).ok_or(ExecutionError::Identity)?;
+            if record.channel != Some(authorization.channel_id)
+                || record.resource != authorization.resource_id
+                || record.work
+                    != Some(
+                        *hellas_channel::model::grant::grant_work_id(network, &authorization)
+                            .as_bytes(),
+                    )
+            {
+                return Err(ExecutionError::Identity);
+            }
+        }
+        let mut attempt = GrantAttempt {
+            path: path.to_owned(),
+            _lock: lock,
+            record,
+        };
+        if created {
+            attempt.save(attempt.record.clone())?;
+        }
         Ok(Self {
             path: path.to_owned(),
             input: digest,
             terms,
-            record,
+            record: AttemptRecord::Grant(attempt),
             newly_bound: false,
         })
     }
@@ -692,7 +676,7 @@ pub async fn open_paid_session(
         return Err(ExecutionError::Identity);
     };
     purchase
-        .ensure_state_key(&options.config.chain.state_key())
+        .ensure_home(&options.config)
         .map_err(|_| ExecutionError::Identity)?;
     if purchase.has_target() && !purchase.matches_target(&target) {
         return Err(ExecutionError::Identity);
@@ -817,7 +801,7 @@ impl ExecutionAttempt {
             return Err(ExecutionError::Identity);
         };
         purchase
-            .ensure_chain(session)
+            .ensure_home(session.config())
             .map_err(|_| ExecutionError::Identity)?;
         let target = session.execution_target();
         if !purchase.matches_target(&PurchaseTarget {
@@ -1040,7 +1024,7 @@ pub(crate) async fn run_paid(
         .await?
         .map_err(pre)?;
     }
-    // The proposal nonce is journaled before its signature is released.
+    // The proposal nonce is committed before its signature is released.
     let floor = session
         .with_state(|state| state.proposal_nonce_high_water(state.side()))
         .await
@@ -1061,7 +1045,8 @@ pub(crate) async fn run_paid(
                 crate::transact::TransactError::Client(
                     crate::paid_client::PaidClientError::Propose(
                         hellas_channel::work::ProposeError::Store(
-                            hellas_channel::work_store::WorkStoreError::Journal(_)
+                            hellas_channel::work_store::WorkStoreError::Database(_)
+                                | hellas_channel::work_store::WorkStoreError::Stale,
                         )
                     )
                 )
@@ -1087,7 +1072,6 @@ pub(crate) async fn run_paid(
             observers.progress.as_ref(),
             observers.accepted.as_ref(),
             observers.verified.as_ref(),
-            purchase.as_deref_mut(),
         ),
     )
     .await?
@@ -1097,10 +1081,8 @@ pub(crate) async fn run_paid(
     let result = within(context, deadline, session.pay(collected))
         .await?
         .map_err(committed)?;
-    if let Some(purchase) = purchase
-        && result.payable
-    {
-        purchase.paid(result.work_id).map_err(committed)?;
+    if let Some(purchase) = purchase {
+        purchase.refresh().await.map_err(committed)?;
     }
     drop(held);
     let finished = result.payable;
@@ -1569,7 +1551,8 @@ impl ExecutionFacts {
 }
 impl ExecutionAttempt {
     pub(crate) fn expired_before_acceptance(&self) -> bool {
-        matches!(&self.record, AttemptRecord::Paid(purchase) if purchase.never_accepted())
+        matches!(&self.record, AttemptRecord::Paid(purchase)
+            if purchase.state() == Some(PurchaseState::NotAccepted))
     }
 
     /// Bounded local inspection; does not open a session or modify markers.
@@ -1578,28 +1561,30 @@ impl ExecutionAttempt {
         let (target_bound, channel_bound, work, acceptance, terminal, payment) = match &self.record
         {
             AttemptRecord::Paid(purchase) => {
-                let outcome = purchase.outcome();
+                let (acceptance, terminal, payment) = match purchase.state() {
+                    None | Some(PurchaseState::Proposed) => {
+                        (Acceptance::Unknown, Terminal::Unknown, Payment::Pending)
+                    }
+                    Some(PurchaseState::Accepted) => {
+                        (Acceptance::Accepted, Terminal::Unknown, Payment::Pending)
+                    }
+                    Some(PurchaseState::NotAccepted) => {
+                        (Acceptance::Rejected, Terminal::Rejected, Payment::Unpaid)
+                    }
+                    Some(PurchaseState::Unpaid) => {
+                        (Acceptance::Accepted, Terminal::Rejected, Payment::Unpaid)
+                    }
+                    Some(PurchaseState::Paid) => {
+                        (Acceptance::Accepted, Terminal::Verified, Payment::Paid)
+                    }
+                };
                 (
                     purchase.has_target(),
                     purchase.has_proposal_intent(),
                     purchase.work_id(),
-                    if purchase.never_accepted() {
-                        Acceptance::Rejected
-                    } else if purchase.work_id().is_some() {
-                        Acceptance::Accepted
-                    } else {
-                        Acceptance::Unknown
-                    },
-                    match outcome {
-                        Some((_, true)) => Terminal::Verified,
-                        Some((_, false)) => Terminal::Rejected,
-                        None => Terminal::Unknown,
-                    },
-                    match outcome {
-                        Some((_, true)) => Payment::Paid,
-                        Some((_, false)) => Payment::Unpaid,
-                        None => Payment::Pending,
-                    },
+                    acceptance,
+                    terminal,
+                    payment,
                 )
             }
             AttemptRecord::Grant(attempt) => (
@@ -1647,14 +1632,12 @@ impl<'a> ExecutionSession<'a> {
         match self {
             Self::Paid(session) => {
                 let purchase = attempt.paid_on(session)?;
-                let accepted = session
-                    .with_state(|state| purchase.reconcile(state))
-                    .await??;
-                if purchase.outcome().is_none()
-                    && let Some(work) = accepted
+                purchase.refresh().await?;
+                if purchase.state() == Some(PurchaseState::Accepted)
+                    && let Some(work) = purchase.work_id()
                     && session.recover_verified_payment(work).await?
                 {
-                    purchase.paid(work)?;
+                    purchase.refresh().await?;
                 }
                 attempt.inspect()
             }
@@ -1696,7 +1679,7 @@ impl ExecutionAttempt {
         let AttemptRecord::Paid(purchase) = &mut self.record else {
             return Err(ExecutionError::Identity);
         };
-        purchase.ensure_state_key(&options.config.chain.state_key())?;
+        purchase.ensure_home(&options.config)?;
         if !purchase.matches_target(&PurchaseTarget {
             network: options.config.network().as_str().into(),
             provider: options.provider,

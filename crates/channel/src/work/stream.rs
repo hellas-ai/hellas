@@ -247,16 +247,12 @@ impl WorkService {
         request: &StreamResultRequest,
         exporter: &[u8; 32],
         frame: StreamFrame,
-    ) -> Result<crate::endpoint_lock::OwnedEndpointGuard<PaidEndpoint>, DeliverError> {
+    ) -> Result<OwnedEndpointGuard<PaidEndpoint>, DeliverError> {
         loop {
             let changed = self.endpoint.changed().notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            let mut endpoint = self
-                .endpoint
-                .lock_owned()
-                .await
-                .map_err(|_| EndpointError::Poisoned)?;
+            let mut endpoint = self.endpoint.settled_owned().await?;
             let (request, exporter) = (request.clone(), *exporter);
             let now = self.context.current();
             // A started SQLite append outlives its RPC. Acquire first to bound detached tasks.
@@ -557,7 +553,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_paid_acceptance_finishes_journaling_and_ram_transfer_before_upload_cleanup()
+    async fn cancelled_paid_acceptance_finishes_its_commit_and_ram_transfer_before_upload_cleanup()
     {
         use crate::test_support::channel as fixture;
         let root = tempfile::tempdir().unwrap();
@@ -566,12 +562,12 @@ mod tests {
             &fixture::descriptor_with(fixture::fetch_policy()),
             fixture::CURSOR,
         );
-        let journal =
+        let store =
             fixture::store_at(root.path(), &ready, hellas_kernel::Side::B, fixture::CURSOR).await;
-        let node = journal.content_store();
+        let node = store.content_store();
         let service = WorkService::new(
             crate::test_support::context(),
-            fixture::endpoint(ready.clone(), journal, fixture::provider()).unwrap(),
+            fixture::endpoint(ready.clone(), store, fixture::provider()).unwrap(),
         );
         let mut client = fixture::endpoint(
             ready.clone(),
@@ -651,7 +647,7 @@ mod tests {
             .await
             .unwrap()
             .store
-            .pause_next_statement_for_test()
+            .pause_next_commit_for_test()
             .await;
         let (accepting, proposal) = (service.clone(), wire.clone());
         let caller =
@@ -662,7 +658,7 @@ mod tests {
         assert_eq!(
             capacity.available_permits(),
             0,
-            "reserved before the first journal frame"
+            "reserved before the first store frame"
         );
         caller.abort();
         let _ = caller.await;
@@ -722,13 +718,12 @@ mod tests {
             )
             .await
             .unwrap();
-            let store = ChannelStore::open(
+            let store = fixture::open_channel(
                 &location,
                 ready.channel().clone(),
                 role,
                 fixture::origin(),
                 content.clone(),
-                &Secp256k1Verifier::new(),
             )
             .await
             .unwrap();
@@ -829,7 +824,29 @@ mod tests {
         .sign(&input.request, &fixture::provider_producer(), 16 << 10)
         .unwrap();
         let transcript_len = encode_transcript(&transcript).unwrap().len() as u64;
-        provider.record_result(work, &transcript).await.unwrap();
+        // Cut short while it saves, the result can be read on the same endpoint,
+        // and no step is taken before the endpoint knows of it.
+        let (entered, release) = provider.store.pause_next_commit_for_test().await;
+        tokio::select! {
+            result = provider.record_result(work, &transcript) => {
+                panic!("the write was not paused: {:?}", result.err())
+            }
+            paused = entered => paused.unwrap(),
+        }
+        drop(release);
+        assert!(matches!(
+            provider.end_run(work).await,
+            Err(crate::work::RunError::Store(
+                crate::work_store::WorkStoreError::Stale
+            ))
+        ));
+        provider.settle().await.unwrap();
+        provider
+            .load_retained_transcript(work, &input)
+            .await
+            .unwrap();
+        let read = &provider.state().job_by_id(work).unwrap().transcript;
+        assert_eq!(read.len() as u64, transcript_len);
         let pool_bytes = input_len + transcript_len - 1;
         assert!(input_len < pool_bytes && transcript_len < pool_bytes);
         let provider_node = provider.store.content_store();
@@ -890,12 +907,10 @@ mod tests {
         client.load_retained_transcript(work, &input).await.unwrap();
         let retained = client.state().job_by_id(work).unwrap().transcript.clone();
         assert_eq!(client_node.ram_pool().held(), transcript_len);
-        let records = client.store.len();
         let roots = client.state().retained_roots().clone();
         let mut wrong = input.clone();
         wrong.request.nonce = [2; 32];
         assert!(client.verified(work, &wrong).await.is_err());
-        assert_eq!(client.store.len(), records);
         assert_eq!(client.state().retained_roots(), &roots);
         assert_eq!(
             client.state().job_by_id(work).unwrap().phase(),
@@ -1237,8 +1252,37 @@ mod tests {
         );
     }
 
+    /// Whoever takes the channel after a cancelled write sees what it wrote.
     #[tokio::test]
-    async fn disconnect_during_plaintext_append_cannot_poison_the_provider_journal() {
+    async fn a_cancelled_observation_still_moves_the_cursor() {
+        use crate::test_support::channel as fixture;
+        let root = tempfile::tempdir().unwrap();
+        let ready = fixture::ready();
+        let store =
+            fixture::store_at(root.path(), &ready, hellas_kernel::Side::B, fixture::CURSOR).await;
+        let provider = fixture::endpoint(ready, store, fixture::provider()).unwrap();
+        let service = WorkService::new(crate::test_support::context(), provider);
+        let (entered, release) = service
+            .endpoint()
+            .await
+            .unwrap()
+            .store
+            .pause_next_commit_for_test()
+            .await;
+        let payment = fixture::payment_object();
+        let observed = fixture::observed_at(fixture::CURSOR + 1, &payment, None);
+        let mut driver = service.drive().unwrap();
+        tokio::select! {
+            result = driver.observe(&observed) => panic!("the write was not paused: {result:?}"),
+            paused = entered => paused.unwrap(),
+        }
+        drop(release);
+        let cursor = service.with_state(|state| state.cursor().0).await.unwrap();
+        assert_eq!(cursor, fixture::CURSOR + 1);
+    }
+
+    #[tokio::test]
+    async fn disconnect_during_plaintext_append_cannot_poison_the_provider_store() {
         use crate::test_support::channel as fixture;
         let provider_root = tempfile::tempdir().unwrap();
         let client_root = tempfile::tempdir().unwrap();
@@ -1298,7 +1342,7 @@ mod tests {
             .await
             .unwrap()
             .store
-            .pause_next_statement_for_test()
+            .pause_next_commit_for_test()
             .await;
         {
             let reserve = service.reserve_stream_durably(&request, &[7; 32], StreamFrame::First);
@@ -1711,7 +1755,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stale_stream_stops_at_a_journaled_close_before_readiness_refresh() {
+    async fn stale_stream_stops_at_a_committed_close_before_readiness_refresh() {
         for pause_at in [PauseAt::Loop, PauseAt::LiveBatch, PauseAt::Retained] {
             paused_stream(pause_at, AfterPause::Close).await;
         }

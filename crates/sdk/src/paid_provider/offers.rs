@@ -396,8 +396,8 @@ impl OfferAllocator {
                 {
                     return granted(offer);
                 }
-                // A payer resumes an open channel from its own journal. One
-                // that asks for another has lost that journal and gets a
+                // A payer resumes an open channel from its own database. One
+                // that asks for another has lost that database and gets a
                 // new offer.
                 if !opened {
                     if request.quoted_terms.is_empty() {

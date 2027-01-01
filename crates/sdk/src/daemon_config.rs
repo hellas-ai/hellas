@@ -316,7 +316,7 @@ impl Document {
             hellas_executor::ExecutorSpawnConfig::capacity_total(1, queued)
                 .map_err(|error| format!("execution.queue_capacity: {error}"))?;
         }
-        // One provider enrollment owns one transport identity and set of paid journals.
+        // One provider enrollment owns one transport identity and set of paid channels.
         if self
             .listeners
             .values()

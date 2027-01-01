@@ -710,28 +710,39 @@ pub(super) async fn fund_offer(
 /// This client's openings with one provider that may still have a channel.
 pub(crate) struct RetainedSetups {
     setups: Vec<SetupState>,
-    /// Openings whose channel's close is verified in its journal.
+    /// Openings whose channel's verified close is saved.
     settled: Vec<SetupState>,
+    /// The highest certified block this client has read any of `setups` at; a
+    /// source below it cannot answer for them. `None` when there are none.
+    pub(crate) floor: Option<u64>,
 }
 
 impl RetainedSetups {
     pub(crate) async fn discover(args: &PaidWorkOptions) -> Result<Self> {
-        let (mut setups, mut settled) = (Vec::new(), Vec::new());
+        let (mut setups, mut settled, mut floor) = (Vec::new(), Vec::new(), None);
+        let stored = args.config.setups(Side::A);
         for setup in args.openings().await? {
             if setup.expired() {
                 continue;
             }
-            match funding::retained_settlement(&args.journal_root(), &setup).await {
-                Ok(Some(Settlement::Verified(_))) => settled.push(setup),
-                Ok(Some(Settlement::Unverifiable)) => {}
-                // A held channel journal has a live writer, which owns its
-                // settlement: the setup stays retained, and the chain decides
-                // whether its channel is still open.
-                Ok(None) | Err(PaidClientError::JournalBusy { .. }) => setups.push(setup),
-                Err(error) => return Err(error),
+            let (height, settlement) = match stored.progress(setup.setup_id()).await? {
+                Some(channel) => (channel.height, channel.settlement),
+                None => (setup.origin().map_or(0, |origin| origin.height), None),
+            };
+            match settlement {
+                Some(Settlement::Verified(_)) => settled.push(setup),
+                Some(Settlement::Unverifiable) => {}
+                None => {
+                    floor = floor.max(Some(height));
+                    setups.push(setup);
+                }
             }
         }
-        Ok(Self { setups, settled })
+        Ok(Self {
+            setups,
+            settled,
+            floor,
+        })
     }
 
     /// Retires the signed funding intents of the settled setups.
@@ -749,15 +760,6 @@ impl RetainedSetups {
         Ok(())
     }
 
-    /// The certified height the retained openings rely on; a source below it
-    /// cannot answer for them. `None` when no setup is retained.
-    pub(crate) fn floor(&self) -> Option<u64> {
-        let origins = self.setups.iter().map(SetupState::origin);
-        origins
-            .map(|origin| origin.map_or(0, |origin| origin.height))
-            .max()
-    }
-
     /// The one opening whose channel is live or can still open, claimed, with
     /// what this read of the chain shows recorded on it.
     pub(crate) async fn select(
@@ -772,6 +774,7 @@ impl RetainedSetups {
         for listed in self.setups {
             let resources = args.setup_resources(signer);
             let (setup, state) = setups.open(listed.setup_id(), resources).await?;
+            // The opening can have finished since it was listed.
             let origin = state.origin().map_or(0, |origin| origin.height);
             let chain = chain.clone().with_min_height(origin);
             let read = read_setup(&chain, Some(&mut blocks), setup.query()).await?;

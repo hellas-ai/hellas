@@ -1,4 +1,4 @@
-//! Abrupt process loss through actual paid journals and SDK mounted delivery.
+//! Abrupt process loss through actual paid channels and SDK mounted delivery.
 use commonware_runtime::Clock as _;
 use hellas_channel::{
     model::work::{PrivateRecord as _, work_id},
@@ -6,7 +6,6 @@ use hellas_channel::{
     work::{CloseEndpoint, WorkService, fetch_result_stream},
     work_store::{ChannelRecord, ChannelStore},
 };
-use hellas_kernel::Secp256k1Verifier;
 use hellas_rpc::{
     ContentRef,
     services::work::{WorkHandler as _, WorkServer},
@@ -49,12 +48,10 @@ async fn child(root: &Path, phase: &str) -> ! {
         fixture::commit(
             store,
             ChannelRecord::JobProposed {
-                selection: None,
                 authorization,
                 client_signature: fixture::client()
                     .sign(ready.channel().job_consent(work, hellas_kernel::Side::A)),
                 prepared_input: fixture::bundle_bytes(fixture::NONCE).into(),
-                retained_tree: None,
             },
         )
         .await;
@@ -67,15 +64,13 @@ async fn child(root: &Path, phase: &str) -> ! {
                     work_id: work,
                     provider_signature: fixture::provider()
                         .sign(ready.channel().job_consent(work, hellas_kernel::Side::B)),
-                    retained_tree: None,
                 },
             )
             .await;
         }
     }
-    if phase == "terminal-checkpoint" {
+    if phase == "ended" {
         fixture::advance(&mut provider, fixture::deadlines().terminal.get() + 1).await;
-        provider.rotate().await.unwrap();
         assert!(provider.state().job_by_id(work).is_none());
         assert!(!provider.state().retained_roots().is_empty());
     }
@@ -112,7 +107,7 @@ async fn child(root: &Path, phase: &str) -> ! {
     )
     .unwrap();
     std::fs::rename(root.join("ready.pending"), root.join("ready")).unwrap();
-    // No Drop, SQLite close, checkpoint or graceful shutdown runs in this child.
+    // No Drop, SQLite close or graceful shutdown runs in this child.
     std::future::pending().await
 }
 
@@ -130,15 +125,14 @@ async fn recover(root: &Path, role: hellas_kernel::Side) -> (ChannelStore, DiskS
     .await
     .unwrap();
     assert!(content.collect(&Scope::Owner).await.is_err());
-    let store = ChannelStore::recover(
+    let store = fixture::open_channel(
         &location,
         ready.channel().clone(),
         role,
+        fixture::origin(),
         content.clone(),
-        &Secp256k1Verifier::new(),
     )
     .await
-    .unwrap()
     .unwrap();
     assert!(content.collect(&Scope::Owner).await.is_err());
     (store, content)
@@ -192,7 +186,7 @@ async fn retained_process_loss_restores_authority_before_collect_and_sdk_deliver
         )
         .await;
     }
-    for phase in ["proposal", "accepted", "result", "terminal-checkpoint"] {
+    for phase in ["proposal", "accepted", "result", "ended"] {
         async {
             let root = tempfile::tempdir().unwrap();
             let log = std::fs::File::create(root.path().join("child.log")).unwrap();
@@ -217,7 +211,7 @@ async fn retained_process_loss_restores_authority_before_collect_and_sdk_deliver
             assert_eq!(node.stats().unwrap().outstanding,
                 if phase == "proposal" { 0 } else { expected.provider_allowance });
             assert_eq!(client_node.stats().unwrap().outstanding, expected.client_allowance);
-            // Every journal in these two independent node roots is restored first.
+            // Every channel in these two independent node roots is restored first.
             node.finish_recovery().await.unwrap();
             client_node.finish_recovery().await.unwrap();
             node.collect(&Scope::Owner).await.unwrap();
@@ -237,7 +231,7 @@ async fn retained_process_loss_restores_authority_before_collect_and_sdk_deliver
                 assert!(!expected.client_roots.is_empty());
                 return;
             }
-            if phase == "terminal-checkpoint" {
+            if phase == "ended" {
                 assert!(provider.state().job_by_id(work).is_none());
                 assert!(!provider.state().retained_roots().is_empty());
                 return;

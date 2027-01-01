@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n    cursor_height,\n    settlement\nFROM paid_channel\nWHERE chain = ? AND side = ? AND setup = ?\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "cursor_height",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "paid_channel",
+            "name": "cursor_height"
+          }
+        }
+      },
+      {
+        "name": "settlement",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_channel",
+            "name": "settlement"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "2823402e14c84f784a688b6eca068512f187de5bb1f221052fa8d238124adf9e"
+}

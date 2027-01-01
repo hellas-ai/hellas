@@ -106,18 +106,18 @@ pub enum CloseProgress {
 /// Why one certified read could not be applied, or its duty not served.
 #[derive(Debug, thiserror::Error)]
 pub enum CatchUpError {
-    /// This channel already has a cursor driver; ordinary brief journal
+    /// This channel already has a cursor driver; ordinary brief store
     /// operations remain independent of that ownership.
     #[error("this channel already has a cursor driver")]
     Busy,
-    /// The job a driver named is not the one this channel's journal
+    /// The job a driver named is not the one this channel's store
     /// holds, so this channel's cursor is not that driver's to advance.
     #[error("this channel's job is not the one the driver named")]
     OtherJob,
     /// The read or the transaction sink failed.
     #[error(transparent)]
     Source(#[from] BlockSourceError),
-    /// A read was refused by the journal.
+    /// A read was refused by the store.
     #[error(transparent)]
     Store(#[from] WorkStoreError),
     /// The certified contest cannot be distributed by the funded edge.
@@ -343,35 +343,21 @@ pub async fn observe_absence<V: SigVerifier>(
         return Err(ChannelStateError::Malformed.into());
     }
     store.state().anchoring(read.height, &read.payload)?;
-    let consumed = if let Some(consumed) = store.state().edge_consumed() {
-        consumed
-    } else {
-        end_open_jobs(store, read.height, read.payload, false, verifier).await?;
-        store
-            .commit(
-                ChannelRecord::EdgeConsumed {
-                    height: read.height,
-                    payload: read.payload,
-                },
-                verifier,
-            )
-            .await?
-            .edge_consumed()
-            .ok_or(ChannelStateError::Malformed)?
-    };
-    if store.state().cursor().0 < consumed.height {
-        store
-            .commit(
-                ChannelRecord::Anchored {
-                    recent: false,
-                    height: consumed.height,
-                    payload: consumed.payload,
-                    pending: None,
-                },
-                verifier,
-            )
-            .await?;
+    if let Some(consumed) = store.state().edge_consumed() {
+        return Ok(consumed);
     }
+    end_open_jobs(store, read.height, read.payload, false, verifier).await?;
+    let consumed = store
+        .commit(
+            ChannelRecord::EdgeConsumed {
+                height: read.height,
+                payload: read.payload,
+            },
+            verifier,
+        )
+        .await?
+        .edge_consumed()
+        .ok_or(ChannelStateError::Malformed)?;
     Ok(consumed)
 }
 
@@ -502,7 +488,7 @@ pub(crate) async fn end_open_jobs<V: SigVerifier>(
 /// - **Acceptance.** A proposal the provider never co-signed cannot be
 ///   co-signed now, so the job is over. Nobody produced anything.
 /// - **Terminal.** Past it there is no result either party can use: the
-///   client's own journal refuses a receipt, so a result signed now
+///   client's own store refuses a receipt, so a result signed now
 ///   could never be paid for.
 /// - **Payment.** A result exists, it was in time, and the height the
 ///   client signed to pay by has passed. A client that verified a result
@@ -515,11 +501,11 @@ pub(crate) async fn end_open_jobs<V: SigVerifier>(
 /// or delivery bears it.
 ///
 /// Both roles apply the deadlines, because each is conclusive for the
-/// journal that reached it. A provider's job past one can no longer be
+/// store that reached it. A provider's job past one can no longer be
 /// paid for. A client's accepted job past its terminal deadline can no
 /// longer receive a receipt, so it is over. A client's half-signed
 /// proposal is over at the same terminal deadline; at its acceptance
-/// deadline it is over only when its exact bytes did not survive replay,
+/// deadline it is over only when its exact bytes did not survive a restart,
 /// because a proposal that can still be retried may still recover a
 /// co-signature the provider released before that deadline. A client's
 /// result-bearing job is over at its payment deadline: the result can no
@@ -624,7 +610,7 @@ where
     T: TxSink + ?Sized + 'a,
     V: SigVerifier + 'a,
 {
-    // Construct the driver outside its caller's poll frame. Its journal
+    // Construct the driver outside its caller's poll frame. Its store
     // futures are too large to compose inline at every call site.
     Box::pin(advance_close_inner(observed, sink, channel, verifier, now))
 }
@@ -697,11 +683,11 @@ async fn advance_close_inner<C: CloseChannel, T: TxSink + ?Sized, V: SigVerifier
     Ok(CloseProgress::Nothing)
 }
 pub trait CloseChannel: Send {
-    /// Borrows the journal until the returned guard is dropped.
+    /// Borrows the store until the returned guard is dropped.
     ///
     /// # Errors
     ///
-    /// [`CatchUpError::Busy`] when the journal cannot be reached.
+    /// [`CatchUpError::Busy`] when the store cannot be reached.
     fn store(
         &mut self,
     ) -> impl core::future::Future<
@@ -712,7 +698,7 @@ pub trait CloseChannel: Send {
     ///
     /// # Errors
     /// [`CatchUpError::Busy`] when the channel cannot be reached, or
-    /// [`CatchUpError::Store`] when the journal refuses the answer.
+    /// [`CatchUpError::Store`] when the store refuses the answer.
     fn fix_answer(
         &mut self,
         _start_id: StartId,

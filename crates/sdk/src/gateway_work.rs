@@ -1513,7 +1513,7 @@ impl Backend {
             None,
         )
         .await?;
-        // A failed request affects routing preference. Only the journal can
+        // A failed request affects routing preference. Only the channel can
         // tell us that a proposal needs recovery before the next admission.
         if self.down.load(std::sync::atomic::Ordering::Acquire) {
             self.health(None, 0);
@@ -1568,7 +1568,7 @@ fn backend_failed(error: &ExecutionError, pre_proposal: bool) -> bool {
                     ProposeError::Transport(_)
                         | ProposeError::Endpoint(_)
                         | ProposeError::Conflict
-                        | ProposeError::Store(WorkStoreError::Journal(_))
+                        | ProposeError::Store(WorkStoreError::Database(_) | WorkStoreError::Stale)
                 )
                 | P::Deliver(DeliverError::Transport(_))
         ),

@@ -44,29 +44,21 @@ pub const MAX_ACTIVE_FRAMES: u64 = 4096;
 /// cannot complete. New work stops at the soft limit instead.
 pub const DUTY_RESERVE_BYTES: u64 = 16 << 20;
 
-/// Records kept back for the same reason.
-pub const DUTY_RESERVE_FRAMES: u64 = 16;
-
 /// Largest checkpoint a rotation may write. It bounds the *state* an
 /// endpoint may reach, so it is checked before a signature is exported.
 pub const MAX_CHECKPOINT_BYTES: usize = MAX_RECORD_BYTES;
 
-/// What a journal records, so a channel journal handed to the grant reader
-/// fails to open rather than replaying as the wrong kind.
+/// What a journal records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JournalKind {
-    /// Metadata-only channel accounting, with content retained separately per
-    /// job, the compute and delivery lost to unpaid jobs, and each job's Fetch
-    /// selection.
-    Channel = 7,
     /// Provider-wide, metadata-only grant tree and channel books, with each
     /// job's Fetch selection.
     Grant = 8,
 }
 
 /// What an endpoint does in one job: pay for it (`Client`) or execute it
-/// (`Provider`). A paid journal derives it per job from the job's worker
-/// side; a grant journal is always the provider.
+/// (`Provider`). A paid channel derives it per job from the job's worker
+/// side; a grant journal is always the provider's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     /// The party that pays for this job.
@@ -199,25 +191,6 @@ impl Journal {
             .join(format!("{stem}.{EXTENSION}"))
     }
 
-    /// Lists the stems of the journals under `directory`, sorted, so two
-    /// machines holding the same journals list them in the same order.
-    pub fn stems(directory: &StoreLocation) -> Result<Vec<String>, JournalError> {
-        let entries = match std::fs::read_dir(directory.join(PARTITION)) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            entries => entries?,
-        };
-        let mut stems = Vec::new();
-        for entry in entries {
-            let name = entry?.file_name();
-            let stem = name
-                .to_str()
-                .and_then(|name| name.strip_suffix(EXTENSION)?.strip_suffix('.'));
-            stems.extend(stem.filter(|stem| valid_stem(stem)).map(str::to_owned));
-        }
-        stems.sort_unstable();
-        Ok(stems)
-    }
-
     /// Opens the journal, creating it empty when it does not exist yet.
     pub async fn open_latest(
         directory: &StoreLocation,
@@ -302,21 +275,6 @@ impl Journal {
         self.generation
     }
 
-    /// Emits `restart_replay_ms_at_cap` for the open that produced this
-    /// handle and the replay its caller then ran. The store calls it so the
-    /// sample covers a restarted process reaching the state it left: the
-    /// read plus the caller's decode, signature checks and transitions.
-    pub fn observe_replay(&self, timing: Timing, records: usize) {
-        if let Some(ms) = timing.ms() {
-            tracing::event!(
-                name: "restart_replay_ms_at_cap", target: TARGET, LEVEL,
-                kind = ?self.id.kind, role = ?self.id.side, key = %hex(self.id.key),
-                generation = self.generation, frames = self.records,
-                bytes = self.bytes, records, ms,
-            );
-        }
-    }
-
     /// Authority checks cannot use cached state after an ambiguous append
     /// or rotation, including cancellation before an error could be returned.
     pub fn check_authority(&self) -> Result<(), JournalError> {
@@ -337,19 +295,11 @@ impl Journal {
     }
 
     /// Returns whether this generation has reached the hard limit less the
-    /// duty reserve. Past it the journal still takes records — that is what
-    /// the reserve is — but new work admitted past it runs out of room in
-    /// the middle of a duty.
+    /// `duty_frames` its writer reserves for what it already owes. Past it the
+    /// journal still takes records, but new work admitted past it runs out of
+    /// room in the middle of a duty.
     #[must_use]
-    pub const fn at_soft_limit(&self) -> bool {
-        self.at_soft_limit_with_frames(DUTY_RESERVE_FRAMES)
-    }
-
-    /// A shared journal may owe more transitions than a single channel. Its
-    /// writer reserves enough records for every duty it admits; the byte
-    /// reserve and hard bounds remain common to all journals.
-    #[must_use]
-    pub const fn at_soft_limit_with_frames(&self, duty_frames: u64) -> bool {
+    pub const fn at_soft_limit(&self, duty_frames: u64) -> bool {
         self.records >= MAX_ACTIVE_FRAMES.saturating_sub(duty_frames)
             || self.bytes >= MAX_ACTIVE_JOURNAL_BYTES.saturating_sub(DUTY_RESERVE_BYTES)
     }

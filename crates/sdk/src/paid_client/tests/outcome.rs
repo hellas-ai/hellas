@@ -155,7 +155,7 @@ async fn a_completed_fetch_pays_only_when_its_outcome_row_pays() {
             .propose_job(&job, &key, &Arc::new(AtomicBool::new(false)), None)
             .await
             .unwrap();
-        let result = delivery.collect(None, None, None, None).await.unwrap();
+        let result = delivery.collect(None, None, None).await.unwrap();
         assert_eq!(result.payable, paid.is_some(), "{status}");
         let head = hellas_rpc::protocol::invocation::fetch::http_events(&result.output)
             .unwrap()
@@ -186,7 +186,7 @@ async fn a_completed_fetch_pays_only_when_its_outcome_row_pays() {
 }
 
 /// A buyer that restarts after a delivery committed, before accepting it,
-/// settles from the journal's classified result: an unpayable result can
+/// settles from the channel's classified result: an unpayable result can
 /// never be verified for payment and is retired unpaid; a payable one is
 /// paid once.
 #[tokio::test]
@@ -232,7 +232,7 @@ async fn a_restarted_buyer_settles_a_delivered_fetch_by_its_outcome_row() {
             .await
             .unwrap();
         serving.abort();
-        // The journal refuses to verify an unpayable result for payment.
+        // The channel refuses to verify an unpayable result for payment.
         let verified = client
             .client()
             .await

@@ -1,4 +1,4 @@
-//! Recover the included Close of an edge from the certified blocks its journal missed.
+//! Recover the included Close of an edge from the certified blocks its reader missed.
 use super::WorkChannelSnapshot;
 use crate::{
     FinalizedBlock, FinalizedBlockQuery, FinalizedBlockView, LightClient, QueryError,
@@ -39,7 +39,7 @@ impl<C: LightClient + Sync> ChannelHistory for WorkBlocks<C> {
     }
 }
 
-/// A walk down the blocks between a journal's last live read of an edge and
+/// A walk down the blocks between a channel's last live read of an edge and
 /// its first read of the edge consumed. The Close is in one of them.
 #[derive(Debug)]
 pub struct CloseHistory {
@@ -69,7 +69,7 @@ pub enum CloseHistoryError {
     /// The source failed, or answered no block within the wake; another may.
     #[error(transparent)]
     Source(#[from] QueryError),
-    /// The source's blocks contradict the chain the journal read.
+    /// The source's blocks contradict the chain the channel read.
     #[error("the channel's close history is inconsistent: {0}")]
     Inconsistent(&'static str),
 }
@@ -213,7 +213,7 @@ impl CloseHistory {
 
 impl WorkChannelSnapshot {
     /// Walks the blocks below this read of a consumed edge until `deadline`
-    /// and attaches its Close once found. Call after the journal recorded
+    /// and attaches its Close once found. Call after the channel recorded
     /// the absence as `consumed`; `history` resumes the walk across wakes
     /// and sources. A source that answers no block before the deadline has
     /// failed.

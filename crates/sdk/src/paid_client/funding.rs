@@ -2,7 +2,7 @@
 use super::*;
 use crate::client_owner::FundingIntent;
 use hellas_channel::model::setup::Settlement;
-use hellas_channel::work_store::{ChannelStore, SetupState, WorkStoreError, journal::JournalError};
+use hellas_channel::work_store::SetupState;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecoveredFundingChannel {
@@ -48,9 +48,8 @@ pub async fn recover_funding_intent(
 /// Metadata-only recovery, including closed historical channels. The exact
 /// funding coin must occur in both the signed owner intent and signed offer.
 /// No quote, provider connection, signature, or transaction is created here.
-/// Call only when no session owns the channel journals: one still held is
-/// [`PaidClientError::JournalBusy`]. This association alone does not authorize
-/// release of any money; verified settlement is separate.
+/// This association alone does not authorize release of any money; verified
+/// settlement is separate.
 pub fn recover_funding_channels(
     args: &PaidWorkOptions,
     owner: &ClientOwner,
@@ -69,6 +68,7 @@ async fn recover_funding_channels_inner(
     let mut recovered = Vec::new();
     let mut used = std::collections::BTreeSet::new();
     let mut settled = Vec::new();
+    let setups = args.config.setups(hellas_kernel::Side::A);
     for opening in args.openings().await? {
         let Some((intent, association)) = association(args, owner, &opening, &intents)? else {
             continue;
@@ -76,13 +76,12 @@ async fn recover_funding_channels_inner(
         if !used.insert(intent.reservation) {
             return Err(PaidClientError::AmbiguousRecovery);
         }
-        if !intent.settled
-            && matches!(
-                retained_settlement(&args.journal_root(), &opening).await?,
-                Some(Settlement::Verified(_))
-            )
-        {
-            settled.push(intent);
+        if !intent.settled {
+            let channel = setups.progress(opening.setup_id()).await?;
+            let settlement = channel.and_then(|channel| channel.settlement);
+            if matches!(settlement, Some(Settlement::Verified(_))) {
+                settled.push(intent);
+            }
         }
         recovered.push(association);
     }
@@ -90,33 +89,6 @@ async fn recover_funding_channels_inner(
         owner.retire_funding(intent).await?;
     }
     Ok(recovered)
-}
-
-/// The settlement the setup's channel journal records, if any.
-/// [`PaidClientError::JournalBusy`] when another handle holds that journal:
-/// its live writer owns the settlement, which is unknown here.
-pub(super) async fn retained_settlement(
-    root: &StoreLocation,
-    state: &SetupState,
-) -> Result<Option<Settlement>> {
-    if state.origin().is_none() {
-        return Ok(None);
-    }
-    match ChannelStore::retained_settlement(
-        root,
-        state.descriptor().channel(),
-        hellas_kernel::Side::A,
-        &Secp256k1Verifier::new(),
-    )
-    .await
-    {
-        // Another handle holds the channel journal, so whether it records a
-        // settlement is unknown here, not "no settlement".
-        Err(WorkStoreError::Journal(JournalError::Locked { path })) => {
-            Err(PaidClientError::JournalBusy { path })
-        }
-        result => Ok(result?),
-    }
 }
 
 pub(super) fn association<'a>(
