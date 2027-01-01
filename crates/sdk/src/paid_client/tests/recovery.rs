@@ -219,7 +219,7 @@ async fn restart_pays_verified_fetch_once_and_cancels_lost_payload_jobs() {
             bundle.content_id(),
             Assurance::ProducerSigned,
             Default::default(),
-            crate::identity::assertion_counters(fixture.root.path()),
+            fixture.config.database.clone(),
         );
         let serving = tokio::spawn({
             let server = server.clone();

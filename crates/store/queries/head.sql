@@ -1,1 +1,1 @@
-SELECT identity, generation FROM head WHERE id = 1;
+SELECT generation FROM head WHERE id = 1;

@@ -44,8 +44,6 @@ use tracing::{Instrument as _, debug, info, warn};
 #[derive(Debug, thiserror::Error)]
 pub enum PaidProviderError {
     #[error(transparent)]
-    ContentBinding(#[from] std::io::Error),
-    #[error(transparent)]
     Store(#[from] hellas_channel::work_store::WorkStoreError),
     #[error("the opening was offered with another settlement key")]
     InvalidOffer,
@@ -1123,17 +1121,12 @@ impl WorkRunner {
 }
 
 impl WorkRunner {
-    /// Takes up every opening and channel this provider has on the chain. An
-    /// unreadable channel fails startup before content recovery can permit
-    /// collection.
+    /// Takes up every opening and channel this provider has on the chain.
     pub async fn discover(
         config: WorkRunnerConfig,
         work_mount: MountedWork,
         setup_mount: MountedSetup,
     ) -> Result<Self, PaidProviderError> {
-        crate::chain_home::bind_provider_content(&config.work.chain, &setup_mount.content)?;
-        // Every channel must be claimed before the global disk recovery
-        // barrier can permit collection or new reservations.
         let mut clocks = Vec::new();
         let setups = config.setups();
         for listed in setups.all().await? {

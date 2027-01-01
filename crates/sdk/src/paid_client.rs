@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tracing::Instrument as _;
 
-mod content;
 mod error;
 mod funding;
 mod observers;
@@ -15,7 +14,6 @@ use observers::ChannelState;
 pub(crate) use observers::{DaemonObserver, ObserverTarget, PayerChannels, ProviderChannels};
 pub(crate) mod offer;
 mod settlement;
-pub use content::recover_content;
 pub use error::PaidClientError;
 pub use funding::{RecoveredFundingChannel, recover_funding_channels};
 pub(crate) use offer::request_quote;
@@ -242,7 +240,7 @@ impl PaidWorkOptions {
         self.provider.trust(
             self.assurance,
             self.apple_policy.clone(),
-            crate::identity::assertion_counters(self.config.chain.home()),
+            self.config.database.clone(),
         )
     }
 
@@ -865,6 +863,7 @@ impl PaidWorkSession {
             SessionSetup::Selected(setup) => setup,
         };
         let SelectedSetup { setup, chain } = *selected;
+        config.save_profile().await?;
         let RetainedSetup {
             setup,
             state,

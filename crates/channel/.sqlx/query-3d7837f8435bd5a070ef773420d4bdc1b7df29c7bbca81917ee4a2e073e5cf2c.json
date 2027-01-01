@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT DISTINCT chain FROM paid_setup WHERE side = ?\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "chain",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "paid_setup",
+            "name": "chain"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "3d7837f8435bd5a070ef773420d4bdc1b7df29c7bbca81917ee4a2e073e5cf2c"
+}

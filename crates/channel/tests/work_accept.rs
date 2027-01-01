@@ -647,9 +647,9 @@ async fn a_missing_retained_proposal_root_blocks_recovery_and_collection() {
     .await;
     assert!(matches!(
         recovered,
-        Err(hellas_channel::work_store::WorkStoreError::Content(
-            Error::Missing
-        ))
+        Err(hellas_channel::work_store::WorkStoreError::Restore {
+            job, tree, source: Error::Missing
+        }) if job.id == id && job.channel == ready().channel().id() && tree == missing.id()
     ));
     assert!(matches!(
         content.collect(&Scope::Owner).await,

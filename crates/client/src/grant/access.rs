@@ -95,11 +95,8 @@ impl AccessClient {
             options.provider.is_none_or(|expected| provider == expected),
             "the access file names another provider"
         );
-        let trust = provider.trust(
-            options.assurance,
-            options.apple_policy,
-            crate::identity::assertion_counters(home),
-        );
+        let database = HomeDatabase::at(home);
+        let trust = provider.trust(options.assurance, options.apple_policy, database.clone());
         let target = UnpinnedOffer::decode(&offer.encode()?, UnixMillis(0))?.pin(&trust)?;
         let endpoint = bind_endpoint(identity.transport_key.clone()).await?;
         let session = GrantSession::open(
@@ -108,7 +105,7 @@ impl AccessClient {
                 principal,
                 signer: Arc::new(identity.node_key.clone()),
                 application: Arc::new(application),
-                database: HomeDatabase::at(home),
+                database,
                 control_timeout: options.control_timeout,
                 context: Arc::new(context),
             },

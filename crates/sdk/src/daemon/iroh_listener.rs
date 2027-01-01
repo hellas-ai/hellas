@@ -54,7 +54,7 @@ impl Bound {
         profile: &Option<hellas_chain::genesis::CustomChainFile>,
     ) -> Result<Self> {
         let options = &core.runtime.options;
-        let chain = options.work_config(options.chain_dir(profile)?)?;
+        let chain = options.work_config(profile.as_ref())?;
         let enrollment = options
             .node
             .provider()
@@ -141,7 +141,6 @@ impl Bound {
     }
 
     pub async fn activate(&self, core: &Core) -> Result<()> {
-        self.chain.chain.persist()?;
         let started = self.paid.watcher.lock().unwrap().is_some();
         if !started {
             let runner = WorkRunner::discover(

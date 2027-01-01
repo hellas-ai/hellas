@@ -1,6 +1,4 @@
-use crate::FilesystemAssertionCounterStore;
 use anyhow::{Context, bail};
-use hellas_attestation::AssertionCounterStore;
 use hellas_auth::signature::verify_digest_signature;
 use hellas_auth::{Digest, ProducerSigningKey, PublicKey};
 use hellas_rpc::{
@@ -77,10 +75,6 @@ pub fn load_existing(path: &Path) -> anyhow::Result<LocalIdentity> {
 
 pub fn grant_data_path(home: &Path) -> PathBuf {
     home.join("grants")
-}
-
-pub fn assertion_counters(home: &Path) -> Arc<dyn AssertionCounterStore + Send + Sync> {
-    Arc::new(FilesystemAssertionCounterStore::in_home(home))
 }
 
 fn create_root(_installation_nonce: [u8; 32]) -> anyhow::Result<PlatformRoot> {

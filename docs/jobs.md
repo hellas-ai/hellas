@@ -23,7 +23,7 @@ alternative to `--pay`; they save a zero-price job and use this same route.
 The jobs a home asks for under grants are recorded in `<home>/hellas.sqlite`, and
 their attempts live under `<home>/grants`. Paid channels and jobs are recorded in
 the same database, and paid attempts live under
-`<home>/chains/<full consensus digest>/`.
+`<home>/chains/<chain state key>/`.
 Grant Compute uses ephemeral provider retention for job payloads. Compiled
 programs are cached independently of payload retention. A signed failed result
 makes the command fail on both first delivery and saved-result replay.

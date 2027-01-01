@@ -1021,7 +1021,7 @@ async fn run_indexer(
             } else {
                 profile.clone().with_validators(rpc)?
             };
-            let chain = hellas_chain::chain_dir::ChainDir::open(home, &selected)?;
+            let chain = hellas_chain::chain_dir::ChainDir::new(home, &selected);
             hellas_chain::indexer_api::run(
                 hellas_chain::indexer_api::OriginOptions {
                     chain,

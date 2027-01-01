@@ -11,6 +11,8 @@ documentation.workspace = true
 default = []
 test-support = []
 iroh = [
+    "dep:hellas-authority",
+    "dep:hellas-storage",
     "dep:tracing",
     "dep:async-stream",
     "dep:futures",
@@ -48,10 +50,8 @@ fetch = [
 grant = [
     "iroh",
     "fetch",
-    "dep:hellas-authority",
     "hellas-rpc/host-control",
     "hellas-rpc/work",
-    "dep:hellas-storage",
     # In-process grant services share the mux framing of remote ones.
     "hellas-wire/unix",
     "dep:anyhow",

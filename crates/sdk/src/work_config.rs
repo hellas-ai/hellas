@@ -1,5 +1,5 @@
 //! Process-owned paid chain configuration.
-use hellas_channel::work_store::Setups;
+use hellas_channel::work_store::{Setups, WorkStoreError};
 use hellas_private::StoreLocation;
 use hellas_storage::home::HomeDatabase;
 use std::path::Path;
@@ -7,7 +7,7 @@ mod error;
 #[cfg(test)]
 mod tests;
 pub use error::WorkConfigError;
-type Result<T> = std::result::Result<T, WorkConfigError>;
+type Result<T, E = WorkConfigError> = std::result::Result<T, E>;
 use hellas_chain::chain_dir::ChainDir;
 use hellas_chain::genesis::{ChainProfile, CustomChainFile};
 
@@ -23,11 +23,7 @@ pub struct WorkConfig {
 
 impl WorkConfig {
     pub fn for_chain(chain: ChainProfile, root: &StoreLocation) -> Result<Self> {
-        Self::validate_profile(&chain)?;
-        Ok(Self {
-            chain: ChainDir::open(root, &chain)?,
-            database: HomeDatabase::at(root),
-        })
+        Self::from_chain_dir(ChainDir::new(root, &chain), HomeDatabase::at(root))
     }
 
     pub fn from_chain_dir(chain: ChainDir, database: HomeDatabase) -> Result<Self> {
@@ -40,6 +36,26 @@ impl WorkConfig {
     pub fn setups(&self, side: hellas_kernel::Side) -> Setups {
         let chain = self.chain.state_key_bytes();
         Setups::new(self.database.clone(), chain, side)
+    }
+
+    pub(crate) async fn save_profile(&self) -> Result<(), WorkStoreError> {
+        let profile =
+            serde_json::to_string(&self.chain.to_file()).expect("chain profile serializes");
+        Setups::update_profile(&self.database, self.chain.state_key_bytes(), &profile).await
+    }
+
+    pub(crate) async fn retained(database: &HomeDatabase) -> Result<Vec<Self>> {
+        Setups::profiles(database)
+            .await?
+            .into_iter()
+            .map(|json| {
+                let profile = ChainProfile::custom(serde_json::from_str(&json)?)?;
+                Ok(Self {
+                    chain: ChainDir::new(database.home(), &profile),
+                    database: database.clone(),
+                })
+            })
+            .collect()
     }
 
     pub fn network(&self) -> hellas_kernel::NetworkId {

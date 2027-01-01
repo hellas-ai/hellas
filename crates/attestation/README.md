@@ -36,7 +36,7 @@ response, in this order:
    pin, ALPN)`, where the exporter comes from this QUIC connection. A software
    provider signs it with its producer key. An Apple provider returns an App
    Attest assertion, which must pass the same CDHash policy and whose counter
-   must advance in the requester's `AssertionCounterStore`.
+   must advance in the requester's home database.
 
 Any failure is an error and the request is not sent. Providers produce both
 proofs through `RootProver`.

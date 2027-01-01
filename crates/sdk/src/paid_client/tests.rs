@@ -404,11 +404,14 @@ async fn both_paid_connections_open_before_disclosure_and_refuse_wrong_assurance
             .await
             .unwrap();
         let (bundle, key) = enrollment(server.id());
+        let home = tempfile::tempdir().unwrap();
         let trust = hellas_client::ProviderTrustAnchor::new(
             bundle.content_id(),
             Assurance::ProducerSigned,
             Default::default(),
-            std::sync::Arc::new(crate::test_support::SoftwareOnly),
+            hellas_storage::home::HomeDatabase::at(&hellas_private::StoreLocation::for_test(
+                home.path(),
+            )),
         );
         let addresses = server.bound_sockets();
         let serving = server.clone();

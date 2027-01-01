@@ -584,7 +584,7 @@ async fn connect_offer(client: &Endpoint, provider: &Provider) -> IrohTransport 
         .trust(
             Assurance::ProducerSigned,
             Default::default(),
-            hellas_sdk::identity::assertion_counters(home.path()),
+            hellas_storage::home::HomeDatabase::at(&StoreLocation::for_test(home.path())),
         );
     hellas_client::confidential_open::<hellas_rpc::services::work_setup::Open>(&transport, &trust)
         .await
@@ -742,12 +742,14 @@ async fn compute_and_settle_inner(
         content: options.content.clone(),
     };
     let setups = options.config.setups(Side::A);
-    let created = setups.create(
-        PeerId::from_bytes(*options.provider.node.as_bytes()),
-        original.clone(),
-        resources,
-    );
-    created.await.unwrap();
+    setups
+        .create(
+            PeerId::from_bytes(*options.provider.node.as_bytes()),
+            original.clone(),
+            resources,
+        )
+        .await
+        .unwrap();
     let coin = original
         .offer()
         .proposal
@@ -1899,8 +1901,10 @@ async fn allocate(runtime: commonware_runtime::tokio::Context) -> Box<Case> {
     )
     .await;
     let setups = interrupted.setups(Side::A);
-    let created = setups.create(node, (*third).clone(), resources).await;
-    created.unwrap();
+    setups
+        .create(node, (*third).clone(), resources)
+        .await
+        .unwrap();
     policy.offers.max_open_offers = 4;
     provider.policy(&secret, 2, policy.clone()).await;
     for offer in [&first, &second, &third] {
@@ -2023,16 +2027,18 @@ fn grant_composition<'a>(
             &ProducerSigningKey::from_secret_bytes([2; 32]).unwrap(),
         )
         .unwrap();
+        let database = hellas_storage::home::HomeDatabase::at(&StoreLocation::for_test(
+            &root.join("composition-grants"),
+        ));
         let target = UnpinnedOffer::decode(&signed.encode().unwrap(), now)
             .unwrap()
             .pin(&hellas_client::ProviderTrustAnchor::new(
                 provider.enrollment.content_id(),
                 Assurance::ProducerSigned,
                 Default::default(),
-                hellas_sdk::identity::assertion_counters(root),
+                database.clone(),
             ))
             .unwrap();
-        let location = StoreLocation::for_test(&root.join("composition-grants"));
         let options = GrantSessionOptions {
             target,
             principal: subject,
@@ -2043,7 +2049,7 @@ fn grant_composition<'a>(
                 credential,
                 local: None,
             }),
-            database: hellas_storage::home::HomeDatabase::at(&location),
+            database,
             control_timeout: Duration::from_secs(10),
             context: std::sync::Arc::new(hellas_channel::test_support::context()),
         };
@@ -2280,8 +2286,7 @@ async fn finish(case: Box<Case>) {
         let offer = SignedPaidOffer::sign(offer, &keys[0]).unwrap();
         let peer = PeerId::from_bytes([peer; 32]);
         let setups = config.setups(Side::B);
-        let created = setups.create(peer, offer, resources.clone()).await;
-        created.unwrap();
+        setups.create(peer, offer, resources.clone()).await.unwrap();
     }
     let endpoint = restart_client(endpoint).await;
     provider = Provider::start(

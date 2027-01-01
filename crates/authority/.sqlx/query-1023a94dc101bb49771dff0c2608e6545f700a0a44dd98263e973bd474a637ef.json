@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO apple_open_counter (credential, counter)\nVALUES (?, ?)\nON CONFLICT (credential) DO UPDATE SET counter = excluded.counter\nWHERE excluded.counter > apple_open_counter.counter\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "1023a94dc101bb49771dff0c2608e6545f700a0a44dd98263e973bd474a637ef"
+}

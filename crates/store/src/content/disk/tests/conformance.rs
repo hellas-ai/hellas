@@ -1,5 +1,5 @@
 use super::{
-    metadata::{Head, HubFile, Read, Write},
+    metadata::{HubFile, Read, Write},
     *,
 };
 use hellas_storage::memory;
@@ -7,7 +7,7 @@ use std::{collections::BTreeSet, convert::Infallible};
 
 #[derive(Clone, Default)]
 struct State {
-    head: Head,
+    generation: u64,
     owned: bool,
     pins: BTreeMap<PinName, PinValue>,
     declarations: BTreeMap<PinName, Digest>,
@@ -21,8 +21,8 @@ impl From<Infallible> for Error {
 }
 
 impl Read for State {
-    async fn head(&mut self) -> Result<Head> {
-        Ok(self.head.clone())
+    async fn generation(&mut self) -> Result<u64> {
+        Ok(self.generation)
     }
 
     async fn work_owned(&mut self) -> Result<bool> {
@@ -73,7 +73,7 @@ impl Write for memory::Write<'_, State> {
     }
 
     async fn set_generation(&mut self, generation: u64) -> Result<()> {
-        self.staged.head.generation = generation;
+        self.staged.generation = generation;
         Ok(())
     }
 
@@ -122,8 +122,8 @@ where
         .await
         .unwrap();
     assert!(!db.declaration_matches(&name, digest).await.unwrap());
-    let (head, owned, pins) = db.load(true).await.unwrap();
-    assert_eq!(head.generation, u64::MAX);
+    let (generation, owned, pins) = db.load(true).await.unwrap();
+    assert_eq!(generation, u64::MAX);
     assert!(pins.is_empty());
     assert!(!owned);
     for _ in 0..2 {

@@ -1,7 +1,5 @@
 //! Reusable Hellas client orchestration.
 
-#[cfg(feature = "grant")]
-mod counter_store;
 mod error;
 #[cfg(feature = "fetch")]
 pub mod fetch;
@@ -21,8 +19,6 @@ pub mod work;
 #[cfg(feature = "grant")]
 pub use offer::{PinnedOffer, UnpinnedOffer};
 
-#[cfg(feature = "grant")]
-pub use counter_store::FilesystemAssertionCounterStore;
 pub use error::{ClientError, ClientResult};
 // A device that depends on this crate alone names these types in its calls.
 #[cfg(feature = "grant")]

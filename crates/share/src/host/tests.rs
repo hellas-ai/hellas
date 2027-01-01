@@ -256,12 +256,14 @@ impl ShareFixture {
         else {
             panic!("offer reply")
         };
-        let ctrs = hellas_sdk::identity::assertion_counters(root.path());
+        let database = hellas_storage::home::HomeDatabase::at(&StoreLocation::for_test(
+            &root.path().join("client"),
+        ));
         let anchor = hellas_sdk::client::ProviderTrustAnchor::new(
             bundle.content_id(),
             Assurance::ProducerSigned,
             Default::default(),
-            ctrs,
+            database.clone(),
         );
         let pinned = UnpinnedOffer::decode(&offer.encode().unwrap(), now)
             .unwrap()
@@ -310,9 +312,7 @@ impl ShareFixture {
             principal: hellas_channel::test_support::subject_of(cid.node_key()),
             signer: Arc::new(cid.node_key().clone()),
             application: application.clone(),
-            database: hellas_storage::home::HomeDatabase::at(&StoreLocation::for_test(
-                &root.path().join("client"),
-            )),
+            database,
         };
         let gw_dir = root.path().join("gateway");
         let gw_content = hellas_channel::test_support::channel::content_store(&gw_dir).await;
@@ -641,11 +641,10 @@ fn runtime(
         request_timeouts: Default::default(),
         context: context(),
         prover,
-        chain: hellas_chain::chain_dir::ChainDir::open(
+        chain: hellas_chain::chain_dir::ChainDir::new(
             &home,
             &hellas_chain::genesis::ChainProfile::known(hellas_chain::genesis::Chain::Devnet),
-        )
-        .unwrap(),
+        ),
         database: hellas_storage::home::HomeDatabase::at(&home),
         signer: Arc::new(id.node_key().clone()),
         transport: id.transport_key(),

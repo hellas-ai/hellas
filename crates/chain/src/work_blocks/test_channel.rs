@@ -88,8 +88,7 @@ pub(crate) async fn opening(root: &Path, side: Side, offer: &SignedPaidOffer) ->
     resources.content.finish_recovery().await.unwrap();
     let peer = PeerId::from_bytes([7; 32]);
     let setups = setups(root, side);
-    let created = setups.create(peer, offer.clone(), resources).await;
-    let (opening, _) = created.unwrap();
+    let (opening, _) = setups.create(peer, offer.clone(), resources).await.unwrap();
     let mut bundle = offer.offer().proposal.clone();
     for author in Side::ALL {
         let auth = PartyAuth::owner(signer(author).sign(bundle.consent(author, Authority::Owner)));

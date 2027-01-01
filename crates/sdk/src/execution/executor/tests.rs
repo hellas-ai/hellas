@@ -3,10 +3,9 @@ use crate::execution::{ExecutionAttempt, PaidDelivery, stop_on};
 use crate::paid_client::{PaidClientError, PaidWorkOptions, RECORDED_ENROLLMENT};
 use crate::test_support::{BODY, PRICE, PaidFixture, signer};
 use hellas_auth::Digest;
-use hellas_channel::model::{bundle::ChannelSetup, offer::*};
 use hellas_channel::work_open::FinalizedSetup;
 use hellas_channel::work_store::{ChannelStore, WorkStoreError};
-use hellas_kernel::{CoinDelegation, Key, Parties, PartyKeys, Side};
+use hellas_kernel::Side;
 use std::sync::Arc;
 #[path = "../../../../attestation/tests/fixtures/apple.rs"]
 mod device;
@@ -55,32 +54,17 @@ async fn replay_and_settlement_share_the_jobs_apple_app() {
         )
         .unwrap(),
     );
-    let mut terms = *fixture.proposal.terms();
-    terms.parties = Parties::new(
-        PartyKeys::new(
-            Key::from_bytes(*owner.principal().as_bytes()),
-            signer(1).party_key(),
-            CoinDelegation::Plain(signer(1).party_key()),
-        ),
-        terms.parties.get(Side::B),
-    );
-    let proposal = ChannelSetup::offer(network, fixture.proposal.funding().clone(), terms).unwrap();
-    let setup_id = proposal.setup_id();
-    let descriptor = fixture.policy.admit(proposal.edge(), terms).unwrap();
-    let channel_id = descriptor.channel().id();
-    let offer = PaidOffer {
-        provider: crate::test_support::enrollment(endpoint.id()).0,
-        proposal: proposal.clone(),
-        policy: fixture.policy.clone(),
-    };
     let resources = hellas_channel::work_store::SetupResources {
         signer: signer(1),
         content: options.content.clone(),
     };
-    let peer = hellas_wire::peers::PeerId::from_bytes([7; 32]);
-    let offer = SignedPaidOffer::sign(offer, &signer(2)).unwrap();
     let setups = options.config.setups(Side::A);
-    let (opening, _) = setups.create(peer, offer, resources).await.unwrap();
+    let (opening, state) = fixture
+        .buyer_opening(&setups, owner.principal(), endpoint.id(), resources)
+        .await;
+    let setup_id = state.setup_id();
+    let descriptor = state.descriptor();
+    let channel_id = descriptor.channel().id();
     let live = FinalizedSetup {
         query: opening.query().clone(),
         height: 1,

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO paid_chain (chain, profile) VALUES (?, ?)\nON CONFLICT (chain) DO UPDATE SET profile = excluded.profile\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "c987c6acc7c18b662ed10a4ed84397def46bfa0b785a26bf3bc37561a2b68a0a"
+}

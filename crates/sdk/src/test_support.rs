@@ -13,11 +13,10 @@ pub(crate) fn chain_dir(
 ) -> hellas_chain::chain_dir::ChainDir {
     let known = ChainProfile::known(hellas_chain::genesis::Chain::Devnet);
     if network.as_str() == known.network_id() {
-        return hellas_chain::chain_dir::ChainDir::open(
+        return hellas_chain::chain_dir::ChainDir::new(
             &StoreLocation::from_home(home, Crash),
             &known,
-        )
-        .unwrap();
+        );
     }
     let mut genesis = known.genesis().clone();
     genesis.network_id = network.as_str().into();
@@ -40,8 +39,7 @@ pub(crate) fn chain_dir_with_genesis(
         genesis_json,
     })
     .unwrap();
-    hellas_chain::chain_dir::ChainDir::open(&StoreLocation::from_home(home, Crash), &profile)
-        .unwrap()
+    hellas_chain::chain_dir::ChainDir::new(&StoreLocation::from_home(home, Crash), &profile)
 }
 
 #[cfg(all(test, feature = "integration-tests"))]
@@ -59,7 +57,9 @@ pub(crate) fn chain_dir_with_variant(
 use hellas_channel::model::setup::{ObservedChannel, ReadyChannel, WorkChannelDescriptor};
 use hellas_channel::model::work::{PaidChannelPolicy, private_policy_commitment};
 use hellas_channel::work::{ClientService, JobProposal, WorkService};
-use hellas_channel::work_store::{ChannelStore, Role, SetupOrigin};
+use hellas_channel::work_store::{
+    ChannelStore, Role, SetupDriver, SetupOrigin, SetupResources, SetupState, Setups,
+};
 use hellas_kernel::{
     BlockHeight, Decode as _, Edge, Key, List, NetworkId, Parties, PartyKeys, Secp256k1Signer,
     Side, TermsHash,
@@ -168,6 +168,40 @@ impl PaidFixture {
             policy,
             proposal,
         }
+    }
+
+    pub async fn buyer_opening(
+        &self,
+        setups: &Setups,
+        owner: hellas_auth::authority::PrincipalId,
+        provider: iroh::EndpointId,
+        resources: SetupResources,
+    ) -> (SetupDriver, SetupState) {
+        use hellas_channel::model::{
+            bundle::ChannelSetup,
+            offer::{PaidOffer, SignedPaidOffer},
+        };
+        let delegate = resources.signer.party_key();
+        let mut terms = *self.proposal.terms();
+        terms.parties = Parties::new(
+            PartyKeys::new(
+                Key::from_bytes(*owner.as_bytes()),
+                delegate,
+                hellas_kernel::CoinDelegation::Plain(delegate),
+            ),
+            terms.parties.get(Side::B),
+        );
+        let proposal =
+            ChannelSetup::offer(self.policy.network, self.proposal.funding().clone(), terms)
+                .unwrap();
+        let offer = PaidOffer {
+            provider: enrollment(provider).0,
+            proposal,
+            policy: self.policy.clone(),
+        };
+        let offer = SignedPaidOffer::sign(offer, &signer(2)).unwrap();
+        let peer = hellas_wire::peers::PeerId::from_bytes(*provider.as_bytes());
+        setups.create(peer, offer, resources).await.unwrap()
     }
 
     pub async fn store(&self, role: Role) -> ChannelStore {
@@ -501,13 +535,5 @@ pub(crate) fn open_gpu(
             arch: "gfx1151".into(),
         }),
         hellas_executor::GpuDialect::Cuda => Err("no CUDA device".into()),
-    }
-}
-
-/// Software-provider fixtures never issue an App Attest assertion.
-pub(crate) struct SoftwareOnly;
-impl hellas_attestation::AssertionCounterStore for SoftwareOnly {
-    fn advance(&self, _: &[u8; 33], _: u32) -> Result<(), hellas_attestation::AttestationError> {
-        unreachable!("software provider issued an App Attest assertion")
     }
 }

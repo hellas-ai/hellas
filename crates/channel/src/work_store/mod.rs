@@ -27,6 +27,14 @@ pub use setup::{
 pub enum WorkStoreError {
     #[error(transparent)]
     Content(#[from] hellas_store::content::Error),
+    #[error(
+        "cannot restore the content kept for job {} on channel {} (tree {tree}): {source}", job.id, job.channel
+    )]
+    Restore {
+        job: Box<hellas_store::content::JobId>,
+        tree: hellas_rpc::ContentId,
+        source: hellas_store::content::Error,
+    },
     #[error(transparent)]
     Database(#[from] hellas_storage::home::DatabaseError),
     #[error("the channel store is closed, or its last write did not finish")]

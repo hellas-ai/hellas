@@ -82,7 +82,7 @@ pub(super) async fn serve_channel(
         bundle.content_id(),
         Assurance::ProducerSigned,
         Default::default(),
-        crate::identity::assertion_counters(fixture.root.path()),
+        fixture.config.database.clone(),
     );
     let serving = tokio::spawn({
         let server = server.clone();

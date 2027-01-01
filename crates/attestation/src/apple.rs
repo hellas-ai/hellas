@@ -92,11 +92,6 @@ pub struct AppleCredentialIdentity {
     pub cd_hash: [u8; 32],
 }
 
-/// Persistent high-water-mark port for live Apple assertion counters.
-pub trait AssertionCounterStore {
-    fn advance(&self, public_key: &[u8; 33], counter: u32) -> Result<(), AttestationError>;
-}
-
 /// A provisioned app instance on a Full-Security/SIP Mac endorsed the statement.
 /// This does not prove that the computation was performed or performed correctly.
 #[derive(Debug, PartialEq, Eq)]

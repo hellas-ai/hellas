@@ -37,7 +37,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
             imported.offer().proposal.edge(),
             fixture.descriptor.channel().edge()
         );
-        let trust = hellas_client::ProviderTrustAnchor::new(imported.offer().provider.content_id(), Assurance::ProducerSigned, Default::default(), crate::identity::assertion_counters(fixture.root.path()));
+        let trust = hellas_client::ProviderTrustAnchor::new(imported.offer().provider.content_id(), Assurance::ProducerSigned, Default::default(), fixture.config.database.clone());
         trust.verify_enrollment(&imported.offer().provider).unwrap();
         use crate::grant_client::tests::principal;
         use crate::grant_client::{GrantSessionOptions, GrantTransport, UnpinnedOffer};
@@ -453,11 +453,13 @@ async fn a_contract_this_build_does_not_speak_is_quoted_only_for_a_retained_setu
     };
     let offer = SignedPaidOffer::sign(offer, &signer(2)).unwrap();
     let setups = args.config.setups(Side::A);
-    let created = setups.create(
-        hellas_wire::peers::PeerId::from_bytes([7; 32]),
-        offer,
-        args.setup_resources(&signer_a),
-    );
-    created.await.unwrap();
+    setups
+        .create(
+            hellas_wire::peers::PeerId::from_bytes([7; 32]),
+            offer,
+            args.setup_resources(&signer_a),
+        )
+        .await
+        .unwrap();
     assert_eq!(check().await.unwrap().retained_setup(), Some(setup));
 }

@@ -6,6 +6,15 @@ use hellas_sdk::paid_client::{SessionFundingOptions, SessionOpenMode};
 
 #[test]
 fn payer_daemon_restarts_past_horizon_and_releases_a_silent_providers_channel() {
+    restart_payer(true);
+}
+
+#[test]
+fn payer_recovers_after_its_chain_is_removed_from_configuration() {
+    restart_payer(false);
+}
+
+fn restart_payer(with_backend: bool) {
     use futures::TryStreamExt as _;
     use hellas_gateway::WorkExecutionBackend as _;
     run(|runtime| {
@@ -34,6 +43,27 @@ fn payer_daemon_restarts_past_horizon_and_releases_a_silent_providers_channel() 
             case.devnet
                 .seal_through(channel.payment_terms().horizon.get())
                 .await;
+            if !with_backend {
+                let mut options = options;
+                options.chain = hellas_chain::chain_dir::ChainDir::new(
+                    options.database.home(),
+                    &hellas_chain::genesis::ChainProfile::known(
+                        hellas_chain::genesis::Chain::Devnet,
+                    ),
+                );
+                let core = hellas_sdk::daemon::Core::open(options, Default::default())
+                    .await
+                    .unwrap();
+                wait_for_channel(&mut case.devnet, channel.edge(), |snapshot| {
+                    snapshot.edge().is_none()
+                })
+                .await;
+                core.shutdown().await.unwrap();
+                case.endpoint.close().await;
+                case.relays.shutdown().await;
+                case.devnet.shutdown().await;
+                return;
+            }
             // Reserve the returning provider's real transport without serving its RPCs.
             let transport = bind_paid_endpoint(case.identity.transport_key())
                 .await
@@ -515,8 +545,10 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
                 },
             )
             .unwrap();
-            case.options.config.chain =
-                hellas_chain::chain_dir::ChainDir::open(a_chain.home(), &b_profile).unwrap();
+            case.options.config.chain = hellas_chain::chain_dir::ChainDir::new(
+                case.options.config.database.home(),
+                &b_profile,
+            );
             let mut cross_chain_attempt =
                 hellas_sdk::execution::ExecutionAttempt::open_existing_paid(
                     &path,
@@ -770,12 +802,11 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
                 .is_err()
             );
             let mut missing = case.options.clone();
-            let elsewhere = hellas_chain::chain_dir::ChainDir::open(
-                &StoreLocation::from_home(&case.root.path().join("another-home"), Crash),
-                &missing.config.chain,
+            missing.config = WorkConfig::for_chain(
+                (*missing.config.chain).clone(),
+                &StoreLocation::for_test(&case.root.path().join("another-home")),
             )
             .unwrap();
-            missing.config = on_chain(elsewhere);
             assert!(
                 hellas_sdk::paid_client::finalized_channel_settlement(
                     &missing,
@@ -801,11 +832,10 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
                 },
             )
             .unwrap();
-            wrong_network.config.chain = hellas_chain::chain_dir::ChainDir::open(
+            wrong_network.config.chain = hellas_chain::chain_dir::ChainDir::new(
                 &StoreLocation::from_home(case.root.path(), Crash),
                 &wrong_profile,
-            )
-            .unwrap();
+            );
             assert!(
                 hellas_sdk::paid_client::finalized_channel_settlement(
                     &wrong_network,
@@ -1708,12 +1738,14 @@ fn a_buyer_that_lost_its_home_is_served_while_its_old_channel_settles() {
             let old = Box::pin(buyer_dies_after_one_job(&mut case)).await;
             let mut options = case.options.clone();
             options.content = fresh_client_content(&case.root.path().join("fresh-store")).await;
-            let chain = case
-                .devnet
-                .chain_dir(&case.root.path().join("fresh-home"), 0)
-                .with_validators(case.relays.urls.clone())
-                .unwrap();
-            options.config = on_chain(chain);
+            options.config = WorkConfig::for_chain(
+                case.devnet
+                    .profile(0)
+                    .with_validators(case.relays.urls.clone())
+                    .unwrap(),
+                &StoreLocation::for_test(&case.root.path().join("fresh-home")),
+            )
+            .unwrap();
             let owner = Arc::new(
                 hellas_sdk::client_owner::ClientOwner::new(
                     case.approvals.clone(),

@@ -3,14 +3,8 @@ use hellas_storage::{Storage, Transaction};
 
 pub(super) type HubFile = (String, String, String);
 
-#[derive(Clone, Default)]
-pub(super) struct Head {
-    pub identity: [u8; 16],
-    pub generation: u64,
-}
-
 pub(super) trait Read {
-    async fn head(&mut self) -> Result<Head>;
+    async fn generation(&mut self) -> Result<u64>;
     async fn work_owned(&mut self) -> Result<bool>;
     async fn pins(&mut self) -> Result<BTreeMap<PinName, PinValue>>;
     async fn declaration_matches(&mut self, name: &PinName, digest: Digest) -> Result<bool>;
@@ -40,16 +34,13 @@ where
     for<'a> S::Write<'a>: Write,
     Error: From<S::Error>,
 {
-    pub async fn load(
-        &self,
-        owner_only: bool,
-    ) -> Result<(Head, bool, BTreeMap<PinName, PinValue>)> {
+    pub async fn load(&self, owner_only: bool) -> Result<(u64, bool, BTreeMap<PinName, PinValue>)> {
         let mut reader = self.0.read().await?;
         let work_owned = reader.work_owned().await?;
         if owner_only && work_owned {
             return Err(Error::WorkOwned);
         }
-        Ok((reader.head().await?, work_owned, reader.pins().await?))
+        Ok((reader.generation().await?, work_owned, reader.pins().await?))
     }
 
     pub async fn declaration_matches(&self, name: &PinName, digest: Digest) -> Result<bool> {

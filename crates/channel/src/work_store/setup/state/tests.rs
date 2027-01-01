@@ -82,6 +82,6 @@ async fn an_opening_whose_caller_gave_up_is_listed() {
         }
         paused = entered => paused.unwrap(),
     }
-    let (listed, ()) = tokio::join!(setups.all(), async { drop(release) });
-    assert_eq!(listed.unwrap().len(), 1);
+    let (openings, ()) = tokio::join!(setups.all(), async { drop(release) });
+    assert_eq!(openings.unwrap().len(), 1);
 }

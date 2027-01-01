@@ -36,8 +36,8 @@ impl Setups {
         }
     }
 
-    const fn side_name(&self) -> &'static str {
-        match self.side {
+    const fn side_name(side: Side) -> &'static str {
+        match side {
             Side::A => "client",
             Side::B => "provider",
         }
@@ -57,14 +57,51 @@ impl Setups {
 
     /// The key of everything this side keeps of the channel `id` opens.
     pub(crate) fn key<'a>(&'a self, id: &'a SetupId) -> (&'a [u8], &'static str, &'a [u8]) {
-        (&self.chain, self.side_name(), id.as_bytes())
+        (&self.chain, Self::side_name(self.side), id.as_bytes())
+    }
+
+    /// Provider openings need only their chain's state key to restore content.
+    pub async fn provider_chains(database: &HomeDatabase) -> Result<Vec<Self>, WorkStoreError> {
+        let mut tx = database.write().await?;
+        let side = Self::side_name(Side::B);
+        query_file_scalar!("queries/paid_provider_chains.sql", side)
+            .fetch_all(tx.connection())
+            .await?
+            .into_iter()
+            .map(|chain| Ok(Self::new(database.clone(), array(chain)?, Side::B)))
+            .collect()
+    }
+
+    /// One profile per chain with buyer openings.
+    pub async fn profiles(database: &HomeDatabase) -> Result<Vec<String>, WorkStoreError> {
+        // An opening can still be committing after its caller gave up.
+        let mut tx = database.write().await?;
+        let side = Self::side_name(Side::A);
+        Ok(query_file_scalar!("queries/paid_chains.sql", side)
+            .fetch_all(tx.connection())
+            .await?)
+    }
+
+    /// Remember the current routes and trust when a configuration takes effect.
+    pub async fn update_profile(
+        database: &HomeDatabase,
+        chain: [u8; 32],
+        profile: &str,
+    ) -> Result<(), WorkStoreError> {
+        let chain = chain.as_slice();
+        let mut tx = database.write().await?;
+        query_file!("queries/paid_chain_update.sql", chain, profile)
+            .execute(tx.connection())
+            .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Every opening, whoever drives it.
     pub async fn all(&self) -> Result<Vec<SetupState>, WorkStoreError> {
         // A write transaction waits for a save its caller gave up on.
         let mut tx = self.database.write().await?;
-        let (chain, side) = (self.chain.as_slice(), self.side_name());
+        let (chain, side) = (self.chain.as_slice(), Self::side_name(self.side));
         query_file_as!(Row, "queries/paid_setups.sql", chain, side)
             .fetch_all(tx.connection())
             .await?
@@ -79,7 +116,7 @@ impl Setups {
         let Some(mut db) = self.database.read().await? else {
             return Ok(0);
         };
-        let (chain, side) = (self.chain.as_slice(), self.side_name());
+        let (chain, side) = (self.chain.as_slice(), Self::side_name(self.side));
         let height = query_file_scalar!("queries/paid_setup_last_opened.sql", chain, side)
             .fetch_one(&mut *db)
             .await?;
@@ -145,7 +182,7 @@ impl Setups {
     ) -> Result<FileLock, WorkStoreError> {
         Ok(self.database.lease(&format!(
             "{what}-{}-{}-{}",
-            self.side_name(),
+            Self::side_name(self.side),
             hex::encode(self.chain),
             hex::encode(id.as_bytes())
         ))?)

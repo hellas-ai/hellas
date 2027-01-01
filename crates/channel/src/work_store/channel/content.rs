@@ -320,14 +320,15 @@ impl ChannelStore {
             if !recovering && existing.get(&pin.name) == Some(&expected) {
                 continue;
             }
+            let job = JobId { channel, id: *work };
             self.content
-                .restore_root(
-                    JobId { channel, id: *work },
-                    Target::Tree(*root),
-                    pin,
-                    Some(previous.name),
-                )
-                .await?;
+                .restore_root(job, Target::Tree(*root), pin, Some(previous.name))
+                .await
+                .map_err(|source| WorkStoreError::Restore {
+                    job: Box::new(job),
+                    tree: root.id(),
+                    source,
+                })?;
         }
         for (name, value) in existing {
             if !desired.contains_key(&name) {
