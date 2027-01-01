@@ -45,7 +45,7 @@ impl ProviderTrustAnchor {
         }
     }
 
-    #[cfg(feature = "fetch")]
+    #[cfg(feature = "grant")]
     pub(crate) fn require_job(
         &mut self,
         job: &crate::job::Job,

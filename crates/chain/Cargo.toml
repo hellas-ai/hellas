@@ -237,11 +237,7 @@ hellas-auth.workspace = true
 # paid-work helpers. Keep that dependency test-only: production chain code
 # only needs it behind the `work-watcher` feature.
 hellas-channel = { workspace = true, features = ["test-support"] }
-# The end-to-end money test signs a payment only after the client's own
-# re-execution reproduced the provider's answer, and that gate — the
-# `Reproducer` seam and the matched/refuted journal transition around it
-# — lives in `hellas-client`. Re-deriving it here would be a second
-# opinion about the very thing under test. `hellas-client` does not
+# The end-to-end money test drives the client. `hellas-client` does not
 # depend on `hellas-chain`, so this edge is test-only and acyclic.
 hellas-client = { workspace = true, features = ["work"] }
 hellas-genesis = { workspace = true, features = ["test-support"] }
@@ -251,7 +247,6 @@ hellas-kernel = { workspace = true, features = ["test-support"] }
 # consensus is asked to accept. As a runtime dependency `hellas-rpc`
 # arrives without the work protocol; the settlement suite needs it.
 hellas-rpc = { workspace = true, features = ["work"] }
-hellas-store.workspace = true
 serde = { workspace = true, features = ["derive"] }
 sha2.workspace = true
 tempfile = "3"

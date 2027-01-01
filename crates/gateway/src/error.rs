@@ -22,10 +22,6 @@ pub enum GatewayError {
     HttpRequest(#[from] hellas_fetch::http::HttpRequestError),
     #[error(transparent)]
     Header(#[from] axum::http::header::ToStrError),
-    #[error(transparent)]
-    Utf8(#[from] std::str::Utf8Error),
-    #[error(transparent)]
-    Url(#[from] url::ParseError),
 }
 
 #[derive(Debug, thiserror::Error)]

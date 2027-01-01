@@ -31,7 +31,6 @@ impl PinnedOffer {
         self.signed.offer()
     }
     /// Recheck the pinned provider under the saved job's additional constraints.
-    #[cfg(feature = "fetch")]
     pub fn require_job(&mut self, job: &crate::job::Job) -> ClientResult<()> {
         self.trust.require_job(job, &self.signed.offer().provider)
     }

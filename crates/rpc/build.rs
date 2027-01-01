@@ -988,7 +988,6 @@ fn feature_for_package(package: &str) -> &'static str {
         "hellas.v1" => "execute",
         "hellas.fetch.v1" => "fetch",
         "hellas.swarm.v1" => "swarm",
-        "hellas.evaluate.v1" => "evaluate",
         CHAIN_PACKAGE => "chain",
         WORK_PACKAGE => "work",
         "hellas.host.v1" => "host-control",
