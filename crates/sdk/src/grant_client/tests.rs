@@ -28,7 +28,7 @@ pub fn provider_enrollment(seed: u8) -> ProviderEnrollmentBundle {
     )
 }
 
-pub fn pinned_offer(grant: GrantDef, addresses: Vec<String>) -> PinnedOffer {
+pub fn pinned_offer(grant: GrantDef, addresses: Vec<std::net::SocketAddr>) -> PinnedOffer {
     let signer = principal(2).1;
     let provider = provider_enrollment(2);
     let signed = SignedOffer::sign(
@@ -438,11 +438,7 @@ async fn remote_grant_session_authenticates_an_independent_client_transport() {
     let mut options = f.options();
     options.target = pinned_offer(
         options.target.offer().grant.clone(),
-        provider
-            .addr()
-            .ip_addrs()
-            .map(ToString::to_string)
-            .collect(),
+        provider.addr().ip_addrs().copied().collect(),
     );
     let mut session =
         crate::grant_client::GrantSession::open(options, GrantTransport::Remote(client.clone()))
@@ -517,7 +513,7 @@ async fn recovered_metadata_is_bound_to_the_requested_job_channel_and_provider()
         .await
         .unwrap();
     let channel = session.channel();
-    let target = GrantTarget::from_offer(&f.options().target).unwrap();
+    let target = GrantTarget::from_offer(&f.options().target);
     let signature = principal(2)
         .1
         .sign_digest(output.result.digest(network(), channel.0))
@@ -657,11 +653,7 @@ async fn failed_open_never_discloses_standing_or_writes_to_the_home() {
         let mut options = f.options();
         options.target = pinned_offer(
             options.target.offer().grant.clone(),
-            provider
-                .addr()
-                .ip_addrs()
-                .map(ToString::to_string)
-                .collect(),
+            provider.addr().ip_addrs().copied().collect(),
         );
         let home = options.database.home().clone();
         let result = GrantSession::open(options, GrantTransport::Remote(client.clone())).await;

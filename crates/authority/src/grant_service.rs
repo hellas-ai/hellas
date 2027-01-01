@@ -33,6 +33,7 @@ use hellas_wire::{TransportContext, WireStatus};
 use std::{
     collections::BTreeMap,
     future::Future,
+    net::SocketAddr,
     pin::Pin,
     sync::{Arc, Mutex, PoisonError},
     task::Poll,
@@ -107,7 +108,7 @@ pub struct GrantService {
     admit: Arc<Admit>,
     run: Arc<Run>,
     draining: Arc<tokio::sync::Mutex<()>>,
-    addresses: Arc<Vec<String>>,
+    addresses: Arc<Vec<SocketAddr>>,
     pub(crate) content: hellas_store::content::DiskStore,
 }
 struct Runtime {
@@ -259,7 +260,7 @@ impl GrantService {
         store: NodeStore,
         signer: Arc<ProducerSigningKey>,
         backend: B,
-        addresses: Vec<String>,
+        addresses: Vec<SocketAddr>,
         context: commonware_runtime::tokio::Context,
         content: hellas_store::content::DiskStore,
     ) -> Result<Self, NodeStoreError> {
@@ -286,7 +287,7 @@ impl GrantService {
         enrollment: &hellas_rpc::ProviderEnrollmentBundle,
         signer: Arc<ProducerSigningKey>,
         backend: B,
-        addresses: Vec<String>,
+        addresses: Vec<SocketAddr>,
         content: hellas_store::content::DiskStore,
     ) -> Result<Self, NodeStoreError> {
         node.check_provider(enrollment).await?;
@@ -300,7 +301,7 @@ impl GrantService {
         node: crate::node::NodeCoordinator,
         signer: Arc<ProducerSigningKey>,
         backend: B,
-        addresses: Vec<String>,
+        addresses: Vec<SocketAddr>,
         content: hellas_store::content::DiskStore,
     ) -> Self {
         // NodeStore already requires initialized authority. Losing an administrator

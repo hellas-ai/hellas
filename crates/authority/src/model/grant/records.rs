@@ -17,6 +17,9 @@ pub use hellas_channel::model::grant::records::{
     grant_transport, network, provider_bytes,
 };
 
+/// The most addresses an offer may ask its reader to dial.
+const MAX_ADDRESSES: usize = 256;
+
 pub const MAX_WORK_POLICIES: usize = 16;
 
 pub const MAX_CONTACT_CARD_BYTES: usize = 4 * 1024;
@@ -288,7 +291,7 @@ pub struct Offer {
     pub generation: u64,
     pub sequence: u64,
     pub valid_until: UnixMillis,
-    pub addresses: Vec<String>,
+    pub addresses: Vec<std::net::SocketAddr>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -340,10 +343,7 @@ impl Offer {
     fn validate(&self) -> Result<(), GrantError> {
         check_grant_provider(&self.provider)?;
         self.grant.validate()?;
-        if self.addresses.len() > 16
-            || self.addresses.iter().any(|a| a.len() > 512)
-            || self.sequence == 0
-        {
+        if self.addresses.len() > MAX_ADDRESSES || self.sequence == 0 {
             return Err(GrantError::Malformed);
         }
         Ok(())

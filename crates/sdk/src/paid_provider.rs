@@ -3,6 +3,7 @@ use commonware_runtime::{Clock as _, Supervisor as _};
 use hellas_rpc::pb::work::Refusable;
 
 mod offers;
+use crate::work_config::WorkConfig;
 use crate::work_router::{UnmountedWork, not_ready};
 use futures::future::BoxFuture;
 use hellas_auth::Digest;
@@ -65,7 +66,7 @@ pub enum PaidProviderError {
 /// What this provider's channels on one chain are driven with.
 #[derive(Clone)]
 pub struct WorkRunnerConfig {
-    pub work: crate::work_config::WorkConfig,
+    pub work: WorkConfig,
     /// The key every settlement this node signs is signed with.
     pub settlement_key: Secp256k1Signer,
     /// The runtime the channels, setups and offers are timed on.
@@ -90,7 +91,7 @@ impl WorkRunnerConfig {
 
 /// Owns the observer through graceful shutdown, including cancellation of the caller.
 pub struct WorkWatcher {
-    settings: tokio::sync::watch::Sender<WorkSettings>,
+    settings: tokio::sync::watch::Sender<WorkConfig>,
     stop: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<Result<(), MountError>>,
 }
@@ -104,9 +105,8 @@ impl WorkWatcher {
         }
     }
 
-    pub(crate) fn configure(&self, chain: crate::work_config::WorkConfig, addresses: Vec<String>) {
-        self.settings
-            .send_replace(WorkSettings { chain, addresses });
+    pub(crate) fn configure(&self, chain: WorkConfig) {
+        self.settings.send_replace(chain);
     }
 
     pub async fn shutdown(&mut self) -> Result<(), PaidProviderError> {
@@ -1096,7 +1096,7 @@ pub struct WorkRunner {
     health: hellas_channel::work::SourceHealth,
     /// Every validator a missing close history may be asked of; `None` for
     /// a clock that has only the source it is handed.
-    validators: Option<crate::work_config::WorkConfig>,
+    validators: Option<WorkConfig>,
     /// The owner's paid policy; disabling it closes every channel.
     authority: Option<hellas_authority::node::NodeCoordinator>,
     close_requests: tokio::sync::mpsc::UnboundedReceiver<CloseRequest>,
@@ -1466,14 +1466,13 @@ impl WorkRunner {
         mut self,
         authority: hellas_authority::node::NodeCoordinator,
         provider: hellas_rpc::ProviderEnrollmentBundle,
-        addresses: Vec<String>,
     ) -> ChainWorkRunner {
         let chain = self.config.work.clone();
         self.validators = Some(chain.clone());
         self.authority = Some(authority.clone());
-        let (settings, current) = tokio::sync::watch::channel(WorkSettings { chain, addresses });
+        let (settings, current) = tokio::sync::watch::channel(chain);
         let chain = Arc::new(offers::OfferChain::new(
-            current.clone(),
+            current,
             self.config.context.child("offer_chain"),
         ));
         if self.work_mount.anchors.set(chain.clone()).is_err() {
@@ -1486,7 +1485,6 @@ impl WorkRunner {
                 chain,
                 authority,
                 provider,
-                settings: current,
                 openings: self.setup_mount.openings.clone(),
                 content: self.setup_mount.content.clone(),
                 adopt: self.sender.clone(),
@@ -1526,21 +1524,16 @@ impl<S: TxSink + Sync> TxSink for BoundedSink<'_, S> {
 }
 
 /// A provider clock bound to remote, proof-checked reads of its chain.
-#[derive(Clone)]
-struct WorkSettings {
-    chain: crate::work_config::WorkConfig,
-    addresses: Vec<String>,
-}
 pub struct ChainWorkRunner {
     runner: WorkRunner,
-    settings: tokio::sync::watch::Sender<WorkSettings>,
+    settings: tokio::sync::watch::Sender<WorkConfig>,
 }
 
 impl ChainWorkRunner {
     /// Runs the clock until `stop`, dialling the next configured validator
     /// whenever a read fails or is too old to act on.
     pub async fn run(self, stop: oneshot::Receiver<()>) -> Result<(), MountError> {
-        let config = Mutex::new(self.settings.borrow().chain.clone());
+        let config = Mutex::new(self.settings.borrow().clone());
         let current = Mutex::new(self.settings.subscribe());
         let context = self.runner.config.context.clone();
         let context = &*context;
@@ -1550,7 +1543,7 @@ impl ChainWorkRunner {
                     Ok(mut config) => {
                         let mut current = current.lock().unwrap_or_else(|error| error.into_inner());
                         if current.has_changed().unwrap_or(false) {
-                            *config = current.borrow_and_update().chain.clone();
+                            *config = current.borrow_and_update().clone();
                         }
                         config.chain.rotate_validators();
                         config.clone()

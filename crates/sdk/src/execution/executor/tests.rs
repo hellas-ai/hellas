@@ -72,7 +72,6 @@ async fn replay_and_settlement_share_the_jobs_apple_app() {
         provider: crate::test_support::enrollment(endpoint.id()).0,
         proposal: proposal.clone(),
         policy: fixture.policy.clone(),
-        addresses: vec![],
     };
     let resources = hellas_channel::work_store::SetupResources {
         signer: signer(1),

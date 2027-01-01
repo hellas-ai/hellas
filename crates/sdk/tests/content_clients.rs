@@ -63,7 +63,11 @@ async fn native_grant_session_transfers_accepts_and_delivers_without_payload_fil
 async fn serve_work(
     f: &Fixture,
     pending: Option<Arc<tokio::sync::Notify>>,
-) -> (iroh::Endpoint, Vec<String>, tokio::task::JoinHandle<()>) {
+) -> (
+    iroh::Endpoint,
+    Vec<std::net::SocketAddr>,
+    tokio::task::JoinHandle<()>,
+) {
     use hellas_rpc::services::work::Work;
     use hellas_wire::{
         Dispatcher, MethodMarker, ServiceMarker, StreamTransport, iroh::IrohTransport,
@@ -76,11 +80,7 @@ async fn serve_work(
         .bind()
         .await
         .unwrap();
-    let addresses = server
-        .bound_sockets()
-        .iter()
-        .map(ToString::to_string)
-        .collect();
+    let addresses = server.bound_sockets();
     let router = hellas_sdk::work_router::WorkRouter::grants(
         f.service.clone(),
         hellas_channel::test_support::context(),

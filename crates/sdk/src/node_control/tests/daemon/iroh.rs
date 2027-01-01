@@ -190,7 +190,7 @@ async fn both_listeners_keep_admitted_backends_when_fetch_configuration_changes(
         let session = host.options(
             provider.iroh_addresses()["work"]
                 .ip_addrs()
-                .map(ToString::to_string)
+                .copied()
                 .collect(),
         );
         let offer = hellas_authority::model::grant::records::SignedOffer::sign(

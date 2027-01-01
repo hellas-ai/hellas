@@ -26,14 +26,8 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
         let signed = SignedPaidOffer::sign(
             PaidOffer {
                 provider: bundle.clone(),
-
                 proposal: fixture.proposal.clone(),
                 policy: fixture.policy.clone(),
-                addresses: server
-                    .bound_sockets()
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect(),
             },
             &signer(2),
         )
@@ -126,7 +120,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
                 generation: 0,
                 sequence: 1,
                 valid_until: UnixMillis(now.0 + 60_000),
-                addresses: signed.offer().addresses.clone(),
+                addresses: server.bound_sockets(),
             },
             &producer,
         )
@@ -457,7 +451,6 @@ async fn a_contract_this_build_does_not_speak_is_quoted_only_for_a_retained_setu
         provider: provider.clone(),
         proposal,
         policy,
-        addresses: vec!["127.0.0.1:1".into()],
     };
     let offer = SignedPaidOffer::sign(offer, &signer(2)).unwrap();
     let setups = args.config.setups(Side::A);

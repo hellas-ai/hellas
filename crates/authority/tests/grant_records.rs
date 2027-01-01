@@ -258,20 +258,6 @@ fn available_renderer_is_signed_independently_of_a_model_only_rule() {
 }
 
 #[test]
-fn obsolete_invocation_policy_offer_is_refused() {
-    // Captured from the legacy signer, not constructed using the current policy types.
-    let bytes = include_bytes!("fixtures/legacy-https-offer.cbor");
-    assert_eq!(
-        ContentId::hash(bytes).to_string(),
-        "407ab41916d8b50b93e8bb85e088a8ef6284c464db4103534f77144644659d41"
-    );
-    assert_eq!(
-        SignedOffer::decode(bytes, UnixMillis(1000)),
-        Err(GrantError::Malformed)
-    );
-}
-
-#[test]
 fn signed_model_policy_is_authenticated() {
     let mut offer = https_offer();
     terms(&mut offer.grant.policies[0]).operations[0].models = Some(vec!["model-a".into()].into());

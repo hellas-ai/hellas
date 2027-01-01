@@ -26,8 +26,8 @@ pub(super) struct OfferChain {
 }
 
 struct OfferSource {
-    settings: tokio::sync::watch::Receiver<WorkSettings>,
-    config: crate::work_config::WorkConfig,
+    settings: tokio::sync::watch::Receiver<WorkConfig>,
+    config: WorkConfig,
     client: Option<RemoteLightClient>,
     health: hellas_channel::work::SourceHealth,
     height: u64,
@@ -39,7 +39,7 @@ impl OfferSource {
         context: &commonware_runtime::tokio::Context,
     ) -> Result<RemoteLightClient, hellas_chain::QueryError> {
         if self.settings.has_changed().unwrap_or(false) {
-            self.config = self.settings.borrow_and_update().chain.clone();
+            self.config = self.settings.borrow_and_update().clone();
             self.client = None;
         }
         if let Some(client) = &self.client {
@@ -57,10 +57,10 @@ impl OfferSource {
 
 impl OfferChain {
     pub(super) fn new(
-        settings: tokio::sync::watch::Receiver<WorkSettings>,
+        settings: tokio::sync::watch::Receiver<WorkConfig>,
         context: commonware_runtime::tokio::Context,
     ) -> Self {
-        let config = settings.borrow().chain.clone();
+        let config = settings.borrow().clone();
         Self {
             source: tokio::sync::Mutex::new(OfferSource {
                 settings,
@@ -148,7 +148,6 @@ pub(super) struct OfferAllocator {
     pub chain: Arc<OfferChain>,
     pub authority: hellas_authority::node::NodeCoordinator,
     pub provider: hellas_rpc::ProviderEnrollmentBundle,
-    pub settings: tokio::sync::watch::Receiver<WorkSettings>,
     pub openings: Openings,
     pub content: DiskStore,
     pub adopt: tokio::sync::mpsc::Sender<SetupClock>,
@@ -630,7 +629,6 @@ impl OfferAllocator {
             provider: self.provider.clone(),
             proposal,
             policy,
-            addresses: self.settings.borrow().addresses.clone(),
         };
         let offer =
             SignedPaidOffer::sign(offer, &self.config.settlement_key).map_err(unavailable)?;

@@ -456,15 +456,7 @@ impl Provider {
         )
         .await
         .unwrap()
-        .on_chain(
-            authority,
-            enrollment.clone(),
-            endpoint
-                .bound_sockets()
-                .iter()
-                .map(ToString::to_string)
-                .collect(),
-        );
+        .on_chain(authority, enrollment.clone());
         content.finish_recovery().await.unwrap();
         let clock = WorkWatcher::spawn(runner);
         let funded_held = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2072,12 +2064,7 @@ fn grant_composition<'a>(
                 generation: 0,
                 sequence: 1,
                 valid_until: UnixMillis(now.0 + 600_000),
-                addresses: provider
-                    .endpoint
-                    .bound_sockets()
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect(),
+                addresses: provider.endpoint.bound_sockets(),
             },
             &ProducerSigningKey::from_secret_bytes([2; 32]).unwrap(),
         )

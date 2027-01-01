@@ -229,9 +229,6 @@ pub async fn connect(
         if now >= invitation.expires {
             return Err(pairing_expired());
         }
-        if invitation.addresses.len() > 16 {
-            return Err(denied());
-        }
         let address = invitation.addresses.iter().fold(
             iroh::EndpointAddr::new(invitation.node),
             |address, socket| address.with_ip_addr(*socket),
