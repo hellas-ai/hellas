@@ -519,20 +519,13 @@ impl ModelArgs {
                     private = Some((id, node, grant));
                 }
             } else if let Some(remote) = &self.client.provider {
-                provider = Some((
-                    remote.address.node,
-                    remote.addresses.iter().map(ToString::to_string).collect(),
-                ));
+                provider = Some((remote.address.node, remote.addresses.clone()));
             }
             if seeds.is_empty()
                 && let Some((node, ips)) = provider
             {
-                for ip in ips
-                    .iter()
-                    .filter_map(|ip| ip.parse().ok())
-                    .chain(self.client.addresses.iter().copied())
-                {
-                    seeds.push(iroh::EndpointAddr::new(node).with_ip_addr(ip));
+                for ip in ips.iter().chain(&self.client.addresses) {
+                    seeds.push(iroh::EndpointAddr::new(node).with_ip_addr(*ip));
                 }
                 if seeds.is_empty() {
                     seeds.push(iroh::EndpointAddr::new(node));

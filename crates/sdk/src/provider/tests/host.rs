@@ -88,12 +88,12 @@ impl Host {
     fn enrollment(&self) -> hellas_rpc::ProviderEnrollmentBundle {
         transport_enrollment(&self.transport_key)
     }
-    pub fn options(&self, addresses: Vec<String>) -> GrantSessionOptions {
+    pub fn options(&self, addresses: Vec<std::net::SocketAddr>) -> GrantSessionOptions {
         self.options_for_generation(addresses, 0)
     }
     pub fn options_for_generation(
         &self,
-        addresses: Vec<String>,
+        addresses: Vec<std::net::SocketAddr>,
         generation: u64,
     ) -> GrantSessionOptions {
         let provider = self.enrollment();
@@ -279,12 +279,8 @@ pub(crate) struct RemoteHost {
     task: tokio::task::JoinHandle<()>,
 }
 impl RemoteHost {
-    pub fn addresses(&self) -> Vec<String> {
-        self.endpoint
-            .bound_sockets()
-            .iter()
-            .map(ToString::to_string)
-            .collect()
+    pub fn addresses(&self) -> Vec<std::net::SocketAddr> {
+        self.endpoint.bound_sockets()
     }
     pub async fn shutdown(self) {
         self.endpoint.close().await;

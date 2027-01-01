@@ -403,7 +403,7 @@ async fn remote_admin_uses_the_explicit_reader_profile() {
         ..
     } = &host;
     let root = host.root();
-    let direct = &signed_offer.offer().addresses[0];
+    let direct = signed_offer.offer().addresses[0].to_string();
     let provider_node = root.join("provider-enrollment");
     provider
         .run(&[
@@ -426,7 +426,7 @@ async fn remote_admin_uses_the_explicit_reader_profile() {
         "--node",
         string(&provider_node),
         "--address",
-        direct,
+        &direct,
         "work",
         string(&list),
     ];

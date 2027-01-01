@@ -98,11 +98,7 @@ impl Bound {
                 open.enrollment(),
                 options.signer.clone(),
                 backend.clone(),
-                endpoint
-                    .addr()
-                    .ip_addrs()
-                    .map(ToString::to_string)
-                    .collect(),
+                endpoint.addr().ip_addrs().copied().collect(),
                 options.content.clone(),
             )
             .await?;
@@ -147,12 +143,6 @@ impl Bound {
     pub async fn activate(&self, core: &Core) -> Result<()> {
         self.chain.chain.persist()?;
         let started = self.paid.watcher.lock().unwrap().is_some();
-        let addresses = self
-            .endpoint
-            .addr()
-            .ip_addrs()
-            .map(ToString::to_string)
-            .collect();
         if !started {
             let runner = WorkRunner::discover(
                 WorkRunnerConfig {
@@ -166,11 +156,8 @@ impl Bound {
                 self.paid.setup.clone(),
             )
             .await?;
-            *self.runner.lock().unwrap() = Some(runner.on_chain(
-                core.node().clone(),
-                self.open.enrollment().clone(),
-                addresses,
-            ));
+            *self.runner.lock().unwrap() =
+                Some(runner.on_chain(core.node().clone(), self.open.enrollment().clone()));
             core.runtime
                 .paid
                 .lock()
@@ -186,14 +173,7 @@ impl Bound {
         if let Some(runner) = self.runner.lock().unwrap().take() {
             *watcher = Some(WorkWatcher::spawn(runner));
         } else if let Some(watcher) = watcher.as_ref() {
-            watcher.configure(
-                self.chain.clone(),
-                self.endpoint
-                    .addr()
-                    .ip_addrs()
-                    .map(ToString::to_string)
-                    .collect(),
-            );
+            watcher.configure(self.chain.clone());
         }
     }
 

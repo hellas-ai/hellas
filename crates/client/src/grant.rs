@@ -106,8 +106,6 @@ pub enum GrantClientError {
     #[error(transparent)]
     Wire(#[from] hellas_wire::WireStatus),
     #[error(transparent)]
-    Address(#[from] std::net::AddrParseError),
-    #[error(transparent)]
     Work(#[from] hellas_channel::model::work::PaidWorkError),
     #[error(transparent)]
     Signature(#[from] hellas_auth::signature::SignatureError),
@@ -250,22 +248,17 @@ pub struct GrantTarget {
 }
 impl GrantTarget {
     #[doc(hidden)]
-    pub fn from_offer(offer: &PinnedOffer) -> Result<Self> {
+    pub fn from_offer(offer: &PinnedOffer) -> Self {
         let offer = offer.offer();
-        Ok(Self {
+        Self {
             network: offer.network,
             provider: offer.provider.clone(),
             grant: offer.grant.id,
             generation: offer.generation,
-            addresses: offer
-                .addresses
-                .iter()
-                .map(|a| a.parse().map_err(GrantClientError::from))
-                .collect::<Result<_>>()?,
-        })
+            addresses: offer.addresses.clone(),
+        }
     }
-}
-impl GrantTarget {
+
     fn resolve_transport(
         &self,
         transport: &GrantTransport,
@@ -357,7 +350,7 @@ impl GrantSessionOptions {
         resource: hellas_auth::authority::ResourceId,
         transport: &GrantTransport,
     ) -> Result<InvocationPolicy> {
-        let offer = GrantTarget::from_offer(&self.target)?
+        let offer = GrantTarget::from_offer(&self.target)
             .discover(
                 self.principal,
                 &self.signer,
@@ -384,7 +377,7 @@ impl GrantSessionOptions {
         node: iroh::EndpointId,
         transport: &GrantTransport,
     ) -> anyhow::Result<hellas_store::content::RemoteStore<IrohTransport>> {
-        let target = GrantTarget::from_offer(&self.target)?;
+        let target = GrantTarget::from_offer(&self.target);
         anyhow::ensure!(
             crate::ProviderAddress::of(&target.provider)?.node == node,
             "catalog and access offer name different providers"
@@ -875,7 +868,7 @@ impl GrantSession {
             return Err(GrantError::Signature.into());
         }
         let client = ChannelClient::new(options.principal, options.signer.public_key())?;
-        let target = GrantTarget::from_offer(&options.target)?;
+        let target = GrantTarget::from_offer(&options.target);
         let context = &options.context;
         let deadline = context.current() + options.control_timeout;
         let transport = target.resolve_transport(

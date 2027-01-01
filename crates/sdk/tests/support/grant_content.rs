@@ -162,7 +162,7 @@ impl Fixture {
             now,
         }
     }
-    pub(super) fn options(&self, addresses: Vec<String>) -> GrantSessionOptions {
+    pub(super) fn options(&self, addresses: Vec<std::net::SocketAddr>) -> GrantSessionOptions {
         let signed = SignedOffer::sign(
             Offer {
                 network: network(),

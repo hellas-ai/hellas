@@ -30,7 +30,7 @@ use hellas_rpc::ProviderEnrollmentBundle;
 #[cfg(any(test, feature = "test-support"))]
 use hellas_rpc::protocol::invocation::PreparedInvocation;
 use hellas_rpc::protocol::value::{decode_canonical_bounded, encode_bounded};
-use std::path::Path;
+use std::{net::SocketAddr, path::Path};
 mod bootstrap;
 pub use bootstrap::{OwnerApproval, PreparedBootstrap, StartupLock};
 #[cfg(test)]
@@ -170,7 +170,7 @@ impl NodeStore {
         &self,
         locator: StandingLocator,
         signer: &ProducerSigningKey,
-        addresses: Vec<String>,
+        addresses: Vec<SocketAddr>,
         now: UnixMillis,
     ) -> Result<Standing, NodeStoreError> {
         if locator.provider != self.state.provider()?.content_id()
@@ -191,7 +191,7 @@ impl NodeStore {
         &self,
         grant: GrantId,
         signer: &ProducerSigningKey,
-        addresses: Vec<String>,
+        addresses: Vec<SocketAddr>,
         now: UnixMillis,
     ) -> Result<SignedOffer, NodeStoreError> {
         let def = self.state.grant(grant).ok_or(GrantError::Unauthorized)?;

@@ -149,7 +149,6 @@ pub struct PaidOffer {
     #[serde(with = "setup_bytes")]
     pub proposal: ChannelSetup,
     pub policy: crate::model::setup::ProviderChannelPolicy,
-    pub addresses: Vec<String>,
 }
 
 impl PaidOffer {
@@ -162,11 +161,6 @@ impl PaidOffer {
                 .channel_policy
                 .admits_price(self.policy.fixed_price, &terms.side)
             || self.proposal.revision() != 1
-            || self.addresses.len() > 16
-            || self
-                .addresses
-                .iter()
-                .any(|a| a.len() > 512 || a.parse::<std::net::SocketAddr>().is_err())
         {
             return Err(PaidOfferError::Malformed);
         }

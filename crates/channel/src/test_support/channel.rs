@@ -296,7 +296,6 @@ pub fn signed_offer(
         provider: super::enrollment(&key, &key, [0x62; 32], [3; 32]),
         proposal,
         policy,
-        addresses: vec!["127.0.0.1:9000".into()],
     };
     crate::model::offer::SignedPaidOffer::sign(offer, &provider()).unwrap()
 }

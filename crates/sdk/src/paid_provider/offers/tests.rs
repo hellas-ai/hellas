@@ -7,20 +7,11 @@ fn offered() -> SignedPaidOffer {
 }
 
 #[test]
-fn a_signed_offer_binds_its_policy_and_addresses() {
-    let original = serde_json::to_value(offered()).unwrap();
-    for (field, value) in [
-        ("policy", serde_json::json!(9)),
-        ("addresses", serde_json::json!(["127.0.0.1:9001"])),
-    ] {
-        let mut changed = original.clone();
-        match field {
-            "policy" => changed["offer"][field]["fixed_price"] = value,
-            _ => changed["offer"][field] = value,
-        }
-        let signed: SignedPaidOffer = serde_json::from_value(changed).unwrap();
-        assert!(signed.check().is_err(), "mutated {field}");
-    }
+fn a_signed_offer_binds_its_policy() {
+    let mut changed = serde_json::to_value(offered()).unwrap();
+    changed["offer"]["policy"]["fixed_price"] = 9.into();
+    let signed: SignedPaidOffer = serde_json::from_value(changed).unwrap();
+    assert!(signed.check().is_err());
 }
 
 #[tokio::test]
@@ -45,10 +36,7 @@ async fn redial_timeout_returns_timed_out_while_connect_error_returns_unavailabl
         let v = Arc::new(hellas_chain::proof_verify::ProofVerifier::for_profile(&p).unwrap());
         let loc = StoreLocation::for_test(root.path());
         let chain = crate::work_config::WorkConfig::for_chain(p, &loc).unwrap();
-        let (_, rx) = tokio::sync::watch::channel(WorkSettings {
-            chain,
-            addresses: vec![],
-        });
+        let (_, rx) = tokio::sync::watch::channel(chain);
         let offers = OfferChain::new(rx, context());
         let srv = tokio::spawn(async move {
             let (s, _) = l.accept().await.unwrap();

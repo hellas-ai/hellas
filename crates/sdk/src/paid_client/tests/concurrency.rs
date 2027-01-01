@@ -580,7 +580,6 @@ async fn a_channel_observer_stopped_by_its_store_refuses_work_with_the_reason() 
             provider: crate::test_support::enrollment(endpoint.id()).0,
             proposal: fixture.proposal.clone(),
             policy: fixture.policy.clone(),
-            addresses: vec![],
         },
         &crate::test_support::signer(2),
     )
