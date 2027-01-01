@@ -4235,7 +4235,6 @@ dependencies = [
  "reqwest",
  "rustls",
  "serde",
- "serde_bytes",
  "serde_json",
  "sqlx",
  "subtle",

@@ -1,7 +1,7 @@
 //! The outcome classifier decides what a buyer pays for a completed Fetch,
 //! on normal completion and after a restart.
 use super::*;
-use crate::test_support::{BODY, PRICE, PaidFixture, signer};
+use crate::test_support::{PRICE, PaidFixture, signer};
 use hellas_channel::work::{Admitted, BackendFault, WorkBackend, admission::WorkPermit};
 use hellas_channel::work_close::CloseChannel as _;
 use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent, OutputEvent};
@@ -76,6 +76,12 @@ impl WorkBackend for Answer {
     }
 }
 
+pub(super) fn request_number(fixture: &PaidFixture) -> Arc<Request> {
+    let home = hellas_private::StoreLocation::for_test(&fixture.root.path().join("client"));
+    let database = hellas_storage::home::HomeDatabase::at(&home);
+    Arc::new(Request::open(&database, Digest::hash(b"fetch")).unwrap())
+}
+
 pub(super) fn session(
     fixture: &PaidFixture,
     server: &Endpoint,
@@ -99,7 +105,6 @@ pub(super) fn session(
             context: std::sync::Arc::new(hellas_channel::test_support::context()),
         },
         descriptor: fixture.descriptor.clone(),
-        policy: fixture.policy.clone(),
         dialer,
         client,
         observer: None,
@@ -136,16 +141,7 @@ async fn a_completed_fetch_pays_only_when_its_outcome_row_pays() {
             .unwrap()
             .content_store();
         let mut session = session(&fixture, &server, dialer, client, content);
-        let job = crate::job::Job::fetch(
-            hellas_rpc::fetch::FetchTarget::Generic,
-            PRICE,
-            hellas_rpc::FetchContract::http().unwrap(),
-            "openai".into(),
-            "responses".into(),
-            BODY.to_vec(),
-            Assurance::ProducerSigned,
-        )
-        .unwrap();
+        let job = fetch_job();
         let key = ProducerSigningKey::from_secret_bytes([1; 32]).unwrap();
         let delivery = crate::daemon::testing::accepted_job(&session, &job, &key).await;
         let result = delivery.collect(None, None).await.unwrap();
@@ -159,8 +155,7 @@ async fn a_completed_fetch_pays_only_when_its_outcome_row_pays() {
             matches!(head, HttpResponseEvent::Head { status: s, .. } if s == status),
             "{status}"
         );
-        let result = session.pay(result).await.unwrap();
-        assert_eq!(result.credited_cumulative, paid.unwrap_or(0), "{status}");
+        session.pay(result).await.unwrap();
         assert_eq!(credited(&provider).await, paid.unwrap_or(0), "{status}");
         session
             .with_state(|state| {
@@ -185,10 +180,13 @@ async fn a_restarted_buyer_settles_a_delivered_fetch_by_its_outcome_row() {
         let fixture = PaidFixture::new();
         let (mut client, provider) = fixture.services().await;
         let proposal = fixture.proposal();
+        use hellas_channel::work_store::channel::request::Status;
+        let number = request_number(&fixture);
         let request = client
-            .propose(
+            .propose_for(
                 &proposal,
                 &hellas_channel::test_support::channel::program_content().await,
+                Some(number.clone()),
             )
             .await
             .unwrap();
@@ -217,7 +215,10 @@ async fn a_restarted_buyer_settles_a_delivered_fetch_by_its_outcome_row() {
                 },
             );
         let serving = hellas_channel::test_support::channel::serve_work(server, provider.clone());
-        hellas_channel::work::fetch_result_stream(transport, &mut client, &ready, work, |_| Ok(()))
+        let delivery =
+            hellas_channel::work::fetch_result_stream(transport, &mut client, &ready, work, |_| {
+                Ok(())
+            })
             .await
             .unwrap();
         serving.abort();
@@ -257,12 +258,30 @@ async fn a_restarted_buyer_settles_a_delivered_fetch_by_its_outcome_row() {
             "{status}"
         );
         let content = store.content_store();
-        let client = ClientService::new(
+        let mut client = ClientService::new(
             hellas_channel::test_support::context(),
             PaidEndpoint::recover(store, signer(1)).unwrap(),
         );
         fixture.advance_observer(&client.observer(), 2).await;
         fixture.advance_observer(&provider, 2).await;
+        assert!(matches!(
+            number.status().await.unwrap(),
+            Status::Open { .. }
+        ));
+        if paid.is_some() {
+            // Crash between signing and sending the certificate. The provider
+            // knows nothing about it yet, but replay is already safe.
+            client
+                .client()
+                .await
+                .unwrap()
+                .pay(work, hellas_channel::test_support::current())
+                .await
+                .unwrap();
+            assert!(matches!(number.status().await.unwrap(),
+                Status::Finished { transcript: Some(bytes), .. } if bytes == delivery.transcript));
+            assert_eq!(credited(&provider).await, 0);
+        }
         let endpoint = bind_paid_endpoint(SecretKey::from_bytes(&[5; 32]))
             .await
             .unwrap();
@@ -272,6 +291,9 @@ async fn a_restarted_buyer_settles_a_delivered_fetch_by_its_outcome_row() {
         let mut session = session(&fixture, &server, dialer, client, content);
         session.recover_job(work).await.unwrap();
         assert_eq!(credited(&provider).await, paid.unwrap_or(0), "{status}");
+        if paid.is_none() {
+            assert!(matches!(number.status().await.unwrap(), Status::Try));
+        }
         session
             .with_state(|state| assert_eq!(state.jobs().count(), 0, "{status}"))
             .await

@@ -172,23 +172,6 @@ impl ChannelStore {
         &self.state
     }
 
-    /// Reinstalls caller-supplied bytes in memory after a restart. The retained
-    /// authorization authenticates every byte.
-    pub(crate) fn restore_client_input(
-        &mut self,
-        work_id: Digest,
-        bytes: Vec<u8>,
-    ) -> Result<(), WorkStoreError> {
-        if self
-            .state
-            .job_by_id(work_id)
-            .is_none_or(|job| job.authorization.worker == self.state.side())
-        {
-            return Err(ChannelStateError::Malformed.into());
-        }
-        self.reattach_input(work_id, bytes.into())
-    }
-
     /// What the database holds of this channel, for a test to compare with
     /// [`Self::state`]. The bodies of its jobs are not in it.
     #[cfg(any(test, feature = "test-support"))]
@@ -198,9 +181,10 @@ impl ChannelStore {
             height: self.state.funding.origin_height,
             payload: [0; 32],
         };
-        let mut stored = Channel::new(self.state.channel().clone(), self.state.side, origin);
-        let mut tx = self.setups.database().write().await?;
-        assert!(rows::load(tx.connection(), &self.setups, &mut stored).await?);
+        let mut stored = self
+            .setups
+            .channel_for_test(self.state.channel(), origin)
+            .await?;
         stored.book.indeterminate = self.state.book.indeterminate.clone();
         Ok(stored)
     }
@@ -232,6 +216,15 @@ impl ChannelStore {
         record: ChannelRecord,
         verifier: &V,
     ) -> impl std::future::Future<Output = Result<&'a Channel, WorkStoreError>> {
+        self.commit_request(record, None, verifier)
+    }
+
+    pub(crate) fn commit_request<'a, V: SigVerifier>(
+        &'a mut self,
+        record: ChannelRecord,
+        request: Option<&'a request::Request>,
+        verifier: &V,
+    ) -> impl std::future::Future<Output = Result<&'a Channel, WorkStoreError>> {
         // Own the validated candidate and content I/O here rather than in every
         // setup/settlement poll frame.
         Box::pin(async move {
@@ -251,11 +244,34 @@ impl ChannelStore {
             self.unsettled = true;
             let mut tx = self.setups.database().write().await?;
             rows::save(tx.connection(), &self.setups, Some(&self.state), &next).await?;
+            if let Some(request) = request {
+                let work = next
+                    .job_book()
+                    .pending_proposal()
+                    .ok_or(ChannelStateError::Malformed)?;
+                request
+                    .propose(tx.connection(), Some(next.channel().edge().into()), work)
+                    .await?;
+            }
             tx.commit().await?;
             self.state = next;
             self.reconcile_content(false).await?;
             self.unsettled = false;
             Ok(&self.state)
         })
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Setups {
+    pub async fn channel_for_test(
+        &self,
+        channel: &PaidChannel,
+        origin: SetupOrigin,
+    ) -> Result<Channel, WorkStoreError> {
+        let mut stored = Channel::new(channel.clone(), self.side(), origin);
+        let mut tx = self.database().write().await?;
+        assert!(rows::load(tx.connection(), self, &mut stored).await?);
+        Ok(stored)
     }
 }

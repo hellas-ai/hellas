@@ -50,6 +50,11 @@ impl WorkService {
                 return match &terminal.outcome {
                     TerminalOutcome::Certified { signed_result, .. } => Ok(ended(signed_result)),
                     TerminalOutcome::Failed { .. } => Ok(Outcome::Cancelled(WorkCancelled {})),
+                    TerminalOutcome::Indeterminate => Ok(Outcome::Refused(WorkRefused {
+                        code: WorkRefusalCode::Conflict as i32,
+                        reason: terminal.outcome.name().into(),
+                        grant: None,
+                    })),
                     outcome => Err(DeliverError::Terminated {
                         outcome: outcome.name(),
                     }),
@@ -61,9 +66,12 @@ impl WorkService {
             }
             match job.result() {
                 Some(signed) => return Ok(ended(signed)),
-                None if matches!(job.phase(), JobPhase::Running | JobPhase::Streaming)
-                    && !state.job_is_indeterminate(work) =>
-                {
+                None if state.job_is_indeterminate(work) => {
+                    let _changed = self.endpoint.announce();
+                    endpoint.mark_indeterminate(work).await?;
+                    continue;
+                }
+                None if matches!(job.phase(), JobPhase::Running | JobPhase::Streaming) => {
                     self.live.stop(work)
                 }
                 _ => {
@@ -144,6 +152,10 @@ where
                 })
                 .await?;
             Ok(CancelOutcome::Charged)
+        }
+        Some(Outcome::Refused(refused)) if refused.code == WorkRefusalCode::Conflict as i32 => {
+            client.client().await?.mark_indeterminate(work_id).await?;
+            Ok(CancelOutcome::Cancelled)
         }
         Some(Outcome::Refused(refused)) => Err(DeliverError::Refused {
             refusal: WorkRefusal::from_code(refused.code)

@@ -49,9 +49,6 @@ struct HostComputeState {
     calls: std::sync::atomic::AtomicUsize,
     loads: std::sync::atomic::AtomicUsize,
     store: std::sync::Mutex<Option<LocalStore>>,
-    pause: std::sync::atomic::AtomicBool,
-    started: tokio::sync::Notify,
-    release: tokio::sync::Notify,
 }
 impl HostCompute {
     fn calls(&self) -> usize {
@@ -97,7 +94,7 @@ impl WorkBackend for HostCompute {
     }
     async fn execute(
         &self,
-        input: hellas_channel::work::Admitted<PreparedInvocation>,
+        input: hellas_channel::work::Admitted<invocation::PreparedInvocation>,
     ) -> Result<SignedOutput, BackendFault> {
         use hellas_executor::catena::{assets::Assets, driver, program::BoundProgram};
         let (prepared, limits, content, admission) = input.into_parts_and_admission();
@@ -118,10 +115,6 @@ impl WorkBackend for HostCompute {
             LocalStore::Disk(store) => Some(LocalStore::Disk(store.clone())),
             _ => None,
         };
-        if self.0.pause.load(std::sync::atomic::Ordering::SeqCst) {
-            self.0.started.notify_one();
-            self.0.release.notified().await;
-        }
         let opened = BoundProgram::open(
             &content,
             &prepared,
@@ -838,104 +831,17 @@ async fn compute_and_settle_inner(
     .await
     .unwrap();
     assert_eq!(session.setup_id(), original.offer().proposal.setup_id());
-    // Job 1: A has never seen this program. B uploads it, A compiles and runs
+    // A has never seen this program. B uploads it, A compiles and runs
     // it, and B pays exactly the price for the signed result.
-    let client_key = ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap();
-    let (k, nonce) = (u64::from(rand::random::<u32>()), rand::random::<u32>());
+    let k = u64::from(rand::random::<u32>());
     let (job, source) = compute_job(&increment(k), increment_plan(Arg::U64(41))).await;
     let first_job = job.clone();
-    let terms = hellas_sdk::execution::ExecutionTerms::Paid { price: job.price() };
-    let attempt_path = hellas_sdk::transact::PaidAttemptPath::new(
-        &options.config,
-        options.provider,
-        owner.principal(),
-        job.digest(),
-    );
-    let mut attempt =
-        hellas_sdk::execution::ExecutionAttempt::open_paid(&attempt_path, job.input(), job.price())
-            .await
-            .unwrap();
-    attempt
-        .bind_target(hellas_sdk::execution::ExecutionTarget {
-            network: options.config.network(),
-            provider: options.provider,
-        })
-        .unwrap();
-    let result = execute(
-        hellas_sdk::execution::ExecutionSession::Paid(&mut session),
-        job.input().clone(),
-        terms,
-        &client_key,
-        Default::default(),
-        Some(&mut attempt),
-    )
-    .await
-    .unwrap();
-    let Some(hellas_sdk::execution::ExecutionResult::Paid {
-        acceptance_signature,
-        credited_cumulative,
-    }) = result.live
-    else {
-        panic!("paid result")
-    };
-    let first_work = result.work_id;
-    assert!(hellas_kernel::SigVerifier::verify_sig(
-        &hellas_kernel::Secp256k1Verifier::new(),
-        acceptance_signature,
-        session.descriptor().channel().signer(Side::B),
-        session
-            .descriptor()
-            .channel()
-            .job_consent(result.work_id, Side::B),
-    ));
-    assert!(attempt.inspect().unwrap().result_available);
-    attempt.reported().unwrap();
-    assert!(attempt.inspect().unwrap().reported);
-    assert!(
-        execute(
-            hellas_sdk::execution::ExecutionSession::Paid(&mut session),
-            job.input().clone(),
-            terms,
-            &client_key,
-            Default::default(),
-            Some(&mut attempt)
-        )
+    let result = execute_paid(&session, &job, Default::default())
         .await
-        .is_err()
-    );
-    assert_eq!(compute.calls(), 1);
-    // A paid marker whose receipt was never written remains paid, with no
-    // locally deliverable output, and cannot authorize another execution.
-    let paid_without_receipt_path = attempt_path.with_nonce([1; 16]);
-    std::fs::copy(attempt_path.as_path(), paid_without_receipt_path.as_path()).unwrap();
-    let mut paid_without_receipt = hellas_sdk::execution::ExecutionAttempt::open_existing_paid(
-        &paid_without_receipt_path,
-        job.input(),
-        job.price(),
-    )
-    .await
-    .unwrap();
-    let facts = paid_without_receipt.inspect().unwrap();
-    assert_eq!(facts.payment, hellas_sdk::execution::Payment::Paid);
-    assert!(!facts.result_available);
-    assert!(!facts.reported);
-    assert!(matches!(
-        execute(
-            hellas_sdk::execution::ExecutionSession::Paid(&mut session),
-            job.input().clone(),
-            terms,
-            &client_key,
-            Default::default(),
-            Some(&mut paid_without_receipt)
-        )
-        .await,
-        Err(hellas_sdk::execution::ExecutionError::RecoveryRequired)
-    ));
-    assert_eq!(compute.calls(), 1);
-    assert_eq!(
-        (result.paid.unwrap().price, credited_cumulative),
-        (JOB_PRICE, JOB_PRICE)
-    );
+        .unwrap();
+    let first_work = result.work_id;
+    assert_eq!(result.paid.unwrap().price, JOB_PRICE);
+    assert_eq!(paid_credit(&session).await, JOB_PRICE);
     assert_eq!(
         result.provider_key,
         ProducerSigningKey::from_secret_bytes([2; 32])
@@ -957,55 +863,52 @@ async fn compute_and_settle_inner(
             .unwrap()
     );
 
-    // 8a: a step bound over A's policy is refused; nothing is uploaded,
+    // A step bound over A's policy is refused; nothing is uploaded,
     // compiled or credited.
     let mut over = counter_plan();
     over.step.as_mut().unwrap().stop.max_steps = 65;
     let (job, source) = compute_job(&increment(k ^ 1), over).await;
-    assert!(
-        session
-            .run(unchecked(&job, &session, nonce), &job.content(), None)
-            .await
-            .is_err()
-    );
+    assert!(matches!(
+        execute_paid(&session, &job, Default::default()).await,
+        Err(hellas_sdk::execution::ExecutionError::Paid(
+            hellas_sdk::paid_client::PaidClientError::Job(_)
+        ))
+    ));
     assert!(!compute.have(source).await);
     assert_eq!(provider.content.stats().unwrap().outstanding, 0);
     assert_eq!(compute.calls(), 1);
-    assert_eq!(credited(&session).await, JOB_PRICE);
+    assert_eq!(paid_credit(&session).await, JOB_PRICE);
 
-    // 8b: a mistyped argument fails validation after acceptance. A signs the
+    // A mistyped argument fails validation after acceptance. A signs the
     // Failed terminal, nothing is loaded, and B retires the job unpaid.
     let (job, _) = compute_job(&increment(k ^ 3), increment_plan(Arg::U32(41))).await;
-    let Err(error) = transact(&mut session, &job, &client_key, None).await else {
+    let Err(error) = execute_paid(&session, &job, Default::default()).await else {
         panic!("a mistyped argument produced a payable result");
     };
     assert!(
         matches!(
             error,
-            hellas_sdk::transact::TransactError::Client(
+            hellas_sdk::execution::ExecutionError::Paid(
                 hellas_sdk::paid_client::PaidClientError::InvocationFailed { .. }
             )
         ),
         "{error}"
     );
     assert_eq!((compute.calls(), compute.loads()), (2, 1));
-    assert_eq!(credited(&session).await, JOB_PRICE);
+    assert_eq!(paid_credit(&session).await, JOB_PRICE);
 
-    // 8d: a counter streams one signed event per step and stops on its match.
+    // A counter streams one signed event per step and stops on its match.
     let streamed = Arc::new(std::sync::Mutex::new(0usize));
     let progress = streamed.clone();
     let (job, _) = compute_job(COUNTER, counter_plan()).await;
-    let result = transact(
-        &mut session,
-        &job,
-        &client_key,
-        Some(Arc::new(move |_| {
+    let observers = hellas_sdk::execution::ExecutionObservers {
+        progress: Some(Arc::new(move |_| {
             *progress.lock().unwrap() += 1;
             Ok(())
         })),
-    )
-    .await
-    .unwrap();
+        ..Default::default()
+    };
+    let result = execute_paid(&session, &job, observers).await.unwrap();
     let metadata: invocation::compute::RunMetadata =
         hellas_rpc::value::decode_canonical_dag_cbor(result.output.metadata.as_bytes()).unwrap();
     assert_eq!(
@@ -1020,27 +923,9 @@ async fn compute_and_settle_inner(
         5 + 1,
         "one signed event per step, then the terminal"
     );
-    assert_eq!(result.credited_cumulative, 2 * JOB_PRICE);
+    assert_eq!(paid_credit(&session).await, 2 * JOB_PRICE);
 
-    // 9: interrupted after A accepted, the same work resumes and pays once.
-    let (job, _) = compute_job(&increment(k ^ 2), increment_plan(Arg::U64(41))).await;
-    let calls = compute.calls();
-    compute
-        .0
-        .pause
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    {
-        let first = transact(&mut session, &job, &client_key, None);
-        tokio::pin!(first);
-        tokio::select! {
-            result = &mut first => panic!("job completed before interruption: {:?}", result.err()),
-            () = compute.0.started.notified() => {},
-        }
-    }
-    let interrupted = session
-        .with_state(|state| state.jobs().last().unwrap().work_id())
-        .await
-        .unwrap();
+    // Reopen the channel. A different attempt buys the same input again.
     session.shutdown().await;
     drop(session);
     let mut session = PaidWorkSession::open(
@@ -1053,55 +938,15 @@ async fn compute_and_settle_inner(
     )
     .await
     .unwrap();
-    compute
-        .0
-        .pause
-        .store(false, std::sync::atomic::Ordering::SeqCst);
-    compute.0.release.notify_one();
-    let result = transact(&mut session, &job, &client_key, None)
+    let calls = compute.calls();
+    let second_result = execute_paid(&session, &first_job, Default::default())
         .await
         .unwrap();
-    assert_eq!(result.work_id, interrupted);
-    assert_eq!(compute.calls(), calls + 1);
-    assert_eq!(result.credited_cumulative, CREDITED - JOB_PRICE);
-
-    // A different explicit attempt is a new purchase, even for identical input.
-    let mut second = hellas_sdk::execution::ExecutionAttempt::open_paid(
-        &attempt_path.with_nonce([3; 16]),
-        first_job.input(),
-        first_job.price(),
-    )
-    .await
-    .unwrap();
-    second
-        .bind_target(hellas_sdk::execution::ExecutionTarget {
-            network: options.config.network(),
-            provider: options.provider,
-        })
-        .unwrap();
-    let calls = compute.calls();
-    let second_result = execute(
-        hellas_sdk::execution::ExecutionSession::Paid(&mut session),
-        first_job.input().clone(),
-        terms,
-        &client_key,
-        Default::default(),
-        Some(&mut second),
-    )
-    .await
-    .unwrap();
-    let Some(hellas_sdk::execution::ExecutionResult::Paid {
-        credited_cumulative,
-        ..
-    }) = second_result.live
-    else {
-        panic!("paid result")
-    };
     assert_ne!(second_result.work_id, first_work);
     assert_eq!(compute.calls(), calls + 1);
-    assert_eq!(credited_cumulative, CREDITED);
+    assert_eq!(paid_credit(&session).await, CREDITED);
 
-    // 10: the settled close pays A exactly the credited total.
+    // The settled close pays A exactly the credited total.
     session.shutdown().await;
     drop(session);
     let closed = sealing_while(
@@ -1134,7 +979,7 @@ async fn compute_and_settle_inner(
     );
 }
 
-const CREDITED: u64 = 4 * JOB_PRICE;
+const CREDITED: u64 = 3 * JOB_PRICE;
 const COUNTER: &str = r#"(def program initialize : [] -> (u64 val) = const.u64.0x0000000000000000)
 (def program advance : {(u64 val) (u64 val)} -> (u64 val)
 = ({smolcat.value.named smolcat.value.named stdlib.numeric.numeric.u64} stdlib.numeric.+ :.forget))
@@ -1216,77 +1061,6 @@ async fn compute_job(source: &str, plan: Plan) -> (hellas_sdk::job::Job, hellas_
     .unwrap();
     (job, source_ref)
 }
-/// `Job::prepare` without B's policy pre-check, as a client that skips it.
-fn unchecked(
-    job: &hellas_sdk::job::Job,
-    session: &PaidWorkSession,
-    nonce: u32,
-) -> PreparedInvocation {
-    let hellas_sdk::job::JobInput::Compute { plan, .. } = job.input() else {
-        unreachable!()
-    };
-    let input = invocation::InvocationInput {
-        parameters: hellas_rpc::JsonBytes(plan.canonical_bytes().unwrap()),
-        artifacts: vec![],
-    };
-    let request = invocation::InvocationRequest {
-        execution_environment: job.manifest().content_id(),
-        input: input.content_id().unwrap(),
-        runner_public_key: ProducerSigningKey::from_secret_bytes([2; 32])
-            .unwrap()
-            .public_key(),
-        nonce: [
-            nonce.to_le_bytes(),
-            [0; 4],
-            [0; 4],
-            [0; 4],
-            [0; 4],
-            [0; 4],
-            [0; 4],
-            [0; 4],
-        ]
-        .concat()
-        .try_into()
-        .unwrap(),
-        assurance: Assurance::ProducerSigned,
-        retain: true,
-    };
-    PreparedInvocation::new(
-        request,
-        &job.manifest(),
-        input,
-        session
-            .descriptor()
-            .invocation_policy()
-            .canonical_bytes()
-            .unwrap(),
-    )
-    .unwrap()
-}
-async fn transact(
-    session: &mut PaidWorkSession,
-    job: &hellas_sdk::job::Job,
-    key: &ProducerSigningKey,
-    progress: Option<hellas_channel::work::PaidProgress>,
-) -> Result<hellas_sdk::paid_client::PaidWorkResult, hellas_sdk::transact::TransactError> {
-    hellas_sdk::transact::transact(
-        session,
-        job,
-        key,
-        hellas_sdk::transact::TransactionOptions {
-            progress,
-            ..Default::default()
-        },
-    )
-    .await
-}
-async fn credited(session: &PaidWorkSession) -> u64 {
-    session
-        .with_state(|state| state.ledger(Side::A).credited_cumulative())
-        .await
-        .unwrap()
-}
-
 pub(super) fn exercise(
     runtime: commonware_runtime::tokio::Context,
 ) -> impl std::future::Future<Output = ()> {
@@ -2071,34 +1845,16 @@ fn grant_composition<'a>(
             inputs: vec![],
             content: content.into(),
         };
-        let terms = hellas_sdk::execution::ExecutionTerms::Grant {
-            resource: definition.policies[0].resource,
-        };
-        let mut attempt = hellas_sdk::execution::ExecutionAttempt::open(
-            &root.join("composition-attempt"),
-            &input,
-            terms,
-        )
-        .unwrap();
-        let mut session = attempt
-            .open_grant_session(options.clone(), GrantTransport::Remote(transport.clone()))
+        let job = hellas_sdk::job::Job::from_input(0, input).unwrap();
+        let backend = hellas_sdk::Backend::grant(
+            definition.policies[0].clone(),
+            options.clone(),
+            GrantTransport::Remote(transport.clone()),
+        );
+        let result = execute(backend.executor(), &job, Default::default())
             .await
             .unwrap();
-        let result = execute(
-            hellas_sdk::execution::ExecutionSession::Grant(&mut session),
-            input,
-            terms,
-            &principal(1).1,
-            Default::default(),
-            Some(&mut attempt),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            result.live,
-            Some(hellas_sdk::execution::ExecutionResult::Grant { .. })
-        ));
-        session.shutdown().await.unwrap();
+        assert!(!result.transcript.is_empty());
     })
 }
 
@@ -2145,7 +1901,7 @@ async fn finish(case: Box<Case>) {
         &first,
     )
     .await;
-    assert_eq!(compute.calls(), 5);
+    assert_eq!(compute.calls(), 4); // Three purchases and one signed failure.
     assert_eq!(
         holdings(&devnet, owners[1].key())
             .await

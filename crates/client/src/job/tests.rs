@@ -256,10 +256,6 @@ async fn compute_folder_round_trip_preserves_assurance_and_apple_requirements() 
     let (plain, attested) = (prepare(&basic), prepare(&saved));
     assert_eq!(basic.canonical_bytes(), saved.canonical_bytes());
     assert_eq!(basic.digest(), saved.digest());
-    assert_eq!(
-        basic.input().tracking_digest(),
-        saved.input().tracking_digest()
-    );
     assert_eq!(plain.request.nonce, attested.request.nonce);
     assert_eq!(plain.input, attested.input);
     assert_eq!(attested.request.assurance, apple);
@@ -312,10 +308,6 @@ async fn saved_jobs_and_attempts_distinguish_compute_evaluators() {
     let saved = Job::load(folder.path()).await.unwrap();
     assert_eq!(saved.digest(), hip.digest());
     assert_ne!(saved.digest(), cuda.digest());
-    assert_ne!(
-        saved.input().tracking_digest(),
-        cuda.input().tracking_digest()
-    );
 }
 
 #[tokio::test]

@@ -1,8 +1,8 @@
 //! The gateway backend: every HTTP request becomes one job on the job
-//! commands' target, run by the same [`Executor`]. Admission, streamed
+//! commands' target, run by the same [`crate::execution::Executor`]. Admission, streamed
 //! output and shutdown are shared here.
 pub(crate) mod provider;
-use crate::execution::{ExecutionError, Executor};
+use crate::execution::ExecutionError;
 use crate::grant_client::GrantClientError;
 use crate::job::{Job, JobError, JobInput};
 use crate::paid_client::PaidWorkSession;
@@ -284,7 +284,7 @@ impl<E: GatewayEvent, X: std::fmt::Display + Send + 'static> Requester<E, X> {
         }
     }
     /// Reports the provider's acceptance as it happens, before any output.
-    pub(crate) fn accepted(&self) -> crate::transact::Accepted {
+    pub(crate) fn accepted(&self) -> hellas_client::work::Accepted {
         let requester = self.clone();
         Arc::new(move |provenance| {
             requester.job.accepted();
@@ -1186,7 +1186,8 @@ impl Backend {
         context: &commonware_runtime::tokio::Context,
     ) -> Result<(), crate::execution::AttemptError> {
         use crate::execution::AttemptError;
-        let result = Executor::new(self.clone())
+        let result = self
+            .executor()
             .run(
                 context,
                 job,
@@ -1245,7 +1246,6 @@ impl Backend {
                 quote: rendered_quote.take(),
                 channels: Some(&target.channels),
                 bound: observed.map(|c| c.descriptor.channel().edge().into()),
-                ..Default::default()
             },
             crate::paid_client::SessionFundingOptions::default(),
             None,
@@ -1430,13 +1430,13 @@ impl Backend {
         // A client that goes before the terminal no longer wants the result:
         // the provider cancels the job, and this request's slot is released
         // only once it has confirmed.
-        let completed = crate::execution::run_grant(
+        let completed = Box::pin(crate::execution::run_grant(
             crate::execution::SessionSource::Shared(&target.channel.session),
             request,
             policy.resource,
             (context, None, stop, requester.observers(), &proposed),
             None,
-        )
+        ))
         .await?;
         // A failed request affects routing preference. Only the channel can
         // tell us that a proposal needs recovery before the next admission.
@@ -1473,8 +1473,7 @@ fn backend_failed(error: &ExecutionError, pre_proposal: bool) -> bool {
     use hellas_channel::work_store::WorkStoreError;
     use hellas_rpc::pb::work::GrantRefusalCode;
     match error {
-        ExecutionError::Paid(error)
-        | ExecutionError::Transaction(crate::transact::TransactError::Client(error)) => matches!(
+        ExecutionError::Paid(error) => matches!(
             error,
             P::OfferUnavailable { .. }
                 | P::Query(hellas_chain::QueryError::ReadUnavailableTimeout { .. })
@@ -1694,7 +1693,6 @@ fn a_refused_request_leaves_its_backend_up() {
 #[test]
 fn unsupported_grant_and_paid_methods_report_an_incompatible_peer() {
     use crate::paid_client::PaidClientError;
-    use crate::transact::TransactError;
     use hellas_channel::work::ProposeError;
     use hellas_channel::work_handshake::SetupExchangeError;
     use hellas_client::ClientError;
@@ -1710,7 +1708,7 @@ fn unsupported_grant_and_paid_methods_report_an_incompatible_peer() {
             ProposeError::Transport(status()),
         ))
         .into(),
-        TransactError::Client(PaidClientError::Propose(ProposeError::Transport(status()))).into(),
+        PaidClientError::Propose(ProposeError::Transport(status())).into(),
     ] {
         assert!(matches!(
             gateway_error(error),
@@ -1733,12 +1731,7 @@ fn gateway_error(error: ExecutionError) -> WorkGatewayError {
             CoinOwnerError::Insufficient { .. },
         ))) => PaymentRequired.into(),
         ExecutionError::Grant(error) => grant_error(error),
-        ExecutionError::Paid(ref e)
-        | ExecutionError::Transaction(crate::transact::TransactError::Client(ref e))
-            if e.timed_out() =>
-        {
-            WorkGatewayError::Timeout(Box::new(error))
-        }
+        ExecutionError::Paid(ref e) if e.timed_out() => WorkGatewayError::Timeout(Box::new(error)),
         #[cfg(feature = "compute")]
         ExecutionError::LocalAdmission(_) => WorkGatewayBusy.into(),
         ExecutionError::Job(error) => rejected(error),

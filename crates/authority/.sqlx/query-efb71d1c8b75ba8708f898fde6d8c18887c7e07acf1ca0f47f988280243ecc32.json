@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO grant_client_channel (channel, clock, nonce)\nVALUES (?, ?, ?)\nON CONFLICT (channel) DO UPDATE SET\n    clock = excluded.clock,\n    nonce = excluded.nonce;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "efb71d1c8b75ba8708f898fde6d8c18887c7e07acf1ca0f47f988280243ecc32"
+}

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 #[derive(Args, Debug)]
 pub(crate) struct LocalArgs {
-    /// Node content configuration containing [content].
+    /// Node configuration with a `[content]` section.
     #[arg(long, value_name = "FILE")]
     pub(crate) content_config: Option<PathBuf>,
     /// Serve the file at PATH, or every file in the directory at PATH (such

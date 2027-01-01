@@ -55,12 +55,6 @@ impl Gate {
             ..Self::default()
         }
     }
-    fn controls(&self) -> FundingControls<'_> {
-        FundingControls {
-            approval: Some(self),
-            before_sign: None,
-        }
-    }
 }
 impl crate::paid_client::FundingApproval for Gate {
     fn reservation(&self, _: NetworkId, _: iroh::EndpointId) -> [u8; 16] {
@@ -211,15 +205,7 @@ fn durable_funding_retries_one_signature_and_reserves_other_providers() {
             );
             assert!(
                 owner
-                    .fund_with_approval(
-                        &chain,
-                        provider(3),
-                        200,
-                        FundingControls {
-                            approval: Some(&Deny),
-                            before_sign: None,
-                        },
-                    )
+                    .fund_with_approval(&chain, provider(3), 200, Some(&Deny),)
                     .await
                     .is_err()
             );
@@ -227,7 +213,7 @@ fn durable_funding_retries_one_signature_and_reserves_other_providers() {
             assert_eq!(waiting(&owner, 3).await, None);
             approval.pause.store(true, Ordering::SeqCst);
             {
-                let funding = owner.fund_with_approval(&chain, provider(3), 200, gate.controls());
+                let funding = owner.fund_with_approval(&chain, provider(3), 200, Some(&gate));
                 tokio::pin!(funding);
                 tokio::select! {
                     result = &mut funding => panic!("funding completed before owner approval: {result:?}"),
@@ -237,7 +223,7 @@ fn durable_funding_retries_one_signature_and_reserves_other_providers() {
             assert_eq!(waiting(&owner, 3).await, None);
             approval.pause.store(false, Ordering::SeqCst);
             {
-                let funding = owner.fund_with_approval(&chain, provider(3), 200, gate.controls());
+                let funding = owner.fund_with_approval(&chain, provider(3), 200, Some(&gate));
                 tokio::pin!(funding);
                 // The signed approval reaches durable storage before cancellation.
                 tokio::select! {
@@ -273,7 +259,7 @@ fn durable_funding_retries_one_signature_and_reserves_other_providers() {
             let gate = Gate::new(8, 200);
             let first = sealing(
                 &mut devnet,
-                owner.fund_with_approval(&chain, provider(3), 200, gate.controls()),
+                owner.fund_with_approval(&chain, provider(3), 200, Some(&gate)),
             )
             .await
             .unwrap();
@@ -287,8 +273,8 @@ fn durable_funding_retries_one_signature_and_reserves_other_providers() {
             assert_eq!(gate.recovered.load(Ordering::SeqCst), 1);
             assert_eq!(approved.reservation, Some([7; 16]));
             let (parallel_a, parallel_b) = tokio::join!(
-                owner.fund_with_approval(&chain, provider(3), 200, gate.controls()),
-                owner.fund_with_approval(&chain, provider(3), 200, gate.controls()),
+                owner.fund_with_approval(&chain, provider(3), 200, Some(&gate)),
+                owner.fund_with_approval(&chain, provider(3), 200, Some(&gate)),
             );
             assert_eq!(parallel_a.unwrap(), first);
             assert_eq!(parallel_b.unwrap(), first);
@@ -373,7 +359,7 @@ fn a_changed_quote_replaces_a_waiting_split() {
                 [(7, 200), (7, 250), (8, 250)].map(|(id, amount)| Gate::new(id, amount));
             {
                 let funding =
-                    owner.fund_with_approval(&chain, provider(3), first.amount, first.controls());
+                    owner.fund_with_approval(&chain, provider(3), first.amount, Some(&first));
                 tokio::pin!(funding);
                 tokio::select! {
                     result = &mut funding => panic!("funded before a block was sealed: {result:?}"),
@@ -394,7 +380,7 @@ fn a_changed_quote_replaces_a_waiting_split() {
             assert!(matches!(
                 sealing(
                     &mut devnet,
-                    owner.fund_with_approval(&chain, provider(3), reused.amount, reused.controls())
+                    owner.fund_with_approval(&chain, provider(3), reused.amount, Some(&reused))
                 )
                 .await,
                 Err(ClientOwnerError::Refused(_))
@@ -402,7 +388,7 @@ fn a_changed_quote_replaces_a_waiting_split() {
             assert_eq!(approval.count.load(Ordering::SeqCst), 1);
             let funding = sealing(
                 &mut devnet,
-                owner.fund_with_approval(&chain, provider(3), fresh.amount, fresh.controls()),
+                owner.fund_with_approval(&chain, provider(3), fresh.amount, Some(&fresh)),
             )
             .await
             .unwrap();
@@ -422,7 +408,7 @@ fn a_changed_quote_replaces_a_waiting_split() {
             let asked = Gate::new(9, 50);
             sealing(
                 &mut devnet,
-                owner.fund_with_approval(&chain, provider(5), 50, asked.controls()),
+                owner.fund_with_approval(&chain, provider(5), 50, Some(&asked)),
             )
             .await
             .unwrap();

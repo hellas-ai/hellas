@@ -126,7 +126,8 @@ pub use cancel::{CancelOutcome, cancel_work};
 mod stream;
 use admission::{AdmissionError, WorkAdmission, WorkPermit};
 pub use stream::{
-    PaidProgress, PaidResultStream, fetch_result_stream, grant_event_bytes, output_budget,
+    PaidProgress, PaidResultStream, fetch_prepared_result, fetch_result_stream, grant_event_bytes,
+    output_budget,
 };
 
 mod content;
@@ -180,14 +181,7 @@ use hellas_rpc::services::work::{WorkClientImpl, WorkHandler};
 
 // ── Refusals ──────────────────────────────────────────────────────────
 
-/// Why a provider did not accept a proposal.
-///
-/// Six answers, and the difference between them is what the caller may
-/// do next: two are retryable unchanged, three are permanent for these
-/// exact bytes, and one is permanent only while another job holds the
-/// channel. A caller that cannot tell them apart either gives up on a
-/// transient fault or retries an invalid proposal as a fresh paid job,
-/// and the second of those is the expensive mistake.
+/// Why a provider refused a work request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkRefusal {
     /// The provider cannot answer yet: it has not processed a finalized
@@ -201,7 +195,8 @@ pub enum WorkRefusal {
     /// Not a well-formed proposal on this channel. Permanent, and never
     /// a reason to retry as a new paid job without changing it.
     Invalid,
-    /// A different proposal already holds this key.
+    /// A different proposal holds the key, or a lookup or cancellation
+    /// found a job whose outcome is unknown.
     Conflict,
     /// Well formed, and refused by the provider's own admission state:
     /// credit exhausted, an unallocated certificate gap, or a job
@@ -345,7 +340,7 @@ impl From<WorkStoreError> for Refusal {
     }
 }
 
-/// Maps one channel-state refusal onto the wire's six answers.
+/// Maps a channel-state refusal to its wire code.
 ///
 /// Accepting a proposal reaches four of these through its two commits,
 /// and each has a test: a nested record rule, a bad client signature, a
@@ -722,7 +717,7 @@ impl PaidEndpoint {
             .map_err(|error| Refusal::new(WorkRefusal::Declined, error.to_string()))?;
         if authorization.retention.should_retain() {
             self.store
-                .reserve_retained(work_id, facts.max_spool_bytes)
+                .reserve_retained(work_id, Some(facts.max_spool_bytes))
                 .await?;
         }
         if self
@@ -1047,6 +1042,19 @@ impl PaidEndpoint {
         Ok(self.fail(work_id).await?)
     }
 
+    async fn mark_indeterminate(&mut self, work_id: Digest) -> Result<(), WorkStoreError> {
+        self.store
+            .commit(
+                ChannelRecord::JobTerminated {
+                    work_id,
+                    outcome: TerminalOutcome::Indeterminate,
+                },
+                &Secp256k1Verifier::new(),
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Release the reservation when execution or delivery failed.
     pub async fn fail(&mut self, work_id: Digest) -> Result<(), WorkStoreError> {
         self.store
@@ -1075,6 +1083,37 @@ const PROVIDER_FAULT_CODE: u32 = 1;
 /// can never be paid for, so holding the job open to its payment deadline
 /// would only keep its price reserved.
 const FAILED_RESULT_CODE: u32 = 2;
+
+impl ChannelStore {
+    /// Release reservations left by a refusal or signed failure before
+    /// deciding whether another job needs fresh funding.
+    pub async fn retire_refusals(&mut self) -> Result<(), WorkStoreError> {
+        let state = self.state();
+        let pending = state.job_book().pending_proposal();
+        let retired = state
+            .jobs_paid_by(state.side())
+            .filter(|job| match job.phase() {
+                JobPhase::HalfSigned => pending != Some(job.work_id()),
+                JobPhase::Ready => true,
+                _ => false,
+            })
+            .map(JobState::work_id)
+            .collect::<Vec<_>>();
+        for work_id in retired {
+            self.commit(
+                ChannelRecord::JobTerminated {
+                    work_id,
+                    outcome: TerminalOutcome::Failed {
+                        code: PROVIDER_FAULT_CODE,
+                    },
+                },
+                &Secp256k1Verifier::new(),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+}
 
 impl PaidEndpoint {
     /// Ends a job whose released result is a signed failure. Any other job
@@ -1603,53 +1642,16 @@ pub struct Delivery {
     pub facts: AdmissionFacts,
 }
 
-impl Delivery {
-    /// Reassemble a saved answer only for callers that need its contents.
-    pub async fn retained(
-        client: &mut impl ClientChannel,
-        ready: &ReadyChannel,
-        work: Digest,
-        input: &PreparedInvocation,
-    ) -> Result<Option<Self>, DeliverError> {
-        let (job, result) = {
-            let mut endpoint = client.client().await?;
-            bind(ready, &endpoint.store, &endpoint.signer)?;
-            let job = endpoint
-                .state()
-                .job_by_id(work)
-                .ok_or(DeliverError::NoSuchJob)?;
-            let Some(&(result, _)) = job.result() else {
-                return Ok(None);
-            };
-            let Some(job) = endpoint.load_answer(work).await? else {
-                return Ok(None);
-            };
-            (job.clone(), result)
-        };
-        let (policy, facts) = job.accepted_facts(ready.channel(), input)?;
-        if &policy != ready.invocation_policy() {
-            return Err(DeliverError::Policy);
-        }
-        let events =
-            crate::model::work::decode_transcript(&job.transcript, facts.max_spool_bytes as usize)?;
-        let output = hellas_rpc::protocol::invocation::output::decode_retained(&events)
-            .map_err(PaidWorkError::from)?;
-        Ok(Some(Self {
-            result,
-            transcript: job.transcript,
-            output,
-            facts,
-        }))
-    }
-}
-
 /// Why one delivery did not happen.
 #[derive(Debug, thiserror::Error)]
 pub enum DeliverError {
     /// No open job on this channel carries this `work_id`.
     #[error("no open job on this channel carries this work id")]
     NoSuchJob,
-    /// The retained terminal records a permanent end to this job.
+    /// The provider recorded an unpaid failure.
+    #[error("the job ended permanently as failed")]
+    Failed,
+    /// The retained terminal records another permanent end to this job.
     #[error("the job ended permanently as {outcome}")]
     Terminated {
         /// The terminal's stable diagnostic name, without backend details.
@@ -1689,7 +1691,7 @@ pub enum DeliverError {
     /// The provider refused to deliver.
     #[error("the provider refused as {refusal}: {reason}")]
     Refused {
-        /// Which of the six answers came back.
+        /// The provider's refusal code.
         refusal: WorkRefusal,
         /// The provider's diagnostic text, unchecked and uncovered by
         /// any digest.
@@ -1704,16 +1706,6 @@ pub enum DeliverError {
 }
 
 impl From<DeliverError> for Refusal {
-    /// What a provider says on the wire when it will not deliver.
-    ///
-    /// The distinction the client's orchestration turns on is
-    /// retryable-or-not. A job this channel does not have is `Declined`,
-    /// because no wait produces one. A passed deadline is permanent, a
-    /// cursor that has not caught up is the provider's own lag, and a store
-    /// that will not take the release is the provider's storage.
-    ///
-    /// The client-only arms are mapped so the match is total; a provider
-    /// never builds one, and no test claims it does.
     fn from(error: DeliverError) -> Self {
         let reason = error.to_string();
         let code = match error {
@@ -1792,7 +1784,7 @@ pub enum PaymentError {
     /// The peer refused.
     #[error("the provider refused as {refusal}: {reason}")]
     Refused {
-        /// Which of the six answers came back.
+        /// The provider's refusal code.
         refusal: WorkRefusal,
         /// The provider's diagnostic text, unchecked and uncovered by
         /// any digest.
@@ -1988,12 +1980,12 @@ impl ChannelObserver {
 /// ownership is the *channel's*, not a job's, because the cursor is the
 /// channel's — a driver naming some other digest is not a second
 /// channel, it is a second driver of this one, and
-/// [`WorkService::drive`] refuses it whatever it names.
+/// [`ChannelObserver::drive`] refuses it whatever it names.
 ///
 /// Known bound: the slot is returned by [`Drop`], which covers success,
 /// error, unwind and a dropped future, but a safe
 /// `std::mem::forget(driver)` leaks the handle and leaves the slot taken
-/// for the life of the process. Every later [`WorkService::drive`] then
+/// for the life of the process. Every later [`ChannelObserver::drive`] then
 /// answers [`EndpointError::CatchingUp`]. That is a local denial of
 /// service a caller can only do to itself, and it fails closed — no
 /// cursor moves, and no second driver of this channel appears.
@@ -2888,9 +2880,8 @@ fn work_id_bytes(bytes: &[u8]) -> Option<Digest> {
 
 /// What a client wants done, before it is an authorization.
 ///
-/// The two things a proposal actually chooses. Everything else in the
-/// authorization is derived from the channel, the policy, and this
-/// bundle by [`crate::model::work::propose_authorization`].
+/// [`crate::job::propose`] derives the authorization from this input,
+/// the channel and its policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobProposal {
     /// The inputs the job runs on.
@@ -2908,7 +2899,7 @@ pub enum ProposeError {
     /// The provider refused.
     #[error("the provider refused as {refusal}: {reason}")]
     Refused {
-        /// Which of the six answers came back.
+        /// The provider's refusal code.
         refusal: WorkRefusal,
         /// The provider's diagnostic text, unchecked and uncovered by
         /// any digest.
@@ -2927,8 +2918,8 @@ pub enum ProposeError {
         /// How far the job in flight has got.
         phase: JobPhase,
     },
-    /// A proposal is outstanding and this one is not it.
-    #[error("a different proposal is already outstanding on this channel")]
+    /// A proposal is waiting for its answer.
+    #[error("a proposal is already outstanding on this channel")]
     Conflict,
     /// A private-record rule refused the proposal.
     #[error(transparent)]
@@ -2963,16 +2954,8 @@ impl PaidEndpoint {
     /// so the nonce was never spent, and the retry proposes the same
     /// job at the same number.
     ///
-    /// A matching outstanding proposal returns its retained bytes. Use
-    /// [`Self::resume_proposal`] to retry a known job after the configured
-    /// execution policy has changed. Other proposals receive fresh nonces.
-    ///
-    /// # Errors
-    ///
-    /// [`ProposeError::JobInFlight`] once a job is past
-    /// proposal, [`ProposeError::Conflict`] when a different proposal is
-    /// outstanding, and the record, readiness, and store errors the
-    /// proposal itself raises.
+    /// A pending proposal blocks new work. Use [`Self::resume_proposal`]
+    /// with its work ID to resend it.
     async fn propose_owned(
         &mut self,
         proposal: &JobProposal,
@@ -2980,6 +2963,7 @@ impl PaidEndpoint {
             hellas_store::content::LocalStore,
             hellas_store::content::Scope,
         ),
+        request: Option<&crate::work_store::channel::request::Request>,
         cancellation: &admission::Cancellation,
         now: SystemTime,
     ) -> Result<AcceptWorkRequest, ProposeError> {
@@ -2991,33 +2975,6 @@ impl PaidEndpoint {
             .ok_or(EndpointError::NotAdmitting)?
             .clone();
         let policy = ready.invocation_policy();
-
-        let mut retry = None;
-        for job in self
-            .state()
-            .jobs_paid_by(self.state().side())
-            .filter(|job| job.phase() == JobPhase::HalfSigned)
-        {
-            let retained = *job.authorization();
-            let rebuilt = crate::job::propose(
-                self.state().channel(),
-                retained.worker,
-                policy,
-                ready.fixed_price(),
-                &proposal.prepared_input,
-                retained.proposal_nonce,
-                retained.anchor,
-            )?;
-            if rebuilt != retained {
-                continue;
-            }
-            retry = Some(job.work_id());
-            break;
-        }
-
-        if let Some(id) = retry {
-            return self.resume_proposal(id).await;
-        }
 
         if self.state().job_book().pending_proposal().is_some() {
             return Err(ProposeError::Conflict);
@@ -3049,7 +3006,7 @@ impl PaidEndpoint {
             ready.fixed_price(),
             cursor_height,
         )?;
-        let facts = crate::job::check_paid_input(
+        crate::job::check_paid_input(
             self.state().channel(),
             &authorization,
             policy,
@@ -3073,7 +3030,6 @@ impl PaidEndpoint {
                 &authorization,
                 &proposal.prepared_input,
                 policy,
-                facts,
                 content,
             )
             .await?;
@@ -3086,12 +3042,13 @@ impl PaidEndpoint {
                     .job_consent(work_id, self.state().side()),
             );
             self.store
-                .commit(
+                .commit_request(
                     ChannelRecord::JobProposed {
                         authorization,
                         client_signature: signature,
                         prepared_input: prepared_input.into(),
                     },
+                    request,
                     &Secp256k1Verifier::new(),
                 )
                 .await?;
@@ -3125,6 +3082,7 @@ impl PaidEndpoint {
         self.propose_owned(
             proposal,
             content,
+            None,
             &admission::Cancellation::new(),
             crate::test_support::current(),
         )
@@ -3287,7 +3245,7 @@ impl PaidEndpoint {
     ///
     /// [`CloseError::Store`] when a job holding a result is still open, a
     /// contest is already live, or the store refuses the record, and the
-    /// window errors [`close_start`] raises.
+    /// window errors [`crate::work_close::prepare_start`] raises.
     pub async fn prepare_close(&mut self) -> Result<Move, CloseError> {
         crate::work_close::prepare_start(&mut self.store, &self.signer).await
     }
@@ -3667,37 +3625,6 @@ where
     }
 }
 
-/// Proposes one job over a live transport and applies the answer.
-///
-/// The whole exchange, in the order the durability rule fixes: commit,
-/// send, commit. Nothing between the two commits is retried here — a
-/// transport fault leaves a durable half-signed proposal, and calling
-/// this again with the same proposal re-sends the retained bytes.
-///
-/// # Errors
-///
-/// [`ProposeError::Transport`] when the call does not complete, and
-/// whatever [`ClientService::propose`] or [`PaidEndpoint::accepted`]
-/// raises.
-pub async fn propose_work<T>(
-    transport: T,
-    endpoint: &mut ClientService,
-    proposal: &JobProposal,
-    content: &(
-        hellas_store::content::LocalStore,
-        hellas_store::content::Scope,
-    ),
-    hints: &hellas_store::content::SourceHints,
-) -> Result<Digest, ProposeError>
-where
-    T: StreamTransport + Clone + Send + Sync,
-    T::Error: std::error::Error + Send + Sync + 'static,
-    T::Stream: 'static,
-{
-    let request = endpoint.propose(proposal, content).await?;
-    content::transfer_proposal(transport, endpoint, request, content, hints).await
-}
-
 /// Ask for the answer to a retained proposal. The request names no input, so a
 /// provider that has not accepted the job refuses it.
 ///
@@ -3727,7 +3654,19 @@ where
     let response = hellas_rpc::services::work::WorkClientImpl::new(transport)
         .accept_work(request)
         .await?;
-    endpoint.client().await?.accepted(&response).await
+    // Conflict means the provider has an ending we do not know. Expired
+    // means it has neither a signature nor an ending and cannot accept now.
+    let mut client = endpoint.client().await?;
+    if let Some(Outcome::Refused(refused)) = &response.outcome
+        && WorkRefusal::from_code(refused.code) == Some(WorkRefusal::Conflict)
+    {
+        client.mark_indeterminate(work_id).await?;
+        return Err(ProposeError::Refused {
+            refusal: WorkRefusal::Conflict,
+            reason: refused.reason.clone(),
+        });
+    }
+    client.accepted(&response).await
 }
 
 /// Resend a retained proposal over a live transport and commit its answer.

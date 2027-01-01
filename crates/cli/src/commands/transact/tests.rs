@@ -1,7 +1,6 @@
 use super::*;
 use clap::Parser as _;
 use hellas_auth::ProducerSigningKey;
-use hellas_private::Durability::Crash;
 use hellas_private::StoreLocation;
 
 #[test]
@@ -81,7 +80,7 @@ fn grant_execution_requires_explicit_access_and_refuses_paid_options() {
     assert!(parse(&[]).is_ok());
     for extra in [
         &["--settle"][..],
-        &["--buy-again"],
+        &["--attempt", "0"],
         &["--max-payment-blocks", "100"],
         &["--max-close-window", "10"],
         &["--max-horizon-blocks", "10"],
@@ -145,59 +144,6 @@ async fn an_expired_command_closes_the_endpoint_it_bound() {
             .starts_with("exceeded --timeout")
     );
     assert!(endpoint.is_closed());
-}
-
-#[tokio::test]
-async fn repurchase_uses_a_new_attempt_and_missing_records_do_not_reexecute() {
-    let request = fetch_args(&[]).request().unwrap();
-    let job = Job::fetch(
-        hellas_rpc::fetch::FetchTarget::Generic,
-        20,
-        hellas_rpc::FetchContract::http().unwrap(),
-        "http".into(),
-        "request".into(),
-        serde_json::to_vec(&request).unwrap(),
-        Assurance::ProducerSigned,
-    )
-    .unwrap();
-    let root = tempfile::tempdir().unwrap();
-    let config = hellas_sdk::work_config::WorkConfig::for_chain(
-        hellas_chain::genesis::ChainProfile::known(hellas_chain::genesis::Chain::Devnet),
-        &StoreLocation::from_home(root.path(), Crash),
-    )
-    .unwrap();
-    let passkey = hellas_kernel::SoftPasskey::from_secret_scalar([1; 32]).unwrap();
-    let owner = hellas_auth::authority::PrincipalId::from_public_key(hellas_auth::PublicKey::P256(
-        passkey.party_key().to_bytes(),
-    ))
-    .unwrap();
-    let path = PaidAttemptPath::new(&config, provider().parse().unwrap(), owner, job.digest());
-    let pointer = path.as_path().with_extension("latest");
-    drop(select_attempt(&path, &job, false).await.unwrap());
-    let first = std::fs::read_to_string(&pointer).unwrap();
-    drop(select_attempt(&path, &job, false).await.unwrap());
-    assert_eq!(std::fs::read_to_string(&pointer).unwrap(), first);
-    std::fs::remove_file(&pointer).unwrap();
-    assert!(select_attempt(&path, &job, false).await.is_err());
-    std::fs::write(&pointer, &first).unwrap();
-    drop(select_attempt(&path, &job, true).await.unwrap());
-    let second = std::fs::read_to_string(&pointer).unwrap();
-    assert_ne!(first, second);
-    assert!(
-        path.as_path()
-            .parent()
-            .unwrap()
-            .join(format!("{}.{}.json", job.digest(), first))
-            .exists()
-    );
-    let second_path =
-        path.as_path()
-            .parent()
-            .unwrap()
-            .join(format!("{}.{}.json", job.digest(), second));
-    std::fs::remove_file(second_path).unwrap();
-    assert!(select_attempt(&path, &job, false).await.is_err());
-    assert_eq!(std::fs::read_to_string(&pointer).unwrap(), second);
 }
 
 fn node() -> iroh::EndpointId {
@@ -533,7 +479,6 @@ fn a_capped_response_saves_the_body_prefix_it_paid_for() {
             setup_id: hellas_channel::model::bundle::SetupId::from_bytes([1; 32]),
             settled: None,
         }),
-        live: None,
     };
     assert!(is_cut(&job, &completed));
     let directory = tempfile::tempdir().unwrap();
@@ -578,7 +523,6 @@ fn output_claims_only_provider_signature_and_job_binding() {
             setup_id: hellas_channel::model::bundle::SetupId::from_bytes([1; 32]),
             settled: None,
         }),
-        live: None,
     };
     let address = args.client.paid_provider().unwrap().address.to_string();
     let output = wording(&address, &job, &result);
@@ -762,7 +706,9 @@ fn execution_helpers_choose_payment_or_an_imported_offer() {
         assert!(parse(&["--access", "box.access"]).is_ok());
         assert!(parse(&["--access", "box.access", "--provider", &provider]).is_ok());
         assert!(parse(&["--pay", "20", "--access", "box.access"]).is_err());
-        assert!(parse(&["--access", "box.access", "--buy-again"]).is_err());
+        assert!(parse(&["--access", "box.access", "--attempt", "2"]).is_ok());
+        assert!(parse(&["--pay", "20", "--provider", &provider, "--attempt", "2"]).is_ok());
+        assert!(parse(&["--local", "--attempt", "2"]).is_err());
         // Local execution exists only in the compute build.
         assert_eq!(parse(&["--local"]).is_ok(), cfg!(feature = "compute"));
         assert!(parse(&["--local", "--access", "box.access"]).is_err());

@@ -187,16 +187,9 @@ impl AccessClient {
         let content = input.content();
         let delivery = self
             .session
-            .propose_resource(
-                self.resource,
-                prepared,
-                &content,
-                job.source_hints(),
-                None,
-                None,
-            )
+            .propose_resource(self.resource, prepared, &content, job.source_hints(), None)
             .await?;
-        let collected = delivery.collect(None, None, None).await?;
+        let collected = delivery.collect(None, None, None).await;
         let result = self.session.complete(collected).await?;
         Ok(GrantFetch { request, result })
     }

@@ -18,17 +18,16 @@ use hellas_channel::model::setup::{ReadyChannel, WorkChannelDescriptor};
 use hellas_channel::model::work::{
     PaidChannel, PrivateRecord as _, WorkAnchor, WorkAuthorization, work_id,
 };
-use hellas_channel::test_support::channel::accept_uploaded_service;
 use hellas_channel::test_support::channel::{
-    CURSOR, PRICE, SALT, advance, bundle, bundle_bytes, channel_policy, client, deadlines,
-    descriptor, descriptor_with as descriptor_with_policy, endpoint, fixed_price,
-    invocation_request, manifest, network, origin, payload_at, payment_terms, provider, signer,
-    work_policy,
+    CURSOR, PRICE, SALT, accept_uploaded_service, advance, bundle, bundle_bytes, channel_policy,
+    client, deadlines, descriptor, descriptor_with as descriptor_with_policy, endpoint,
+    fixed_price, invocation_request, manifest, network, origin, payload_at, payment_terms,
+    propose_work, provider, signer, work_policy,
 };
 use hellas_channel::test_support::context;
 use hellas_channel::work::{
     ClientChannel as _, ClientService, CloseEndpoint, EndpointError, JobProposal, PaidEndpoint,
-    ProposeError, WorkRefusal, WorkService, propose_work,
+    ProposeError, WorkRefusal, WorkService,
 };
 use hellas_channel::work_close::CloseChannel as _;
 use hellas_channel::work_store::{
@@ -448,14 +447,7 @@ async fn an_accepted_exchange_leaves_both_signatures_on_both_disks() {
     let (client_transport, server_transport) = transport_pair();
     let serving = serve(server_transport, service.clone());
 
-    let accepted = propose_work(
-        client_transport,
-        &mut endpoint,
-        &proposal(1),
-        &content,
-        &Default::default(),
-    )
-    .await;
+    let accepted = propose_work(client_transport, &mut endpoint, &proposal(1), &content).await;
     let Ok(work_id) = accepted else {
         panic!("the fixture exchange completes: {accepted:?}");
     };
@@ -517,14 +509,7 @@ async fn a_retained_compute_proposal_resumes_after_an_interrupted_preacceptance_
     let content = hellas_channel::test_support::channel::program_content().await;
     let pending_proposal = proposal(1);
     {
-        let hints = Default::default();
-        let sending = propose_work(
-            client_transport,
-            &mut endpoint,
-            &pending_proposal,
-            &content,
-            &hints,
-        );
+        let sending = propose_work(client_transport, &mut endpoint, &pending_proposal, &content);
         tokio::pin!(sending);
         async {
             tokio::select! {
@@ -803,31 +788,6 @@ async fn a_proposal_refused_before_signing_leaves_no_job() {
 }
 
 #[tokio::test]
-async fn a_repeat_proposal_returns_the_retained_request() {
-    let root = temp();
-    let mut endpoint = client_endpoint(root.path()).await;
-    let Ok(first) = endpoint
-        .propose(
-            &proposal(1),
-            &hellas_channel::test_support::channel::program_content().await,
-        )
-        .await
-    else {
-        panic!("the first proposal is built");
-    };
-    let Ok(second) = endpoint
-        .propose(
-            &proposal(1),
-            &hellas_channel::test_support::channel::program_content().await,
-        )
-        .await
-    else {
-        panic!("the same proposal is retained, not rebuilt");
-    };
-    assert_eq!(first, second, "the retained bytes come back unchanged");
-}
-
-#[tokio::test]
 async fn a_retained_proposal_survives_restart_expiry_and_policy_change() {
     let root = temp();
     let provider_root = temp();
@@ -907,45 +867,15 @@ async fn a_retained_proposal_survives_restart_expiry_and_policy_change() {
 }
 
 #[tokio::test]
-async fn a_different_proposal_waits_for_the_outstanding_reply() {
+async fn a_new_proposal_waits_for_the_outstanding_reply() {
     let root = temp();
     let mut endpoint = client_endpoint(root.path()).await;
-    let first = endpoint
-        .propose(
-            &proposal(1),
-            &hellas_channel::test_support::channel::program_content().await,
-        )
-        .await
-        .unwrap();
+    let content = hellas_channel::test_support::channel::program_content().await;
+    let first = endpoint.propose(&proposal(1), &content).await.unwrap();
     assert!(matches!(
-        endpoint
-            .propose(
-                &proposal(2),
-                &hellas_channel::test_support::channel::program_content().await
-            )
-            .await,
+        endpoint.propose(&proposal(2), &content).await,
         Err(ProposeError::Conflict)
     ));
-    assert_eq!(endpoint.client().await.unwrap().state().jobs().len(), 1);
-    assert_eq!(
-        endpoint
-            .client()
-            .await
-            .unwrap()
-            .state()
-            .proposal_nonce_high_water(hellas_kernel::Side::A),
-        1
-    );
-    assert_eq!(
-        endpoint
-            .propose(
-                &proposal(1),
-                &hellas_channel::test_support::channel::program_content().await
-            )
-            .await
-            .unwrap(),
-        first
-    );
     let provider_root = temp();
     let provider_service = provider_service(provider_root.path()).await;
     let response = accept_seeded(&provider_service, &first).await;
@@ -956,49 +886,19 @@ async fn a_different_proposal_waits_for_the_outstanding_reply() {
         .accepted(&response)
         .await
         .unwrap();
-    assert!(
-        endpoint
-            .propose(
-                &proposal(2),
-                &hellas_channel::test_support::channel::program_content().await
-            )
-            .await
-            .is_ok()
-    );
-    assert_eq!(
-        endpoint.client().await.unwrap().state().jobs().len(),
-        2,
-        "accepted executions still overlap"
-    );
-    assert_eq!(
-        endpoint
-            .client()
-            .await
-            .unwrap()
-            .state()
-            .proposal_nonce_high_water(hellas_kernel::Side::A),
-        2
-    );
-    let pending = endpoint
-        .client()
-        .await
-        .unwrap()
-        .state()
-        .job_book()
-        .pending_proposal();
+    endpoint.propose(&proposal(1), &content).await.unwrap();
+    let mut client = endpoint.client().await.unwrap();
+    let state = client.state();
+    assert_eq!(state.jobs().len(), 2, "accepted executions still overlap");
+    assert_eq!(state.proposal_nonce_high_water(hellas_kernel::Side::A), 2);
+    let pending = state.job_book().pending_proposal().unwrap();
     assert!(matches!(
-        endpoint.client().await.unwrap().accepted(&response).await,
+        client.accepted(&response).await,
         Err(ProposeError::Conflict)
     ));
     assert_eq!(
-        endpoint
-            .client()
-            .await
-            .unwrap()
-            .state()
-            .job_book()
-            .pending_proposal(),
-        pending,
+        client.state().job_book().pending_proposal(),
+        Some(pending),
         "a signed reply for another job cannot answer this exchange"
     );
 }
@@ -1007,20 +907,11 @@ async fn a_different_proposal_waits_for_the_outstanding_reply() {
 async fn a_known_refusal_releases_only_the_proposal_slot_durably() {
     let root = temp();
     let mut endpoint = client_endpoint(root.path()).await;
-    let first = endpoint
-        .propose(
-            &proposal(1),
-            &hellas_channel::test_support::channel::program_content().await,
-        )
-        .await
-        .unwrap();
+    let content = hellas_channel::test_support::channel::program_content().await;
+    let first = endpoint.propose(&proposal(1), &content).await.unwrap();
     let id = endpoint
-        .client()
+        .with_state(|state| state.job_book().pending_proposal().unwrap())
         .await
-        .unwrap()
-        .state()
-        .job_book()
-        .pending_proposal()
         .unwrap();
     let refused = AcceptWorkResponse {
         outcome: Some(Outcome::Refused(WorkRefused {
@@ -1033,67 +924,24 @@ async fn a_known_refusal_releases_only_the_proposal_slot_durably() {
         endpoint.client().await.unwrap().accepted(&refused).await,
         Err(ProposeError::Refused { .. })
     ));
-    assert_eq!(
-        endpoint
-            .client()
-            .await
-            .unwrap()
-            .state()
-            .job_book()
-            .pending_proposal(),
-        None
-    );
-    assert_eq!(
-        endpoint
-            .client()
-            .await
-            .unwrap()
-            .state()
-            .job_by_id(id)
-            .unwrap()
-            .phase(),
-        JobPhase::HalfSigned
-    );
+    endpoint
+        .with_state(|state| {
+            assert_eq!(state.job_book().pending_proposal(), None);
+            assert_eq!(state.job_by_id(id).unwrap().phase(), JobPhase::HalfSigned);
+        })
+        .await
+        .unwrap();
     close_client(&mut endpoint).await;
     drop(endpoint);
     let mut reopened = client_endpoint(root.path()).await;
-    assert_eq!(
-        reopened
-            .client()
-            .await
-            .unwrap()
-            .state()
-            .job_book()
-            .pending_proposal(),
-        None
-    );
-    assert_eq!(
-        reopened
-            .client()
-            .await
-            .unwrap()
-            .resume_proposal(id)
-            .await
-            .unwrap(),
-        first
-    );
-    assert_eq!(
-        reopened
-            .client()
-            .await
-            .unwrap()
-            .state()
-            .job_book()
-            .pending_proposal(),
-        Some(id)
-    );
+    {
+        let mut client = reopened.client().await.unwrap();
+        assert_eq!(client.state().job_book().pending_proposal(), None);
+        assert_eq!(client.resume_proposal(id).await.unwrap(), first);
+        assert_eq!(client.state().job_book().pending_proposal(), Some(id));
+    }
     assert!(matches!(
-        reopened
-            .propose(
-                &proposal(2),
-                &hellas_channel::test_support::channel::program_content().await
-            )
-            .await,
+        reopened.propose(&proposal(2), &content).await,
         Err(ProposeError::Conflict)
     ));
     reopened
@@ -1103,16 +951,11 @@ async fn a_known_refusal_releases_only_the_proposal_slot_durably() {
         .accepted(&refused)
         .await
         .unwrap_err();
-    assert!(
-        reopened
-            .propose(
-                &proposal(2),
-                &hellas_channel::test_support::channel::program_content().await
-            )
-            .await
-            .is_ok()
-    );
-    assert_eq!(reopened.client().await.unwrap().state().jobs().len(), 2);
+    reopened.propose(&proposal(1), &content).await.unwrap();
+    let client = reopened.client().await.unwrap();
+    let state = client.state();
+    assert_eq!(state.jobs().len(), 2);
+    assert_eq!(state.proposal_nonce_high_water(hellas_kernel::Side::A), 2);
 }
 
 #[tokio::test]
@@ -1294,7 +1137,7 @@ async fn a_refusal_is_read_back_as_the_refusal_it_names() {
 }
 
 #[tokio::test]
-async fn every_wire_code_reads_back_as_the_refusal_it_names() {
+async fn every_proposal_code_reads_back_as_the_refusal_it_names() {
     // A known refusal releases the proposal slot, so each code is read
     // against its own fresh proposal.
     for (code, refusal) in [
@@ -1657,7 +1500,7 @@ async fn a_crash_between_the_two_commits_co_signs_on_retry() {
     accepted_signature(&response);
 }
 
-// ── The six refusals, one at a time ───────────────────────────────────
+// ── Proposal refusals, one at a time ───────────────────────────────────
 
 #[tokio::test]
 async fn a_provider_with_no_finalized_block_is_not_ready() {
@@ -1703,7 +1546,6 @@ async fn expired_upload_returns_the_typed_refusal_and_preserves_the_signed_propo
         &mut endpoint,
         &proposal(1),
         &hellas_channel::test_support::channel::program_content().await,
-        &Default::default(),
     )
     .await;
     assert!(matches!(
@@ -2316,7 +2158,6 @@ async fn shared_client_can_follow_blocks_while_waiting_for_provider_acceptance()
             &mut client,
             &proposal(1),
             &hellas_channel::test_support::channel::program_content().await,
-            &Default::default(),
         )
         .await
     });

@@ -1314,14 +1314,11 @@ async fn an_access_bundle_shares_allowances_with_one_contact_device() {
             .unwrap()
             .to_string()
     );
-    let attempt = root.join("grant-attempt.json");
     let result_dir = root.join("grant-result");
     let args = [
         "transact",
         "--access",
         string(&bundle),
-        "--attempt",
-        string(&attempt),
         "--job",
         string(&job_dir),
         "--output",
@@ -1337,7 +1334,6 @@ async fn an_access_bundle_shares_allowances_with_one_contact_device() {
     let mut refused = args.to_vec();
     refused.extend(["--provider", &wrong_provider]);
     assert!(!host.client.output(&refused).await.status.success());
-    assert!(!attempt.exists());
     // Another device of the same principal cannot use the credential.
     let wrong = other_device.output(&args).await;
     assert!(!wrong.status.success());
@@ -1360,25 +1356,6 @@ async fn an_access_bundle_shares_allowances_with_one_contact_device() {
         assert_eq!(response["choices"][0]["message"]["content"], "hello");
         assert_eq!(host.https.calls.load(Ordering::SeqCst), 1);
     }
-    let mut changed_input = job.input().clone();
-    let hellas_sdk::job::JobInput::Fetch { request, .. } = &mut changed_input else {
-        unreachable!()
-    };
-    let mut changed_request: hellas_fetch::http::HttpFetchRequest =
-        serde_json::from_slice(request).unwrap();
-    changed_request.body_base64 = STANDARD.encode(br#"{"model":"m","messages":[],"max_tokens":7}"#);
-    *request = serde_json::to_vec(&changed_request).unwrap();
-    let changed_dir = root.join("changed-grant-job");
-    hellas_sdk::job::Job::from_input(20, changed_input)
-        .unwrap()
-        .save(&changed_dir)
-        .await
-        .unwrap();
-    let mut changed_args = args.to_vec();
-    let at = changed_args.iter().position(|arg| *arg == "--job").unwrap();
-    changed_args[at + 1] = string(&changed_dir);
-    assert!(!host.client.output(&changed_args).await.status.success());
-    assert_eq!(host.https.calls.load(Ordering::SeqCst), 1);
     host.client
         .run(&["pair", string(&bundle), "--name", "shared"])
         .await;
@@ -1403,14 +1380,22 @@ async fn an_access_bundle_shares_allowances_with_one_contact_device() {
     .await;
     gateway.stop().await;
     assert_eq!(host.https.calls.load(Ordering::SeqCst), 2);
-    let next_attempt = root.join("next-grant-attempt.json");
+    let work = || {
+        let metadata: Value =
+            serde_json::from_slice(&std::fs::read(result_dir.join("result.json")).unwrap())
+                .unwrap();
+        metadata["work"].clone()
+    };
+    let first = work();
     let mut next_args = args.to_vec();
-    let at = next_args
-        .iter()
-        .position(|arg| *arg == "--attempt")
-        .unwrap();
-    next_args[at + 1] = string(&next_attempt);
+    next_args.extend(["--attempt", "2"]);
     host.client.run(&next_args).await;
+    let second = work();
+    assert_ne!(first, second);
+    host.client.run(&next_args).await;
+    assert_eq!(work(), second);
+    host.client.run(&args).await;
+    assert_eq!(work(), first);
     assert_eq!(host.https.calls.load(Ordering::SeqCst), 3);
     host.stop().await;
 }

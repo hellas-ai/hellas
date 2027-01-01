@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO grant_client_job (\n    channel, work, authorization, selection,\n    client_signature, provider_signature\n) VALUES (?, ?, ?, ?, ?, ?)\nON CONFLICT (channel, work) DO UPDATE SET\n    provider_signature = excluded.provider_signature;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": []
+  },
+  "hash": "625e9be1ac0f91226cd239313e0319bcb9cee06265216e75ebdc17cf75b2be52"
+}

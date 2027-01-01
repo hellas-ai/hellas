@@ -387,8 +387,7 @@ enum GrantRefusalCode {
   GRANT_REFUSAL_CODE_STALE_NONCE = 27;
 }
 
-// Why a proposal was not accepted. Closed, and each value says what the
-// caller may do next.
+// Why the provider refused a work request.
 enum WorkRefusalCode {
   // Never sent. A response carrying it is malformed.
   WORK_REFUSAL_CODE_UNSPECIFIED = 0;
@@ -402,8 +401,8 @@ enum WorkRefusalCode {
   // for these bytes, and never a reason to retry as a new paid job
   // without changing them.
   WORK_REFUSAL_CODE_INVALID = 3;
-  // A different proposal already occupies this key. Permanent until the
-  // job holding it ends.
+  // A different proposal occupies this key, or a lookup or cancellation
+  // found a job whose outcome is unknown.
   WORK_REFUSAL_CODE_CONFLICT = 4;
   // Well-formed and refused by the provider's own admission state:
   // credit exhausted, an unallocated certificate gap, or a job already
@@ -421,6 +420,8 @@ message WorkStreamEvent {
     // Completion after all nonterminal envelopes in prefix frames.
     // The receiver verifies the assembled transcript against this result.
     WorkStreamTerminal terminal = 4;
+    // Paid delivery only. The job ended and costs nothing.
+    WorkEnded ended = 5;
   }
 }
 

@@ -1,8 +1,8 @@
 use super::*;
-use crate::test_support::enrollment;
+use crate::test_support::{PaidFixture, enrollment};
 use futures::StreamExt as _;
 use hellas_channel::work_store::Role;
-use hellas_kernel::{BlockHeight, Side};
+use hellas_kernel::Side;
 pub(crate) mod concurrency;
 mod offer;
 mod outcome;
@@ -197,35 +197,28 @@ async fn paid_image_burst_is_verified_and_delivered() {
 
 #[tokio::test]
 async fn a_quote_above_the_accepted_price_is_refused_before_funding() {
-    let (policy, _, _) = fetch_request(Assurance::ProducerSigned);
-    let fixture = crate::test_support::PaidFixture::on_network(policy.network);
-    let config = fixture.config.clone();
+    let fixture = PaidFixture::new();
     let provider = crate::test_support::address(SecretKey::generate().public());
     let args = PaidWorkOptions {
         content: hellas_authority::test_support::content_store(fixture.root.path()).await,
-        config,
+        config: fixture.config,
         provider,
         provider_addrs: vec![],
         assurance: Assurance::ProducerSigned,
         apple_policy: Default::default(),
-        expected_price: policy.fixed_price,
+        expected_price: fixture.policy.fixed_price,
         acceptance: Default::default(),
         timeout: Some(Duration::from_secs(30)),
         context: std::sync::Arc::new(hellas_channel::test_support::context()),
     };
-    let terms = policy.payment_terms(
-        fixture.proposal.parties(),
-        BlockHeight::new(500),
-        fixture.proposal.terms().side,
-        Side::A,
-    );
-    super::offer::check_offer(&args, &policy, &terms).unwrap();
+    let terms = fixture.proposal.terms();
+    super::offer::check_offer(&args, &fixture.policy, terms).unwrap();
     let cheaper = PaidWorkOptions {
-        expected_price: policy.fixed_price - 1,
+        expected_price: fixture.policy.fixed_price - 1,
         ..args
     };
     assert!(matches!(
-        super::offer::check_offer(&cheaper, &policy, &terms),
+        super::offer::check_offer(&cheaper, &fixture.policy, terms),
         Err(PaidClientError::PriceAbove { .. })
     ));
 }
@@ -384,94 +377,22 @@ async fn both_paid_connections_open_before_disclosure_and_refuse_wrong_assurance
     .await;
 }
 
-fn fetch_events(
-    assurance: Assurance,
-    retention: hellas_rpc::Retention,
-) -> Vec<hellas_rpc::InputEventEnvelope> {
-    hellas_rpc::fetch::build_input_events_with_retention(
+fn fetch_job() -> crate::job::Job {
+    crate::job::Job::fetch(
         hellas_rpc::fetch::FetchTarget::Generic,
-        "openai",
-        "responses",
-        crate::test_support::BODY,
-        hellas_rpc::FetchContract::http().unwrap().manifest_id(),
-        assurance,
-        &ProducerSigningKey::from_secret_bytes([7; 32]).unwrap(),
-        retention,
+        crate::test_support::PRICE,
+        hellas_rpc::FetchContract::http().unwrap(),
+        "openai".into(),
+        "responses".into(),
+        crate::test_support::BODY.to_vec(),
+        Assurance::ProducerSigned,
     )
     .unwrap()
 }
 
-fn fetch_request(assurance: Assurance) -> (ProviderChannelPolicy, PreparedInvocation, PublicKey) {
-    use hellas_channel::model::work::PaidChannelPolicy;
-    let invocation_policy = crate::test_support::work_policy();
-    let prepared = hellas_rpc::protocol::invocation::fetch::prepare(
-        &fetch_events(assurance, hellas_rpc::Retention::Ephemeral),
-        &hellas_rpc::FetchContract::http().unwrap(),
-        ProducerSigningKey::from_secret_bytes([2; 32])
-            .unwrap()
-            .public_key(),
-        invocation_policy.canonical_bytes().unwrap(),
-        [1; 32],
-    )
-    .unwrap();
-    let policy = ProviderChannelPolicy {
-        timing: hellas_channel::test_support::channel::TEST_TIMING,
-        fixed_price: fixed_price(),
-        network: hellas_kernel::NetworkId::new("paid-client-test").unwrap(),
-        policy_salt: [8; 32],
-        channel_policy: PaidChannelPolicy::one_way(40, 40),
-        invocation_policy,
-    };
-    let caller = ProducerSigningKey::from_secret_bytes([7; 32])
-        .unwrap()
-        .public_key();
-    (policy, prepared, caller)
-}
-
-#[test]
-fn fetch_preflight_requires_matching_trust_caller_and_ephemeral_retention() {
-    use hellas_rpc::Retention;
-    let (policy, prepared, caller) = fetch_request(Assurance::AppleAppAttest);
-    assert!(
-        check_request(&policy, &prepared, Assurance::ProducerSigned, caller)
-            .unwrap_err()
-            .to_string()
-            .contains("requires stronger assurance")
-    );
-    check_request(&policy, &prepared, Assurance::AppleAppAttest, caller).unwrap();
-    let other = ProducerSigningKey::from_secret_bytes([9; 32])
-        .unwrap()
-        .public_key();
-    assert!(
-        check_request(&policy, &prepared, Assurance::AppleAppAttest, other)
-            .unwrap_err()
-            .to_string()
-            .contains("differs from its invocation")
-    );
-    let (policy, prepared, caller) = fetch_request(Assurance::ProducerSigned);
-    check_request(&policy, &prepared, Assurance::AppleAppAttest, caller).unwrap();
-    assert_eq!(prepared.request.assurance, Assurance::ProducerSigned);
-    assert!(
-        hellas_rpc::protocol::invocation::fetch::prepare(
-            &fetch_events(Assurance::ProducerSigned, Retention::Retain),
-            &hellas_rpc::FetchContract::http().unwrap(),
-            caller,
-            policy.invocation_policy.canonical_bytes().unwrap(),
-            [1; 32],
-        )
-        .unwrap_err()
-        .to_string()
-        .contains("ephemeral")
-    );
-}
-
-fn fixed_price() -> u64 {
-    10
-}
-
 #[test]
 fn client_checks_live_owner_and_own_payout_before_countersigning() {
-    use crate::test_support::{PaidFixture, signer};
+    use crate::test_support::signer;
     use hellas_auth::test_support::actors::{FRIEND, ROOT};
     use hellas_channel::model::bundle::ChannelSetup;
     use hellas_kernel::{Key, Parties, PartyKeys};
@@ -518,8 +439,7 @@ async fn gateway_keeps_each_requests_quote_until_session_open() {
     use hellas_gateway::{WorkExecutionBackend, WorkFetchRequest, WorkGatewayError};
     use hellas_rpc::pb::work::{Quote, RequestOfferResponse, request_offer_response};
     use hellas_rpc::services::work_setup::{Open, RequestOffer, WorkSetup};
-    let (policy, _, _) = fetch_request(Assurance::ProducerSigned);
-    let fixture = crate::test_support::PaidFixture::on_network(policy.network);
+    let fixture = PaidFixture::new();
     let server = Endpoint::builder(presets::Minimal)
         .alpns(vec![WorkSetup::ALPN.as_bytes().to_vec()])
         .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
@@ -532,7 +452,7 @@ async fn gateway_keeps_each_requests_quote_until_session_open() {
     let address = hellas_client::ProviderAddress::of(&bundle).unwrap();
     let serving = tokio::spawn({
         let server = server.clone();
-        let policy = policy.clone();
+        let policy = fixture.policy.clone();
         async move {
             let connection = server.accept().await.unwrap().await.unwrap();
             let transport = IrohTransport::new(connection);
@@ -617,7 +537,7 @@ async fn gateway_keeps_each_requests_quote_until_session_open() {
         provider_addrs: server.bound_sockets().to_vec(),
         assurance: Assurance::ProducerSigned,
         apple_policy: Default::default(),
-        expected_price: policy.fixed_price,
+        expected_price: fixture.policy.fixed_price,
         acceptance: hellas_channel::model::acceptance::TermsAcceptance {
             // The fixture chain seals far faster than a watcher polls.
             min_response_wait: Duration::ZERO,
@@ -649,7 +569,7 @@ async fn gateway_keeps_each_requests_quote_until_session_open() {
         hellas_channel::test_support::context(),
     );
     let jobs = [crate::test_support::job(), crate::test_support::job()];
-    let first_bound = policy.invocation_policy.limits.step_bound();
+    let first_bound = fixture.policy.invocation_policy.limits.step_bound();
     for (job, bound) in jobs.iter().zip([first_bound, first_bound + 1]) {
         assert_eq!(gateway.max_steps("paid", job).await.unwrap(), Some(bound));
     }

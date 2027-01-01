@@ -18,13 +18,11 @@ pub use error::PaidClientError;
 pub use funding::{RecoveredFundingChannel, recover_funding_channels};
 pub(crate) use offer::request_quote;
 pub use offer::{PaidQuote, request_paid_quote};
-#[cfg(test)]
-pub(crate) use settlement::RECORDED_ENROLLMENT;
+pub(crate) use settlement::recover_close;
 pub use settlement::{
     FinalizedChannelSettlement, RetainedSettlementChannel, channel_is_settled,
     finalized_channel_settlement, retained_settlement_channels, settle_channel,
 };
-pub(crate) use settlement::{recover_close, settle_attempt};
 type Result<T, E = PaidClientError> = std::result::Result<T, E>;
 use crate::client_owner::ClientOwner;
 use hellas_auth::Digest;
@@ -33,14 +31,15 @@ use hellas_chain::{FinalizedWorkView as _, WorkBlocks, WorkChannelQuery};
 use hellas_channel::model::acceptance::ChainNotReady;
 use hellas_channel::model::offer::SignedPaidOffer;
 use hellas_channel::model::setup::{ProviderChannelPolicy, ReadyChannel, WorkChannelDescriptor};
-use hellas_channel::model::work::{WorkResultOutcome, work_content};
+use hellas_channel::model::work::WorkResultOutcome;
 use hellas_channel::work::{
     CancelOutcome, ChannelObserver, ClientChannel as _, ClientService, DeliverError, JobProposal,
-    PaidEndpoint, PaymentError, ProposeError, cancel_work, look_up_acceptance, propose_work,
+    PaidEndpoint, PaymentError, ProposeError, cancel_work, look_up_acceptance,
     resume_work_proposal,
 };
 use hellas_channel::work_handshake::SetupExchangeError;
 use hellas_channel::work_open::{FinalizedSetup, SetupAdvance, SetupQuery};
+use hellas_channel::work_store::channel::request::Request;
 use hellas_channel::work_store::{Channel, JobPhase, JobState};
 use hellas_channel::work_store::{SetupDriver, SetupOrigin, SetupResources, SetupState};
 use hellas_client::grant::link::WorkLink as ProviderDialer;
@@ -49,7 +48,6 @@ use hellas_kernel::{EdgeId, Funding, Secp256k1Signer, Secp256k1Verifier};
 use hellas_rpc::pb::work::ExchangeSetupRequest;
 use hellas_rpc::protocol::invocation::PreparedInvocation;
 use hellas_rpc::services::work_setup::WorkSetupClientImpl;
-use hellas_store::content::{LocalStore, Scope};
 use hellas_wire::ServiceMarker;
 #[cfg(test)]
 use hellas_wire::iroh::IrohTransport;
@@ -316,21 +314,16 @@ fn funded_value(opening: &SetupState, origin: SetupOrigin) -> Result<u64> {
 /// A paid result authenticated against its channel and caller input.
 pub struct PaidWorkResult {
     pub setup_id: SetupId,
-    pub edge: EdgeId,
     pub channel_id: hellas_auth::Digest,
     pub transcript: Vec<u8>,
     pub output: hellas_rpc::protocol::invocation::output::InvocationOutput,
     pub work_id: hellas_auth::Digest,
-    /// Provider co-signature over the accepted work identity.
-    pub acceptance_signature: hellas_kernel::Sig,
-    pub credited_cumulative: u64,
     pub job_price: u64,
     /// Whether the outcome classifier makes this result payable. An unpaid
     /// result still carries the provider-signed response, such as a vendor's
     /// error.
     pub payable: bool,
     pub provider_key: hellas_auth::PublicKey,
-    pub input: hellas_rpc::InputCommitment,
 }
 
 /// A funded channel. Its owner sends one proposal and one payment at a time;
@@ -340,7 +333,6 @@ pub struct PaidWorkSession {
     args: PaidWorkOptions,
     descriptor: WorkChannelDescriptor,
     setup_id: SetupId,
-    policy: ProviderChannelPolicy,
     dialer: Arc<ProviderDialer>,
     client: ClientService,
     observer: Option<SessionObserver>,
@@ -642,7 +634,7 @@ async fn observation_source(
     crate::client_chain::connect_at(config, context, deadline, floor).await
 }
 
-async fn check_payment_window(client: &ClientService, work_id: hellas_auth::Digest) -> Result<()> {
+async fn check_payment_window(client: &ClientService, work_id: hellas_auth::Digest) -> Result<u64> {
     client
         .with_state(|state| {
             let job = state
@@ -657,7 +649,7 @@ async fn check_payment_window(client: &ClientService, work_id: hellas_auth::Dige
             {
                 Err(PaidClientError::PaymentExpired)
             } else {
-                Ok(())
+                Ok(job.authorization().price)
             }
         })
         .await?
@@ -670,7 +662,6 @@ pub(crate) struct OpenIntent<'a> {
     pub(crate) bound: Option<SetupId>,
     pub(crate) quote: Option<PaidQuote>,
     pub(crate) channels: Option<&'a Arc<ProviderChannels>>,
-    pub(crate) before_open: Option<crate::client_owner::FundingBinding<'a>>,
 }
 
 /// Admission mode for session opening. Retained opening cannot fund a channel.
@@ -685,17 +676,6 @@ impl PaidWorkSession {
         match &self.observer {
             Some(SessionObserver::Daemon(channel)) => Some(channel.clone()),
             _ => None,
-        }
-    }
-
-    pub(crate) fn config(&self) -> &WorkConfig {
-        &self.args.config
-    }
-
-    pub(crate) fn execution_target(&self) -> crate::execution::ExecutionTarget {
-        crate::execution::ExecutionTarget {
-            network: self.args.config.network(),
-            provider: self.args.provider,
         }
     }
 
@@ -730,9 +710,7 @@ impl PaidWorkSession {
     }
 
     /// `args` and `dialer` already carry what the job requires of a provider.
-    /// `before_open` runs after selected-policy admission and application
-    /// reservation, so a refusal there leaves no signature and no reservation
-    /// behind. The earlier of the caller's deadline and the session's
+    /// The earlier of the caller's deadline and the session's
     /// `timeout` (or [`OPEN_TIMEOUT`] without one) is the one deadline of the
     /// whole open: every stage, from source selection to the initial
     /// observation, shares it. Its expiry is what the open was waiting for
@@ -813,10 +791,10 @@ impl PaidWorkSession {
                 .await?;
             (SessionSetup::Selected(setup), signed)
         };
-        let policy = signed.offer().policy.clone();
-        offer::check_offer(&args, &policy, signed.offer().proposal.terms())?;
+        let policy = &signed.offer().policy;
+        offer::check_offer(&args, policy, signed.offer().proposal.terms())?;
         if let Some(job) = intent.job.as_deref() {
-            job.check_policy(&policy)?;
+            job.check_policy(policy)?;
         }
         check_client_party(
             &signed.offer().proposal,
@@ -833,9 +811,6 @@ impl PaidWorkSession {
             .statement
             .root_kind
             .assurance();
-        if let Some(bind) = intent.before_open.take() {
-            bind()?;
-        }
         let bundle = &signed.offer().proposal;
 
         dialer.require_producer(hellas_auth::PublicKey::Secp256k1(
@@ -850,7 +825,6 @@ impl PaidWorkSession {
             args: args.clone(),
             descriptor: channel.descriptor.clone(),
             setup_id,
-            policy: policy.clone(),
             dialer: Arc::clone(&dialer),
             client,
             observer: Some(SessionObserver::Daemon(channel)),
@@ -919,15 +893,10 @@ impl PaidWorkSession {
             args,
             descriptor,
             setup_id,
-            policy,
             dialer,
             client,
             observer: Some(SessionObserver::Owned(observer)),
         })
-    }
-
-    pub(crate) fn context(&self) -> &Arc<commonware_runtime::tokio::Context> {
-        &self.args.context
     }
 
     /// Identifies this channel's retained setup for settlement recovery.
@@ -961,26 +930,51 @@ impl PaidWorkSession {
         &self.descriptor
     }
 
-    /// Finish an existing verified payment obligation only. This path never
-    /// proposes work, uploads input, or invokes the provider's backend.
-    pub(crate) async fn recover_verified_payment(
-        &mut self,
-        work: hellas_auth::Digest,
-    ) -> Result<bool> {
-        let payable = self
-            .client
+    fn prepare(
+        &self,
+        job: &crate::job::Job,
+        signer: &hellas_auth::ProducerSigningKey,
+        nonce: u64,
+    ) -> Result<PreparedInvocation> {
+        job.check_price(self.descriptor.fixed_price())?;
+        self.check_job_trust(job)?;
+        let channel = self.descriptor.channel();
+        Ok(job.input().prepare_for(
+            &job.manifest(),
+            signer,
+            job.purchase_nonce(channel.id(), nonce),
+            hellas_auth::PublicKey::Secp256k1(channel.signer(hellas_kernel::Side::B).to_bytes()),
+            self.descriptor.invocation_policy(),
+            true,
+            self.provider_assurance,
+        )?)
+    }
+
+    pub(crate) async fn resume(
+        &self,
+        work: Digest,
+        job: &crate::job::Job,
+        signer: &hellas_auth::ProducerSigningKey,
+    ) -> Result<PaidDelivery> {
+        let nonce = self
             .with_state(|state| {
-                !state.signatures_frozen()
-                    && state
-                        .job_by_id(work)
-                        .is_some_and(|job| job.phase() == JobPhase::Verified)
+                state
+                    .job_by_id(work)
+                    .map(|j| j.authorization().proposal_nonce)
             })
-            .await?;
-        if !payable {
-            return Ok(false);
+            .await?
+            .ok_or(PaidClientError::MissingState("accepted job"))?;
+        let prepared = self.prepare(job, signer, nonce)?;
+        let ready = fresh_readiness(&self.args, &self.client).await?;
+        Ok(PaidDelivery::new(self, ready, work, prepared))
+    }
+
+    pub(crate) async fn resend_payment(&self) -> Result<()> {
+        let work = self.client.clone().client().await?.unacknowledged_payment();
+        if let Some(work) = work {
+            self.pay_work(work).await?;
         }
-        self.pay_work(work).await?;
-        Ok(true)
+        Ok(())
     }
 
     /// Signs a proposal for `job` and does not send it.
@@ -988,41 +982,25 @@ impl PaidWorkSession {
         &self,
         job: &crate::job::Job,
         signer: &hellas_auth::ProducerSigningKey,
-        purchase: Option<&mut crate::transact::Purchase>,
-    ) -> std::result::Result<PaidDelivery, crate::transact::TransactError> {
-        let quoted = self.descriptor.fixed_price();
-        if quoted != job.price() {
-            return Err(crate::transact::TransactError::Price {
-                quoted,
-                requested: job.price(),
-            });
-        }
-        let (nonce, prepared) =
-            crate::transact::prepare(self, job, signer, false, purchase.as_deref()).await?;
-        if let Some(purchase) = purchase {
-            purchase.begin(
-                self.descriptor.channel().id(),
-                self.setup_id,
-                nonce,
-                prepared.request.commitment()?.digest(),
-            )?;
-        }
-        self.check_prepared(&prepared)?;
+        request: Option<Arc<Request>>,
+    ) -> Result<PaidDelivery> {
+        let nonce = self
+            .with_state(|state| state.proposal_nonce_high_water(state.side()) + 1)
+            .await?;
+        let prepared = self.prepare(job, signer, nonce)?;
         let mut client = self.client.clone();
         let ready = fresh_readiness(&self.args, &client).await?;
         // An unreachable provider leaves nothing signed.
-        self.dialer.work().await.map_err(PaidClientError::from)?;
+        self.dialer.work().await?;
         let proposal = JobProposal {
             prepared_input: prepared,
         };
         client
-            .propose(&proposal, &job.content())
-            .await
-            .map_err(PaidClientError::from)?;
+            .propose_for(&proposal, &job.content(), request)
+            .await?;
         let work_id = client
             .with_state(|state| state.job_book().pending_proposal())
-            .await
-            .map_err(PaidClientError::from)?
+            .await?
             .ok_or(PaidClientError::MissingState("signed proposal"))?;
         Ok(PaidDelivery::new(
             self,
@@ -1059,21 +1037,7 @@ impl PaidWorkSession {
         Ok(open == Some(true) && !unpayable)
     }
 
-    fn check_prepared(&self, prepared: &PreparedInvocation) -> Result<()> {
-        check_request(
-            &self.policy,
-            prepared,
-            self.provider_assurance,
-            hellas_auth::PublicKey::Secp256k1(
-                self.descriptor
-                    .channel()
-                    .signer(hellas_kernel::Side::A)
-                    .to_bytes(),
-            ),
-        )
-    }
-
-    pub(crate) fn check_job_trust(&self, job: &crate::job::Job) -> Result<()> {
+    fn check_job_trust(&self, job: &crate::job::Job) -> Result<()> {
         let (assurance, policy) =
             job.required_trust(self.args.assurance, &self.args.apple_policy)?;
         if assurance > self.provider_assurance || policy != self.args.apple_policy {
@@ -1088,7 +1052,7 @@ impl PaidWorkSession {
         self.provider_assurance
     }
 
-    pub(crate) async fn pay_work(&self, work: Digest) -> Result<u64> {
+    pub(crate) async fn pay_work(&self, work: Digest) -> Result<()> {
         let channel = self.managed_channel();
         let _turn = match &channel {
             Some(channel) => Some(channel.payments.lock().await),
@@ -1100,12 +1064,13 @@ impl PaidWorkSession {
         {
             channel.unpayable.store(true, Ordering::Relaxed);
         }
-        Ok(paid?)
+        paid?;
+        Ok(())
     }
 
-    pub(crate) async fn pay(&self, mut result: PaidWorkResult) -> Result<PaidWorkResult> {
+    pub(crate) async fn pay(&self, result: PaidWorkResult) -> Result<PaidWorkResult> {
         if result.payable {
-            result.credited_cumulative = self.pay_work(result.work_id).await?;
+            self.pay_work(result.work_id).await?;
         }
         Ok(result)
     }
@@ -1116,21 +1081,6 @@ impl PaidWorkSession {
         read: impl FnOnce(&hellas_channel::work_store::Channel) -> R,
     ) -> Result<R> {
         Ok(self.client.with_state(read).await?)
-    }
-
-    /// Runs a caller-supplied request, resuming a matching active job if present.
-    pub async fn run(
-        &mut self,
-        prepared: PreparedInvocation,
-        content: &(LocalStore, Scope),
-        progress: Option<hellas_channel::work::PaidProgress>,
-    ) -> Result<PaidWorkResult> {
-        Box::pin(async {
-            self.answer_pending().await?;
-            self.run_prepared(prepared, content, &Default::default(), progress, None)
-                .await
-        })
-        .await
     }
 
     /// Asks the provider to stop `work`, and pays when the worker had started.
@@ -1165,7 +1115,8 @@ impl PaidWorkSession {
             self.pay_work(work).await?;
             return Ok(());
         }
-        if self.cancel_job(work).await? {
+        let numbered = Request::pending(&self.args.config.database, work).await?;
+        if !numbered && self.cancel_job(work).await? {
             return Ok(());
         }
         let input = {
@@ -1177,7 +1128,10 @@ impl PaidWorkSession {
                 .ok_or(PaidClientError::MissingState("accepted job"))?;
             if job.prepared_input().is_empty() {
                 // A Fetch input is gone after a restart.
-                return Ok(endpoint.fail(work).await?);
+                if !numbered {
+                    endpoint.fail(work).await?;
+                }
+                return Ok(());
             }
             job.prepared_input.clone()
         };
@@ -1195,21 +1149,6 @@ impl PaidWorkSession {
             Err(error) => return Err(error),
         }
         Ok(())
-    }
-
-    pub(crate) async fn run_prepared(
-        &mut self,
-        prepared: PreparedInvocation,
-        content: &(LocalStore, Scope),
-        hints: &hellas_store::content::SourceHints,
-        progress: Option<hellas_channel::work::PaidProgress>,
-        accepted: Option<crate::transact::Accepted>,
-    ) -> Result<PaidWorkResult> {
-        self.check_prepared(&prepared)?;
-        let delivery = propose_paid_job(self, prepared, content, hints).await?;
-        delivery.accepted(accepted.as_ref());
-        self.pay(delivery.collect(progress.as_ref(), None).await?)
-            .await
     }
 }
 
@@ -1247,60 +1186,6 @@ pub(crate) fn may_pass(error: &PaidClientError) -> bool {
         | PaidClientError::Propose(ProposeError::Refused { refusal, .. }) => refusal.is_retryable(),
         _ => false,
     }
-}
-
-async fn propose_paid_job(
-    session: &PaidWorkSession,
-    prepared: PreparedInvocation,
-    content: &(LocalStore, Scope),
-    hints: &hellas_store::content::SourceHints,
-) -> Result<PaidDelivery> {
-    let client = &mut session.client.clone();
-    let dialer = &session.dialer;
-    let ready = fresh_readiness(&session.args, client).await?;
-    let input = work_content(hellas_rpc::ContentRef::for_bytes(
-        &prepared.canonical_bytes()?,
-    ));
-    let existing = client
-        .with_state(|state| {
-            let current = state.cursor().0;
-            let mut matches = state.jobs_paid_by(state.side()).filter(|job| {
-                job.authorization().input_content == input
-                    && state
-                        .channel()
-                        .deadlines(job.authorization())
-                        .is_ok_and(|d| {
-                            d.payment.get() >= current
-                                && (job.phase() != JobPhase::HalfSigned
-                                    || d.acceptance.get() >= current)
-                        })
-            });
-            let first = matches.next().map(|job| (job.work_id(), job.phase()));
-            if matches.next().is_some() {
-                return Err(PaidClientError::AmbiguousRecovery);
-            }
-            Ok(first)
-        })
-        .await??;
-    if let Some((work, _)) = existing {
-        client.restore_input(work, &ready, &prepared).await?;
-    }
-    let proposal = JobProposal {
-        prepared_input: prepared,
-    };
-    let work_id = match existing {
-        Some((work_id, JobPhase::HalfSigned)) => {
-            resume_work_proposal(dialer.work().await?, client, work_id, content, hints).await?
-        }
-        Some((work_id, _)) => work_id,
-        None => propose_work(dialer.work().await?, client, &proposal, content, hints).await?,
-    };
-    Ok(PaidDelivery::new(
-        session,
-        ready,
-        work_id,
-        proposal.prepared_input,
-    ))
 }
 
 pub(crate) struct PaidDelivery {
@@ -1347,7 +1232,7 @@ impl PaidDelivery {
     }
 
     // Acceptance spends request quota even if the caller has already gone.
-    pub(crate) fn accepted(&self, accepted: Option<&crate::transact::Accepted>) {
+    pub(crate) fn accepted(&self, accepted: Option<&hellas_client::work::Accepted>) {
         if let Some(accepted) = accepted {
             accepted(hellas_rpc::provenance::ExecutionProvenance {
                 commitment_id: *self.work_id.as_bytes(),
@@ -1378,60 +1263,40 @@ impl PaidDelivery {
         } = self;
         let client = &mut client;
         let ready = &ready;
-        let delivery = if let Some(saved) =
-            hellas_channel::work::Delivery::retained(client, ready, work_id, &prepared).await?
+        let delivery = hellas_channel::work::fetch_prepared_result(
+            dialer.work().await?,
+            client,
+            ready,
+            work_id,
+            &prepared,
+            |event| {
+                if let Some(progress) = progress {
+                    progress(event.clone()).map_err(|error| {
+                        hellas_channel::model::work::PaidWorkError::Transcript(error.to_string())
+                    })?;
+                }
+                Ok(())
+            },
+        )
+        .await;
+        if ready.channel().payment_terms().side[hellas_kernel::Side::B.index()]
+            .penalty
+            .violation
+            > 0
+            && let Err(error) =
+                file_retained_violation(&context, client, &chain_config, ready.channel(), work_id)
+                    .await
         {
-            saved
-        } else {
-            let delivery = hellas_channel::work::fetch_result_stream(
-                dialer.work().await?,
-                client,
-                ready,
-                work_id,
-                |event| {
-                    if let Some(progress) = progress {
-                        progress(event.clone()).map_err(|error| {
-                            hellas_channel::model::work::PaidWorkError::Transcript(
-                                error.to_string(),
-                            )
-                        })?;
-                    }
-                    Ok(())
-                },
-            )
-            .await;
-            if ready.channel().payment_terms().side[hellas_kernel::Side::B.index()]
-                .penalty
-                .violation
-                > 0
-                && let Err(error) = file_retained_violation(
-                    &context,
-                    client,
-                    &chain_config,
-                    ready.channel(),
-                    work_id,
-                )
-                .await
-            {
-                tracing::warn!(%work_id, %error, "paid violation evidence remains available for filing");
-            }
-            let delivery = delivery?;
-            check_payment_window(client, work_id).await?;
-            delivery
-        };
+            tracing::warn!(%work_id, %error, "paid violation evidence remains available for filing");
+        }
+        let delivery = delivery?;
+        let job_price = check_payment_window(client, work_id).await?;
         let hellas_channel::work::Delivery {
             result,
             transcript,
             output,
             facts,
         } = delivery;
-        let (acceptance_signature, job_price) = client
-            .with_state(|state| {
-                let job = state.job_by_id(work_id)?;
-                Some((job.provider_signature()?, job.authorization().price))
-            })
-            .await?
-            .ok_or(PaidClientError::MissingState("delivered result"))?;
         if let Some(observe) = observe {
             observe(ready.invocation_policy(), facts, &output);
         }
@@ -1450,19 +1315,15 @@ impl PaidDelivery {
         }
         Ok(PaidWorkResult {
             setup_id,
-            edge: ready.channel().edge(),
             channel_id: ready.channel().id(),
             work_id,
-            acceptance_signature,
             job_price,
-            credited_cumulative: 0,
             payable,
             transcript: transcript.into(),
             output,
             provider_key: hellas_auth::PublicKey::Secp256k1(
                 ready.channel().signer(hellas_kernel::Side::B).to_bytes(),
             ),
-            input: prepared.request.input_commitment()?,
         })
     }
 }
@@ -1521,21 +1382,6 @@ async fn submit_retained_violation(
             return Err(CatchUpError::from(BlockSourceError::new(outcome.to_string())).into());
         }
     }
-    Ok(())
-}
-
-pub(crate) fn check_request(
-    policy: &ProviderChannelPolicy,
-    prepared: &PreparedInvocation,
-    provider_assurance: hellas_rpc::Assurance,
-    caller: hellas_auth::PublicKey,
-) -> Result<()> {
-    if prepared.request.assurance > provider_assurance {
-        return Err(PaidClientError::InputMismatch(
-            "input requires stronger assurance than the provider supplies",
-        ));
-    }
-    policy.invocation_policy.admit(prepared, &caller)?;
     Ok(())
 }
 
@@ -1645,10 +1491,7 @@ impl OpenIntent<'_> {
                         owner,
                         &remote,
                         quote,
-                        crate::client_owner::FundingControls {
-                            approval: funding.approval.as_deref(),
-                            before_sign: self.before_open.take(),
-                        },
+                        funding.approval.as_deref(),
                         open,
                     ))
                     .await?;

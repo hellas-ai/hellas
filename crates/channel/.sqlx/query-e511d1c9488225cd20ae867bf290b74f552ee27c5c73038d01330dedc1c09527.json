@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE buyer_request SET transcript = ?, outcome = ?\nWHERE work = ? AND outcome IS NULL\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "e511d1c9488225cd20ae867bf290b74f552ee27c5c73038d01330dedc1c09527"
+}

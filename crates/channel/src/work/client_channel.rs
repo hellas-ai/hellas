@@ -54,6 +54,18 @@ impl ClientService {
             hellas_store::content::Scope,
         ),
     ) -> Result<AcceptWorkRequest, ProposeError> {
+        self.propose_for(proposal, content, None).await
+    }
+
+    pub async fn propose_for(
+        &mut self,
+        proposal: &JobProposal,
+        content: &(
+            hellas_store::content::LocalStore,
+            hellas_store::content::Scope,
+        ),
+        request: Option<Arc<crate::work_store::channel::request::Request>>,
+    ) -> Result<AcceptWorkRequest, ProposeError> {
         let mut endpoint = self.worker.endpoint.settled_owned().await?;
         let cancellation = admission::Cancellation::new();
         let mut guard = admission::CancelOnFailure(vec![cancellation.clone()]);
@@ -62,7 +74,7 @@ impl ClientService {
         let now = self.worker.context.current();
         let result = tokio::spawn(async move {
             endpoint
-                .propose_owned(&proposal, &content, &cancellation, now)
+                .propose_owned(&proposal, &content, request.as_deref(), &cancellation, now)
                 .await
         })
         .await
@@ -83,29 +95,6 @@ impl ClientService {
         read: impl FnOnce(&Channel) -> R,
     ) -> Result<R, EndpointError> {
         self.worker.with_state(read).await
-    }
-
-    /// Supply the original caller input when the store retained only accounting.
-    /// Policy and the existing signed authorization are checked before it is
-    /// restored in memory. This neither accepts work nor writes payloads.
-    pub async fn restore_input(
-        &mut self,
-        work_id: Digest,
-        ready: &ReadyChannel,
-        input: &hellas_rpc::protocol::invocation::PreparedInvocation,
-    ) -> Result<(), DeliverError> {
-        let mut endpoint = self.worker.endpoint().await?;
-        bind(ready, &endpoint.store, &endpoint.signer)?;
-        let job = endpoint
-            .state()
-            .job_by_id(work_id)
-            .ok_or(DeliverError::NoSuchJob)?;
-        job.accepted_facts(ready.channel(), input)?;
-        endpoint.store.restore_client_input(
-            work_id,
-            input.canonical_bytes().map_err(PaidWorkError::from)?,
-        )?;
-        Ok(())
     }
 
     /// Checks the observer's current admission decision locally.
@@ -218,30 +207,15 @@ mod proposal_tests {
         let input = fixture::bundle(1);
         let bytes = input.canonical_bytes().unwrap();
         let root_bytes = fixture::environment().canonical_bytes().unwrap();
-        let authorization = crate::job::propose(
-            ready.channel(),
-            hellas_kernel::Side::B,
-            ready.invocation_policy(),
-            ready.fixed_price(),
-            &input,
-            1,
-            fixture::anchor_at(fixture::CURSOR),
-        )
-        .unwrap();
-        let facts = crate::job::check_paid_input(
-            ready.channel(),
-            &authorization,
-            ready.invocation_policy(),
-            &input,
-        )
-        .unwrap();
         let closure = vec![
             ContentRef::for_bytes(&bytes),
             ContentRef::for_bytes(&root_bytes),
         ];
         let capacity = closure.iter().map(|object| object.bytes()).sum::<u64>()
-            + facts.max_spool_bytes
-            + crate::content::tree_reservation(&closure, facts.max_spool_bytes).unwrap();
+            + crate::content::job_tree(&closure, None)
+                .unwrap()
+                .bytes()
+                .unwrap();
         let location = hellas_private::StoreLocation::for_test(root);
         let content = DiskStore::open(
             location.child("content"),
@@ -288,7 +262,7 @@ mod proposal_tests {
     }
 
     #[tokio::test]
-    async fn failed_retained_output_admission_releases_input_before_the_next_proposal() {
+    async fn failed_input_tree_reservation_releases_space_before_the_next_proposal() {
         let root = tempfile::tempdir().unwrap();
         let (mut client, node, capacity) = service(root.path()).await;
         let input = fixture::bundle(1);

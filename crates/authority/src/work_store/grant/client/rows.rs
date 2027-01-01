@@ -24,31 +24,22 @@ pub(super) async fn load(
         .book
         .proposal_nonces
         .insert((), row.nonce.cast_unsigned());
-    state.book.pending_proposal = row.pending.map(digest).transpose()?;
     let jobs = query_file!("queries/grant_client_jobs.sql", channel)
         .fetch_all(db)
         .await?;
     for row in jobs {
         let work_id = digest(row.work)?;
-        let result: Option<SignedResult> = row.result.as_deref().map(decode).transpose()?;
-        let provider_signature = row.provider_signature.map(signature).transpose()?;
-        let phase = match (&provider_signature, &result) {
-            (_, Some(signed)) if signed.result.outcome == WorkResultOutcome::Failed => {
-                JobPhase::Ready
-            }
-            (_, Some(_)) => JobPhase::Verified,
-            (Some(_), None) => JobPhase::Accepted,
-            (None, None) => JobPhase::HalfSigned,
-        };
-        let result = result.map(|signed| (signed.result, signed.signature));
         let mut job = JobState::proposed(
             GrantJobAuthorizationV1::decode(&row.authorization)?,
             work_id,
             row.selection.as_deref().map(decode).transpose()?,
             signature(row.client_signature)?,
         );
-        job.stage =
-            JobStage::stored(phase, provider_signature, result).ok_or(NodeStoreError::Malformed)?;
+        if let Some(provider) = row.provider_signature {
+            job.stage = JobStage::Accepted(signature(provider)?);
+        } else {
+            state.book.pending_proposal = Some(work_id);
+        }
         state.book.jobs.insert(work_id, job);
     }
     Ok(state)
@@ -63,14 +54,11 @@ pub(super) async fn save(
     let channel = channel.0.as_bytes().as_slice();
     let clock = next.now.0.cast_signed();
     let nonce = next.book.proposal_nonce_high_water(()).cast_signed();
-    let pending = next.book.pending_proposal();
-    let pending = pending.as_ref().map(|work| work.as_bytes().as_slice());
     query_file!(
         "queries/grant_client_save_channel.sql",
         channel,
         clock,
-        nonce,
-        pending
+        nonce
     )
     .execute(&mut *db)
     .await?;
@@ -94,10 +82,6 @@ pub(super) async fn save(
         let provider = provider
             .as_ref()
             .map(|signature| signature.bytes().as_slice());
-        let result = job
-            .result()
-            .map(|&(result, signature)| encode(&SignedResult { result, signature }));
-        let result = result.transpose()?;
         query_file!(
             "queries/grant_client_save_job.sql",
             channel,
@@ -105,8 +89,7 @@ pub(super) async fn save(
             authorization,
             selection,
             client,
-            provider,
-            result
+            provider
         )
         .execute(&mut *db)
         .await?;

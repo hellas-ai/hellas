@@ -97,7 +97,8 @@ fn assert_no_payloads(root: &std::path::Path) {
 
 #[tokio::test]
 async fn restart_pays_verified_fetch_once_and_cancels_lost_payload_jobs() {
-    async {
+    use hellas_channel::work_store::channel::request::Status;
+    for numbered in [false, true] {
         let fixture = PaidFixture::new();
         let (mut client, provider) = fixture.services().await;
         let delivered_proposal = fixture.proposal();
@@ -155,18 +156,24 @@ async fn restart_pays_verified_fetch_once_and_cancels_lost_payload_jobs() {
                 .is_none()
         );
         // The provider accepts another job, and its answer gets lost.
+        let number = numbered.then(|| super::outcome::request_number(&fixture));
         let request = client
-            .propose(
+            .propose_for(
                 &fixture.proposal(),
                 &hellas_channel::test_support::channel::program_content().await,
+                number.clone(),
             )
             .await
             .unwrap();
         crate::test_support::accept_uploaded(&fixture, &provider, &client, &request).await;
-        let lost = client
-            .with_state(|s| s.job_book().pending_proposal())
+        let (lost, acceptance) = client
+            .with_state(|s| {
+                let id = s.job_book().pending_proposal().unwrap();
+                let job = s.job_by_id(id).unwrap();
+                let deadlines = s.channel().deadlines(job.authorization()).unwrap();
+                (id, deadlines.acceptance.get())
+            })
             .await
-            .unwrap()
             .unwrap();
         assert_no_payloads(fixture.root.path());
         client
@@ -268,10 +275,11 @@ async fn restart_pays_verified_fetch_once_and_cancels_lost_payload_jobs() {
                 hellas_channel::test_support::context(),
                 PaidEndpoint::recover(store, signer(1)).unwrap(),
             );
-            fixture
-                .advance_observer(&client.observer(), 2 + restart)
-                .await;
-            fixture.advance_observer(&provider, 2 + restart).await;
+            // Even past acceptance, lookup can recover the signature
+            // without the Fetch input that was lost in the crash.
+            let height = acceptance + 1 + restart;
+            fixture.advance_observer(&client.observer(), height).await;
+            fixture.advance_observer(&provider, height).await;
             let endpoint = bind_paid_endpoint(SecretKey::from_bytes(&[5; 32]))
                 .await
                 .unwrap();
@@ -295,13 +303,20 @@ async fn restart_pays_verified_fetch_once_and_cancels_lost_payload_jobs() {
                 assert!(remaining.is_empty());
             }
             for work in remaining {
-                session.recover_job(work).await.unwrap();
+                if numbered && work == lost {
+                    assert!(session.cancel_job(work).await.unwrap());
+                } else {
+                    session.recover_job(work).await.unwrap();
+                }
+            }
+            if let Some(number) = &number {
+                assert!(matches!(number.status().await.unwrap(), Status::Unclear));
             }
             let settled = |state: &Channel| {
                 let payer = hellas_kernel::Side::A;
                 assert!(matches!(
                     state.terminal_by_id(lost).map(|job| &job.outcome),
-                    Some(hellas_channel::work_store::TerminalOutcome::Failed { .. })
+                    Some(hellas_channel::work_store::TerminalOutcome::Indeterminate)
                 ));
                 assert_eq!(state.ledger(payer).credited_cumulative(), PRICE);
                 let cap = state.channel().payment_terms().side[payer.index()].cap;
@@ -310,6 +325,7 @@ async fn restart_pays_verified_fetch_once_and_cancels_lost_payload_jobs() {
             provider.with_state(settled).await.unwrap();
             session.with_state(settled).await.unwrap();
             if restart == 1 {
+                assert!(session.cancel_job(lost).await.unwrap());
                 // Recovery starts no job, even when the input has arrived.
                 let unsent = session
                     .client
@@ -348,5 +364,4 @@ async fn restart_pays_verified_fetch_once_and_cancels_lost_payload_jobs() {
         server.close().await;
         serving.await.unwrap();
     }
-    .await;
 }

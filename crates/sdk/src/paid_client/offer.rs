@@ -630,7 +630,7 @@ pub(super) async fn fund_offer(
     owner: &crate::client_owner::ClientOwner,
     chain: &RemoteLightClient,
     FundableQuote { quote, delegation }: FundableQuote,
-    controls: crate::client_owner::FundingControls<'_>,
+    approval: Option<&dyn crate::paid_client::FundingApproval>,
     deadline: &mut Deadline,
 ) -> Result<SignedPaidOffer> {
     let principal = owner.principal();
@@ -640,7 +640,7 @@ pub(super) async fn fund_offer(
             args.provider.node,
             quote.funding_value,
             quote.terms.parties.get(Side::A).payout_delegation(),
-            controls,
+            approval,
         ))
         .await?)
     })
@@ -747,6 +747,14 @@ impl RetainedSetups {
             let chain = chain.clone().with_min_height(origin);
             let read = read_setup(&chain, Some(&mut blocks), setup.query()).await?;
             if read.payment.is_none() {
+                if intent.bound == Some(id) && state.origin().is_some() {
+                    if let SetupAdvance::Mounted(mut store) =
+                        setup.advance(&read, &chain, args.context.current()).await?
+                    {
+                        store.close().await?;
+                    }
+                    continue;
+                }
                 let state = setup.observe(&read).await?;
                 if !state.expired() && state.origin().is_none() {
                     armed = Some(RetainedSetup {
@@ -757,9 +765,10 @@ impl RetainedSetups {
                 }
                 continue;
             }
-            if let SetupAdvance::Mounted(store) =
+            if let SetupAdvance::Mounted(mut store) =
                 setup.advance(&read, &chain, args.context.current()).await?
             {
+                store.retire_refusals().await?;
                 let admits = store.state().admits_job(state.descriptor().fixed_price());
                 let key = (admits, store.state().origin_height());
                 if (admits || !intent.allow_funding)

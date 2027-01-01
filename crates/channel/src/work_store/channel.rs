@@ -33,7 +33,7 @@ pub use funding::{FinalizedHeight, Funding, PaymentFunding};
 
 mod codec;
 mod content;
-pub mod purchase;
+pub mod request;
 mod rows;
 pub use rows::ChannelProgress;
 mod state;
@@ -420,9 +420,7 @@ pub enum TerminalOutcome {
         /// A code naming the failure.
         code: u32,
     },
-    /// The process crashed between invocation and terminal persistence,
-    /// and no local state can say what the invocation did. Recording this
-    /// is an operator's decision, never an automatic one.
+    /// The job may have run, but its outcome is unknown.
     Indeterminate,
 }
 

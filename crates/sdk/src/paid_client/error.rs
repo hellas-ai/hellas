@@ -2,8 +2,6 @@
 #[derive(Debug, thiserror::Error)]
 pub enum PaidClientError {
     #[error(transparent)]
-    Purchase(#[from] crate::transact::PurchaseError),
-    #[error(transparent)]
     Owner(#[from] crate::client_owner::ClientOwnerError),
     #[error("no retained open channel with this provider")]
     NoRetainedChannel,
@@ -36,8 +34,6 @@ pub enum PaidClientError {
     InputMismatch(&'static str),
     #[error("paid-work state is missing: {0}")]
     MissingState(&'static str),
-    #[error("more than one retained job matches")]
-    AmbiguousRecovery,
     #[error(
         "channel {} closed, but no validator retains its Close; what it paid is on chain under the edge's payout coins",
         hex::encode(.0.to_bytes())

@@ -50,7 +50,7 @@ fn shared_fetch_matcher_preserves_product_cap_contract_and_routed_resource_rules
         quote(&offer, resource, Given),
         Err(FetchSelectError::Terms(_))
     ));
-    let deferred = routed(&offer, "http", "fetch", None).unwrap();
+    let deferred = Job::from_input(20, routed(&offer, "http", "fetch", None).unwrap()).unwrap();
     for (product, expected, source, cap) in [
         (resource, target(0), Product, resource_cap),
         (Generic, FetchTarget::Generic, Product, generic_cap),
@@ -67,7 +67,7 @@ fn shared_fetch_matcher_preserves_product_cap_contract_and_routed_resource_rules
         let prepared = HttpFetchRequest::decode(request).unwrap();
         assert_eq!(prepared.max_response_bytes, cap);
         if product == resource {
-            assert_eq!(deferred.tracking_digest(), job.input().tracking_digest());
+            assert_eq!(deferred.digest(), job.digest());
         }
     }
     for (service, method, given) in [
@@ -102,7 +102,10 @@ fn shared_fetch_matcher_preserves_product_cap_contract_and_routed_resource_rules
     offer.admissions[2] = entry(other);
     assert!(routed(&offer, "http", "fetch", None).is_err());
     let pinned = routed(&offer, "http", "fetch", Some((&local, target(0)))).unwrap();
-    assert_eq!(pinned.tracking_digest(), deferred.tracking_digest());
+    assert_eq!(
+        Job::from_input(20, pinned).unwrap().digest(),
+        deferred.digest()
+    );
     offer.admissions.pop();
     offer.limits.max_upload_bytes = 1;
     assert!(routed(&offer, "http", "fetch", None).is_err());

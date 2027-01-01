@@ -68,8 +68,6 @@ pub mod execution;
 pub use hellas_client::job;
 #[cfg(feature = "gateway")]
 pub mod paid_client;
-#[cfg(feature = "gateway")]
-pub mod transact;
 
 #[cfg(all(test, feature = "gateway"))]
 mod job_policy_tests;

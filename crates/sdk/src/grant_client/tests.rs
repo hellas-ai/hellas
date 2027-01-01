@@ -270,63 +270,39 @@ async fn lost_acceptance_recovers_before_the_deadline_without_replaying_input() 
             terminal_deadline_ms: UnixMillis(live + 40_000),
             delivery_deadline_ms: UnixMillis(live + 45_000),
         };
-        let tracking_input = crate::job::JobInput::Fetch {
-            target: hellas_rpc::fetch::FetchTarget::Resource {
-                resource: a.resource_id,
-                operation: 0,
-            },
-            contract: hellas_rpc::FetchContract::http().unwrap(),
-            service: "http".into(),
-            method: "fetch".into(),
-            request: request(),
-            assurance: Assurance::ProducerSigned,
-        };
-        let terms = crate::execution::ExecutionTerms::Grant {
-            resource: a.resource_id,
-        };
-        let path = f.root.path().join("tracked-attempt");
-        let mut attempt =
-            crate::execution::ExecutionAttempt::open(&path, &tracking_input, terms).unwrap();
-        attempt
-            .bind_target(crate::execution::ExecutionTarget {
-                network: network(),
-                provider: hellas_client::ProviderAddress::of(&offer.offer().provider).unwrap(),
-            })
-            .unwrap();
-        drop(attempt);
+        use hellas_authority::work_store::grant::ProposalControls;
+        use hellas_channel::work_store::channel::request::{Request, Status};
+        let open = |number| Request::open(&f.options().database, Digest::hash(&[number])).unwrap();
+        let attempt = open(1);
         let id = grant_work_id(network(), &a);
-        let mut marker: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        marker["channel"] = serde_json::to_value(channel).unwrap();
-        marker["authorization"] = serde_json::json!(a.encode());
-        marker["work"] = serde_json::json!(id.as_bytes());
-        hellas_private::write_atomically(&path, ".writing", &serde_json::to_vec(&marker).unwrap())
-            .unwrap();
-        let mut attempt =
-            crate::execution::ExecutionAttempt::open_existing(&path, &tracking_input, terms)
-                .unwrap();
         let signature = session
             .store_mut()
-            .propose(&offer, a, &input, &principal(1).1, UnixMillis(live), None)
+            .propose(
+                &offer,
+                a,
+                &input,
+                &principal(1).1,
+                UnixMillis(live),
+                Some(&ProposalControls {
+                    proposed: &Default::default(),
+                    request: Some(&attempt),
+                }),
+            )
             .await
             .unwrap();
         if probe_first {
             // The lookup overtakes the original proposal. An early miss cannot
-            // release the nonce or mark the tracked attempt rejected.
+            // release the nonce or free the number.
             assert!(matches!(
-                crate::execution::ExecutionSession::Grant(&mut session)
-                    .recover(&mut attempt)
-                    .await,
-                Err(crate::execution::ExecutionError::Grant(
-                    GrantClientError::RecoveryTooEarly
-                ))
+                session.recover().await,
+                Err(GrantClientError::RecoveryTooEarly)
             ));
             assert_eq!(session.book().await.unwrap().pending_proposal(), Some(id));
             assert!(session.store_mut().next_nonce().await.is_err());
-            assert_eq!(
-                attempt.inspect().unwrap().acceptance,
-                crate::execution::Acceptance::Unknown
-            );
+            assert!(matches!(
+                attempt.status().await.unwrap(),
+                Status::Open { work, .. } if work == id
+            ));
             assert_eq!(f.calls.load(Ordering::SeqCst), 0);
         }
         let caller = f
@@ -366,16 +342,16 @@ async fn lost_acceptance_recovers_before_the_deadline_without_replaying_input() 
                 .await,
             Err(GrantClientError::RecoveryRequired)
         ));
-        let facts = crate::execution::ExecutionSession::Grant(&mut resumed)
-            .recover(&mut attempt)
-            .await
-            .unwrap();
-        assert_eq!(facts.work, Some(id));
-        assert_eq!(facts.acceptance, crate::execution::Acceptance::Accepted);
+        resumed.recover().await.unwrap();
+        assert!(matches!(
+            attempt.status().await.unwrap(),
+            Status::Open { work, .. } if work == id
+        ));
         assert!(resumed.now() < a.acceptance_deadline_ms);
         assert_eq!(resumed.store_mut().next_nonce().await.unwrap(), 2);
         // Once the provider may have forgotten a job, its refusal says nothing
         // about whether the job ran.
+        let pending = open(2);
         let now = resumed.now();
         let late = GrantJobAuthorizationV1 {
             proposal_nonce: 2,
@@ -386,12 +362,23 @@ async fn lost_acceptance_recovers_before_the_deadline_without_replaying_input() 
         };
         resumed
             .store_mut()
-            .propose(&offer, late, &input, &principal(1).1, now, None)
+            .propose(
+                &offer,
+                late,
+                &input,
+                &principal(1).1,
+                now,
+                Some(&ProposalControls {
+                    proposed: &Default::default(),
+                    request: Some(&pending),
+                }),
+            )
             .await
             .unwrap();
         let clock = hellas_channel::test_support::context();
         commonware_runtime::Clock::sleep(&clock, std::time::Duration::from_millis(10)).await;
-        assert_eq!(resumed.recover().await.unwrap(), None);
+        resumed.recover().await.unwrap();
+        assert!(matches!(pending.status().await.unwrap(), Status::Unclear));
         assert_eq!(resumed.store_mut().next_nonce().await.unwrap(), 3);
         resumed.shutdown().await.unwrap();
         assert!(f.calls.load(Ordering::SeqCst) <= 1);
@@ -519,10 +506,6 @@ async fn recovered_metadata_is_bound_to_the_requested_job_channel_and_provider()
         .unwrap();
     let channel = session.channel();
     let target = GrantTarget::from_offer(&f.options().target);
-    let signature = principal(2)
-        .1
-        .sign_digest(output.result.digest(network(), channel.0))
-        .unwrap();
     let refused = WorkRefused {
         code: WorkRefusalCode::Declined as i32,
         reason: String::new(),
@@ -533,7 +516,7 @@ async fn recovered_metadata_is_bound_to_the_requested_job_channel_and_provider()
                 work_id: output.work_id.as_bytes().to_vec(),
                 state: GrantTerminalState::Finished as i32,
                 result: output.result.encode(),
-                provider_signature: signature.bytes().to_vec(),
+                provider_signature: output.result_signature.bytes().to_vec(),
             })),
             limit: None,
             proposal_nonce_high_water: 0,

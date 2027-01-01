@@ -59,17 +59,7 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                 }
             }
             let mut case = paid_fixture(runtime).await;
-            let job = hellas_sdk::job::Job::fetch(
-                shared_http_target(),
-                PRICE,
-                hellas_rpc::FetchContract::http().unwrap(),
-                "openai".into(),
-                "responses".into(),
-                BODY.to_vec(),
-                Assurance::ProducerSigned,
-            )
-            .unwrap();
-            let producer = ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap();
+            let job = tracked::job();
             let budget = Arc::new(Budget(Mutex::new(BudgetState {
                 reservation: [7; 16],
                 allocations: BTreeMap::new(),
@@ -102,15 +92,10 @@ fn consecutive_jobs_reuse_bounded_funding_and_closing_channels_never_refund_it()
                     *setup_id.get_or_insert(session.setup_id()),
                     session.setup_id()
                 );
-                let result = hellas_sdk::transact::transact(
-                    &mut session,
-                    &job,
-                    &producer,
-                    hellas_sdk::transact::TransactionOptions::default(),
-                )
-                .await
-                .unwrap_or_else(|error| panic!("executing job {n}: {error:?}"));
-                assert_eq!(result.credited_cumulative, PRICE * (n + 1));
+                execute_paid(&session, &job, Default::default())
+                    .await
+                    .unwrap_or_else(|error| panic!("executing job {n}: {error:?}"));
+                assert_eq!(paid_credit(&session).await, PRICE * (n + 1));
                 assert_eq!(
                     budget.0.lock().unwrap().allocations,
                     BTreeMap::from([([7; 16], CLIENT_FUNDING)])

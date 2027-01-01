@@ -13,6 +13,34 @@ impl crate::Backend {
     }
 }
 
+/// Open with a saved quote.
+pub async fn open_quoted(
+    mut options: crate::paid_client::PaidWorkOptions,
+    endpoint: iroh::Endpoint,
+    settlement_key: hellas_kernel::Secp256k1Signer,
+    owner: Arc<crate::client_owner::ClientOwner>,
+    job: &crate::job::Job,
+    quote: &crate::paid_client::PaidQuote,
+) -> std::result::Result<crate::paid_client::PaidWorkSession, crate::paid_client::PaidClientError> {
+    options.require_job(job)?;
+    let dialer = options.dialer(endpoint);
+    crate::paid_client::PaidWorkSession::open_inner(
+        options,
+        dialer,
+        settlement_key,
+        owner,
+        crate::paid_client::OpenIntent {
+            job: Some(Box::new(job.clone())),
+            allow_funding: true,
+            quote: Some(quote.clone()),
+            ..Default::default()
+        },
+        Default::default(),
+        None,
+    )
+    .await
+}
+
 pub struct Daemon {
     pub core: Arc<Core>,
     endpoint: iroh::Endpoint,
@@ -62,6 +90,28 @@ pub async fn configuration(
     document: &Document,
 ) -> hellas_authority::model::grant::configuration::NodeConfiguration {
     document.configuration_for_test(&[]).await.unwrap()
+}
+
+pub async fn execute_paid(
+    context: &commonware_runtime::tokio::Context,
+    session: &crate::paid_client::PaidWorkSession,
+    job: &crate::job::Job,
+    observers: crate::execution::ExecutionObservers,
+) -> std::result::Result<crate::execution::Completed, crate::execution::ExecutionError> {
+    Ok(crate::execution::run_paid(
+        session,
+        job,
+        &hellas_auth::ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap(),
+        (
+            context,
+            None,
+            &crate::execution::stop_on(std::future::pending()),
+            observers,
+            &Default::default(),
+        ),
+        None,
+    )
+    .await?)
 }
 
 pub(crate) async fn accepted_job(

@@ -1,4 +1,5 @@
 use super::*;
+use crate::job::Job;
 use hellas_auth::authority::*;
 use hellas_authority::authenticator::Authenticator as _;
 use hellas_authority::model::grant::budget::BudgetNode;
@@ -126,9 +127,7 @@ async fn a_home_contact_receives_access_and_executes_a_compute_job() {
     host.revise_policy(revised).await;
     let run = async |job: &Job| {
         target
-            .executor(job, None, false)
-            .await
-            .unwrap()
+            .executor()
             .run(
                 &home.context,
                 job,
@@ -155,7 +154,7 @@ async fn a_home_contact_receives_access_and_executes_a_compute_job() {
         Err(crate::execution::ExecutionError::Grant(_))
     ));
     let replay = run(&job).await.unwrap();
-    assert!(first.live.is_some() && replay.live.is_none());
+    assert_eq!(first.work_id, replay.work_id);
     assert_eq!(first.transcript, replay.transcript);
     assert_eq!(
         host.backend.calls.load(std::sync::atomic::Ordering::SeqCst),

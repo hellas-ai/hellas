@@ -214,20 +214,18 @@ impl ChannelStore {
     pub(crate) async fn reserve_retained(
         &self,
         work: Digest,
-        max_spool_bytes: u64,
+        output: Option<u64>,
     ) -> Result<(), WorkStoreError> {
         let (_, scope) = self.invocation_content(work)?;
         let ScopeKind::Work { closure, .. } = &scope.kind else {
             return Err(Error::Denied.into());
         };
-        self.content
-            .reserve_output(
-                &scope,
-                max_spool_bytes
-                    .checked_add(tree_reservation(closure, max_spool_bytes)?)
-                    .ok_or(Error::Capacity)?,
-            )
-            .await?;
+        let bytes = match output {
+            Some(max) => max.checked_add(tree_reservation(closure, max)?),
+            None => job_tree(closure, None)?.bytes(),
+        }
+        .ok_or(Error::Capacity)?;
+        self.content.reserve_output(&scope, bytes).await?;
         Ok(())
     }
 
@@ -236,9 +234,11 @@ impl ChannelStore {
         &self,
         record: &ChannelRecord,
     ) -> Result<Option<StagedTree>, WorkStoreError> {
-        let retains = |work: &Digest| {
-            let job = self.state().job_by_id(*work);
-            job.is_some_and(|job| job.authorization().retention.should_retain())
+        let retains = |work| {
+            self.state().job_by_id(work).is_some_and(|job| {
+                job.authorization.worker == self.state().side
+                    && job.authorization.retention.should_retain()
+            })
         };
         let (work, transcript) = match record {
             ChannelRecord::JobProposed { authorization, .. }
@@ -247,10 +247,10 @@ impl ChannelStore {
             {
                 (work_id(self.state().channel(), authorization), None)
             }
-            ChannelRecord::JobAccepted { work_id, .. } if retains(work_id) => (*work_id, None),
+            ChannelRecord::JobAccepted { work_id, .. } if retains(*work_id) => (*work_id, None),
             ChannelRecord::JobResult(checked) => {
                 let result = checked.signed().result;
-                if result.outcome == WorkResultOutcome::Cancelled || !retains(&result.work_id) {
+                if result.outcome == WorkResultOutcome::Cancelled || !retains(result.work_id) {
                     return Ok(None);
                 }
                 (
@@ -457,6 +457,9 @@ impl ChannelStore {
                     policy.limits.max_upload_bytes,
                 )
                 .await?;
+            if authorization.worker != self.state().side {
+                continue;
+            }
             let initial = job_tree(&closure, None)?;
             let total = facts
                 .max_spool_bytes

@@ -19,10 +19,10 @@ Canonical paid-work and grant records, prepared inputs, and usage accounting liv
 The Fetch profile requires `Retention::Ephemeral`. Live requests and responses are
 fully verified before the steps that account for them are committed.
 
-The database keeps authorizations, signatures, request and result digests, how far
-each job came, payment certificates, credit, and close state. It never keeps
-prepared requests or output transcripts. Those exist in memory while the job is
-active, and in the content store when a job's retention asks for it.
+The provider's channel records keep authorizations, signatures, request and
+result digests, job progress, payment certificates, credit and close state.
+Fetch bodies live only in memory. For retained jobs the provider keeps inputs
+and answers in the content store. The buyer keeps only the inputs there.
 The paid executor invokes the configured Fetch route directly, without passing
 through a separate transcript store or replay cache. Upstream and projection
 faults are reduced to fixed error messages before they reach the paid-work
@@ -30,8 +30,8 @@ driver's logs.
 
 After a restart the channel can neither reconstruct a lost request nor deliver a
 response again, though a delivered result's retained evidence still settles
-payment. A named attempt keeps its verified result in a private file of its own
-([jobs](../../docs/jobs.md)).
+payment. For [numbered requests](../../docs/jobs.md#folder-rules-and-retries)
+the buyer saves verified answers in `<home>/hellas.sqlite`.
 This policy covers application-managed storage; it does not establish the
 upstream API's retention policy or replace host memory/swap/crash-dump
 controls.
@@ -117,10 +117,11 @@ rejects a weaker output scheme.
 
 `hellas-sdk` is the application boundary for both CLI and signed hosts:
 
-- `paid_client::PaidWorkSession` authenticates the provider, resumes recorded
-  jobs, verifies results and pays. A standalone session owns its payer observer.
-  The daemon observes each funded channel across requests and configuration changes,
-  and its gateway sessions attach to that channel. `hellas_sdk::transact` executes folders and helper-built jobs.
+- `hellas_sdk::execution::Executor` runs jobs from folders and helpers.
+  For paid work, `paid_client::PaidWorkSession` authenticates the provider and
+  opens a payment channel. A standalone session owns its payer observer.
+  The daemon observes each funded channel across requests and configuration
+  changes. Gateway sessions attach to that channel.
 - `grant_client::GrantSession` owns a private grant channel and records its
   jobs in the home's database. It lives in `hellas-client`
   (`hellas_client::grant`, the `grant` feature), so a device can run granted

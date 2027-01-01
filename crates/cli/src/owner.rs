@@ -19,7 +19,7 @@ pub(crate) struct OwnerArgs {
 
 impl OwnerArgs {
     /// The selected key, or the home principal key if it already exists.
-    /// Commands acting for a principal create it with [`principal`].
+    /// Commands acting for a principal create it with [`hellas_sdk::identity::principal`].
     pub(crate) fn load(&self, home: &Path) -> anyhow::Result<Option<SoftPasskey>> {
         if let Some(path) = &self.passkey {
             return crate::commands::chain::passkey(path).map(Some);

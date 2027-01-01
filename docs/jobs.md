@@ -9,29 +9,22 @@ run an existing job folder under a grant:
 hellas transact --job ./job --access friend.access --output ./result
 ```
 
-The access file is checked against this home's principal and device. The grant
-route checks the provider pin from its signed offer, the device-bound credential
-and the resource's invocation policy. It starts no chain client and spends no
-coins; the job folder's price is used only by paid execution and can be zero for
-a grant job. The offer's single policy selects the resource; `--resource ID`
-selects one when it has several. Reusing the same access file and job returns
-its retained result without executing again. An unresolved attempt reports its
-recorded status instead of submitting new work. A new attempt path (`--attempt
-FILE`) is an explicit request to execute again and consume the allowance.
-`run`, `image`, `transcribe`, `speak`, `decide`, `text` and `fetch` accept `--access FILE` as the
-alternative to `--pay`; they save a zero-price job and use this same route.
-The jobs a home asks for under grants are recorded in `<home>/hellas.sqlite`, and
-their attempts live under `<home>/grants`. Paid channels and jobs are recorded in
-the same database, and paid attempts live under
-`<home>/chains/<chain state key>/`.
-Grant Compute uses ephemeral provider retention for job payloads. Compiled
-programs are cached independently of payload retention. A signed failed result
-makes the command fail on both first delivery and saved-result replay.
+Hellas checks the access file against this home's principal and device, the
+provider's signed offer and the resource policy. Use `--resource ID` if the offer
+names several resources. Grant jobs use the allowance and spend no coins.
+`run`, `image`, `transcribe`, `speak`, `decide`, `text` and `fetch` also accept
+`--access FILE` and save a zero-price job. The provider keeps grant Compute
+payloads temporarily and caches compiled programs separately.
+
+Paid and grant commands default to request number 1. To resume, use
+`hellas transact --job DIR` with the saved folder, the same target and the
+same number. Helpers print the folder path. To request another execution,
+choose a fresh number with [`--attempt N`](#folder-rules-and-retries).
 
 With the compute-enabled package (`cli-cuda`, `cli-hip`, the NixOS module or the CUDA/HIP images;
 the portable release has no local compute), every Compute command also accepts
 `--local`: the job runs on this machine's executor under your own limits, with
-no chain, channel, grant or attempt record. A helper serves the model's weights
+no chain, channel, grant or request number. A helper serves the model's weights
 from its local checkpoint or pinned Hub source; `run` and `transact --job` read assets
 through `--content PATH` or `--content-config`. `--timeout` bounds it like any other job.
 
@@ -198,11 +191,6 @@ checks and transformation ran, not that the remote service's claims are true.
 A platform-backed Assurance authenticates the Fetch application. The
 `ProducerSigned` mode authenticates only the producer key and signed transcript;
 it does not authenticate a running binary.
-
-Work is the execution protocol for payment-funded channels and owner, principal
-and delegated grants, including gateways and Fetch. Accepted
-paid inputs and results remain in the channel's recovery evidence,
-independently of gateway archive settings.
 
 ## Results
 
@@ -522,67 +510,40 @@ retry.
 Unknown keys, missing files, absolute paths, parent traversal and symlinks are
 refused. File sizes are bounded before decoding or signing.
 
-Reusing an unfinished folder resumes its signed authorization and work ID.
-Invoking a finished one again prints its saved result. A durable purchase marker
-retains only identifiers, price and nonce. It contains no request or response
-payload.
+A request number belongs to one buyer, provider and job, including its price
+and, for Compute, its evaluator. Paid requests name the chain and the buyer's
+principal. Grant requests name the network, the buyer's principal and node,
+the grant and the resource. `--attempt N` selects a positive
+number from 1 to 4,294,967,295. A fresh number can spend more coins or allowance.
 
-If the job was paid for but its output is gone, a retry says so and refuses
-another charge. `--buy-again` explicitly buys another result. It preserves the identity of an
-unfinished unpaid purchase. `transact --settle --provider ENROLLMENT_ID@NODE_ID` still closes
-the original channel. A contested close returns the deposits after accounting
-for recorded violations, proven understatements and unreturned turns. A payment interrupted before acknowledgement is resolved against
-the existing signed channel state.
+```sh
+hellas transact --job ./job --access friend.access --attempt 2 --output ./second
+```
 
-The [outcome table](../crates/fetch/src/outcome.md) says which HTTP responses a
-paid Fetch pays for.
+A definite refusal frees the request number. For paid jobs, so does an unpaid
+failure. For grants, so does a release before execution or a failed Compute.
+A [zero-charge Fetch answer](../crates/fetch/src/outcome.md) also frees the
+number after delivery.
 
-The channel keeps no request or response bodies of a paid Fetch. An explicitly
-saved job folder retains caller-owned input, and the attempt keeps the verified
-result in a private file beside its marker.
+The buyer keeps requests and their saved answer transcripts in
+`<home>/hellas.sqlite`. Keep the job folder for its inputs. Two outcomes stop
+the command from submitting another job under the same number.
+
+* **Finished.** The command decodes and delivers the saved answer again.
+  A signed payment counts even if the acknowledgement was lost.
+  A paid job stopped after it started can be charged without an answer.
+  A grant Compute job can also finish with only its completion recorded.
+  In either case the command reports what happened.
+* **Unclear.** The buyer cannot determine the outcome. For example, the provider
+  may have lost the events from a Fetch that had started. The command
+  reports the uncertainty and leaves the number spent.
 
 ## Tracked native execution
 
-Compute job and attempt digests include the evaluator.
+Call `Backend::executor()` and set `Executor::attempt` to select a request
+number. `Executor::run` holds that number through delivery and any requested
+settlement. A second command in the same home can report that the home or
+request is busy. Local execution and gateway jobs have no request number.
 
-The SDK's `execution` module provides `ExecutionAttempt` and a borrowed
-`ExecutionSession` for paid or granted work without an HTTP listener. Open an
-attempt at a caller-owned private path with the original `JobInput` and exact
-`ExecutionTerms`. For a new paid attempt, `open_paid_session` binds the target
-before selecting its channel. A retained channel uses its signed policy without
-a fresh quote or funding approval; a zero `max_funding` permits only that reuse.
-Fresh funding checks the actual quote and approval before owner signing. Grant callers use
-`open_grant_session` with the selected resource. Use a new path for each
-intentional execution; an existing path binds the original input, target and
-terms and cannot be used to buy again.
-
-After interruption, use `open_existing` (`open_existing_paid` for a paid
-attempt), inspect the local facts, and call
-`recover` on the bound session. Recovery does not propose another job or fund
-another channel. Acceptance, terminal evidence, payment, result availability
-and delivery acknowledgement are separate facts. A grant can be accepted while
-still pending; a paid job can be complete even if its output is unavailable.
-Neither situation authorizes a replacement execution. The attempt keeps its
-verified result until `purge_result`; after delivering it, call `reported`. The
-acknowledgement survives result removal and does not erase the terminal status.
-Without retained bytes, callers
-must handle unavailable output independently from execution and payment status.
-Paid tracked markers store a stable per-attempt nonce, the channel nonce the
-attempt was proposed at and the expected request commitment, without request
-payloads. Whether the job was accepted and paid is read from the row the channel
-writes together with the job itself. Recovery preserves the original nonce and
-does not execute or fetch the job again. A proposal without the provider's
-signature leaves acceptance unknown and payment pending until the proposal
-expires. It can no longer be paid for then, and is reported as not accepted.
-
-The attempt nonce is part of the signed request commitment. When the channel
-nonce went to another job, even one with identical input, this attempt was never
-sent, and it is reported as not accepted.
-
-The executable [native grant example](../crates/sdk/tests/native_execution/grant.rs)
-and [paid tracked regressions](../crates/sdk/tests/paid_e2e/tracked.rs)
-exercise tracked execution, recovery and acknowledgement.
-
-The CLI persists the same attempt identity. `--buy-again` deliberately creates a
-new attempt and retains the previous tombstone. Payment is fixed per job; the
-channel funding amount is separate from the job price.
+See the [grant](../crates/sdk/tests/native_execution/grant.rs) and
+[paid](../crates/sdk/tests/paid_e2e/tracked.rs) examples.

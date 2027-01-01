@@ -144,37 +144,6 @@ struct ContentFile {
 }
 
 impl JobInput {
-    /// Stable semantic identity for caller-owned attempt tracking. Paths and
-    /// invocation randomness are deliberately excluded.
-    pub fn tracking_digest(&self) -> Digest {
-        let bytes = match self {
-            Self::Fetch {
-                target,
-                contract,
-                service,
-                method,
-                request,
-                assurance,
-            } => hellas_rpc::canonical_dag_cbor(&(
-                "fetch",
-                serde_bytes::Bytes::new(&contract.canonical_bytes()),
-                target,
-                service,
-                method,
-                assurance.to_byte(),
-                serde_bytes::Bytes::new(request),
-            )),
-            Self::Compute {
-                evaluator,
-                environment,
-                plan,
-                inputs,
-                ..
-            } => hellas_rpc::canonical_dag_cbor(&("compute", evaluator, environment, plan, inputs)),
-        }
-        .expect("job input contains only canonical strings, integers and bytes");
-        hash_tuple("hellas.work.attempt.input.v1", &[&bytes])
-    }
     /// Checks the input's own bounds and returns its program manifest.
     pub fn manifest(&self) -> Result<ProgramManifest> {
         Ok(match self {
@@ -485,17 +454,22 @@ impl Job {
     pub fn content(&self) -> (LocalStore, Scope) {
         self.input.content()
     }
+    pub fn check_price(&self, fixed_price: u64) -> Result<()> {
+        if self.price != fixed_price {
+            return Err(invalid(format!(
+                "provider charges {fixed_price} per job. This job says {}. Nothing was signed or paid.",
+                self.price
+            )));
+        }
+        Ok(())
+    }
+
     /// Check the quoted application before asking the owner to fund anything.
     pub fn check_policy(
         &self,
         policy: &hellas_channel::model::setup::ProviderChannelPolicy,
     ) -> Result<()> {
-        if self.price != policy.fixed_price {
-            return Err(invalid(format!(
-                "provider charges {} per job; this job says {}. Nothing was signed or paid.",
-                policy.fixed_price, self.price
-            )));
-        }
+        self.check_price(policy.fixed_price)?;
         if let JobInput::Fetch { contract, .. } = self.input.as_ref() {
             let local = FetchContract::http()?.manifest_id();
             if contract.manifest_id() != local {
@@ -586,7 +560,15 @@ impl Job {
         hash_tuple("hellas.job.folder.v1", &[job.as_bytes(), &requirements])
     }
     pub fn purchase_nonce(&self, channel: Digest, proposal_nonce: u64) -> [u8; 32] {
-        purchase_nonce(self.digest(), channel, proposal_nonce, None)
+        *hash_tuple(
+            "hellas.job.purchase.v1",
+            &[
+                self.digest().as_bytes(),
+                channel.as_bytes(),
+                &proposal_nonce.to_be_bytes(),
+            ],
+        )
+        .as_bytes()
     }
     pub fn prepare(
         &self,
@@ -878,27 +860,5 @@ impl Job {
     }
 }
 
-#[doc(hidden)]
-pub fn purchase_nonce(
-    job: Digest,
-    channel: Digest,
-    proposal_nonce: u64,
-    attempt: Option<&[u8; 32]>,
-) -> [u8; 32] {
-    let counter = proposal_nonce.to_be_bytes();
-    let fields = [
-        job.as_bytes().as_slice(),
-        channel.as_bytes().as_slice(),
-        &counter,
-    ];
-    *match attempt {
-        Some(attempt) => hash_tuple(
-            "hellas.job.attempt.v1",
-            &[fields[0], fields[1], fields[2], attempt],
-        ),
-        None => hash_tuple("hellas.job.purchase.v1", &fields),
-    }
-    .as_bytes()
-}
 #[cfg(test)]
 mod tests;
