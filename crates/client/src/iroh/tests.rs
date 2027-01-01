@@ -2,8 +2,6 @@ use super::*;
 use hellas_attestation::apple_app_id_hash;
 #[path = "../../../attestation/tests/fixtures/apple.rs"]
 mod device;
-use hellas_admission::Revision;
-use hellas_auth::authority::{GrantId, UnixMillis};
 use hellas_auth::{Digest, ProducerSigningKey};
 use hellas_rpc::{
     ProviderEnrollmentBundle, ProviderGenesisStatement, RootProof, SignedProviderGenesis,
@@ -514,10 +512,12 @@ fn live_peer_mismatch_aborts_before_prompt_send() {
     assert!(!prompt_sent);
 }
 
-#[cfg(feature = "work")]
+#[cfg(feature = "grant")]
 #[test]
 fn apple_offer_pin_verifies_static_root_policy_then_open_and_result() {
     use crate::UnpinnedOffer;
+    use hellas_admission::Revision;
+    use hellas_auth::authority::{GrantId, UnixMillis};
     use hellas_authority::model::grant::{records::*, *};
     use std::num::NonZeroU64;
     let counters = Arc::new(TestCounterStore::default());

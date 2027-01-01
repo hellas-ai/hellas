@@ -31,9 +31,7 @@ url = "2"
 zstd = { version = "0.14", optional = true }
 
 [dev-dependencies]
-brotli = "9"
 flate2 = "1"
-zstd = "0.14"
 
 [[test]]
 name = "usage"

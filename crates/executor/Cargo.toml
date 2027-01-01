@@ -8,7 +8,7 @@ repository.workspace = true
 documentation.workspace = true
 
 [features]
-otel = ["hellas-rpc/otel", "dep:opentelemetry", "dep:tracing-opentelemetry"]
+otel = ["hellas-rpc/otel", "dep:opentelemetry"]
 # Catena Compute and its native runtime loading. Without it, Fetch only.
 compute = [
     "dep:bincode",
@@ -17,7 +17,6 @@ compute = [
     "dep:libloading",
     "dep:metacat",
     "dep:sha2",
-    "dep:tempfile",
 ]
 
 [target.'cfg(unix)'.dependencies]
@@ -33,7 +32,6 @@ futures-util = "0.3"
 hellas-auth.workspace = true
 hellas-channel.workspace = true
 hellas-fetch.workspace = true
-hellas-private.workspace = true
 hellas-rpc = { workspace = true, features = ["execute", "fetch", "work"] }
 hellas-store.workspace = true
 hellas-wire = { workspace = true }
@@ -42,17 +40,14 @@ libloading = { version = "0.9", optional = true }
 metacat = { version = "0.3", optional = true }
 opentelemetry = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
-tempfile = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
 tokio-util.workspace = true
 tracing = { workspace = true }
-tracing-opentelemetry = { workspace = true, optional = true }
 
 [dev-dependencies]
 ctor = "1"
 hellas-channel = { workspace = true, features = ["test-support"] }
-opentelemetry_sdk = { workspace = true, features = ["testing"] }
+hellas-private.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
-tracing-subscriber = { workspace = true }

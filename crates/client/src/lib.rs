@@ -14,11 +14,11 @@ pub mod iroh;
 #[cfg(feature = "fetch")]
 pub mod job;
 pub mod model;
-#[cfg(all(feature = "iroh", feature = "work"))]
+#[cfg(feature = "grant")]
 mod offer;
 #[cfg(feature = "work")]
 pub mod work;
-#[cfg(all(feature = "iroh", feature = "work"))]
+#[cfg(feature = "grant")]
 pub use offer::{PinnedOffer, UnpinnedOffer};
 
 #[cfg(feature = "grant")]

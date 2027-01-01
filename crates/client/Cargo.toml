@@ -11,23 +11,21 @@ documentation.workspace = true
 default = []
 test-support = []
 iroh = [
-    "dep:hellas-authority",
-    "dep:serde_ipld_dagcbor",
     "dep:tracing",
     "dep:async-stream",
     "dep:futures",
     "dep:iroh",
     "dep:iroh-mdns-address-lookup",
+    "dep:rand",
     "dep:hellas-attestation",
     "dep:tokio",
     "hellas-wire/iroh",
     "hellas-wire/discovery-dht",
     "hellas-wire/discovery-mdns",
 ]
-# The paid-work half: the acceptance and delivery wire, and the
-# independent reexecution check the client makes before a result is
-# payable. Off by default because it pulls the consensus kernel into a
-# client that may only want to fetch.
+# The paid-work half: the acceptance and delivery wire. Off by default
+# because it pulls the consensus kernel into a client that may only want
+# to fetch.
 work = ["dep:hellas-kernel", "dep:hellas-channel"]
 # Job folders, and the one Fetch admission a request fits. Fetch requests
 # are completed under a resource's signed terms, which can decode bodies.
@@ -50,6 +48,7 @@ fetch = [
 grant = [
     "iroh",
     "fetch",
+    "dep:hellas-authority",
     "hellas-rpc/host-control",
     "hellas-rpc/work",
     "dep:hellas-storage",
@@ -57,13 +56,11 @@ grant = [
     "hellas-wire/unix",
     "dep:anyhow",
     "dep:commonware-runtime",
-    "dep:tracing",
     "hellas-kernel/secp256k1",
     "hellas-kernel/webauthn",
     "dep:hex",
     "dep:prost",
     "dep:rustls",
-    "dep:tempfile",
     "dep:zeroize",
 ]
 # Client-side model package: renders Compute jobs from model files.
@@ -71,25 +68,14 @@ models = [
     "dep:iroh",
     "dep:futures",
     "hellas-wire/iroh",
-    "work",
     "fetch",
-    "dep:hexpr",
     "dep:anyhow",
     "dep:catena-lang",
     "dep:catena-models",
-    "dep:hellas-private",
-    "dep:hellas-store",
-    "dep:tokio",
-    "dep:hellas-xet",
     "dep:safetensors",
-    "dep:serde_json",
     "dep:tokenizers",
-    "dep:tempfile",
     "dep:hound",
-    "dep:metacat",
     "dep:png",
-    "dep:rand_chacha",
-    "dep:rand_distr",
 ]
 
 [dependencies]
@@ -106,9 +92,6 @@ hellas-auth.workspace = true
 hellas-authority = { workspace = true, optional = true }
 hellas-channel = { workspace = true, optional = true }
 hellas-fetch = { workspace = true, features = ["compression"], optional = true }
-# The re-execution names the network its outcome is bound to, and that
-# type is the consensus kernel's. `work` is the only feature that reaches
-# it.
 hellas-kernel = { workspace = true, optional = true }
 hellas-private = { workspace = true, optional = true }
 hellas-rpc = { workspace = true, features = ["execute", "fetch"] }
@@ -117,16 +100,12 @@ hellas-store = { workspace = true, optional = true }
 hellas-wire.workspace = true
 hellas-xet = { workspace = true, features = ["chunking"], optional = true }
 hex = { workspace = true, optional = true }
-hexpr = { version = "0.3", optional = true }
 hound = { version = "3.5", optional = true }
 iroh = { workspace = true, features = ["tls-aws-lc-rs"], optional = true }
 iroh-mdns-address-lookup = { workspace = true, optional = true }
-metacat = { version = "0.3", optional = true }
 png = { version = "0.18", optional = true }
 prost = { version = "0.14", optional = true }
-rand.workspace = true
-rand_chacha = { version = "0.10", optional = true }
-rand_distr = { version = "0.6", optional = true }
+rand = { workspace = true, optional = true }
 # The application credential's TLS trust for a local node, on the same
 # aws-lc-rs provider as iroh.
 rustls = { version = "0.23", default-features = false, features = [
@@ -136,7 +115,6 @@ rustls = { version = "0.23", default-features = false, features = [
 safetensors = { version = "0.7", optional = true }
 serde.workspace = true
 serde_bytes = { workspace = true, optional = true }
-serde_ipld_dagcbor = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
@@ -156,7 +134,6 @@ zeroize = { version = "1.9", optional = true }
 
 [dev-dependencies]
 base64.workspace = true
-bytes.workspace = true
 ciborium.workspace = true
 futures.workspace = true
 hellas-admission.workspace = true

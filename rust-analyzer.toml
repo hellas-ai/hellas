@@ -1,2 +1,2 @@
 [cargo]
-features = ["evaluate", "otel"]
+features = ["otel"]

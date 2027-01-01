@@ -38,9 +38,6 @@ all-protocols = ["swarm", "execute", "fetch", "chain"]
 # Generated Work and WorkSetup messages use the shared execution vocabulary.
 work = ["execute"]
 
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom = { version = "0.4", features = ["wasm_js"] }
-
 [dependencies]
 axum = { workspace = true, optional = true }
 base64ct = { version = "1", optional = true, features = ["alloc"] }
@@ -68,7 +65,6 @@ thiserror = { workspace = true }
 # sample, and a node with no subscriber pays one atomic load per seam.
 tracing = { workspace = true }
 tracing-opentelemetry = { workspace = true, optional = true }
-url = "2"
 web-time = { workspace = true }
 zeroize = "1.9"
 
@@ -87,11 +83,9 @@ base64.workspace = true
 hellas-auth = { workspace = true, features = ["test-support"] }
 hellas-wire = { workspace = true, features = ["mux"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
-tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "sync"] }
 tower = { version = "0.5", features = ["util"] }
 tracing-subscriber = { workspace = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 hellas-wire = { workspace = true, features = ["unix", "ws"] }
-tokio-tungstenite.workspace = true
