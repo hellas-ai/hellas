@@ -1,9 +1,9 @@
-//! Ephemeral cancellation handles; durable admission remains in the job journal.
+//! Ephemeral cancellation handles; the admission itself is saved with its job.
 use super::{NodeStore, NodeStoreError};
 use crate::grant_service::{Access, ResultCache};
 use crate::model::grant::{GrantJobAuthorizationV1, records::GrantError};
 use hellas_auth::{Digest, authority::UnixMillis};
-use hellas_channel::work::admission::{CancelOnFailure, Cancellation};
+use hellas_channel::work::admission::Cancellation;
 
 pub(super) struct ActiveExecution {
     authorization: GrantJobAuthorizationV1,
@@ -64,20 +64,6 @@ impl NodeStore {
                 .upgrade()
                 .is_some_and(|cache| cache.retained())
         });
-    }
-
-    pub(super) fn cancel_on_failure(&self) -> CancelOnFailure {
-        CancelOnFailure(
-            self.executions
-                .values()
-                .map(|e| e.cancellation.clone())
-                .chain(
-                    self.deliveries
-                        .iter()
-                        .filter_map(|(_, entry)| entry.cancellation()),
-                )
-                .collect(),
-        )
     }
 }
 

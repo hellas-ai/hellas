@@ -1,27 +1,19 @@
 //! Stable resource ownership and current policy; accepted policies stay in grant history.
-use super::{NodeStoreError, State};
+use super::{NodeStoreError, State, state::Resource};
 use crate::model::grant::{
     GrantJobAuthorizationV1,
     budget::BudgetNode,
-    records::{GrantDef, GrantError, GrantPolicy},
+    records::{ConfigChange, GrantDef, GrantError, GrantPolicy},
 };
 use hellas_admission::Revision;
-use hellas_auth::authority::ResourceId;
-
-/// Why the owner may not publish or keep a paid Fetch offer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum PaidResourceError {
-    #[error("a paid Fetch offer must carry exactly its resource's current terms")]
-    Mismatch,
-}
+use hellas_auth::authority::{ResourceId, UnixMillis};
 
 impl State {
     pub fn catalogue(&self) -> impl Iterator<Item = &GrantPolicy> {
-        self.catalogue.values().filter(|policy| {
-            self.resources
-                .get(&policy.resource)
-                .is_some_and(|health| health.configured)
-        })
+        self.resources
+            .values()
+            .filter(|resource| resource.health.configured)
+            .map(|resource| &resource.policy)
     }
 
     /// An enabled paid Fetch offer signs exactly a configured resource's
@@ -44,24 +36,30 @@ impl State {
             self.catalogue()
                 .find(|resource| resource.resource == binding.resource)
                 .filter(|resource| resource.invocation_policy == *paid)
-                .ok_or(PaidResourceError::Mismatch)?;
+                .ok_or(NodeStoreError::PaidResource)?;
         }
         Ok(())
     }
     pub fn resource(&self, id: ResourceId) -> Option<&GrantPolicy> {
-        self.catalogue.get(&id)
+        self.resources.get(&id).map(|resource| &resource.policy)
     }
 
-    pub(super) fn configure_resource(&mut self, policy: GrantPolicy) -> Result<(), NodeStoreError> {
+    /// Offer a resource on these terms. Jobs that were accepted on earlier ones
+    /// keep them, unless the owner chose to release those not yet started.
+    pub(super) fn set_resource(
+        &mut self,
+        policy: GrantPolicy,
+        now: UnixMillis,
+    ) -> Result<(), NodeStoreError> {
         policy.validate()?;
         if self
             .ledger
             .node(BudgetNode::Account(policy.account).key())
             .is_none()
             || self
-                .catalogue
-                .values()
-                .any(|p| p.resource != policy.resource && p.name == policy.name)
+                .resources
+                .iter()
+                .any(|(id, other)| *id != policy.resource && other.policy.name == policy.name)
         {
             return Err(GrantError::OutOfScope.into());
         }
@@ -77,14 +75,16 @@ impl State {
             if !policy.revision.follows(Some(old.revision)) {
                 return Err(GrantError::Revision(old.revision).into());
             }
-        } else if policy.revision != Revision(1)
-            || policy.pricing.revision != Revision(1)
-            || self.catalogue.len() >= super::state::MAX_RESOURCES
-        {
+        } else if policy.revision != Revision(1) || policy.pricing.revision != Revision(1) {
             return Err(GrantError::StateCapacity.into());
         }
-        self.resources.entry(policy.resource).or_default();
-        self.catalogue.insert(policy.resource, policy);
+        let (id, change) = (policy.resource, policy.config_change);
+        let mut health = self.resource_health(id).unwrap_or_default();
+        health.configured = true;
+        self.resources.insert(id, Resource { policy, health });
+        if change == ConfigChange::Release {
+            self.release(now, |_, a| a.resource_id == id)?;
+        }
         Ok(())
     }
 
@@ -100,10 +100,9 @@ impl State {
             .ok_or(GrantError::OutOfScope)?;
         for policy in &grant.policies {
             if current
-                && !self
-                    .resources
-                    .get(&policy.resource)
-                    .is_some_and(|health| health.configured)
+                && self
+                    .resource_health(policy.resource)
+                    .is_none_or(|health| !health.configured)
             {
                 return Err(GrantError::OutOfScope.into());
             }
@@ -127,29 +126,28 @@ impl State {
     /// New proposals require the current policy. Admitted work may retain its
     /// recorded terms; grant authority, deadlines and health are checked separately.
     pub(crate) fn check_resource(&self, a: &GrantJobAuthorizationV1) -> Result<(), NodeStoreError> {
-        if self
+        let Resource {
+            policy: current,
+            health,
+        } = self
             .resources
             .get(&a.resource_id)
-            .is_some_and(|health| health.quarantined)
-        {
+            .ok_or(GrantError::OutOfScope)?;
+        if health.quarantined {
             return Err(GrantError::Quarantined.into());
         }
         let accepted = self.policy_for(a)?;
-        let current = self.resource(a.resource_id).ok_or(GrantError::OutOfScope)?;
         let work = crate::model::grant::grant_work_id(self.network, a);
         let admitted = self.admission(a.channel_id, work).is_some();
         if admitted
-            && current.config_change == crate::model::grant::records::ConfigChange::Keep
+            && current.config_change == ConfigChange::Keep
             && self
                 .grant(a.grant_id)
                 .is_some_and(|g| g.policies.iter().any(|p| p.resource == a.resource_id))
         {
             return Ok(());
         }
-        if !self
-            .resources
-            .get(&a.resource_id)
-            .is_some_and(|health| health.configured)
+        if !health.configured
             || current != accepted
             || self
                 .grant(a.grant_id)

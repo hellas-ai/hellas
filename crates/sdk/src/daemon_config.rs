@@ -100,7 +100,7 @@ pub enum BackendKind {
         content: Vec<PathBuf>,
     },
     Grant {
-        /// Base64 access bundle, supplied once and retained privately in the journal.
+        /// Base64 access bundle, supplied once and kept privately in the home's database.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         access: Option<String>,
         #[serde(default)]
@@ -168,7 +168,7 @@ pub struct Credential {
     pub trust_roots: hellas_fetch::HttpTrustRoots,
     pub origin: String,
     pub header_name: String,
-    /// A literal `secret` is write-only: it is kept in the private journal.
+    /// A literal `secret` is write-only: it is kept in the home's database.
     #[serde(flatten)]
     pub source: hellas_providers::HttpSecretConfig,
 }

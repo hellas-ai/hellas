@@ -25,7 +25,7 @@ impl GrantService {
         request: &CancelWorkRequest,
     ) -> CancelWorkResponse {
         let mut decision = access.decision("work.cancel");
-        let result = async {
+        let mut result = async {
             let store = self.node.writer().await?;
             let now = self.node.observed_time(&store);
             access.observe(&mut decision, &store, now);
@@ -68,13 +68,12 @@ impl GrantService {
             }
         }
         .await;
-        let mut result = decision.finish_work(result);
         if result.is_ok()
             && let Err(refusal) = self.stopped(&request.work_id).await
         {
             result = Err(refusal);
         }
-        match result {
+        match decision.finish_work(result) {
             Ok(Cancelled::Running) => CancelWorkResponse {
                 outcome: Some(cancel_work_response::Outcome::Cancelled(WorkCancelled {})),
             },
@@ -85,7 +84,7 @@ impl GrantService {
         }
     }
 
-    /// Resolves once the job neither runs nor records its terminal.
+    /// Resolves once the job neither runs nor holds any capacity.
     async fn stopped(&self, work: &[u8]) -> Result<(), WorkRefused> {
         let id = digest(work)?;
         loop {
@@ -99,10 +98,13 @@ impl GrantService {
                     .map_err(|_| refused(GrantRefusalCode::StorageUnavailable))?;
                 held.status.check()?;
                 if !held.live.get(&id).is_some_and(|live| live.phase.active()) {
-                    return Ok(());
+                    break;
                 }
             }
             changed.await;
         }
+        // Ends the job if its own ending could not be saved.
+        self.node.writer().await?;
+        Ok(())
     }
 }

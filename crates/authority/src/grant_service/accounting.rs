@@ -5,6 +5,7 @@ use crate::model::grant::{
     budget::{Charge, Meter, UsageObservation},
     records::GrantPolicy,
 };
+use crate::work_store::grant::store::unread_usage;
 #[cfg(test)]
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 #[cfg(test)]
@@ -32,10 +33,10 @@ pub(crate) fn usage(
         return UsageObservation::Observed(charge);
     }
     let Some(selection) = facts.fetch() else {
-        return UsageObservation::BackendFault;
+        return UsageObservation::Unknown;
     };
     let Ok((_, operation)) = selection.resolve(&policy.invocation_policy) else {
-        return UsageObservation::BackendFault;
+        return UsageObservation::Unknown;
     };
     use hellas_rpc::protocol::invocation::fetch::{ending, http_events};
     http_events(output)
@@ -49,20 +50,9 @@ pub(crate) fn usage(
             )
         })
         .map_or_else(
-            || unverified(facts, reserved),
+            || unread_usage(facts.fetch(), reserved),
             |exchange| UsageObservation::Fetch(exchange.outcome),
         )
-}
-
-pub(super) fn unverified(facts: AdmissionFacts, reserved: Charge) -> UsageObservation {
-    facts
-        .fetch()
-        .and_then(|s| s.metered())
-        .map_or(UsageObservation::BackendFault, |(_, size)| {
-            UsageObservation::Unverified(crate::work_store::grant::store::charge_for_request_size(
-                reserved, size,
-            ))
-        })
 }
 
 #[cfg(test)]
@@ -197,15 +187,10 @@ mod tests {
             output,
             crate::work_store::grant::store::resource_charge(facts.fetch()),
         );
-        let (charge, fault) = result.journal_fields();
         assert!(matches!(result, UsageObservation::Fetch(_)));
-        UsageObservation::for_test(
-            charge.map_or(
-                crate::model::grant::budget::Usage::Unknown,
-                crate::model::grant::budget::Usage::Observed,
-            ),
-            fault,
-        )
+        result
+            .charge()
+            .map_or(UsageObservation::Unknown, UsageObservation::Observed)
     }
 
     const CHAT: &[u8] = br#"{"model":"fixture","max_tokens":8}"#;
@@ -297,11 +282,11 @@ mod tests {
             settle(&policy, &input, &key, &unreachable),
             UsageObservation::Observed(Charge::default())
         );
-        // A metered 2xx without usage is an accounting fault.
+        // A metered 2xx without usage has nothing to charge.
         let invalid = finished(&[head(200, "application/json"), body("{}")]);
         assert_eq!(
             settle(&policy, &input, &key, &invalid),
-            UsageObservation::Unverified(Charge::default())
+            UsageObservation::Observed(Charge::default())
         );
         // A stream cut before its terminal pays the usage reported so far.
         let cut = failed(

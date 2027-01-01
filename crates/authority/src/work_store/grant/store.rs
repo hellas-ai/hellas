@@ -1,11 +1,9 @@
-//! Node authority and Work accounting share one durable writer. Every exported
-//! acceptance is backed by one committed frame covering its entire budget path;
-//! power mode also flushes that commit before export.
-use super::checkpoint::CheckpointBound;
-use super::state::{Change, Frame, JOURNAL_NAMESPACE, Snapshot, State};
+//! The provider's authority, grants and accounting, held in memory and saved
+//! to the home's database. Every step is one transaction, and its caller acts
+//! on it only once that is saved.
+use super::state::{Granted, State};
 use super::{
-    ChannelId, GrantId, GrantJobAuthorizationV1, GrantOutcome, NodeStoreError, Serialize,
-    SignedResult, ledger,
+    ChannelId, GrantId, GrantJobAuthorizationV1, GrantOutcome, NodeStoreError, SignedResult, ledger,
 };
 #[cfg(any(test, feature = "test-support"))]
 use crate::model::grant::records::grant_producer;
@@ -22,132 +20,113 @@ use hellas_auth::authority::UnixMillis;
 use hellas_auth::{Digest, ProducerSigningKey, Signature};
 #[cfg(any(test, feature = "test-support"))]
 use hellas_channel::job::WorkContext;
-use hellas_channel::work_store::journal::{Journal, JournalId, JournalKind, MAX_RECORD_BYTES};
-use hellas_channel::work_store::{Applied, JobPhase};
 use hellas_kernel::NetworkId;
-use hellas_private::StoreLocation;
 use hellas_rpc::ProviderEnrollmentBundle;
 #[cfg(any(test, feature = "test-support"))]
 use hellas_rpc::protocol::invocation::PreparedInvocation;
-use hellas_rpc::protocol::value::{decode_canonical_bounded, encode_bounded};
-use std::{net::SocketAddr, path::Path};
+use hellas_storage::Transaction as _;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
 mod bootstrap;
-pub use bootstrap::{OwnerApproval, PreparedBootstrap, StartupLock};
+pub use bootstrap::{OwnerApproval, PreparedBootstrap, ProviderLease};
 #[cfg(test)]
 mod tests;
 
-// Includes a maximum-depth dispatch audit record and terminal/accounting
-// growth: every budget ancestor's calendar counters may grow to nine-byte
-// CBOR integers.
-// A Fetch terminal also persists its classifier row, observed tokens, payment and health.
-pub(super) const TERMINAL_HEADROOM: usize = 2736
-    + 256
-    + crate::model::grant::budget::MAX_BUDGET_PATH_LEN
-        * Meter::ALL.len()
-        * Window::CALENDAR.len()
-        * 2
-        * 8;
 pub(crate) const MAX_OPEN_JOBS: usize = ledger::MAX_CONCURRENT as usize;
-// Every admitted job can still require Dispatch + Terminal, plus the frame
-// crossing the soft boundary. These metadata records fit the common byte tail.
-const DUTY_FRAMES: u64 = 2 * MAX_OPEN_JOBS as u64 + 1;
-/// Both profiles deliberately keep bodies outside this store.
+/// Request and response bodies are never stored here.
 pub struct NodeStore {
     clock: super::clock::ClockBound,
-    journal: Journal,
-    _identity_lock: Option<hellas_private::FileLock>,
+    /// Nobody else writes this provider while this store holds it; `None`
+    /// once closed.
+    lease: Option<ProviderLease>,
     pub(super) state: State,
-    /// Covers the encoded checkpoint of `state` plus its clock headroom.
-    checkpoint_bound: CheckpointBound,
-    pub(super) executions: std::collections::BTreeMap<Digest, super::execution::ActiveExecution>,
+    /// What the database holds is not known: a write failed or was cancelled
+    /// before it reported its outcome.
+    unsettled: bool,
+    /// Jobs that nobody runs and whose ending is not saved.
+    abandoned: BTreeSet<Digest>,
+    pub(super) executions: BTreeMap<Digest, super::execution::ActiveExecution>,
     pub(super) deliveries: Vec<(
         hellas_auth::authority::PrincipalId,
         super::delivery::DeliveryEntry,
     )>,
 }
 impl NodeStore {
-    /// Release the database before returning identity ownership to another opener.
-    pub async fn close(&mut self) {
-        self.journal.close().await;
-        self._identity_lock.take();
-    }
-
-    /// Read a replayed snapshot without retaining database ownership.
-    pub async fn into_state(mut self) -> State {
-        self.close().await;
-        self.state
+    /// Let another owner open this provider. This store then only refuses.
+    pub fn close(&mut self) {
+        self.lease = None;
     }
 
     pub async fn open(
-        directory: &StoreLocation,
+        lease: ProviderLease,
         network: NetworkId,
         provider: Option<ProviderEnrollmentBundle>,
         now: UnixMillis,
     ) -> Result<Self, NodeStoreError> {
-        let mut store = Self::open_initialized(directory, network).await?;
-        if provider
-            .as_ref()
-            .is_some_and(|expected| store.state.provider.as_ref() != Some(expected))
-        {
-            store.close().await;
+        let clock = super::clock::ClockBound::new()?;
+        let state = lease.load().await?.ok_or(NodeStoreError::Uninitialized)?;
+        if state.network != network {
+            return Err(NodeStoreError::Network);
+        }
+        if provider.is_some() && state.provider != provider {
             return Err(GrantError::Audience.into());
         }
-        let now = now.max(store.state.now());
-        // Never rerun after opening. This also makes reopening idempotent if a
-        // process crashed while recording recovery itself.
-        let pending: Vec<_> = store
-            .state
-            .channels
-            .iter()
-            .flat_map(|(id, c)| {
-                c.book
-                    .jobs()
-                    .map(|j| (ChannelId(*id), j.work_id(), j.phase()))
-            })
-            .collect();
-        for (channel, work, phase) in pending {
-            let (outcome, observation) = if phase == JobPhase::Accepted {
-                (GrantOutcome::Released, UsageObservation::Unknown)
-            } else {
-                let admission = store
-                    .state
-                    .admission(channel, work)
-                    .ok_or(NodeStoreError::Malformed)?;
-                (
-                    GrantOutcome::Indeterminate,
-                    admission
-                        .recovery_charge()
-                        .map_or(UsageObservation::Unknown, UsageObservation::Unverified),
-                )
-            };
-            store
-                .commit(
-                    now,
-                    Change::Terminal {
-                        channel,
-                        work,
-                        outcome,
-                        result: None,
-                        observation,
-                    },
-                    false,
-                )
-                .await?;
-        }
-        store.tick(now).await?;
+        let mut store = Self::with(lease, clock, state);
+        // Work never runs twice: what the last owner left unfinished ends here.
+        store.abandoned = store.state.open_jobs().collect();
+        store.settle(now).await?;
         Ok(store)
     }
     pub fn state(&self) -> &State {
         &self.state
     }
+    /// See [`hellas_storage::home::HomeDatabase::pause_next_commit`]. `None`
+    /// once closed.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) async fn pause_next_commit(
+        &self,
+    ) -> Option<(
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    )> {
+        let database = self.lease.as_ref()?.database();
+        Some(database.pause_next_commit().await)
+    }
+    /// Learn what the database holds if a write left that unknown, and end the
+    /// jobs that nobody runs. Whoever takes the writer does this before
+    /// reading the state.
+    pub(crate) async fn settle(&mut self, now: UnixMillis) -> Result<(), NodeStoreError> {
+        let lease = self.lease.as_ref().ok_or(NodeStoreError::Closed)?;
+        if self.unsettled {
+            let saved = lease.load().await?.ok_or(NodeStoreError::Uninitialized)?;
+            // Whoever proposed a job that is new here was told that it failed,
+            // so it was never started.
+            let is_new = |job| self.state.ledger().hold(ledger::hold(job)).is_none();
+            self.abandoned = saved
+                .open_jobs()
+                .filter(|job| self.abandoned.contains(job) || is_new(*job))
+                .collect();
+            self.state = saved;
+            self.unsettled = false;
+            let now = now.max(self.state.now());
+            self.refresh_executions(now);
+            self.refresh_deliveries(now);
+        }
+        if !self.abandoned.is_empty() {
+            let abandoned = self.abandoned.clone();
+            self.save(now, |next, now| {
+                let mut jobs = abandoned.iter();
+                jobs.try_for_each(|work| next.abandon(*work, now))
+            })
+            .await?;
+            self.abandoned.clear();
+        }
+        Ok(())
+    }
     pub(crate) fn time(&self, now: UnixMillis) -> Result<UnixMillis, NodeStoreError> {
         let now = now.max(self.state.now());
         self.clock.check(now)?;
         Ok(now)
-    }
-    pub(crate) fn check_authority(&self) -> Result<(), NodeStoreError> {
-        self.journal.check_authority()?;
-        Ok(())
     }
     pub(crate) async fn administer_authority(
         &mut self,
@@ -155,14 +134,10 @@ impl NodeStore {
         command: hellas_auth::authority::AdministrationCommand,
         now: UnixMillis,
     ) -> Result<hellas_auth::authority::AdministrationRecord, NodeStoreError> {
-        self.check_authority()?;
-        let record = self
-            .state
-            .authority
-            .record_administration(caller, command, now)?;
-        self.commit(now, Change::Authority(record.clone()), true)
-            .await?;
-        Ok(record)
+        self.commit(now, |next, now| {
+            Ok(next.authority.administer(caller, command, now)?)
+        })
+        .await
     }
     /// Authenticated discovery accepts an existing stale generation without
     /// mutating grant terms, channel identity, allowance or nonce high-water.
@@ -173,39 +148,36 @@ impl NodeStore {
         addresses: Vec<SocketAddr>,
         now: UnixMillis,
     ) -> Result<Standing, NodeStoreError> {
-        if locator.provider != self.state.provider()?.content_id()
-            || self
-                .state
-                .generation(locator.grant)
-                .is_none_or(|g| locator.generation > g)
-        {
+        let granted = self
+            .state
+            .granted(locator.grant)
+            .filter(|granted| locator.generation <= granted.generation)
+            .ok_or(GrantError::Unauthorized)?;
+        if locator.provider != self.state.provider()?.content_id() {
             return Err(GrantError::Unauthorized.into());
         }
         let now = self.time(now)?;
-        let offer = self.offer(locator.grant, signer, addresses, now)?;
-        let nodes = self.allowances(locator.grant, false, now)?;
-        Ok(Standing { offer, now, nodes })
+        Ok(Standing {
+            offer: self.offer(granted, signer, addresses, now)?,
+            now,
+            nodes: vec![self.allowance(granted.definition.budget, now)?],
+        })
     }
     /// Private projection for authenticated standing or checked Work administration.
     pub(crate) fn offer(
         &self,
-        grant: GrantId,
+        granted: &Granted,
         signer: &ProducerSigningKey,
         addresses: Vec<SocketAddr>,
         now: UnixMillis,
     ) -> Result<SignedOffer, NodeStoreError> {
-        let def = self.state.grant(grant).ok_or(GrantError::Unauthorized)?;
-        let generation = self
-            .state
-            .generation(grant)
-            .ok_or(GrantError::Unauthorized)?;
         let offer = SignedOffer::sign(
             Offer {
                 network: self.state.network,
                 provider: self.state.provider()?.clone(),
-                grant: def.clone(),
-                generation,
-                sequence: def.revision.0,
+                grant: granted.definition.clone(),
+                generation: granted.generation,
+                sequence: granted.definition.revision.0,
                 valid_until: UnixMillis(now.max(self.state.now()).0.saturating_add(300_000)),
                 addresses,
             },
@@ -213,19 +185,13 @@ impl NodeStore {
         )?;
         Ok(offer)
     }
+    /// What `budget` and every budget above it still allow.
     pub(crate) fn allowances(
         &self,
-        grant: GrantId,
-        include_ancestors: bool,
+        budget: BudgetNode,
         now: UnixMillis,
     ) -> Result<Vec<NodeAllowance>, NodeStoreError> {
-        let def = self.state.grant(grant).ok_or(GrantError::Unauthorized)?;
-        let visible = if include_ancestors {
-            ledger::path(self.state.ledger(), def.budget)?
-        } else {
-            vec![def.budget]
-        };
-        visible
+        ledger::path(self.state.ledger(), budget)?
             .into_iter()
             .map(|id| self.allowance(id, now))
             .collect()
@@ -288,14 +254,6 @@ impl NodeStore {
             counters,
         })
     }
-    pub(crate) async fn tick(&mut self, now: UnixMillis) -> Result<(), NodeStoreError> {
-        if now > self.state.now() {
-            // Startup and admission clock writes must not spend the emergency
-            // tail reserved for dispatch and terminal obligations.
-            self.commit(now, Change::Clock, true).await?;
-        }
-        Ok(())
-    }
     /// Verifies the signed request and exact current policy before committing
     /// Accepted plus ancestor reserves. Duplicate retries return the original
     /// signature without extending deadlines or reserving again.
@@ -309,8 +267,8 @@ impl NodeStore {
         signer: &ProducerSigningKey,
         now: UnixMillis,
     ) -> Result<Signature, NodeStoreError> {
+        self.settle(now).await?;
         let now = now.max(self.state.now());
-        self.check_authority()?;
         let execution = super::ExecutionRecord::capture(&self.state, application, a.grant_id, now)?;
         if signer.public_key()
             != PublicKey::Secp256k1(grant_producer(self.state.provider()?)?.to_bytes())
@@ -318,10 +276,8 @@ impl NodeStore {
             return Err(GrantError::Signature.into());
         }
         let client = crate::model::grant::ChannelClient::recorded(execution.caller())?;
-        if let Some(signature) = self
-            .precheck_acceptance(&a, client, &client_signature, now)
-            .await?
-        {
+        let id = self.authenticate_proposal(&a, client, &client_signature)?;
+        if let Some(signature) = self.precheck_acceptance(id, &a, client, &client_signature, now)? {
             return Ok(signature);
         }
         let context = WorkContext {
@@ -354,18 +310,15 @@ impl NodeStore {
         let policy = self.state.policy_for(&a)?;
         let charge = super::admission::reserve_for_selection(policy, facts.fetch(), &a)?;
         let provider_signature = signer.sign_digest(id).map_err(|_| GrantError::Signature)?;
-        self.commit(
-            now,
-            Change::Accepted {
-                authorization: a,
-                client_signature,
-                provider_signature,
-                charge,
-                selection: facts.fetch(),
-                execution,
-            },
-            true,
-        )
+        let admission = super::AdmissionRecord {
+            accepted: execution,
+            dispatched: None,
+            reserved: charge,
+            selection: facts.fetch(),
+        };
+        self.commit(now, |next, now| {
+            next.accept(a, client_signature, provider_signature, admission, now)
+        })
         .await?;
         Ok(provider_signature)
     }
@@ -387,18 +340,19 @@ impl NodeStore {
         Ok(id)
     }
 
-    /// Probe an uncertain proposal without its body. Authenticate first; known
-    /// work returns its original co-signature before current admission checks.
-    /// An unknown expired proposal is conclusively refused before input decode.
-    /// `client` is the channel's principal and the node key its credential binds.
-    pub(crate) async fn precheck_acceptance(
-        &mut self,
+    /// Probe an uncertain proposal without its body. `id` comes from
+    /// [`Self::authenticate_proposal`]. Known work returns its original
+    /// co-signature before current admission checks. An unknown expired proposal
+    /// is conclusively refused before input decode. `client` is the channel's
+    /// principal and the node key its credential binds.
+    pub(crate) fn precheck_acceptance(
+        &self,
+        id: Digest,
         a: &GrantJobAuthorizationV1,
         client: crate::model::grant::ChannelClient,
         client_signature: &Signature,
         now: UnixMillis,
     ) -> Result<Option<Signature>, NodeStoreError> {
-        let id = self.authenticate_proposal(a, client, client_signature)?;
         if let Some(channel) = self.state.channel(a.channel_id) {
             if let Some(job) = channel.job_book().job_by_id(id) {
                 if job.authorization() == a && job.client_signature() == *client_signature {
@@ -416,9 +370,8 @@ impl NodeStore {
                 return Err(GrantError::Signature.into());
             }
         }
-        let now = now.max(self.state.now());
-        self.tick(now).await?;
-        self.state.check_terms(a, client, now)?;
+        self.state
+            .check_terms(a, client, now.max(self.state.now()))?;
         Ok(None)
     }
     pub(crate) async fn dispatch(
@@ -428,7 +381,6 @@ impl NodeStore {
         work: Digest,
         now: UnixMillis,
     ) -> Result<(), NodeStoreError> {
-        self.check_authority()?;
         let now = now.max(self.state.now());
         let allowance = self
             .state
@@ -446,15 +398,9 @@ impl NodeStore {
         if admission.dispatched.is_some() {
             return Ok(());
         }
-        self.commit(
-            now,
-            Change::Dispatched {
-                channel,
-                work,
-                execution,
-            },
-            false,
-        )
+        self.commit(now, |next, now| {
+            next.dispatch(channel, work, execution, now)
+        })
         .await
     }
     pub(crate) async fn finish(
@@ -466,17 +412,9 @@ impl NodeStore {
         observation: UsageObservation,
         now: UnixMillis,
     ) -> Result<(), NodeStoreError> {
-        self.commit(
-            now,
-            Change::Terminal {
-                channel,
-                work,
-                outcome,
-                result,
-                observation,
-            },
-            false,
-        )
+        self.commit(now, |next, now| {
+            next.end(channel, work, outcome, result, observation, now)
+        })
         .await
     }
     pub(crate) async fn release(
@@ -485,125 +423,55 @@ impl NodeStore {
         work: Digest,
         now: UnixMillis,
     ) -> Result<(), NodeStoreError> {
-        self.commit(
-            now,
-            Change::Terminal {
-                channel,
-                work,
-                outcome: GrantOutcome::Released,
-                result: None,
-                observation: UsageObservation::Unknown,
-            },
-            false,
-        )
-        .await
+        let (outcome, observation) = (GrantOutcome::Released, UsageObservation::Unknown);
+        self.finish(channel, work, outcome, None, observation, now)
+            .await
     }
-    pub(crate) async fn rotate(&mut self) -> Result<(), NodeStoreError> {
-        let mut cancellation = self.cancel_on_failure();
-        let checkpoint = encode(&self.state.snapshot()?)?;
-        self.journal.rotate(&checkpoint).await?;
-        self.checkpoint_bound
-            .measured(checkpoint.len() + ledger::clock_headroom(&self.state.ledger));
-        cancellation.0.clear();
-        Ok(())
+    /// Nobody runs this job any more and its ending could not be saved. Whoever
+    /// takes the writer next ends it.
+    pub(crate) fn abandon(&mut self, work: Digest) {
+        self.abandoned.insert(work);
     }
-    pub(super) async fn commit(
+    /// Take one step and save it before the caller may act on it. `step` may
+    /// leave a state half changed when it fails; that state is dropped.
+    pub(crate) async fn commit<T>(
         &mut self,
         now: UnixMillis,
-        change: Change,
-        new_obligation: bool,
-    ) -> Result<(), NodeStoreError> {
-        self.commit_changes(now, vec![change], new_obligation).await
+        step: impl FnOnce(&mut State, UnixMillis) -> Result<T, NodeStoreError>,
+    ) -> Result<T, NodeStoreError> {
+        self.settle(now).await?;
+        self.save(now, step).await
     }
-    pub(super) async fn commit_changes(
+    async fn save<T>(
         &mut self,
         now: UnixMillis,
-        changes: Vec<Change>,
-        new_obligation: bool,
-    ) -> Result<(), NodeStoreError> {
+        step: impl FnOnce(&mut State, UnixMillis) -> Result<T, NodeStoreError>,
+    ) -> Result<T, NodeStoreError> {
         let now = self.time(now)?;
-        let frame = Frame {
-            namespace: JOURNAL_NAMESPACE.into(),
-            now,
-            changes,
-        };
-        let mut candidate = self.state.clone();
-        if candidate.apply(&frame, false)? == Applied::Redundant {
-            return Ok(());
-        }
-        let record = encode(&frame)?;
-        let open = candidate
-            .channels
-            .values()
-            .map(|c| c.book.jobs().len())
-            .sum::<usize>();
-        // Every committed state must still fit a rotation after its open jobs
-        // finish. Serializing the whole state to prove it would make each
-        // commit O(state), so that runs only when the bound cannot.
-        let len = record.len();
-        let bound =
-            self.checkpoint_bound.admit(
-                growth(&frame, len),
-                open.saturating_mul(TERMINAL_HEADROOM),
-                || {
-                    Ok(encode(&candidate.snapshot()?)?.len()
-                        + ledger::clock_headroom(&candidate.ledger))
-                },
-            )?;
-        if open > MAX_OPEN_JOBS {
-            return Err(GrantError::StateCapacity.into());
-        }
+        let mut next = self.state.clone();
+        next.ledger.advance(now.0);
+        let done = step(&mut next, now)?;
+        next.prune();
         // Observe elapsed deadlines against the old state before an extension
         // can make it current again. A new grant cannot revive an old response
         // or execution whose authority already expired.
-        self.refresh_executions(frame.now);
-        self.refresh_deliveries(frame.now);
-        let mut cancellation = self.cancel_on_failure();
-        if self.journal.at_soft_limit(DUTY_FRAMES) {
-            let result = self.rotate().await;
-            if new_obligation {
-                result?;
-            }
-            // A rotation refused before writing leaves the reserved tail usable.
-            // A failed write poisons the journal, so append still refuses that case.
-        }
-        self.journal.append(&record).await?;
-        self.state = candidate;
-        self.checkpoint_bound.commit(bound);
-        self.refresh_executions(frame.now);
-        self.refresh_deliveries(frame.now);
-        cancellation.0.clear();
-        Ok(())
+        self.refresh_executions(now);
+        self.refresh_deliveries(now);
+        let lease = self.lease.as_ref().ok_or(NodeStoreError::Closed)?;
+        let mut tx = lease.database().write().await?;
+        next.save(&self.state, tx.connection()).await?;
+        self.unsettled = true;
+        tx.commit().await?;
+        self.state = next;
+        self.unsettled = false;
+        self.refresh_executions(now);
+        self.refresh_deliveries(now);
+        Ok(done)
     }
-}
-/// Most `frame` can add to a checkpoint plus its clock headroom, or
-/// `usize::MAX` for a change only exact measurement bounds (configuration,
-/// authority: rare, and able to end every queued job).
-///
-/// Admission, dispatch and settlement copy values from their frame at most
-/// twice (a charge is held by the admission and its reservation). Structure
-/// the frame does not carry is fixed: a work id per map, the reservation's
-/// budget path, a mounted channel's identity, and settlement widening every
-/// counter on that path (11 nodes x 20 counters x 8 bytes). Each fits in
-/// TERMINAL_HEADROOM. Advancing the clock only widens the window ids and high
-/// water that `clock_headroom` already counts; pruning only shrinks.
-fn growth(frame: &Frame, len: usize) -> usize {
-    use Change::{Accepted, Clock, Dispatched, Terminal};
-    let bounded = |c: &Change| {
-        matches!(
-            c,
-            Clock | Accepted { .. } | Dispatched { .. } | Terminal { .. }
-        )
-    };
-    if !frame.changes.iter().all(bounded) {
-        return usize::MAX;
-    }
-    len.saturating_mul(2)
-        .saturating_add(frame.changes.len().saturating_mul(TERMINAL_HEADROOM))
 }
 impl State {
-    /// Terminal pruning is reproducible from the frame cursor. Nonce high
-    /// water and old generations remain, so pruning cannot permit replay.
+    /// Forget what nothing refers to any more. Nonce high water and old
+    /// generations remain, so a forgotten job cannot be replayed.
     pub(super) fn prune(&mut self) {
         let now = self.now();
         for c in self.channels.values_mut() {
@@ -613,20 +481,18 @@ impl State {
         }
         // A generation reset makes the previous channel unreachable: the
         // channel id embeds the generation and admission rejects a stale one.
-        // Retire superseded channels once they hold no job or retained
-        // terminal so repeated resets cannot exhaust MAX_CHANNELS. A
-        // current-generation channel keeps its proposal nonce high-water.
-        let current: std::collections::BTreeMap<GrantId, Option<u64>> = self
-            .channels
-            .values()
-            .map(|c| (c.funding.grant, self.generation(c.funding.grant)))
-            .collect();
-        self.channels.retain(|_, c| {
-            current.get(&c.funding.grant).copied().flatten() == Some(c.funding.generation)
+        // A current-generation channel keeps its proposal nonce high-water.
+        let Self {
+            channels, grants, ..
+        } = self;
+        channels.retain(|_, c| {
+            grants
+                .get(&c.funding.grant)
+                .is_some_and(|granted| granted.generation == c.funding.generation)
                 || c.book.jobs().next().is_some()
                 || c.book.terminals().next().is_some()
         });
-        let retained: std::collections::BTreeSet<_> = self
+        let retained: BTreeSet<_> = self
             .channels
             .values()
             .flat_map(|c| {
@@ -637,7 +503,7 @@ impl State {
             })
             .collect();
         self.admissions.retain(|id, _| retained.contains(id));
-        let live: std::collections::BTreeSet<_> = self
+        let live: BTreeSet<_> = self
             .channels
             .values()
             .flat_map(|c| {
@@ -654,12 +520,6 @@ impl State {
             .collect();
         self.history.retain(|key, _| live.contains(key));
     }
-}
-fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, NodeStoreError> {
-    encode_bounded(value, MAX_RECORD_BYTES).map_err(Into::into)
-}
-fn decode<T: serde::de::DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T, NodeStoreError> {
-    decode_canonical_bounded(bytes, MAX_RECORD_BYTES).map_err(Into::into)
 }
 
 /// Application-specific resource and token constraints remain in authority.
@@ -683,11 +543,19 @@ pub(crate) fn resource_charge(
     charge
 }
 
-pub(crate) fn charge_for_request_size(reserved: Charge, request_bytes: u64) -> Charge {
+/// What a job that ran is charged when nothing says what it used: a metered
+/// generation by the size of its request.
+pub(crate) fn unread_usage(
+    selection: Option<hellas_rpc::protocol::invocation::fetch::FetchSelection>,
+    reserved: Charge,
+) -> UsageObservation {
+    let Some((_, request_bytes)) = selection.and_then(|s| s.metered()) else {
+        return UsageObservation::Unknown;
+    };
     let mut charge = reserved;
     charge.set(Meter::InputTokens, request_bytes.max(1));
     charge.set(Meter::CachedInputTokens, 0);
     charge.set(Meter::CacheWriteTokens, 0);
     charge.set(Meter::UsdMicros, 0);
-    charge
+    UsageObservation::Observed(charge)
 }

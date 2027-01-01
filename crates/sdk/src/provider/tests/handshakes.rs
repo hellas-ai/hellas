@@ -297,7 +297,7 @@ async fn held_connections_from_one_identity_are_capped_across_source_ips() {
 }
 
 #[tokio::test]
-async fn daemon_shutdown_releases_the_journal_with_old_administration_alive() {
+async fn daemon_shutdown_releases_the_provider_with_old_administration_alive() {
     let root = tempfile::tempdir().unwrap();
     let key = iroh::SecretKey::from_bytes(&[49; 32]);
     let first = daemon(root.path(), 0, key.clone(), None, None).await;

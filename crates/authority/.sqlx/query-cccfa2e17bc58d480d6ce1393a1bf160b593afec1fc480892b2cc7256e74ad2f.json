@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO provider_clock (id, at) VALUES (1, ?)\nON CONFLICT (id) DO UPDATE SET at = excluded.at;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "cccfa2e17bc58d480d6ce1393a1bf160b593afec1fc480892b2cc7256e74ad2f"
+}

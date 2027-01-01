@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM provider_channel\nWHERE channel = ?;\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "36c9045428f50c5335f225b2989bd43e4c15f4667546d506925653e6fc3ff6b5"
+}

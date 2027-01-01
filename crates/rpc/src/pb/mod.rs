@@ -125,7 +125,7 @@ pub mod work {
             }
         }
 
-        /// Checks the routing selector before any journal lookup or release.
+        /// Checks the routing selector before any channel lookup or release.
         pub fn selects_payment(&self, channel_id: hellas_auth::Digest) -> bool {
             self.funding_kind == FundingKind::Payment as i32
                 && self.channel_id == channel_id.as_bytes()

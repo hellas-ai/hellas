@@ -1,4 +1,4 @@
-//! One live configuration, with preparation before the journal's commit point.
+//! One live configuration, with preparation before its commit point.
 use crate::daemon_config::{Document, Listener};
 use crate::{BackendEntry, ExecutorGateway};
 use arc_swap::ArcSwap;
@@ -27,24 +27,6 @@ pub use runtime::Options;
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 type Result<T> = std::result::Result<T, Error>;
 type ListenerExit = (String, std::sync::Weak<BoundListener>, Result<()>);
-
-/// The configuration this node saved cannot be read, because an older
-/// release wrote fields this one refuses. Hellas does not migrate it or
-/// discard it on its own: the operator clears it.
-#[derive(Debug)]
-pub struct StoredConfigurationUnreadable(serde_json::Error);
-
-impl std::fmt::Display for StoredConfigurationUnreadable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "the node's stored configuration cannot be read ({}); an older release saved it and Hellas does not migrate it",
-            self.0
-        )
-    }
-}
-
-impl std::error::Error for StoredConfigurationUnreadable {}
 
 pub struct Core {
     runtime: runtime::Runtime,
@@ -128,7 +110,7 @@ impl Core {
         }
     }
 
-    /// Both CLI forms enter here. A saved document is read from the authority journal.
+    /// Both CLI forms enter here. A saved document is read from the home's database.
     pub async fn open(options: Options, document: Document) -> Result<Arc<Self>> {
         let revision = options
             .node
@@ -209,7 +191,7 @@ impl Core {
         Ok(core)
     }
 
-    /// Apply an explicit process startup port as a journaled edit before listening.
+    /// Apply an explicit process startup port as a saved edit before listening.
     pub async fn restore(options: Options, port: Option<u16>) -> Result<Arc<Self>> {
         Self::restore_document(options, port, None, None).await
     }
@@ -250,8 +232,7 @@ impl Core {
     ) -> Result<Arc<Self>> {
         let (saved, revision) = match options.node.configuration().await? {
             Some(stored) => {
-                let mut document: Document = serde_json::from_str(&stored.document)
-                    .map_err(StoredConfigurationUnreadable)?;
+                let mut document: Document = serde_json::from_str(&stored.document)?;
                 document.restore_secrets(&stored.secrets);
                 (document, stored.revision)
             }

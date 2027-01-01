@@ -1,3 +1,3 @@
-//! Provider-wide authority and grant journals.
+//! The provider's authority and grants.
 pub mod grant;
-pub(crate) use hellas_channel::work_store::{ChannelStateError, journal};
+pub(crate) use hellas_channel::work_store::ChannelStateError;

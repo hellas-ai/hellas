@@ -1,0 +1,110 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n    provider.network,\n    provider.authority,\n    provider.enrollment,\n    provider.configuration_revision,\n    provider.configuration,\n    provider.configuration_secrets,\n    provider.paid_policy,\n    provider_clock.at\nFROM provider\nINNER JOIN provider_clock ON provider.id = provider_clock.id;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "network",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "provider",
+            "name": "network"
+          }
+        }
+      },
+      {
+        "name": "authority",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider",
+            "name": "authority"
+          }
+        }
+      },
+      {
+        "name": "enrollment",
+        "ordinal": 2,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider",
+            "name": "enrollment"
+          }
+        }
+      },
+      {
+        "name": "configuration_revision",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "provider",
+            "name": "configuration_revision"
+          }
+        }
+      },
+      {
+        "name": "configuration",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "provider",
+            "name": "configuration"
+          }
+        }
+      },
+      {
+        "name": "configuration_secrets",
+        "ordinal": 5,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider",
+            "name": "configuration_secrets"
+          }
+        }
+      },
+      {
+        "name": "paid_policy",
+        "ordinal": 6,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider",
+            "name": "paid_policy"
+          }
+        }
+      },
+      {
+        "name": "at",
+        "ordinal": 7,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "provider_clock",
+            "name": "at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "5639103d1b560efcc43084d55ee0165f1828e21845ad55121a36135a3662c638"
+}

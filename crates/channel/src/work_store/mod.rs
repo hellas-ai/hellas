@@ -9,7 +9,6 @@
 
 pub mod channel;
 pub mod grant;
-pub mod journal;
 pub mod setup;
 
 pub use channel::{
@@ -17,7 +16,6 @@ pub use channel::{
     Funding, JobBook, JobPhase, JobStage, JobState, JobTerminal, PaidCertificate, PaymentFunding,
     ReceiptSettlement, TerminalOutcome,
 };
-pub use journal::{JournalError, Role};
 pub(crate) use setup::SetupDecision;
 pub use setup::{
     FundingSplit, Reservation, SetupDriver, SetupOrigin, SetupResources, SetupState,
@@ -45,6 +43,16 @@ impl From<sqlx::Error> for WorkStoreError {
     fn from(error: sqlx::Error) -> Self {
         Self::Database(error.into())
     }
+}
+
+/// What an endpoint does in one job: pay for it (`Client`) or execute it
+/// (`Provider`). A paid channel derives it per job from the job's worker side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// The party that pays for this job.
+    Client,
+    /// The party that executes a job.
+    Provider,
 }
 
 /// Whether applying a record changed anything.

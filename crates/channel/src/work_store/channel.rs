@@ -17,7 +17,7 @@ use crate::model::work::{
     WorkAuthorization, WorkResult, WorkResultOutcome, decode_transcript, payment_binding_digest,
     result_digest, signing_hash, work_id,
 };
-use crate::work_store::journal::Role;
+use crate::work_store::Role;
 use crate::work_store::setup::SetupOrigin;
 use crate::work_store::{Applied, WorkStoreError};
 use hellas_auth::Digest;

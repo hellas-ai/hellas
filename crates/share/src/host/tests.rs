@@ -251,11 +251,10 @@ impl ShareFixture {
         let provider = Daemon::open(opts, doc, [("openai".into(), backend)].into()).await;
         let admin = provider.administration().unwrap();
         let caller = hellas_authority::test_support::session(&admin.node(), &administrator).await;
-        let cmd = WorkControlCommand::Offers { id: None };
-        let WorkControlReply::Offers(mut offers) =
-            admin.execute(&caller, ROOT_GRANT, cmd).await.unwrap()
+        let cmd = WorkControlCommand::Offer { id: ALLOWANCE };
+        let WorkControlReply::Offer(offer) = admin.execute(&caller, ROOT_GRANT, cmd).await.unwrap()
         else {
-            panic!("offers reply")
+            panic!("offer reply")
         };
         let ctrs = hellas_sdk::identity::assertion_counters(root.path());
         let anchor = hellas_sdk::client::ProviderTrustAnchor::new(
@@ -264,7 +263,7 @@ impl ShareFixture {
             Default::default(),
             ctrs,
         );
-        let pinned = UnpinnedOffer::decode(&offers.remove(0).encode().unwrap(), now)
+        let pinned = UnpinnedOffer::decode(&offer.encode().unwrap(), now)
             .unwrap()
             .pin(&anchor)
             .unwrap();

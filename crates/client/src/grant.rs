@@ -1644,11 +1644,8 @@ impl GrantDelivery {
                 }
                 match event.outcome {
                     Some(work_stream_event::Outcome::Prefix(bytes)) => {
-                        for event in decode_transcript(
-                            &bytes,
-                            hellas_channel::work_store::journal::MAX_RECORD_BYTES,
-                        )
-                        .map_err(GrantClientError::from)?
+                        for event in decode_transcript(&bytes, facts.max_spool_bytes as usize)
+                            .map_err(GrantClientError::from)?
                         {
                             seen += 1;
                             captured_bytes = captured_bytes.saturating_add(
@@ -1683,7 +1680,7 @@ impl GrantDelivery {
                     Some(work_stream_event::Outcome::Terminal(terminal)) => {
                         let tail = decode_transcript(
                             &terminal.terminal_transcript,
-                            hellas_channel::work_store::journal::MAX_RECORD_BYTES,
+                            facts.max_spool_bytes as usize,
                         )
                         .map_err(GrantClientError::from)?;
                         if tail.len() != 1 {

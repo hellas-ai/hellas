@@ -23,7 +23,7 @@ async fn fixture() -> Fixture {
         &[],
     );
     let (store, secret) = NodeStore::bootstrap(
-        &StoreLocation::for_test(directory.path()),
+        hellas_authority::test_support::lease(directory.path()),
         hellas_channel::test_support::network(),
         ROOT_GRANT,
         hellas_authority::test_support::common_node::approval(
@@ -1251,48 +1251,4 @@ async fn remote_configure_carries_credential_values_not_references() {
         f.node.close().await;
         f.content.close().await;
     }
-}
-
-/// A configuration saved by an older release with fields this one refuses
-/// stops `serve` with a named error and stays where it is: no silent
-/// discard and no migration.
-#[tokio::test]
-async fn an_unreadable_stored_configuration_stops_restore_by_name() {
-    let f = fixture().await;
-    let document = serde_json::json!({
-        "backends": {"api": {"kind": "fetch", "max_in_flight": 1, "service": "openai", "method": "responses",
-            "upstream": {"kind": "http", "allowed_hosts": ["api.example"], "credentials": [{
-                "origin": "https://api.example", "header_name": "authorization",
-                "secret_file": "/home/operator/.codex/auth.json", "secret_field": "/tokens/access_token"
-            }]}}}
-    });
-    f.node
-        .configure_startup(
-            hellas_authority::model::grant::configuration::ConfigurationDocument {
-                revision: Revision(0),
-                document: document.to_string(),
-                secrets: Default::default(),
-            },
-            &Default::default(),
-        )
-        .await
-        .unwrap();
-    let error = Core::restore(options(&f), None).await.err().unwrap();
-    assert!(
-        error
-            .downcast_ref::<crate::daemon::StoredConfigurationUnreadable>()
-            .is_some(),
-        "{error}"
-    );
-    let message = error.to_string();
-    assert!(
-        message.contains("secret_file") && message.contains("does not migrate"),
-        "{message}"
-    );
-    assert_eq!(
-        f.node.configuration().await.unwrap().unwrap().document,
-        document.to_string()
-    );
-    f.node.close().await;
-    f.content.close().await;
 }

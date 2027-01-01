@@ -11,7 +11,7 @@ use hellas_fetch::HttpResource;
 use hellas_rpc::protocol::invocation::{Admission, InvocationPolicy, Limits, Match};
 
 /// Operator terms for a named resource. Core derives the executable policy and
-/// the authority journal assigns its revision at commit.
+/// the provider assigns its revision at commit.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Resource {

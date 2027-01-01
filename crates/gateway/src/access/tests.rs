@@ -2,7 +2,6 @@ use super::*;
 use axum::{Router, routing::get};
 use hellas_admission::Revision;
 use hellas_auth::{Digest, authority::*};
-use hellas_private::StoreLocation;
 use tower::ServiceExt;
 use {
     hellas_authority::node::GATEWAY_INVOKE, hellas_authority::node::host_resource,
@@ -35,9 +34,8 @@ impl Fixture {
             (u64::MAX, 0),
             &[],
         );
-        let location = StoreLocation::for_test(root.path());
         let (store, admin) = NodeStore::bootstrap(
-            &location,
+            hellas_authority::test_support::lease(root.path()),
             hellas_authority::model::grant::grant_network(),
             ROOT_GRANT,
             hellas_authority::test_support::common_node::approval_for(

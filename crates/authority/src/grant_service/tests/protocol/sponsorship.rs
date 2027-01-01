@@ -16,7 +16,7 @@ async fn sponsored_terms_bind_each_channel_to_its_authenticated_actor_across_rev
     let mut scope = store
         .state()
         .authority()
-        .grant(JOURNAL_AUTHORIZATION)
+        .grant(STORE_AUTHORIZATION)
         .unwrap()
         .spec()
         .clone();
@@ -49,7 +49,7 @@ async fn sponsored_terms_bind_each_channel_to_its_authenticated_actor_across_rev
     );
     store
         .accept(
-            (&first, JOURNAL_AUTHORIZATION),
+            (&first, STORE_AUTHORIZATION),
             a,
             sig,
             &input,
@@ -76,8 +76,7 @@ async fn sponsored_terms_bind_each_channel_to_its_authenticated_actor_across_rev
             .reserved(budget().key(), Meter::Requests),
         2
     );
-    for (job, caller, authorization) in
-        [(a, &first, JOURNAL_AUTHORIZATION), (b, &other, other_grant)]
+    for (job, caller, authorization) in [(a, &first, STORE_AUTHORIZATION), (b, &other, other_grant)]
     {
         store
             .dispatch(
@@ -92,7 +91,7 @@ async fn sponsored_terms_bind_each_channel_to_its_authenticated_actor_across_rev
     let expected = store
         .state()
         .authority()
-        .grant(JOURNAL_AUTHORIZATION)
+        .grant(STORE_AUTHORIZATION)
         .unwrap()
         .revision();
     store
@@ -100,7 +99,7 @@ async fn sponsored_terms_bind_each_channel_to_its_authenticated_actor_across_rev
             &admin,
             AdministrationCommand::Grant(GrantCommand::Revise {
                 authorization: root,
-                id: JOURNAL_AUTHORIZATION,
+                id: STORE_AUTHORIZATION,
                 expected,
                 spec: scope,
             }),
@@ -108,7 +107,6 @@ async fn sponsored_terms_bind_each_channel_to_its_authenticated_actor_across_rev
         )
         .await
         .unwrap();
-    store.rotate().await.unwrap();
     drop(store);
     let store = reopen(dir.path(), now.0 + 1).await.unwrap();
     assert_eq!(used(&store, budget(), Meter::Requests), 2);
@@ -138,7 +136,7 @@ async fn sponsored_terms_bind_each_channel_to_its_authenticated_actor_across_rev
         )
         .await
         .unwrap();
-    let rebound = service.for_caller(other, JOURNAL_AUTHORIZATION);
+    let rebound = service.for_caller(other, STORE_AUTHORIZATION);
     let locator = StandingLocator {
         provider: hellas_channel::test_support::software_enrollment(2, [2; 32]).content_id(),
         grant: terms,

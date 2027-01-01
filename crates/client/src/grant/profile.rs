@@ -289,7 +289,7 @@ fn invalid(message: &'static str) -> io::Error {
 }
 
 /// Explicit local HTTP authority. Embedded hosts pass their existing coordinator
-/// directly instead of opening its journal a second time.
+/// directly instead of opening its provider a second time.
 #[cfg(test)]
 mod pin_tests {
     use super::*;

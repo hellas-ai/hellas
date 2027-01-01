@@ -8,7 +8,6 @@ use hellas_auth::{
     test_support::{Actor, actors::*, ids},
 };
 use hellas_channel::model::work::PrivateRecord;
-use hellas_private::StoreLocation;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -91,7 +90,7 @@ impl Node {
         self.provider = provider;
         self
     }
-    /// The journal time the world is provisioned at.
+    /// The time the world is provisioned at.
     pub fn with_now(mut self, now: UnixMillis) -> Self {
         self.now = now;
         self
@@ -123,9 +122,8 @@ impl Node {
             &[crate::grant_service::WORK_EXECUTE],
         );
         let provider = self.provider;
-        let location = StoreLocation::for_test(&self.path);
         let (mut store, secret) = NodeStore::bootstrap(
-            &location,
+            super::lease(&self.path),
             self.network,
             ids::ROOT_GRANT,
             common_node::approval(
@@ -142,7 +140,6 @@ impl Node {
         .unwrap();
         common_node::provision(
             &mut store,
-            &secret,
             (self.capacity.concurrent, self.capacity.limits),
             self.allowances
                 .into_iter()
@@ -319,14 +316,14 @@ impl TestNode {
             )
             .await
     }
-    pub async fn finish(&mut self, request: &Proposal, usage: Usage, fault: bool) {
+    pub async fn finish(&mut self, request: &Proposal, usage: Usage) {
         self.store
             .finish(
                 request.authorization.channel_id,
                 request.work(),
                 crate::work_store::grant::GrantOutcome::Failed,
                 None,
-                crate::model::grant::budget::UsageObservation::for_test(usage, fault),
+                crate::model::grant::budget::UsageObservation::for_test(usage),
                 self.now,
             )
             .await
@@ -343,8 +340,7 @@ impl TestNode {
         let provider = store.state().provider().unwrap().clone();
         let network = store.state().network();
         drop(store);
-        let location = StoreLocation::for_test(&path);
-        let store = NodeStore::open(&location, network, Some(provider), now)
+        let store = NodeStore::open(super::lease(&path), network, Some(provider), now)
             .await
             .unwrap();
         Self {

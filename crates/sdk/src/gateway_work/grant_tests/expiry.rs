@@ -1,7 +1,6 @@
 //! Delay real commits before acknowledgement, on every host platform.
 use super::*;
 use hellas_authority::work_store::grant::CommitHook;
-use hellas_channel::work_store::journal::test_support::AppendHook;
 use hellas_channel::work_store::{JobBook, channel::funding::GrantFunding};
 use std::sync::atomic::AtomicUsize;
 
@@ -29,21 +28,9 @@ async fn a_durable_proposal_is_not_replaced_when_admission_expires() {
 #[tokio::test]
 async fn ambiguous_acceptance_recovers_original_work_without_replacement() {
     let fixture = Fixture::builder().with_max_job_millis(30_000).build().await;
-    // The actual Accepted INSERT commits, but its acknowledgement misses the
-    // control timeout. The job may have started before cancellation.
-    let (hook, delayed) = delay_provider(
-        &fixture.host.root.path().join("provider"),
-        "Accepted",
-        Duration::from_secs(6),
-    );
-    assert!(matches!(
-        fixture.result(None).await,
-        Err(WorkGatewayError::Timeout(_))
-    ));
-    assert_eq!(delayed.load(Ordering::SeqCst), 1);
-    // A failed session closes with the original proposal still journaled.
+    lose_acceptance(&fixture).await;
+    // A failed session closes with the original proposal still saved.
     // Actual demand reopens and recovers it before signing the next request.
-    drop(hook);
     assert!(fixture.gateway.backends()[0].down);
     let mut session = fixture.session().await;
     assert!(session.book().await.unwrap().pending_proposal().is_some());
@@ -94,18 +81,19 @@ fn delay_client(
     )
 }
 
-/// Hold back the first append under `directory` that records a `kind` change.
-fn delay_provider(
-    directory: &std::path::Path,
-    kind: &'static str,
-    delay: Duration,
-) -> (AppendHook, Arc<AtomicUsize>) {
-    let delayed = Arc::new(AtomicUsize::new(0));
-    let first = first_only(delayed.clone(), delay);
-    (
-        AppendHook::new(directory, move |payload| first(has_change(payload, kind))),
-        delayed,
-    )
+/// Send a request whose acceptance the provider saves only after the control
+/// timeout, while the client is asking it to cancel the job.
+async fn lose_acceptance(fixture: &Fixture) {
+    let node = fixture.host.world.service.node();
+    let (saving, release) = hellas_authority::test_support::pause_next_commit(&node).await;
+    let late = async move {
+        saving.await.unwrap();
+        let context = hellas_channel::test_support::context();
+        commonware_runtime::Clock::sleep(&context, Duration::from_secs(6)).await;
+        drop(release);
+    };
+    let (result, ()) = tokio::join!(fixture.result(None), late);
+    assert!(matches!(result, Err(WorkGatewayError::Timeout(_))));
 }
 
 fn first_only(
@@ -124,30 +112,6 @@ fn first_only(
             }
         })
     }
-}
-
-// Read only the transition tags, ignoring signatures and record bodies.
-fn has_change(payload: &[u8], kind: &str) -> bool {
-    #[derive(serde::Deserialize)]
-    #[serde(untagged)]
-    enum Change {
-        Unit(String),
-        Record(std::collections::BTreeMap<String, serde::de::IgnoredAny>),
-    }
-    impl Change {
-        fn is(&self, kind: &str) -> bool {
-            match self {
-                Self::Unit(name) => name == kind,
-                Self::Record(fields) => fields.contains_key(kind),
-            }
-        }
-    }
-    #[derive(serde::Deserialize)]
-    struct Frame {
-        changes: Vec<Change>,
-    }
-    let frame: Frame = hellas_rpc::protocol::value::decode_dag_cbor(payload).unwrap();
-    frame.changes.iter().any(|change| change.is(kind))
 }
 
 #[tokio::test]
@@ -175,17 +139,7 @@ async fn lost_acceptance_cancels_only_its_job_on_a_shared_connection() {
     let first = http.send().await;
     assert_eq!(first.status(), reqwest::StatusCode::OK);
     fixture.remote.endpoint.set_alpns(Vec::new());
-    let (hook, delayed) = delay_provider(
-        &fixture.host.root.path().join("provider"),
-        "Accepted",
-        Duration::from_secs(6),
-    );
-    assert!(matches!(
-        fixture.result(None).await,
-        Err(WorkGatewayError::Timeout(_))
-    ));
-    drop(hook);
-    assert_eq!(delayed.load(Ordering::SeqCst), 1);
+    lose_acceptance(&fixture).await;
     let next = http.send().await;
     assert_eq!(next.status(), reqwest::StatusCode::OK);
     let calls = fixture.host.backend.calls.load(Ordering::SeqCst);

@@ -1,4 +1,4 @@
-//! Stateful verbs each send one Configure; a restart reads the same journal document.
+//! Stateful verbs each send one Configure; a restart reads the same saved document.
 use super::*;
 use hellas_sdk::node_control::bootstrap::Invitation;
 
@@ -85,7 +85,7 @@ async fn split_worker_pairs_again_after_losing_its_keys_and_reuses_its_content()
         process.wait_for("Daemon ready;").await;
         assert!(secrets.join("identity").is_file());
         assert!(secrets.join("provider/control.key.der").is_file());
-        assert!(secrets.join("provider/authority").is_dir());
+        assert!(secrets.join("hellas.sqlite").is_file());
         assert!(!worker.home.join("identity").exists());
         assert!(!worker.home.join("provider").exists());
         assert!(!secrets.join("content").exists());
@@ -237,7 +237,7 @@ async fn paired_owner_configures_routes_and_restart_preserves_them() {
         serde_json::to_value(&expected).unwrap()
     );
     assert_eq!(moved.secrets, saved.secrets);
-    // No flag on the next start: the journal itself must carry the edit.
+    // No flag on the next start: the database itself must carry the edit.
     let mut restarted = worker.spawn(&["serve"], "managed-restored.log");
     restarted.wait_for("Daemon ready;").await;
     assert_eq!(owner.run(&["routes"]).await, before);
@@ -247,24 +247,22 @@ async fn paired_owner_configures_routes_and_restart_preserves_them() {
     restarted.stop().await;
 }
 
-async fn saved_configuration(
-    cli: &Cli,
-) -> hellas_authority::model::grant::configuration::ConfigurationDocument {
-    let root = hellas_private::StoreLocation::from_home(
-        &cli.home.join("provider/authority"),
-        hellas_private::Durability::Crash,
-    );
-    let mut store = hellas_authority::work_store::grant::NodeStore::open(
-        &root,
+/// The provider of `cli`'s home, which must not be running.
+async fn saved(cli: &Cli) -> hellas_authority::work_store::grant::NodeStore {
+    hellas_authority::work_store::grant::NodeStore::open(
+        hellas_authority::test_support::lease(&cli.home),
         hellas_authority::model::grant::grant_network(),
         None,
         hellas_channel::test_support::now(),
     )
     .await
-    .unwrap();
-    let saved = store.state().configuration().unwrap().clone();
-    store.close().await;
-    saved
+    .unwrap()
+}
+
+async fn saved_configuration(
+    cli: &Cli,
+) -> hellas_authority::model::grant::configuration::ConfigurationDocument {
+    saved(cli).await.state().configuration().unwrap().clone()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -308,7 +306,6 @@ secret = 'test-key'
     let before = saved_configuration(&owner).await;
     let paid_before = saved_paid_policy(&owner).await;
     assert!(paid_before.enabled);
-    let startup = std::fs::read(owner.home.join("provider/startup.json")).unwrap();
     let mut second = owner.spawn(&args, "declarative-restart.log");
     second.wait_for("Daemon ready;").await;
     second.stop().await;
@@ -316,10 +313,6 @@ secret = 'test-key'
     assert_eq!(same.revision, before.revision);
     assert_eq!(same.document, before.document);
     assert_eq!(saved_paid_policy(&owner).await, paid_before);
-    assert_eq!(
-        startup,
-        std::fs::read(owner.home.join("provider/startup.json")).unwrap()
-    );
     assert_eq!(
         identity,
         owner.run(&["identity", "show-enrollment-id"]).await
@@ -348,7 +341,7 @@ secret = 'test-key'
     assert_eq!(disabled.revision, paid_before.revision.next().unwrap());
     assert_eq!(disabled.policy_salt, paid_before.policy_salt);
 
-    // Invalid input neither revises the journal nor replaces the owner.
+    // Invalid input neither revises what is saved nor replaces the owner.
     std::fs::write(&config, "[listeners.work]\nkind = 'iroh'\nport = 'bad'\n").unwrap();
     assert!(!owner.output(&args).await.status.success());
     assert_eq!(
@@ -365,19 +358,5 @@ secret = 'test-key'
 }
 
 async fn saved_paid_policy(cli: &Cli) -> hellas_channel::model::paid_policy::StoredPaidPolicy {
-    let root = hellas_private::StoreLocation::from_home(
-        &cli.home.join("provider/authority"),
-        hellas_private::Durability::Crash,
-    );
-    let mut store = hellas_authority::work_store::grant::NodeStore::open(
-        &root,
-        hellas_authority::model::grant::grant_network(),
-        None,
-        hellas_channel::test_support::now(),
-    )
-    .await
-    .unwrap();
-    let policy = store.state().paid_policy().unwrap().clone();
-    store.close().await;
-    policy
+    saved(cli).await.state().paid_policy().unwrap().clone()
 }

@@ -104,7 +104,6 @@ fn node_assignments_survive_issuer_revocation() {
         UnixMillis(4),
     )
     .unwrap();
-    assert_eq!(AuthorityState::restore(s.snapshot()).unwrap(), s);
 }
 
 #[test]
@@ -210,4 +209,13 @@ fn a_revoked_id_remains_reserved_until_reclamation() {
         Err(AuthorityError::Duplicate)
     );
     assert_eq!(s, before);
+}
+
+#[test]
+fn decoding_cannot_introduce_an_invalid_operation_name() {
+    let invalid = serde_ipld_dagcbor::to_vec("*").unwrap();
+    assert_err!(
+        serde_ipld_dagcbor::from_slice::<OperationId>(&invalid),
+        serde_ipld_dagcbor::DecodeError::Msg(_)
+    );
 }

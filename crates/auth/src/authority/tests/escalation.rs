@@ -210,7 +210,6 @@ fn reclamation_removes_entire_dead_lineages() {
             "dead descendant {child} survived reclamation"
         );
     }
-    assert_eq!(AuthorityState::restore(s.snapshot()).unwrap(), s);
 }
 
 #[test]
@@ -268,7 +267,6 @@ fn temporarily_unusable_descendants_still_consume_capacity() {
             UnixMillis(2),
         )
         .unwrap();
-        assert_eq!(AuthorityState::restore(s.snapshot()).unwrap(), s);
     }
 }
 
@@ -276,9 +274,7 @@ fn temporarily_unusable_descendants_still_consume_capacity() {
 fn revision_exhaustion_does_not_prune_the_grant_table() {
     let mut s = state();
     fill_table(&mut s);
-    let mut snapshot = s.snapshot();
-    snapshot.revision = Revision(u64::MAX);
-    let mut s = AuthorityState::restore(snapshot).unwrap();
+    s.revision = Revision(u64::MAX);
     let before = s.clone();
     let mut later = spec(FRIEND);
     later.expires = UnixMillis(900);

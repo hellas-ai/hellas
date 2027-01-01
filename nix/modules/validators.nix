@@ -373,7 +373,7 @@ let
             "power"
           ];
           default = "power";
-          description = "Passed as --durability for Hellas journals and content. Commonware flushes consensus and execution storage at durability barriers in both modes.";
+          description = "Passed as --durability for Hellas databases and content. Commonware flushes consensus and execution storage at durability barriers in both modes.";
         };
         home = mkOption {
           type = types.nullOr (types.strMatching "/.*");

@@ -207,7 +207,7 @@ pub(super) async fn access(
         &[],
     );
     let (store, admin) = NodeStore::bootstrap(
-        &StoreLocation::for_test(root),
+        hellas_authority::test_support::lease(root),
         hellas_authority::model::grant::grant_network(),
         ROOT_GRANT,
         common_node::approval_for(

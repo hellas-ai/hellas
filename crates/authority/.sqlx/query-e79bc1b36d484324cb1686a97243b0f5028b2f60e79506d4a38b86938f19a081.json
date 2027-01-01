@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT node, budget FROM provider_budget;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "node",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_budget",
+            "name": "node"
+          }
+        }
+      },
+      {
+        "name": "budget",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_budget",
+            "name": "budget"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "e79bc1b36d484324cb1686a97243b0f5028b2f60e79506d4a38b86938f19a081"
+}

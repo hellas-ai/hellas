@@ -3,7 +3,7 @@ use hellas_auth::Digest;
 use hellas_rpc::ContentRef;
 use hellas_store::content::*;
 
-const CANARY: &[u8] = b"paid private input before its journal pin";
+const CANARY: &[u8] = b"paid private input before its work is accepted";
 const CRASH_UPPER: &str = "HELLAS_TEST_CRASH_UPPER";
 
 #[tokio::test]

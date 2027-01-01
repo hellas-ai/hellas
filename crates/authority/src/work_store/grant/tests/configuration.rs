@@ -1,6 +1,7 @@
 use super::*;
-use crate::model::grant::configuration::{ConfiguredBudget, NodeConfiguration};
-use hellas_private::StoreLocation;
+use crate::model::grant::configuration::{
+    ConfigurationDocument, ConfigurationSecrets, ConfiguredBudget, NodeConfiguration,
+};
 
 fn budget(max_in_flight: u16, limits: Vec<Limit>) -> ConfiguredBudget {
     ConfiguredBudget {
@@ -26,6 +27,14 @@ async fn store(path: &std::path::Path) -> NodeStore {
         .unwrap()
 }
 
+fn document(replaces: u64, text: &str) -> ConfigurationDocument {
+    ConfigurationDocument {
+        revision: Revision(replaces),
+        document: text.into(),
+        secrets: Default::default(),
+    }
+}
+
 impl NodeStore {
     async fn apply_configuration(
         &mut self,
@@ -36,14 +45,8 @@ impl NodeStore {
             .state()
             .configuration()
             .map_or(Revision(0), |c| c.revision);
-        self.configure(
-            expected,
-            serde_json::to_string(configuration).unwrap(),
-            Default::default(),
-            configuration,
-            now,
-        )
-        .await
+        self.configure(document(expected.0, ""), configuration, now)
+            .await
     }
 }
 
@@ -111,7 +114,6 @@ async fn the_configuration_builds_the_tree_once_and_replays() {
         state.machine_capacity().unwrap().unwrap().revision
     );
 
-    // Configuration changes are ordinary journal frames: reopening replays them.
     let owned = |state: &super::super::state::State| {
         (
             state.machine_capacity().unwrap(),
@@ -121,8 +123,7 @@ async fn the_configuration_builds_the_tree_once_and_replays() {
     };
     let after = owned(store.state());
     drop(store);
-    let location = StoreLocation::for_test(directory.path());
-    let reopened = NodeStore::open(&location, network(), None, UnixMillis(1004))
+    let reopened = NodeStore::open(lease(directory.path()), network(), None, UnixMillis(1004))
         .await
         .unwrap();
     assert_eq!(owned(reopened.state()), after);
@@ -140,7 +141,7 @@ async fn machine_concurrency_is_bounded_by_open_jobs() {
                 UnixMillis(1001)
             )
             .await,
-        NodeStoreError::Authority(hellas_auth::authority::AuthorityError::Invalid)
+        NodeStoreError::Ledger(ledger::LedgerError::InvalidLimits)
     );
     assert!(store.state().machine_capacity().unwrap().is_none());
     store
@@ -174,7 +175,6 @@ async fn rejected_configuration_changes_nothing_in_memory_or_on_reopen() {
         .await
         .unwrap();
     let before = store.state().clone();
-    let frames = store.journal_len();
     let mut invalid_resource = policy();
     invalid_resource.account = ResourceId(hellas_auth::Digest::hash(b"another account"));
     let candidate = NodeConfiguration::new(
@@ -185,31 +185,23 @@ async fn rejected_configuration_changes_nothing_in_memory_or_on_reopen() {
     .unwrap();
     assert!(
         store
-            .configure(
-                Revision(1),
-                "new document".into(),
-                Default::default(),
-                &candidate,
-                UnixMillis(1002)
-            )
+            .configure(document(1, "new document"), &candidate, UnixMillis(1002))
             .await
             .is_err()
     );
     assert_eq!(store.state(), &before);
-    assert_eq!(store.journal_len(), frames);
     drop(store);
-    let location = StoreLocation::for_test(directory.path());
-    let reopened = NodeStore::open(&location, network(), None, before.now())
+    let reopened = NodeStore::open(lease(directory.path()), network(), None, before.now())
         .await
         .unwrap();
     assert_eq!(reopened.state(), &before);
 }
 
 #[tokio::test]
-async fn document_and_authority_share_one_commit_and_checkpoint() {
+async fn document_and_authority_share_one_commit() {
     let directory = tempfile::tempdir().unwrap();
     let mut store = store(directory.path()).await;
-    let secrets = crate::model::grant::configuration::ConfigurationSecrets(
+    let secrets = ConfigurationSecrets(
         [(
             "backend".into(),
             [("key".into(), "private-api-key".into())].into(),
@@ -220,9 +212,10 @@ async fn document_and_authority_share_one_commit_and_checkpoint() {
     let configured = configuration(budget(3, vec![]), budget(2, vec![]));
     store
         .configure(
-            Revision(0),
-            "first".into(),
-            secrets.clone(),
+            ConfigurationDocument {
+                secrets: secrets.clone(),
+                ..document(0, "first")
+            },
             &configured,
             UnixMillis(1001),
         )
@@ -239,9 +232,10 @@ async fn document_and_authority_share_one_commit_and_checkpoint() {
     assert!(
         store
             .configure(
-                Revision(0),
-                "stale".into(),
-                changed_secrets,
+                ConfigurationDocument {
+                    secrets: changed_secrets,
+                    ..document(0, "stale")
+                },
                 &changed,
                 UnixMillis(1002)
             )
@@ -249,18 +243,17 @@ async fn document_and_authority_share_one_commit_and_checkpoint() {
             .is_err()
     );
     assert_eq!(store.state(), &before);
-    let frames = store.journal_len();
     store
         .configure(
-            Revision(1),
-            "second".into(),
-            secrets.clone(),
+            ConfigurationDocument {
+                secrets: secrets.clone(),
+                ..document(1, "second")
+            },
             &changed,
             UnixMillis(1002),
         )
         .await
         .unwrap();
-    assert_eq!(store.journal_len(), frames + 1);
     let committed = store.state().clone();
     assert_eq!(committed.configuration().unwrap().document, "second");
     assert_eq!(committed.configuration().unwrap().secrets, secrets);
@@ -274,91 +267,11 @@ async fn document_and_authority_share_one_commit_and_checkpoint() {
             .get(),
         9
     );
-    let location = StoreLocation::for_test(directory.path());
     drop(store);
-    let mut reopened = NodeStore::open(&location, network(), None, committed.now())
+    let reopened = NodeStore::open(lease(directory.path()), network(), None, committed.now())
         .await
         .unwrap();
     assert_eq!(reopened.state(), &committed);
-    reopened.rotate().await.unwrap();
-    drop(reopened);
-    let reopened = NodeStore::open(&location, network(), None, committed.now())
-        .await
-        .unwrap();
-    assert_eq!(reopened.state(), &committed);
-}
-
-#[tokio::test]
-async fn interrupted_configuration_reopens_as_one_complete_version() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut store = store(directory.path()).await;
-    let initial = configuration(budget(3, vec![]), budget(2, vec![]));
-    store
-        .configure(
-            Revision(0),
-            "old".into(),
-            Default::default(),
-            &initial,
-            UnixMillis(1000),
-        )
-        .await
-        .unwrap();
-    let before = store.state().clone();
-    let mut resource = policy();
-    resource.revision.0 += 1;
-    resource.name = "new".into();
-    let candidate = NodeConfiguration::new(
-        Some(budget(9, vec![])),
-        [(resource.account, budget(5, vec![]))].into(),
-        vec![resource.clone()],
-    )
-    .unwrap();
-    let (started, release) = store.pause_next_statement().await;
-    {
-        let mut configuring = std::pin::pin!(store.configure(
-            Revision(1),
-            "new".into(),
-            Default::default(),
-            &candidate,
-            UnixMillis(1000)
-        ));
-        tokio::select! {
-            entered = started => entered.unwrap(),
-            result = &mut configuring => panic!("append completed before interruption: {result:?}"),
-        }
-    }
-    assert_eq!(store.state(), &before);
-    drop(release);
-    drop(store);
-    let location = StoreLocation::for_test(directory.path());
-    let reopened = NodeStore::open(&location, network(), None, UnixMillis(1000))
-        .await
-        .unwrap();
-    let state = reopened.state();
-    match state.configuration().unwrap().revision {
-        Revision(1) => assert_eq!(state, &before),
-        Revision(2) => {
-            assert_eq!(state.configuration().unwrap().document, "new");
-            assert_eq!(
-                state
-                    .machine_capacity()
-                    .unwrap()
-                    .unwrap()
-                    .max_in_flight
-                    .get(),
-                9
-            );
-            assert_eq!(
-                ledger::definition(&state.ledger, BudgetNode::Account(resource.account))
-                    .unwrap()
-                    .max_in_flight
-                    .get(),
-                5
-            );
-            assert_eq!(state.resource(resource.resource), Some(&resource));
-        }
-        other => panic!("unexpected revision {other:?}"),
-    }
 }
 
 #[tokio::test]
@@ -377,8 +290,7 @@ async fn withdrawing_resources_hides_the_catalogue_and_preserves_existing_owners
     assert_eq!(store.state().catalogue().count(), 0);
     assert_eq!(store.state().resource(policy().resource), Some(&policy()));
     drop(store);
-    let location = StoreLocation::for_test(directory.path());
-    let mut reopened = NodeStore::open(&location, network(), None, UnixMillis(1003))
+    let mut reopened = NodeStore::open(lease(directory.path()), network(), None, UnixMillis(1003))
         .await
         .unwrap();
     assert_eq!(reopened.state().catalogue().count(), 0);

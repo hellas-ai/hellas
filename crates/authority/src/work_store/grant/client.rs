@@ -5,7 +5,7 @@ mod rows;
 #[allow(clippy::unwrap_used)]
 pub(super) mod test_support;
 
-use super::{GrantChannelState, NodeStoreError, SignedResult, state::verify};
+use super::{GrantChannelState, NodeStoreError, SignedResult};
 use crate::model::grant::{
     ChannelClient, ChannelId, GrantJobAuthorizationV1, grant_work_id,
     records::{GrantError, SignedOffer, grant_producer},
@@ -426,6 +426,19 @@ impl ClientState {
     }
 }
 
+fn verify(
+    key: hellas_kernel::Key,
+    signature: Signature,
+    digest: Digest,
+) -> Result<(), NodeStoreError> {
+    hellas_auth::signature::verify_digest_signature(
+        &PublicKey::Secp256k1(key.to_bytes()),
+        &signature,
+        digest,
+    )
+    .map_err(|_| GrantError::Signature.into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,10 +457,11 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let (provider, _) = setup(&root.path().join("provider")).await;
             let (terms, _, _) = proposal(&provider, 1);
+            let granted = provider.state().granted(terms.grant_id).unwrap();
             Self {
                 database: HomeDatabase::at(&StoreLocation::for_test(&root.path().join("client"))),
                 offer: provider
-                    .offer(terms.grant_id, &principal(2).1, vec![], UnixMillis(1_000))
+                    .offer(granted, &principal(2).1, vec![], UnixMillis(1_000))
                     .unwrap(),
                 terms,
                 _root: root,

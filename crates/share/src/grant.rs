@@ -592,13 +592,9 @@ where
         enabled: true,
         allow_account_backed: true,
     };
-    let WorkControlReply::Allowances(allowances) =
-        work(client, authorization, &WorkControlCommand::List).await?
-    else {
-        anyhow::bail!("allowance list required")
-    };
-    let command = match allowances.into_iter().find(|item| item.id == allowance) {
-        Some(old) => {
+    let inspect = WorkControlCommand::Inspect { id: allowance };
+    let command = match work(client, authorization, &inspect).await? {
+        WorkControlReply::Status { allowance: old, .. } => {
             if old.enabled {
                 let offer = active_offer(client, authorization, allowance).await?;
                 let current = &offer.offer().grant;
@@ -616,10 +612,8 @@ where
                 terms,
             }
         }
-        None => WorkControlCommand::Create {
-            id: allowance,
-            terms,
-        },
+        WorkControlReply::Missing { id } => WorkControlCommand::Create { id, terms },
+        _ => anyhow::bail!("allowance status required"),
     };
     work(client, authorization, &command).await?;
     active_offer(client, authorization, allowance).await
@@ -634,21 +628,11 @@ where
     T: StreamTransport + Send + Sync,
     T::Stream: Send + 'static,
 {
-    let WorkControlReply::Offers(offers) = work(
-        client,
-        authorization,
-        &WorkControlCommand::Offers {
-            id: Some(allowance),
-        },
-    )
-    .await?
-    else {
+    let offer = WorkControlCommand::Offer { id: allowance };
+    let WorkControlReply::Offer(offer) = work(client, authorization, &offer).await? else {
         anyhow::bail!("offer reply required")
     };
-    let [offer] = offers
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("allowance {allowance} needs one active offer"))?;
-    Ok(offer)
+    Ok(*offer)
 }
 
 #[cfg(test)]

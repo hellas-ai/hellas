@@ -1,5 +1,4 @@
 use super::*;
-use hellas_private::StoreLocation;
 
 #[tokio::test]
 async fn revoked_queued_grant_never_dispatches_and_wrong_application_never_reserves() {
@@ -201,86 +200,45 @@ async fn committed_revocation_cancels_execution_but_retains_physical_ownership_a
     }
 }
 
-#[test]
-fn interrupted_authority_append_cancels_execution_and_recovery_keeps_the_charge() {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let dir = tempfile::tempdir().unwrap();
-            let (store, secret) = setup_with_credential(dir.path()).await;
-            let backend = Backend {
-                stop_on_cancel: true,
-                ..Backend::default()
-            };
-            let (service, work, credential) = service(dir.path(), store, backend.clone(), &secret).await;
-            let (request, a) = request(&service, 1).await;
-            let id = accepted_id(crate::test_support::accept_grant(&work, &request, &hellas_channel::test_support::principal(1).1).await);
-            backend.started.notified().await;
-            let cache = cache::cached(&service, id);
-            let node = service.node();
-            let delivery = service
-                .bind_delivery(&work.access, &delivery::delivery_request(&a, id))
-                .await
-                .unwrap();
-            let admin = crate::test_support::session(&node, &secret).await;
-            let (started, release) = node.store.lock().await.unwrap().pause_next_statement().await;
-            let mut revoke = Box::pin(node.revoke_credential(
-                &admin,
-                GrantId([0; 16]),
-                credential.id(),
-                Revision(1),
-            ));
-            tokio::select! {
-                entered = started => entered.unwrap(),
-                result = &mut revoke => panic!("administration completed before cancellation: {result:?}"),
-            }
-            drop(revoke);
-            cache::discarded(&cache);
-            assert!(
-                delivery.cancellation().is_cancelled(),
-                "interrupted persistence invalidates delivery before another poll"
-            );
-            backend.cancelled.notified().await;
-            assert_eq!(backend.slots.available_permits(), 0);
-            backend.finish.release();
-            assert_err!(service.drain().await, NodeStoreError::Completion(source) if matches!(source.as_ref(), NodeStoreError::Journal(hellas_channel::work_store::journal::JournalError::Poisoned)));
-            assert_eq!(backend.slots.available_permits(), 1);
-            node.store.lock().await.unwrap().resume_statements(release).await;
-            drop(work);
-            drop(node);
-            drop(service);
-            let location = StoreLocation::for_test(dir.path());
-            let reopened = NodeStore::open(&location,
-                network(),
-                Some(hellas_channel::test_support::software_enrollment(2, [2; 32])),
-                UnixMillis(1000),)
-            .await
-            .unwrap();
-            assert_eq!(
-                reopened
-                    .state()
-                    .channel(a.channel_id)
-                    .unwrap()
-                    .job_book()
-                    .terminal_by_id(id)
-                    .unwrap()
-                    .outcome
-                    .outcome,
-                GrantOutcome::Indeterminate
-            );
-            assert_eq!(
-                reopened
-                    .state()
-                    .ledger()
-                    .node(budget().key())
-                    .unwrap()
-                    .counter(Meter::Requests, Window::Total)
-                    .used,
-                1
-            );
-        });
+#[tokio::test]
+async fn a_revocation_cancelled_while_saving_still_stops_the_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, secret) = setup_with_credential(dir.path()).await;
+    let backend = Backend {
+        stop_on_cancel: true,
+        ..Backend::default()
+    };
+    let (service, work, credential) = service(dir.path(), store, backend.clone(), &secret).await;
+    let (request, a) = request(&service, 1).await;
+    let id = accepted_id(
+        crate::test_support::accept_grant(
+            &work,
+            &request,
+            &hellas_channel::test_support::principal(1).1,
+        )
+        .await,
+    );
+    backend.started.notified().await;
+    let cache = cache::cached(&service, id);
+    let node = service.node();
+    let delivery = service
+        .bind_delivery(&work.access, &delivery::delivery_request(&a, id))
+        .await
+        .unwrap();
+    let admin = crate::test_support::session(&node, &secret).await;
+    let (started, release) = crate::test_support::pause_next_commit(&node).await;
+    tokio::select! {
+        entered = started => entered.unwrap(),
+        result = node.revoke_credential(&admin, GrantId([0; 16]), credential.id(), Revision(1)) => {
+            panic!("revoked before it was cancelled: {result:?}")
+        }
+    }
+    drop(release);
+    backend.cancelled.notified().await;
+    cache::discarded(&cache);
+    assert!(delivery.cancellation().is_cancelled());
+    backend.finish.release();
+    service.drain().await.unwrap();
 }
 
 #[tokio::test]

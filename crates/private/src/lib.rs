@@ -42,13 +42,13 @@ pub mod windows;
 #[cfg(windows)]
 use windows as imp;
 
-/// Durability of hot node journals and content publication. Identity, key and
+/// Durability of database commits and content publication. Identity, key and
 /// configuration helpers always retain their existing durable writes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Durability {
     /// Survives process crashes. OS crashes or power loss may roll back commits
-    /// with no time bound, including payment and authority journals.
+    /// with no time bound, including those of payments and grants.
     #[default]
     Crash,
     /// Flush transactions and published content before returning.
@@ -300,6 +300,14 @@ pub fn private_tempfile(directory: &Path, prefix: &str, suffix: &str) -> io::Res
         .prefix(prefix)
         .suffix(suffix)
         .make_in(directory, imp::create_private_new)
+}
+
+/// Makes an empty file that only its owner can read, unless `path` exists.
+pub fn create_private(path: &Path) -> io::Result<()> {
+    match imp::create_private_new(path) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        result => result.map(drop),
+    }
 }
 
 /// Opens the stable advisory-lock file formed by appending `.lock` to `path`.

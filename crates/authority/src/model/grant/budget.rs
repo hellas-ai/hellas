@@ -95,26 +95,20 @@ pub(crate) fn overran(mut actual: Charge, reserved: Charge) -> bool {
     actual.set(Meter::CacheWriteTokens, 0);
     actual.exceeds(reserved)
 }
-/// Accounting evidence and backend attribution travel together until journal encoding.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// What an ended job used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UsageObservation {
     Observed(Charge),
     Fetch(hellas_fetch::outcome::Outcome),
-    /// A metered generation settled without verified usage: an accounting
-    /// fault, or no result at all (`store::unverified_charge`).
-    Unverified(Charge),
-    /// Incomplete usage attributable to the caller or upstream rejection.
+    /// Nothing that can be accounted for: it is charged its reservation.
     Unknown,
-    /// Missing, unverifiable or unaccountable provider output.
-    BackendFault,
 }
 impl UsageObservation {
-    /// The charge, if not the reservation, and whether the settlement had no
-    /// verified usage (which counts against the grant's daily allowance).
-    pub(crate) fn journal_fields(self) -> (Option<Charge>, bool) {
+    /// The charge, if it is not the reservation.
+    pub(crate) fn charge(self) -> Option<Charge> {
         match self {
             Self::Fetch(outcome) => {
-                use hellas_fetch::outcome::{Health, Payment};
+                use hellas_fetch::outcome::Payment;
                 let mut charge = Charge::default();
                 charge.set(Meter::Requests, u64::from(outcome.payment != Payment::Zero));
                 if let Payment::Usage(t) = outcome.payment {
@@ -123,23 +117,16 @@ impl UsageObservation {
                     charge.set(Meter::CacheWriteTokens, t.cache_write);
                     charge.set(Meter::OutputTokens, t.output);
                 }
-                (
-                    Some(charge),
-                    outcome.health == Some(Health::Fault) || outcome.row == 13,
-                )
+                Some(charge)
             }
-            Self::Observed(charge) => (Some(charge), false),
-            Self::Unverified(charge) => (Some(charge), true),
-            Self::Unknown => (None, false),
-            Self::BackendFault => (None, true),
+            Self::Observed(charge) => Some(charge),
+            Self::Unknown => None,
         }
     }
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn for_test(usage: Usage, fault: bool) -> Self {
+    pub(crate) fn for_test(usage: Usage) -> Self {
         match usage {
-            Usage::Observed(charge) if fault => Self::Unverified(charge),
             Usage::Observed(charge) => Self::Observed(charge),
-            Usage::Unknown if fault => Self::BackendFault,
             Usage::Unknown => Self::Unknown,
         }
     }

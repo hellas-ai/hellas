@@ -362,7 +362,7 @@ impl Grant {
     }
 }
 
-/// The portable mutation recorded by the node's composite journal and encoded
+/// The portable mutation recorded by the node and encoded
 /// by service adapters. The actor comes from authentication, not this request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -402,19 +402,6 @@ pub struct RecoveryCommand {
     pub administrator: GrantSpec,
     pub revoke: BTreeSet<GrantId>,
     pub owner: PasskeyAssertion,
-}
-
-/// The latest durable ownership recovery receipt. Journal rotation retains this
-/// receipt and the monotonic generation; it does not retain unlimited audit history.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RecoveryRecord {
-    pub generation: u64,
-    pub revision: Revision,
-    pub at: UnixMillis,
-    pub previous_administrator: PrincipalId,
-    pub administrator: PrincipalId,
-    pub revoked: BTreeSet<GrantId>,
 }
 
 impl std::str::FromStr for AuthorityId {

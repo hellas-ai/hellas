@@ -1,7 +1,7 @@
 use super::*;
 
 impl AuthorityState {
-    /// Capture current authenticated caller metadata for the host's journal.
+    /// Capture current authenticated caller metadata for the host to save.
     /// This is not a permission check; the service must also authorize its effect.
     pub fn record_caller(
         &self,
@@ -22,55 +22,10 @@ impl AuthorityState {
         })
     }
 
-    /// Validate a persisted service effect during trusted journal replay only.
-    /// Live service requests must use `authorize_caller`, never a recorded actor.
-    pub fn authorize_recorded(
-        &self,
-        record: &CallerRecord,
-        grant: GrantId,
-        permission: &Permission,
-    ) -> Result<Vec<(GrantId, Revision)>, AuthorityError> {
-        if !self
-            .recorded_scope(record)?
-            .permissions
-            .contains(permission)
-        {
-            return Err(AuthorityError::Denied);
-        }
-        self.authorize(record.actor, grant, permission, record.at)
-    }
-
-    fn recorded_scope(&self, record: &CallerRecord) -> Result<&GrantSpec, AuthorityError> {
-        self.check_time(record.at)?;
-        if record.authority != self.authority || record.generation != self.generation {
-            return Err(AuthorityError::Audience);
-        }
-        if record.before != self.revision {
-            return Err(AuthorityError::Revision);
-        }
-        let credential = self
-            .credentials
-            .get(&record.credential)
-            .ok_or(AuthorityError::Credential)?;
-        if credential.revoked
-            || credential.generation != self.generation
-            || credential.revision != record.credential_revision
-            || credential.scope.subject != record.actor
-            || credential.holder != record.holder
-            || (record.session == SessionKind::Bearer) != credential.bearer()
-            || record.at < credential.scope.not_before
-            || record.at >= credential.scope.expires
-        {
-            return Err(AuthorityError::Credential);
-        }
-        Ok(&credential.scope)
-    }
-
-    /// Authenticate against this state and validate both credential and grant
-    /// bounds. This is a journal record for one exact revision, not a permit.
-    /// Service-owned restrictions must be checked by the coordinator as well.
-    pub fn record_administration(
-        &self,
+    /// Carry out an authenticated caller's command, within what its credential
+    /// and its grants allow. Restrictions of a service are the service's to check.
+    pub fn administer(
+        &mut self,
         caller: &AuthenticatedCaller,
         command: AdministrationCommand,
         now: UnixMillis,
@@ -79,49 +34,29 @@ impl AuthorityState {
             caller: self.record_caller(caller, now)?,
             command,
         };
-        self.clone().apply_administration(&record)?;
-        Ok(record)
-    }
-
-    /// Replay a record from the trusted journal, never from an RPC request.
-    /// The host authenticates first through `record_administration`; replay
-    /// rechecks the recorded credential scope, exact revision and grant rules.
-    pub fn apply_administration(
-        &mut self,
-        record: &AdministrationRecord,
-    ) -> Result<(), AuthorityError> {
-        let scope = self.recorded_scope(&record.caller)?;
-        if self.step_up(record.caller.actor, &record.command) {
-            record.caller.session.step_up()?;
+        if self.step_up(caller.subject, &record.command) {
+            caller.session.step_up()?;
         }
+        let scope = &self.credentials[&caller.credential].scope;
         match &record.command {
             AdministrationCommand::Grant(command) => {
-                self.check_credential_grant(scope, command, record.caller.at())?;
-                self.apply(record.caller.actor(), command, record.caller.at())
+                self.check_credential_grant(scope, command, now)?;
+                self.apply(caller.subject, command, now)?;
             }
             AdministrationCommand::Credential(command) => {
                 match command {
-                    CredentialCommand::Issue { credential, .. } => self.admin_scope(
-                        scope,
-                        CREDENTIAL_ISSUE,
-                        &credential.scope,
-                        record.caller.at(),
-                        true,
-                    )?,
+                    CredentialCommand::Issue { credential, .. } => {
+                        self.admin_scope(scope, CREDENTIAL_ISSUE, &credential.scope, now, true)?;
+                    }
                     CredentialCommand::Revoke { id, .. } => {
                         let target = self.credentials.get(id).ok_or(AuthorityError::Missing)?;
-                        self.admin_scope(
-                            scope,
-                            CREDENTIAL_REVOKE,
-                            &target.scope,
-                            record.caller.at(),
-                            false,
-                        )?;
+                        self.admin_scope(scope, CREDENTIAL_REVOKE, &target.scope, now, false)?;
                     }
                 }
-                self.apply_credential(record.caller.actor(), command, record.caller.at())
+                self.apply_credential(caller.subject, command, now)?;
             }
         }
+        Ok(record)
     }
 
     /// The step-up set within the authority: every credential issue or

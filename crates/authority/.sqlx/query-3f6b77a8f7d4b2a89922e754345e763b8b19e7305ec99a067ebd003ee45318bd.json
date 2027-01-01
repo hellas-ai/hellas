@@ -1,0 +1,146 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n    work, channel, authorization, client_signature, provider_signature, charge,\n    selection, accepted, dispatched, outcome, result\nFROM provider_job;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "work",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_job",
+            "name": "work"
+          }
+        }
+      },
+      {
+        "name": "channel",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_job",
+            "name": "channel"
+          }
+        }
+      },
+      {
+        "name": "authorization",
+        "ordinal": 2,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_job",
+            "name": "authorization"
+          }
+        }
+      },
+      {
+        "name": "client_signature",
+        "ordinal": 3,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_job",
+            "name": "client_signature"
+          }
+        }
+      },
+      {
+        "name": "provider_signature",
+        "ordinal": 4,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_job",
+            "name": "provider_signature"
+          }
+        }
+      },
+      {
+        "name": "charge",
+        "ordinal": 5,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_job",
+            "name": "charge"
+          }
+        }
+      },
+      {
+        "name": "selection",
+        "ordinal": 6,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_job",
+            "name": "selection"
+          }
+        }
+      },
+      {
+        "name": "accepted",
+        "ordinal": 7,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_job",
+            "name": "accepted"
+          }
+        }
+      },
+      {
+        "name": "dispatched",
+        "ordinal": 8,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_job",
+            "name": "dispatched"
+          }
+        }
+      },
+      {
+        "name": "outcome",
+        "ordinal": 9,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "provider_job",
+            "name": "outcome"
+          }
+        }
+      },
+      {
+        "name": "result",
+        "ordinal": 10,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_job",
+            "name": "result"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "3f6b77a8f7d4b2a89922e754345e763b8b19e7305ec99a067ebd003ee45318bd"
+}

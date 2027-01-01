@@ -159,7 +159,6 @@ impl Access {
     ) -> Result<UnixMillis, NodeStoreError> {
         let mut decision = self.decision(operation);
         let result = (|| {
-            store.check_authority()?;
             let now = store.time(now)?;
             self.observe(&mut decision, store, now);
             let authority = store.state().authority();

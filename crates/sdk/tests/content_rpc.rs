@@ -16,7 +16,7 @@ use hellas_store::content::*;
 #[tokio::test]
 async fn owner_content_uses_the_authenticated_providerless_control_connection() {
     let root = tempfile::tempdir().unwrap();
-    let (journal, secret) = common::common_node::bootstrap_node_with_credential(
+    let (store, secret) = common::common_node::bootstrap_node_with_credential(
         root.path(),
         common::network(),
         None,
@@ -24,8 +24,8 @@ async fn owner_content_uses_the_authenticated_providerless_control_connection() 
     )
     .await
     .unwrap();
-    let authority = journal.state().authority().authority();
-    let node = NodeCoordinator::new(journal, hellas_channel::test_support::context());
+    let authority = store.state().authority().authority();
+    let node = NodeCoordinator::new(store, hellas_channel::test_support::context());
     let store = common::content_store(root.path()).await;
     let control = NodeControl::new(node.clone()).with_content_store(store.clone());
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();

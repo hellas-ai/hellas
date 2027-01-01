@@ -1,5 +1,4 @@
-//! Body-free decision events. The host's configured log sink owns their retention;
-//! successful mutations retain their separate atomic journal audit records.
+//! Body-free decision events. The host's configured log sink owns their retention.
 use crate::work_store::grant::NodeStoreError;
 use hellas_admission::Revision;
 use hellas_auth::authority::{

@@ -167,7 +167,6 @@ fn parent_narrowing_disables_descendants_without_corrupting_history() {
         execute(&s, FRIEND, ids::slot(7), 3),
         Err(AuthorityError::Denied)
     );
-    assert_eq!(AuthorityState::restore(s.snapshot()).unwrap(), s);
 }
 
 #[test]
@@ -207,24 +206,4 @@ fn a_descendant_cannot_revise_its_ancestor() {
         Err(AuthorityError::Denied)
     );
     assert_eq!(s, before);
-}
-
-#[test]
-fn restoring_a_two_node_cycle_is_refused() {
-    let mut s = parent(1);
-    delegate(&mut s, spec(FRIEND)).unwrap();
-    // Revision has no parent field; exercise a forged durable origin separately.
-    let mut snapshot = s.snapshot();
-    snapshot
-        .grants
-        .iter_mut()
-        .find(|g| g.id == ids::OPERATOR_GRANT)
-        .unwrap()
-        .origin = GrantOrigin::Delegated {
-        parent: ids::FRIEND_GRANT,
-    };
-    assert_eq!(
-        AuthorityState::restore(snapshot),
-        Err(AuthorityError::Invalid)
-    );
 }

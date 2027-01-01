@@ -70,7 +70,6 @@ async fn setup(
     let mut store = store;
     crate::test_node::provision(
         &mut store,
-        &secret,
         (4, vec![Limit::new(Meter::Requests, Window::Total, 4)]),
         vec![(
             grant,

@@ -22,7 +22,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
 // A complete image burst can retain prefixes, an integer-array CBOR
 // transcript and decoded pixels together before the consumer polls.
-pub const OUTPUT_BUFFER_BYTES: usize = 4 * hellas_channel::work_store::journal::MAX_RECORD_BYTES;
+pub const OUTPUT_BUFFER_BYTES: usize = 4 * hellas_wire::frame::MAX_FRAME_BYTES;
 pub const OUTPUT_EVENT_OVERHEAD: usize = 1024;
 pub const OUTPUT_BUFFER_EVENTS: usize = OUTPUT_BUFFER_BYTES / OUTPUT_EVENT_OVERHEAD;
 pub type BufferedEvent<E, X> = (Result<E, X>, OwnedSemaphorePermit);

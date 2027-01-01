@@ -220,7 +220,7 @@ impl Fixture {
     fn options(&self) -> &crate::grant_client::GrantSessionOptions {
         &self.backend().options
     }
-    /// Inspect the channel's one retained journal under its proposal mutex.
+    /// Inspect the one retained channel under its proposal mutex.
     async fn session(&self) -> tokio::sync::MappedMutexGuard<'_, GrantSession> {
         let backend = self.backend();
         let mut guard = backend.channel.session.lock().await;
@@ -366,7 +366,7 @@ async fn delivered_transcripts_verify_against_the_accepting_provider() {
 
     let envelopes = hellas_channel::model::work::decode_transcript(
         transcript,
-        hellas_channel::work_store::journal::MAX_RECORD_BYTES,
+        hellas_wire::frame::MAX_FRAME_BYTES,
     )
     .unwrap();
     assert!(!envelopes.is_empty());
@@ -1807,7 +1807,7 @@ async fn resources_from_one_grant(concurrent: bool) {
 }
 
 #[tokio::test]
-async fn resources_with_different_offer_generations_share_the_current_journal() {
+async fn resources_with_different_offer_generations_share_the_current_channel() {
     let mut fixture = FixtureBuilder {
         two_resources: true,
         ..Fixture::builder().with_budget(100)

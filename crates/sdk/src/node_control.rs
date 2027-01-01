@@ -764,7 +764,6 @@ fn node_error(error: NodeStoreError) -> WireStatus {
             invalid()
         }
         NodeStoreError::Authority(_) => denied(),
-        NodeStoreError::MissingMachine => unsupported(),
         _ => unavailable(),
     }
 }

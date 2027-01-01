@@ -11,6 +11,11 @@ use hellas_authority::model::grant::admin::{
     MAX_ADMIN_BYTES, WorkControlCommand, WorkControlReply,
 };
 use hellas_authority::model::grant::records::{decode_enrollment, grant_transport};
+use hellas_authority::{
+    authenticator::Authenticator,
+    node::SessionKey,
+    work_store::grant::{NodeStore, ProviderLease},
+};
 use hellas_private::StoreLocation;
 use hellas_rpc::{
     pb::host::{BindProviderRequest, GetHostStatusRequest, RevokeCredentialRequest},
@@ -23,6 +28,7 @@ use hellas_sdk::node_control::{
     admin::{grant, inspect, issue, work},
     profile,
 };
+use hellas_storage::home::HomeDatabase;
 mod share;
 use hellas_wire::{ServiceMarker, StreamTransport};
 use std::path::Path;
@@ -35,7 +41,7 @@ fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
 
 /// Offline inspection neither loads nor creates a machine identity or passkey.
 pub async fn inspect_offline(args: AdminArgs, home: &StoreLocation) -> Result<()> {
-    if let AdminCommand::InspectOffline { journal, command } = &args.command {
+    if let AdminCommand::InspectOffline { command } = &args.command {
         ensure!(
             args.profile.is_none()
                 && args.control_socket.is_none()
@@ -45,7 +51,7 @@ pub async fn inspect_offline(args: AdminArgs, home: &StoreLocation) -> Result<()
         );
         let query: hellas_auth::authority::InspectionQuery = read(command)?;
         let inspection = NodeStore::inspect_offline(
-            &home.child(journal),
+            &HomeDatabase::at(home),
             hellas_authority::model::grant::grant_network(),
             &query,
         )
@@ -439,10 +445,7 @@ where
                     }),
                     _,
                 ) => {
-                    ensure!(
-                        offer_out.is_none(),
-                        "--offer-out requires Offers with one explicit allowance ID"
-                    );
+                    ensure!(offer_out.is_none(), "--offer-out requires an Offer command");
                     let revision = hellas_share::publish_paid(
                         &client,
                         authorization,
@@ -464,16 +467,13 @@ where
                 (None, None) => anyhow::bail!("a Work command file or subcommand is required"),
             };
             ensure!(
-                offer_out.is_none() || matches!(value, WorkControlCommand::Offers { id: Some(_) }),
-                "--offer-out requires Offers with one explicit allowance ID"
+                offer_out.is_none() || matches!(value, WorkControlCommand::Offer { .. }),
+                "--offer-out requires an Offer command"
             );
             let reply = work(&client, authorization, &value).await?;
             if let Some(path) = offer_out {
-                let WorkControlReply::Offers(offers) = &reply else {
+                let WorkControlReply::Offer(offer) = &reply else {
                     anyhow::bail!("offer reply required")
-                };
-                let [offer] = offers.as_slice() else {
-                    anyhow::bail!("one active offer required")
                 };
                 offer_fingerprints(offer)?;
                 hellas_private::write_atomically(&path, ".writing", &offer.encode()?)?;
@@ -518,14 +518,12 @@ async fn offline(
         _ => anyhow::bail!("offline command required"),
     };
     let OfflineArgs {
-        journal,
         administrator,
         credential_scope,
         holder,
         credential_out,
     } = state;
-    let ownership =
-        hellas_authority::work_store::grant::StartupLock::acquire(&home.child(&journal))?;
+    let lease = ProviderLease::acquire(&HomeDatabase::at(home))?;
     let administrator: GrantSpec = read(&administrator)?;
     let scope: GrantSpec = read(&credential_scope)?;
     let CredentialHolder::Node(holder) = read(&holder)? else {
@@ -538,10 +536,10 @@ async fn offline(
     let approve = |ownership| {
         super::super::owner::approve(passkey, ownership, &administrator, &scope, holder)
     };
-    let (secret, revision) = match (root, revision) {
+    let (store, mut revision, secret) = match (root, revision) {
         (Some(root), None) => {
             let (store, secret) = NodeStore::bootstrap(
-                &home.child(&journal),
+                lease,
                 network,
                 root,
                 approve(Ownership::Bootstrap { root, target: None }).await?,
@@ -549,40 +547,34 @@ async fn offline(
                 now,
             )
             .await?;
-            let mut revision = store.state().authority().revision();
-            if let Some((scope, output, out)) = bearer {
-                let node =
-                    hellas_authority::node::NodeCoordinator::new(store, context.child("authority"));
-                let caller = node
-                    .authenticate_session(&secret, SessionKey::Passkey(passkey))
-                    .await?;
-                let (credential, bearer) =
-                    Credential::prepare(scope, CredentialHolder::Bearer, caller.generation())?;
-                profile::save_credential(output, &out, &bearer)?;
-                let record = node.issue_credential(&caller, root, credential).await.with_context(|| format!(
-                    "bearer {} is retained at {} pending confirmation; inspect-offline before using it or retrying issuance",
-                    bearer.id(), out.display(),
-                ))?;
-                revision = record.revision();
-            }
-            (secret, revision)
+            let revision = store.state().authority().revision();
+            (Some(store), revision, secret)
         }
         (None, Some(expected)) => {
-            let (record, secret) = NodeStore::recover_offline(
-                &home.child(&journal),
-                network,
-                expected,
-                approve(Ownership::Recover { expected }).await?,
-                now,
-            )
-            .await?;
-            (secret, record.revision)
+            let approval = approve(Ownership::Recover { expected }).await?;
+            let (revision, secret) =
+                NodeStore::recover_offline(&lease, network, expected, approval, now).await?;
+            (None, revision, secret)
         }
         _ => anyhow::bail!("invalid offline operation"),
     };
     profile::save_credential(output, &credential_out, &secret)
         .with_context(|| format!("authority committed at revision {}; credential publication failed; inspect-offline before recovery", revision.0))?;
-    drop(ownership);
+    if let (Some(store), Some((scope, output, out))) = (store, bearer) {
+        let root = store.state().authority().root_grant();
+        let node = hellas_authority::node::NodeCoordinator::new(store, context.child("authority"));
+        let caller = node
+            .authenticate_session(&secret, SessionKey::Passkey(passkey))
+            .await?;
+        let (credential, bearer) =
+            Credential::prepare(scope, CredentialHolder::Bearer, caller.generation())?;
+        profile::save_credential(output, &out, &bearer)?;
+        let record = node.issue_credential(&caller, root, credential).await.with_context(|| format!(
+            "bearer {} is retained at {} pending confirmation; inspect-offline before using it or retrying issuance",
+            bearer.id(), out.display(),
+        ))?;
+        revision = record.revision();
+    }
     let reply = serde_json::json!({
         "credential_id": hex::encode(secret.id().0), "credential_file": credential_out,
         "revision": revision.0,
@@ -608,7 +600,7 @@ fn credential_output(path: &Path) -> Result<tempfile::NamedTempFile> {
 /// A foreground gateway has an ephemeral HTTP authority and keeps its bearer in memory.
 /// The authority lives as long as the gateway and reads time from `context`.
 pub async fn gateway_authority(
-    journal: &StoreLocation,
+    database: &HomeDatabase,
     identity: &LocalIdentity,
     passkey: &dyn Authenticator,
     context: &commonware_runtime::tokio::Context,
@@ -630,7 +622,7 @@ pub async fn gateway_authority(
     )
     .await?;
     let (store, secret) = NodeStore::bootstrap(
-        journal,
+        ProviderLease::acquire(database)?,
         hellas_authority::model::grant::grant_network(),
         root,
         approval,
@@ -760,7 +752,3 @@ fn print_status(status: hellas_rpc::pb::host::HostStatus) -> Result<()> {
     );
     Ok(())
 }
-
-use hellas_authority::{
-    authenticator::Authenticator, node::SessionKey, work_store::grant::NodeStore,
-};

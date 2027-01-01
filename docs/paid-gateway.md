@@ -99,7 +99,7 @@ those callers the same filesystem and device access as the provider process.
 For unattended service startup, `serve --config provider.toml` also accepts the
 policy itself under `[paid_policy]`, without the command wrapper or
 `expected_revision`. The provisioned owner passkey authenticates the change;
-startup compares against journaled terms under the writer lock. Identical terms
+startup compares against the saved terms under the writer lock. Identical terms
 retain their salt and revision. Removing the section disables the policy: no
 new automatic offers, one revision increment, and a close of every open
 channel; channels and signed terms are kept. Restarting with the section still absent is a no-op.

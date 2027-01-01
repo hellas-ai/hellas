@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeSet;
 
 pub(super) fn command(s: &AuthorityState, owner: Actor) -> RecoveryCommand {
     recovery(
@@ -100,19 +101,14 @@ fn recovery_keeps_independent_execution_but_invalidates_all_administrative_linea
         ),
         Err(AuthorityError::Denied)
     );
-    let audit = s.last_recovery().unwrap();
-    assert_eq!(audit.previous_administrator, ROOT.principal());
-    assert_eq!(audit.administrator, RECOVERY_OWNER.principal());
-    assert_eq!(
-        audit.revoked,
-        [
-            ids::ROOT_GRANT,
-            ids::OPERATOR_GRANT,
-            ids::PROVIDER_GRANT,
-            ids::STRANGER_GRANT
-        ]
-        .into()
-    );
+    let revoked = s.grants().filter(|grant| grant.revoked());
+    let revoked: BTreeSet<_> = revoked.map(|grant| grant.id()).collect();
+    let descendants = [
+        ids::OPERATOR_GRANT,
+        ids::PROVIDER_GRANT,
+        ids::STRANGER_GRANT,
+    ];
+    assert_eq!(revoked, descendants.into());
     s.issue(
         RECOVERY_OWNER.principal(),
         ids::ROOT_GRANT,
@@ -121,11 +117,9 @@ fn recovery_keeps_independent_execution_but_invalidates_all_administrative_linea
         UnixMillis(4),
     )
     .unwrap();
-    let encoded = serde_ipld_dagcbor::to_vec(&s.snapshot()).unwrap();
-    assert_eq!(
-        AuthorityState::restore(serde_ipld_dagcbor::from_slice(&encoded).unwrap()).unwrap(),
-        s
-    );
+    let encoded = serde_ipld_dagcbor::to_vec(&s).unwrap();
+    let decoded: AuthorityState = serde_ipld_dagcbor::from_slice(&encoded).unwrap();
+    assert_eq!(decoded, s);
 }
 
 #[test]
@@ -157,7 +151,6 @@ fn recovery_works_at_full_grant_capacity() {
         UnixMillis(4),
     )
     .unwrap();
-    assert_eq!(AuthorityState::restore(s.snapshot()).unwrap(), s);
 }
 
 #[test]
@@ -192,10 +185,8 @@ fn invalid_recovery_is_atomic() {
 
 #[test]
 fn recovery_revision_overflow_is_atomic() {
-    let s = state();
-    let mut snapshot = s.snapshot();
-    snapshot.revision = Revision(u64::MAX);
-    let mut full = AuthorityState::restore(snapshot).unwrap();
+    let mut full = state();
+    full.revision = Revision(u64::MAX);
     let before = full.clone();
     assert_eq!(
         full.recover(&command(&full, FRIEND), UnixMillis(2)),
@@ -205,41 +196,13 @@ fn recovery_revision_overflow_is_atomic() {
 }
 
 #[test]
-fn malformed_recovery_receipts_are_refused_on_restore() {
-    let mut s = state();
-    issue(&mut s, ids::OPERATOR_GRANT, administrator(OPERATOR));
-    s.recover(&command(&s, FRIEND), UnixMillis(2)).unwrap();
-    let mut no_epoch = s.snapshot();
-    no_epoch.generation = 0;
-    let mut no_receipt = s.snapshot();
-    no_receipt.last_recovery = None;
-    let mut wrong_epoch = s.snapshot();
-    wrong_epoch.last_recovery.as_mut().unwrap().generation += 1;
-    let mut missing_root = s.snapshot();
-    missing_root.root_grant = ids::MISSING;
-    let mut revived = s.snapshot();
-    revived
-        .grants
-        .iter_mut()
-        .find(|g| g.id == ids::OPERATOR_GRANT)
-        .unwrap()
-        .revoked = false;
-    for invalid in [no_epoch, no_receipt, wrong_epoch, missing_root, revived] {
-        assert_eq!(
-            AuthorityState::restore(invalid),
-            Err(AuthorityError::Invalid)
-        );
-    }
-}
-
-#[test]
-fn recovery_receipts_survive_id_reclamation() {
+fn an_id_reclaimed_after_recovery_has_a_newer_revision() {
     let mut s = state();
     let reused = ids::OPERATOR_GRANT;
     issue(&mut s, ids::OPERATOR_GRANT, administrator(OPERATOR));
     issue(&mut s, ids::AGENT_GRANT, administrator(AGENT));
     s.recover(&command(&s, FRIEND), UnixMillis(2)).unwrap();
-    let receipt = s.last_recovery().unwrap().clone();
+    let recovered = s.revision();
     for n in 0..MAX_GRANTS - 3 {
         s.issue(
             FRIEND.principal(),
@@ -260,7 +223,6 @@ fn recovery_receipts_survive_id_reclamation() {
     )
     .unwrap();
     assert!(s.grant(reused).is_none());
-    assert_eq!(AuthorityState::restore(s.snapshot()).unwrap(), s);
     s.issue(
         FRIEND.principal(),
         ids::ROOT_GRANT,
@@ -269,18 +231,13 @@ fn recovery_receipts_survive_id_reclamation() {
         UnixMillis(2),
     )
     .unwrap();
-    assert!(revision(&s, reused) > receipt.revision);
-    let bytes = serde_ipld_dagcbor::to_vec(&s.snapshot()).unwrap();
-    let restored =
-        AuthorityState::restore(serde_ipld_dagcbor::from_slice(&bytes).unwrap()).unwrap();
-    assert_eq!(restored, s);
-    assert_eq!(restored.last_recovery(), Some(&receipt));
+    assert!(revision(&s, reused) > recovered);
     assert_eq!(
         s.revoke(
             FRIEND.principal(),
             ids::ROOT_GRANT,
             reused,
-            receipt.revision,
+            recovered,
             UnixMillis(2)
         ),
         Err(AuthorityError::Revision),

@@ -1,5 +1,4 @@
-//! Audited authority transitions for the host's existing journal. These records
-//! are trusted persistence inputs, never caller authentication or remote requests.
+//! What an administrator asks for, and what the host answers it did.
 use super::*;
 use serde::{Deserialize, Serialize};
 
@@ -10,9 +9,7 @@ pub enum AdministrationCommand {
     Credential(CredentialCommand),
 }
 
-/// An exact command tied to its authenticated actor and pre-transition revision.
-/// The host constructs it under its writer lock, validates service restrictions,
-/// and commits it before publishing the resulting state or credential secret.
+/// A command that was carried out, for whom, and the revision it changed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdministrationRecord {
@@ -20,9 +17,8 @@ pub struct AdministrationRecord {
     pub(super) command: AdministrationCommand,
 }
 
-/// Caller metadata for trusted journal replay, never authentication evidence.
-/// A service records this under the same writer lock as its checked effect.
-/// Deserializing it does not authenticate a request or authorize a future effect.
+/// Who a service acted for and with which credential. It authenticates no
+/// request and permits nothing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CallerRecord {
@@ -44,9 +40,6 @@ impl CallerRecord {
     pub const fn generation(&self) -> u64 {
         self.generation
     }
-    pub const fn before(&self) -> Revision {
-        self.before
-    }
     pub const fn actor(&self) -> PrincipalId {
         self.actor
     }
@@ -62,9 +55,6 @@ impl CallerRecord {
     }
     pub const fn session(&self) -> SessionKind {
         self.session
-    }
-    pub const fn at(&self) -> UnixMillis {
-        self.at
     }
 }
 

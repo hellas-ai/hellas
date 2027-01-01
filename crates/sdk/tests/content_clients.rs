@@ -192,7 +192,7 @@ async fn remote_pending_upload_is_released_when_the_authenticated_work_connectio
 }
 
 #[tokio::test]
-async fn missing_local_compute_root_never_journals_a_grant_proposal() {
+async fn missing_local_compute_root_never_saves_a_grant_proposal() {
     let f = Fixture::new(true).await;
     let mut session = GrantSession::open(
         f.options(vec![]),

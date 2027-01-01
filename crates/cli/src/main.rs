@@ -54,7 +54,7 @@ struct Cli {
     #[arg(long, global = true, value_name = "DIR")]
     home: Option<PathBuf>,
 
-    /// Journal durability: process crashes only, or also OS crash/power loss.
+    /// Durability of what is saved: process crashes only, or also OS crash/power loss.
     #[arg(long, global = true, default_value = "crash")]
     durability: hellas_private::Durability,
 

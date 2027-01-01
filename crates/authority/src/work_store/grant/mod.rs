@@ -1,16 +1,13 @@
-//! Provider-wide grant journal; its budgets run on the admission book.
+//! The provider's grants; their budgets run on the admission book.
 mod administration;
 mod admission;
 pub use admission::{AdmissionRecord, ExecutionRecord};
 mod catalogue;
-pub use catalogue::PaidResourceError;
-mod checkpoint;
 mod client;
 mod codec;
 pub(crate) mod delivery;
 mod execution;
 pub mod refusal;
-pub(crate) use administration::{BindRecord, WorkMutation, WorkRecord};
 pub use administration::{
     WORK_ALLOWANCE_CONFIGURE, WORK_ALLOWANCE_READ, WORK_BUDGET_CONFIGURE, WORK_GENERATION_RESET,
     WORK_OFFER_EXPORT, WORK_PAID_POLICY_CONFIGURE, WORK_RESOURCE_REPAIR,
@@ -22,7 +19,6 @@ pub mod ledger;
 use crate::model::grant::{ChannelId, GrantJobAuthorizationV1};
 use hellas_auth::Signature;
 use hellas_auth::authority::GrantId;
-use serde::{Deserialize, Serialize};
 
 pub use hellas_channel::work_store::grant::{
     GrantChannelState, GrantOutcome, GrantTerminal, SignedResult,
@@ -30,25 +26,26 @@ pub use hellas_channel::work_store::grant::{
 mod clock;
 mod state;
 pub(crate) mod store;
+pub(crate) use state::Granted;
 pub use state::State;
-pub use store::{NodeStore, OwnerApproval, PreparedBootstrap, StartupLock};
+pub use store::{NodeStore, OwnerApproval, PreparedBootstrap, ProviderLease};
 
 #[derive(Debug, thiserror::Error)]
 pub enum NodeStoreError {
     #[error("node authority has not been initialized; explicit offline bootstrap is required")]
     Uninitialized,
-    #[error("node bootstrap requires an empty state directory")]
+    #[error("this home already has a provider")]
     AlreadyInitialized,
+    #[error("this home's provider belongs to another network")]
+    Network,
+    #[error("the provider's store was closed")]
+    Closed,
     #[error("node has no configured Work provider")]
     MissingProvider,
-    #[error("node has no configured Work machine capacity")]
-    MissingMachine,
     #[error("provider already bound")]
     ProviderBound,
     #[error(transparent)]
     Authority(#[from] hellas_auth::authority::AuthorityError),
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
     #[error("grant writer lock was poisoned")]
     WriterPoisoned,
     #[error(
@@ -59,8 +56,6 @@ pub enum NodeStoreError {
     Completion(#[source] std::sync::Arc<NodeStoreError>),
     #[error("grant execution task failed: {0}")]
     Task(#[from] tokio::task::JoinError),
-    #[error(transparent)]
-    Journal(#[from] super::journal::JournalError),
     #[error(transparent)]
     Database(#[from] hellas_storage::home::DatabaseError),
     #[error(transparent)]
@@ -76,9 +71,9 @@ pub enum NodeStoreError {
     Resource(#[from] hellas_fetch::resource::TemplateError),
     #[error(transparent)]
     Input(hellas_channel::model::work::PaidWorkError),
-    #[error(transparent)]
-    PaidResource(#[from] PaidResourceError),
-    #[error("malformed grant journal state")]
+    #[error("a paid Fetch offer must carry exactly its resource's current terms")]
+    PaidResource,
+    #[error("malformed grant state")]
     Malformed,
 }
 
@@ -96,18 +91,6 @@ impl From<hellas_channel::model::work::PaidWorkError> for NodeStoreError {
 impl From<sqlx::Error> for NodeStoreError {
     fn from(error: sqlx::Error) -> Self {
         Self::Database(error.into())
-    }
-}
-
-impl From<hellas_rpc::protocol::value::BoundedCborError> for NodeStoreError {
-    fn from(error: hellas_rpc::protocol::value::BoundedCborError) -> Self {
-        use hellas_rpc::protocol::value::BoundedCborError;
-        match error {
-            BoundedCborError::OutputLimit => {
-                crate::model::grant::records::GrantError::StateCapacity.into()
-            }
-            BoundedCborError::InputLimit | BoundedCborError::Invalid(_) => Self::Malformed,
-        }
     }
 }
 

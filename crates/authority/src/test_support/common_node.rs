@@ -5,7 +5,6 @@ use hellas_auth::Digest;
 use hellas_auth::authority as auth;
 use hellas_auth::test_support::actors::ROOT;
 use hellas_kernel::NetworkId;
-use hellas_private::StoreLocation;
 use hellas_rpc::ProviderEnrollmentBundle;
 
 /// Administrative rights with fixture-specific validity, delegation and extra operations.
@@ -70,9 +69,8 @@ pub async fn bootstrap_node_with_credential(
         &[crate::grant_service::WORK_EXECUTE, crate::content::READ],
     );
     let root = auth::GrantId([0; 16]);
-    let location = StoreLocation::for_test(path);
     NodeStore::bootstrap(
-        &location,
+        super::lease(path),
         network,
         root,
         approval(
@@ -371,16 +369,13 @@ impl hellas_channel::work::WorkBackend for NoBackend {
     }
 }
 
-/// Provision as the owner straight on the writer at the store's own time: the
-/// host configuration with this machine capacity, then each allowance with its
-/// budgets, as Work administration would commit them.
+/// Set up straight on the writer at the store's own time: the host configuration
+/// with this machine capacity, then each allowance with its budgets.
 pub async fn provision(
     store: &mut NodeStore,
-    secret: &auth::CredentialSecret,
     capacity: (u16, Vec<Limit>),
     allowances: Vec<(crate::model::grant::records::GrantDef, Vec<Limit>, u16)>,
 ) {
-    use crate::work_store::grant::WorkMutation;
     let now = store.state().now();
     let policies = allowances
         .iter()
@@ -396,8 +391,6 @@ pub async fn provision(
         limits: capacity.1,
     };
     configure(store, &configuration_with(machine, policies), now).await;
-    let caller = super::passkey_caller(store.state().authority(), secret, now);
-    let root = store.state().authority().root_grant();
     for (mut definition, limits, concurrent) in allowances {
         let BudgetNode::Subject { pool, subject } = definition.budget else {
             panic!("subject budget")
@@ -411,7 +404,7 @@ pub async fn provision(
                 continue;
             }
             store
-                .commit_work(&caller, root, WorkMutation::Budget(budget), now)
+                .commit(now, |next, _| next.set_budget(budget))
                 .await
                 .unwrap();
         }
@@ -425,18 +418,13 @@ pub async fn provision(
                 .clone();
         }
         store
-            .commit_work(
-                &caller,
-                root,
-                WorkMutation::Define(Box::new(definition)),
-                now,
-            )
+            .commit(now, |next, now| next.define(definition, now))
             .await
             .unwrap();
     }
 }
 
-/// Exercise the single configuration journal frame without a transport fixture.
+/// Exercise the single configuration commit without a transport fixture.
 pub async fn apply_configuration(
     node: &crate::node::NodeCoordinator,
     configuration: &crate::model::grant::configuration::NodeConfiguration,
@@ -454,9 +442,11 @@ async fn configure(
         .map_or(hellas_admission::Revision(0), |stored| stored.revision);
     store
         .configure(
-            revision,
-            "{}".into(),
-            Default::default(),
+            crate::model::grant::configuration::ConfigurationDocument {
+                revision,
+                document: "{}".into(),
+                secrets: Default::default(),
+            },
             configuration,
             now,
         )

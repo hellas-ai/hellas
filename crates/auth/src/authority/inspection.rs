@@ -89,7 +89,7 @@ impl AuthorityState {
         })
     }
 
-    /// For a trusted local owner holding the exclusive journal identity lock.
+    /// For a trusted local owner reading the saved state.
     /// Hosts must use `inspect` for every request from an authenticated caller.
     pub fn inspect_offline(
         &self,

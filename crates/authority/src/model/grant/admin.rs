@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use std::num::NonZeroU64;
 
 pub const MAX_ADMIN_BYTES: usize = 512 * 1024;
+/// How many grants one reply lists. They fit its size with the longest names.
+pub const ALLOWANCE_PAGE_SIZE: usize = 256;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,12 +51,16 @@ pub enum WorkControlCommand {
     InspectBudget {
         node: BudgetNode,
     },
-    List,
+    /// Grants in the order of their IDs, from the one behind `after`.
+    List {
+        after: Option<GrantId>,
+    },
     Inspect {
         id: GrantId,
     },
-    Offers {
-        id: Option<GrantId>,
+    /// The signed offer of an enabled grant.
+    Offer {
+        id: GrantId,
     },
     Create {
         id: GrantId,
@@ -99,10 +105,6 @@ pub enum WorkControlReply {
     CloseRequested {
         channel: hellas_auth::Digest,
     },
-    ResourceChanged {
-        resource: ResourceId,
-        revision: Revision,
-    },
     Catalogue(Vec<GrantPolicy>),
     BudgetChanged {
         node: BudgetNode,
@@ -113,7 +115,11 @@ pub enum WorkControlReply {
         now: UnixMillis,
         allowance: NodeAllowance,
     },
-    Allowances(Vec<AllowanceSummary>),
+    /// `next` is the `after` of the following page.
+    Allowances {
+        records: Vec<AllowanceSummary>,
+        next: Option<GrantId>,
+    },
     Changed {
         id: GrantId,
         revision: Revision,
@@ -124,7 +130,11 @@ pub enum WorkControlReply {
         now: UnixMillis,
         nodes: Vec<NodeAllowance>,
     },
-    Offers(Vec<SignedOffer>),
+    /// No grant has the ID that was inspected.
+    Missing {
+        id: GrantId,
+    },
+    Offer(Box<SignedOffer>),
     Resource {
         revision: u64,
         quarantined: bool,
