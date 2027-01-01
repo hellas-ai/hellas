@@ -120,9 +120,9 @@ runtime registers, before anything else; a provider refuses a program for an
 evaluator it did not register. `--pay MAX` asks the provider for a quote first, refuses it above `MAX`, and only
 then builds and signs the job at exactly the quoted price. `transcribe`,
 `text`, `image`, `run`, `fetch` and `gateway` take the same flags; a saved
-`transact --job DIR` keeps its own signed price. The first job opens a channel
-and later jobs reuse it; `transact --settle` closes it and returns the unspent
-part. This saves the rendered job before submission, uses the existing
+`transact --job DIR` keeps its own signed price. The first job opens a channel.
+Later jobs reuse available channels. `transact --settle` closes them and returns
+unspent funding. This saves the rendered job before submission, uses the existing
 transaction and payment records, and prints decoded text.
 
 Each paid job derives its acceptance, dispatch, delivery and payment deadlines
@@ -185,17 +185,26 @@ A buyer that stopped in between takes the same reshape up again. It asks for a n
 approval if the amount has changed since, if the time limit of a deposit has moved
 on, or if the coins were spent elsewhere. The coin split off before can then be
 split again. Coins one provider's channel may still spend are never used for
-another's. Later jobs reuse the open channel. `transact --settle --provider ENROLLMENT_ID@NODE_ID` closes it and returns unspent funding.
-The daemon also closes it unaided: once no further job fits before the horizon and
-every job it bought is paid or past its payment deadline, it submits the buyer's
-one-sided close. It funds a new channel to that provider only after the chain shows
-the old one consumed, and it keeps watching every funded channel across restarts,
-whether or not the provider still answers or is still configured.
+another's. `transact --settle --provider ENROLLMENT_ID@NODE_ID` closes that
+provider's channels and returns unspent funding.
+
+The gateway and commands choose the newest open channel with time to finish
+a job and enough capacity for its price. Both signed payments and running jobs
+count against the cap. A channel on which the provider refused a payment for
+good takes no more jobs. When none qualifies, the next request opens a channel
+under the usual funding limits. Concurrent gateway requests share that opening.
+More than one deposit can be tied up while earlier channels settle.
+
+The daemon watches each funded channel across restarts, even if the provider
+stops answering or leaves the configuration. Once the remaining cap or time
+cannot cover another job and every job is paid or past its payment deadline,
+the daemon starts a one-sided close. A failed channel observer blocks new work
+with that provider and reports its error.
 
 A request without funding coins returns a quote and records nothing.
 The quote previews both lane policies, the horizon, all timing windows and exact buyer funding. The provider signs the funded offer, and the buyer checks that its terms match the quote. A funded request proves live coins owned by the client's
 principal and delegated to its settlement key. Their sum must match the quote.
-The provider records one live offer per client principal and key, subject to
+The provider keeps one unopened offer per client principal and key, subject to
 `max_open_offers`. The original signed offer, policy and authenticated peer
 are durable together. Repeated requests return that offer until its channel
 opens; a buyer resumes an open channel from its own database, so a later request
@@ -348,16 +357,13 @@ channel performs no validator RPCs on its request or streaming paths. Requests
 use local credit checks, signatures and database commits. Channels settle through
 the existing close protocol; nothing refills them automatically.
 
-Each channel observes finalized history independently of its requests. The client
-has one request owner and a separate observer handle, so a slow response cannot
-block close monitoring or reorder payment exchanges. The provider also drives
-channels independently: one stalled channel cannot block another's recovery.
+Each channel observes finalized history independently of its requests. Jobs
+on the same channel collect output concurrently and pay one at a time.
+Proposals and payment exchanges take turns on that channel. Each job stays
+on the channel where it was proposed, including after an HTTP disconnect.
+An HTTP response that stays open after an application completion event holds
+its job until EOF. The generic HTTP route preserves those trailing bytes.
 Applying a close and crediting a certificate use the same short channel lock.
-Jobs within a channel still finish in order, including collection and payment
-after an HTTP client disconnects. A server that keeps an HTTP response open after
-an application completion event therefore holds that channel until EOF. The
-generic HTTP route preserves those trailing bytes. Separate funded channels
-execute independently.
 
 Both endpoints read the edge and its contest record at the same verified
 finalized block. A watcher can present a higher payer-signed certificate until
@@ -370,12 +376,17 @@ Losing validator connectivity while blocks continue can cost the watcher its
 turn.
 
 Keep the gateway's and the provider's homes across service restarts,
-including when the operating system's store is ephemeral. Startup recovers
-retained Compute jobs and re-sends payment certificates idempotently. Fetch
-channels keep no bodies. A verified delivery recorded before a crash is paid from
-its retained evidence, even when the payload is gone. Jobs without either payload
-or verified delivery retain their credit reservation until the payment deadline;
-recovery skips them and never submits them anew. Disconnecting an
+including when the operating system's store is ephemeral. At route startup
+and when a request fails, the daemon takes up the jobs nobody waits for any more
+and keeps trying in the background, on full channels too. A channel can
+have only one unanswered proposal. The next request waits for that answer
+and can proceed while the old job runs.
+Recovery can resume retained Compute jobs and re-send payment certificates.
+Fetch channels keep no bodies. A verified delivery recorded before a crash is
+paid from its retained evidence, even when the payload is gone. Recovery
+skips work with neither a payload nor a verified delivery. A proposal whose
+input is gone expires at its acceptance deadline, unfinished accepted work at
+its terminal deadline and work with a result at its payment deadline. Disconnecting an
 HTTP client cancels work that has not yet been proposed. Once a signed proposal
 may have reached a provider, collection and payment continue despite disconnects.
 Each backend bounds its running requests with `max_in_flight`. When every
@@ -389,10 +400,10 @@ channel until the admission horizon, `channel_lifetime_blocks` after the open,
 which the provider sets. The provider's clock then expires the channel and, once
 the response window has passed, submits the contested close alone: it is paid
 for every job the buyer signed a payment for, and the rest of the buyer's
-funding returns to the buyer's owner. A buyer that restarts with its home keeps
-using the channel. One that lost it, such as a CI runner with an empty home, is
-offered a new channel at once and pays its opening tariff again; the old channel
-still settles at its horizon. At about five blocks a second, the example
+funding returns to the buyer's owner. A buyer that restarts with its home can
+reuse channels that still have room. A buyer that lost its home, such as a CI
+runner with an empty home, can open another channel at once and pays its
+opening tariff again. The old channel still settles at its horizon. At about five blocks a second, the example
 policy's 3,000-block lifetime holds that funding for about 10 minutes, then two
 more for its 600-block response window. Its job margins (200 + 4 + 1,196 + 200
 blocks) leave each channel about 1,400 blocks to propose new jobs, and its
@@ -403,10 +414,12 @@ beyond its `--max-horizon-blocks`, or a paid backend's
 See [HTTP authority](admin.md#http-gateway-authority)
 and the [HTTP gateway guide](http-gateway.md) for stateless and persistent services.
 
-When every candidate fails before proposal, a buyer funding or channel
-capacity refusal returns HTTP 402. The `X-Hellas-Payment-Required` header
-reports `insufficient_buyer_funds` or `channel_capacity_exhausted`. A proposed
-job stays with its original backend for completion and recovery.
+If two requests compete for the last of a channel’s cap, the second chooses
+again before signing. If the buyer lacks funds to open a channel and no other
+backend can serve the request, the gateway returns HTTP 402 with
+`X-Hellas-Payment-Required: insufficient_buyer_funds`. Once a proposal may
+have reached the provider, the gateway never submits that job on another
+channel, even if the provider reports that the acceptance deadline passed.
 
 ## Request traces
 

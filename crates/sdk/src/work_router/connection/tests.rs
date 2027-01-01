@@ -2,7 +2,7 @@ use super::*;
 use hellas_auth::Digest;
 
 #[tokio::test]
-async fn refused_and_malformed_paid_requests_do_not_return_admission_tokens() {
+async fn unmounted_and_malformed_paid_requests_do_not_return_admission_tokens() {
     let admission = admission::UnverifiedAdmission::default();
     let peer = iroh::SecretKey::generate().public();
     let now = std::time::SystemTime::UNIX_EPOCH;
@@ -19,14 +19,7 @@ async fn refused_and_malformed_paid_requests_do_not_return_admission_tokens() {
             TransportContext::default(),
         ))
         .await;
-        if n % 2 == 0 {
-            assert!(matches!(
-                response.unwrap().response.outcome,
-                Some(hellas_rpc::pb::work::accept_work_response::Outcome::Refused(_))
-            ));
-        } else {
-            assert!(response.is_err());
-        }
+        assert!(response.is_err());
     }
     assert!(admission.admit(peer, now).is_err());
 }

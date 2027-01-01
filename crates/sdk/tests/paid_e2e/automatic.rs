@@ -999,12 +999,7 @@ async fn compute_and_settle_inner(
     let (job, source) = compute_job(&increment(k ^ 1), over).await;
     assert!(
         session
-            .run(
-                Some(unchecked(&job, &session, nonce)),
-                &job.content(),
-                false,
-                None
-            )
+            .run(unchecked(&job, &session, nonce), &job.content(), None)
             .await
             .is_err()
     );

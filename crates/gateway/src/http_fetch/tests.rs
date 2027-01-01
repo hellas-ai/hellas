@@ -225,9 +225,7 @@ async fn streaming_trailers_limits_models_and_errors() {
     assert!(got.0 == 202 && got.1 == "models");
 
     let pr = "x-hellas-payment-required";
-    let cc = crate::work_error(crate::PaymentRequired::ChannelCapacity.into());
-    assert!(cc.status() == 402 && cc.headers()[pr] == "channel_capacity_exhausted");
-    let bf = crate::work_error(crate::PaymentRequired::BuyerFunds.into());
+    let bf = crate::work_error(crate::PaymentRequired.into());
     assert!(bf.status() == 402 && bf.headers()[pr] == "insufficient_buyer_funds");
     let busy = crate::work_error(crate::WorkGatewayBusy.into());
     assert_eq!(busy.status(), 503);

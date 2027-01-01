@@ -213,9 +213,7 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
             Default::default(),
             crate::identity::assertion_counters(fixture.root.path()),
         );
-        let rpc_calls = Arc::new(AtomicUsize::new(0));
         let serving = tokio::spawn({
-            let rpc_calls = rpc_calls.clone();
             let server = server.clone();
             let provider = provider.clone();
             async move {
@@ -224,14 +222,12 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
                     let bundle = bundle.clone();
                     let key = key.clone();
                     let provider = provider.clone();
-                    let rpc_calls = rpc_calls.clone();
                     tasks.spawn(async move {
                         let transport = IrohTransport::new(incoming.await.unwrap());
                         serve_open::<hellas_rpc::services::work::Open>(&transport, bundle, key)
                             .await;
                         let handler = WorkServer(provider);
                         while let Ok(Some(inbound)) = transport.accept().await {
-                            rpc_calls.fetch_add(1, Ordering::SeqCst);
                             Dispatcher::<IrohTransport>::dispatch(&handler, inbound)
                                 .await
                                 .unwrap();
@@ -303,21 +299,15 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
                 )),
                 client,
                 observer: None,
-                needs_recovery: true,
             };
-            assert!(
-                session
-                    .run(
-                        None,
-                        &hellas_channel::test_support::channel::program_content().await,
-                        true,
-                        None
-                    )
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
-            assert!(!session.needs_recovery);
+            let remaining = session
+                .with_state(|state| unfinished(state).map(JobState::work_id).collect::<Vec<_>>())
+                .await
+                .unwrap();
+            assert_eq!(remaining, (restart == 0).then_some(delivered).as_slice());
+            for work in remaining {
+                session.recover_job(work).await.unwrap();
+            }
             assert_eq!(
                 provider
                     .with_state(|state| state.ledger(hellas_kernel::Side::A).credited_cumulative())
@@ -325,42 +315,6 @@ async fn restart_pays_delivered_fetch_once_and_skips_lost_payload_jobs() {
                     .unwrap(),
                 PRICE
             );
-            if restart == 1 {
-                use hellas_channel::work_close::CloseChannel as _;
-                let worker = session.client.worker();
-                let mut driver = worker.drive().unwrap();
-                let mut store = driver.store().await.unwrap();
-                let height = store.state().cursor().0;
-                store
-                    .commit(
-                        hellas_channel::work_store::ChannelRecord::CloseIntent {
-                            validity: hellas_kernel::Validity {
-                                from: height,
-                                through: height + 1,
-                            },
-                        },
-                        &hellas_kernel::Secp256k1Verifier::new(),
-                    )
-                    .await
-                    .unwrap();
-                drop(store);
-                drop(driver);
-                session.needs_recovery = true;
-                let before = rpc_calls.load(Ordering::SeqCst);
-                assert!(
-                    session
-                        .run(
-                            None,
-                            &hellas_channel::test_support::channel::program_content().await,
-                            true,
-                            None
-                        )
-                        .await
-                        .unwrap()
-                        .is_none()
-                );
-                assert_eq!(rpc_calls.load(Ordering::SeqCst), before);
-            }
             assert_no_payloads(fixture.root.path());
             session.shutdown().await;
             session.args.content.close().await;

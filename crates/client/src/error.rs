@@ -18,6 +18,12 @@ pub enum ClientError {
         #[source]
         source: Box<dyn StdError + Send + Sync + 'static>,
     },
+    #[cfg(feature = "iroh")]
+    #[error("cannot connect to provider {provider}: {source}")]
+    Connect {
+        provider: iroh::EndpointId,
+        source: iroh::endpoint::ConnectError,
+    },
     #[error("{context}")]
     Wire {
         context: String,

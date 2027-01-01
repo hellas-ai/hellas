@@ -84,7 +84,6 @@ fn session(
     dialer: Arc<ProviderDialer>,
     client: ClientService,
     content: hellas_store::content::DiskStore,
-    needs_recovery: bool,
 ) -> PaidWorkSession {
     PaidWorkSession {
         provider_assurance: Assurance::ProducerSigned,
@@ -106,7 +105,6 @@ fn session(
         dialer,
         client,
         observer: None,
-        needs_recovery,
     }
 }
 
@@ -139,7 +137,7 @@ async fn a_completed_fetch_pays_only_when_its_outcome_row_pays() {
             .await
             .unwrap()
             .content_store();
-        let mut session = session(&fixture, &server, dialer, client, content, false);
+        let mut session = session(&fixture, &server, dialer, client, content);
         let job = crate::job::Job::fetch(
             hellas_rpc::fetch::FetchTarget::Generic,
             PRICE,
@@ -279,20 +277,8 @@ async fn a_restarted_buyer_settles_a_delivered_fetch_by_its_outcome_row() {
         let mount = crate::paid_provider::MountedWork::with_backend(Answer(status));
         let (server, dialer, serving) =
             super::concurrency::serve_channel(&fixture, &endpoint, mount, &provider).await;
-        let mut session = session(&fixture, &server, dialer, client, content, true);
-        assert!(
-            session
-                .run(
-                    None,
-                    &hellas_channel::test_support::channel::program_content().await,
-                    true,
-                    None
-                )
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(!session.needs_recovery, "{status}");
+        let mut session = session(&fixture, &server, dialer, client, content);
+        session.recover_job(work).await.unwrap();
         assert_eq!(credited(&provider).await, paid.unwrap_or(0), "{status}");
         session
             .with_state(|state| assert_eq!(state.jobs().count(), 0, "{status}"))

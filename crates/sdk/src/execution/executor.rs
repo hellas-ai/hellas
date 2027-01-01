@@ -61,7 +61,7 @@ impl Executor {
                 return Box::pin(async {
                     let crate::PaidBackend {
                         options,
-                        endpoint,
+                        dialer,
                         settlement_key,
                         owner,
                         ..
@@ -75,7 +75,7 @@ impl Executor {
                             None,
                             Box::pin(open_paid_session(
                                 options.clone(),
-                                endpoint.clone(),
+                                dialer.endpoint.clone(),
                                 settlement_key.clone(),
                                 owner.clone(),
                                 self.funding,

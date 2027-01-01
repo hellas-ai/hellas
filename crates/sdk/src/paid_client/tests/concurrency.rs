@@ -173,7 +173,6 @@ async fn paid_concurrency(cancel: bool) {
             dialer,
             client,
             observer: None,
-            needs_recovery: false,
         }));
         let job = crate::job::Job::fetch(
             hellas_rpc::fetch::FetchTarget::Generic,
@@ -411,72 +410,6 @@ async fn funded_capacity_refuses_before_signing_or_consuming_a_nonce() {
     assert_eq!(reopened.state().jobs().count() as u64, limit);
 }
 
-#[tokio::test]
-async fn gateway_waits_for_settlement_before_replacing_a_paid_channel() {
-    use hellas_channel::model::setup::Settlement;
-    use hellas_channel::test_support::channel::contest_at;
-    use hellas_gateway::{WorkExecutionBackend as _, WorkGatewayError};
-    for (at_horizon, provider_close) in [(false, false), (true, false), (false, true)] {
-        let (fixture, backend, endpoint, validator) = cached_paid_backend().await;
-        let crate::BackendState::Paid(paid) = &backend.state else {
-            unreachable!()
-        };
-        let cached = paid.session.clone();
-        let observer = cached.lock().await.as_ref().unwrap().client.observer();
-        let edge = fixture.descriptor.channel().edge();
-        let height = if provider_close {
-            2
-        } else if at_horizon {
-            fixture.descriptor.admission_horizon().get()
-        } else {
-            let terms = fixture.descriptor.channel().payment_terms();
-            terms.horizon.get()
-                - terms.timing.admission
-                - terms.timing.dispatch
-                - terms.timing.delivery
-                - terms.timing.grace
-        };
-        let contest = provider_close.then(|| hellas_kernel::ChannelRecord {
-            kind: hellas_kernel::StartKind::By(Side::B),
-            spoke: [false, true],
-            exit: [false, true],
-            ..contest_at(edge, height)
-        });
-        let read = fixture.observed(height, contest.as_ref());
-        observer.drive().unwrap().observe(&read).await.unwrap();
-        observer.observe_unavailable(height).await.unwrap();
-        let gateway = gateway(backend);
-        for _ in 0..2 {
-            let mut stream = request(&gateway);
-            let error = stream.next().await.unwrap().unwrap_err();
-            assert!(
-                matches!(error, WorkGatewayError::PreProposal(_)),
-                "{error:?}"
-            );
-            assert!(stream.next().await.is_none());
-            assert!(gateway.backends()[0].down);
-            assert!(
-                cached.lock().await.is_some(),
-                "the funded channel must keep observing its close"
-            );
-        }
-        let mut read = fixture.observed(height + 1, None);
-        read.payment = None;
-        observer.observe_absence(edge, &read).await.unwrap();
-        read.settlement = Some(&Settlement::Unverifiable);
-        observer.drive().unwrap().observe(&read).await.unwrap();
-        drop(observer);
-        let mut stream = request(&gateway);
-        tokio::select! {
-            result = stream.next() => panic!("settled channel still used for admission: {result:?}"),
-            result = validator.accept() => { drop(result.unwrap()); },
-        }
-        drop(stream);
-        gateway.drain().await.unwrap();
-        endpoint.close().await;
-    }
-}
-
 fn gateway(backend: crate::Backend) -> Arc<crate::ExecutorGateway> {
     crate::ExecutorGateway::new(
         [(
@@ -512,7 +445,6 @@ fn request(gateway: &crate::ExecutorGateway) -> hellas_gateway::WorkOutputStream
 async fn a_provider_serving_another_channel_cannot_replace_the_funded_edge() {
     use crate::execution::ExecutionError;
     use crate::transact::TransactError;
-    use hellas_channel::work::{ProposeError, WorkRefusal};
     use hellas_gateway::{WorkExecutionBackend as _, WorkGatewayError};
     let (fixture, backend, endpoint, _validator) = cached_paid_backend().await;
     let other = PaidFixture::with_funding(fixture.config.network(), [21, 22]);
@@ -526,31 +458,31 @@ async fn a_provider_serving_another_channel_cannot_replace_the_funded_edge() {
     let crate::BackendState::Paid(paid) = &backend.state else {
         unreachable!()
     };
-    let cached = paid.session.clone();
-    cached.lock().await.as_mut().unwrap().dialer = dialer;
+    Arc::get_mut(paid.session.lock().unwrap().as_mut().unwrap())
+        .unwrap()
+        .dialer = dialer;
+    let channels = paid.channels.clone();
     let gateway = gateway(backend);
-    for _ in 0..2 {
-        let mut stream = request(&gateway);
-        let error = stream.next().await.unwrap().unwrap_err();
-        assert!(
-            matches!(&error, WorkGatewayError::Execution(cause)
-            if matches!(cause.downcast_ref::<ExecutionError>(),
-                Some(ExecutionError::Transaction(TransactError::Client(PaidClientError::Propose(
-                    ProposeError::Refused { refusal: WorkRefusal::NotReady, .. }
-                )))))),
-            "{error:?}"
-        );
-        assert!(stream.next().await.is_none());
-        assert!(
-            gateway.backends()[0].down,
-            "the missing provider route is unavailable"
-        );
-        let held = cached.lock().await;
-        assert_eq!(
-            held.as_ref().unwrap().descriptor().channel().id(),
-            fixture.descriptor.channel().id()
-        );
-    }
+    let mut stream = request(&gateway);
+    let error = stream.next().await.unwrap().unwrap_err();
+    assert!(
+        matches!(&error, WorkGatewayError::Execution(cause)
+        if matches!(cause.downcast_ref::<ExecutionError>(),
+            Some(ExecutionError::Transaction(TransactError::Client(PaidClientError::Propose(
+                ProposeError::Transport(status)
+            )))) if status.code() == hellas_wire::WireCode::Unavailable)),
+        "{error:?}"
+    );
+    assert!(stream.next().await.is_none());
+    assert!(
+        gateway.backends()[0].down,
+        "the missing provider route is unavailable"
+    );
+    let admitting = channels.admitting().await.unwrap().unwrap();
+    assert_eq!(
+        admitting.descriptor.channel().id(),
+        fixture.descriptor.channel().id()
+    );
     gateway.drain().await.unwrap();
     server.close().await;
     assert!(serving.await.unwrap());
@@ -559,15 +491,15 @@ async fn a_provider_serving_another_channel_cannot_replace_the_funded_edge() {
 
 #[tokio::test]
 async fn a_channel_observer_stopped_by_its_store_refuses_work_with_the_reason() {
-    use hellas_channel::model::offer::{PaidOffer, SignedPaidOffer};
     use hellas_gateway::{WorkExecutionBackend as _, WorkGatewayError};
-    let (fixture, backend, endpoint, _validator) = cached_paid_backend().await;
+    let (_fixture, backend, endpoint, _validator) = cached_paid_backend().await;
     let crate::BackendState::Paid(paid) = &backend.state else {
         unreachable!()
     };
-    let client = paid.session.lock().await.take().unwrap().client.clone();
+    let session = paid.session.lock().unwrap().take().unwrap();
+    let channel = session.managed_channel().unwrap();
     // A panic under the endpoint lock poisons the channel, as a failed write does.
-    let poisoned = client.clone();
+    let poisoned = session.client.clone();
     tokio::spawn(async move {
         poisoned
             .with_state(|_| panic!("channel write failed"))
@@ -575,24 +507,6 @@ async fn a_channel_observer_stopped_by_its_store_refuses_work_with_the_reason() 
     })
     .await
     .unwrap_err();
-    let signed = SignedPaidOffer::sign(
-        PaidOffer {
-            provider: crate::test_support::enrollment(endpoint.id()).0,
-            proposal: fixture.proposal.clone(),
-            policy: fixture.policy.clone(),
-        },
-        &crate::test_support::signer(2),
-    )
-    .unwrap();
-    let channel = paid.channels.start(
-        &hellas_channel::test_support::context(),
-        ChannelState::Funded(client, PaidChannelAdmission::Open, true),
-        fixture.descriptor.clone(),
-        signed,
-        &paid.options.config,
-        &crate::test_support::signer(1),
-        None,
-    );
     let refusal = channel.stopped().await.to_string();
     assert!(refusal.contains("no longer observed"), "{refusal}");
     let gateway = gateway(backend);
@@ -616,7 +530,7 @@ async fn a_channel_observer_stopped_by_its_store_refuses_work_with_the_reason() 
     endpoint.close().await;
 }
 
-pub(crate) async fn cached_paid_backend() -> (
+async fn cached_paid_backend() -> (
     PaidFixture,
     crate::Backend,
     Endpoint,
@@ -664,23 +578,34 @@ pub(crate) async fn cached_paid_backend() -> (
     let crate::BackendState::Paid(paid) = &backend.state else {
         unreachable!()
     };
-    let cached = paid.session.clone();
-    *cached.lock().await = Some(PaidWorkSession {
+    use hellas_channel::model::offer::{PaidOffer, SignedPaidOffer};
+    let signed = SignedPaidOffer::sign(
+        PaidOffer {
+            provider: crate::test_support::enrollment(endpoint.id()).0,
+            proposal: fixture.proposal.clone(),
+            policy: fixture.policy.clone(),
+        },
+        &crate::test_support::signer(2),
+    )
+    .unwrap();
+    let channel = paid.channels.start(
+        &hellas_channel::test_support::context(),
+        ChannelState::Funded(client.clone(), true),
+        fixture.descriptor.clone(),
+        signed,
+        &paid.options.config,
+        &crate::test_support::signer(1),
+        None,
+    );
+    *paid.session.lock().unwrap() = Some(Arc::new(PaidWorkSession {
         provider_assurance: Assurance::ProducerSigned,
         setup_id: fixture.proposal.setup_id(),
-        dialer: Arc::new(ProviderDialer::new(
-            endpoint.id(),
-            vec![],
-            endpoint.clone(),
-            options.trust(),
-            std::sync::Arc::new(hellas_channel::test_support::context()),
-        )),
+        dialer: paid.dialer.clone(),
         args: options,
         descriptor: fixture.descriptor.clone(),
         policy: fixture.policy.clone(),
         client,
-        observer: None,
-        needs_recovery: false,
-    });
+        observer: Some(SessionObserver::Daemon(channel)),
+    }));
     (fixture, backend, endpoint, validator)
 }

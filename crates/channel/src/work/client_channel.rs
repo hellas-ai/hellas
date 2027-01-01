@@ -141,7 +141,7 @@ impl ClientService {
             let work_id = select(&endpoint);
             let now = self.worker.context.current();
             let waiting = endpoint.state().payment(work_id).is_none()
-                && !endpoint.state().is_closing()
+                && !endpoint.state().signatures_frozen()
                 && matches!(
                     endpoint.observation.check(now),
                     Err(EndpointError::ObservationStale)

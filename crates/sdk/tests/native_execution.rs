@@ -361,7 +361,8 @@ fn upstream(
     operation.max_response_bytes = 4096;
     operation.replace = vec!["authorization".into()];
     hellas_sdk::daemon_config::Backend {
-        max_in_flight: std::num::NonZeroUsize::MIN,
+        // A held response and two simultaneous requests on its successor.
+        max_in_flight: std::num::NonZeroUsize::new(3).unwrap(),
         kind: BackendKind::Fetch {
             service: "openai".into(),
             method: "responses".into(),
@@ -553,7 +554,9 @@ async fn start_provider_for(
         hellas_channel::test_support::context(),
     );
     let mut executor = hellas_executor::ExecutorSpawnConfig::new(signer.clone(), Some(route));
-    executor.fetch_max_in_flight = 1;
+    let backend = upstream(http.as_ref());
+    let max_in_flight = backend.max_in_flight;
+    executor.fetch_max_in_flight = max_in_flight.get();
     executor.fetch_queue_capacity = 1;
     let execution = hellas_executor::Executor::spawn_configured(
         executor,
@@ -561,7 +564,6 @@ async fn start_provider_for(
     )
     .await
     .unwrap();
-    let backend = upstream(http.as_ref());
     let document = Document {
         listeners: [(
             "work".into(),
@@ -587,7 +589,7 @@ async fn start_provider_for(
     let backend = hellas_sdk::BackendEntry {
         backend: native,
         evaluator: None,
-        max_in_flight: std::num::NonZeroUsize::MIN,
+        max_in_flight,
     };
     let configuration = hellas_sdk::daemon::testing::configuration(&document).await;
     let (echo, secrets) = document.redacted();
@@ -1816,14 +1818,6 @@ async fn paid_finish(case: PaidScenario) {
     )
     .await
     .unwrap();
-    session
-        .run(None, &empty_content(), true, None)
-        .await
-        .unwrap();
-    assert!(
-        !session.needs_recovery(),
-        "initial recovery has completed before this request"
-    );
     // A signed failure retires unpaid.
     upstream
         .fail
@@ -1857,7 +1851,6 @@ async fn paid_finish(case: PaidScenario) {
         })
         .await
         .unwrap();
-    assert!(!session.needs_recovery());
     session.shutdown().await;
     drop(session);
     let mut session = PaidWorkSession::open(
@@ -1870,10 +1863,6 @@ async fn paid_finish(case: PaidScenario) {
     )
     .await
     .unwrap();
-    session
-        .run(None, &empty_content(), true, None)
-        .await
-        .unwrap();
     upstream
         .pause
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1891,10 +1880,6 @@ async fn paid_finish(case: PaidScenario) {
         }
         // The provider has accepted and dispatched, but has exposed no output.
     }
-    assert!(
-        session.needs_recovery(),
-        "cancellation keeps recovery armed for the next request"
-    );
     let interrupted = session
         .with_state(|state| {
             let jobs = state.jobs().collect::<Vec<_>>();
@@ -1937,10 +1922,6 @@ async fn paid_finish(case: PaidScenario) {
     )
     .await
     .unwrap();
-    assert!(
-        !session.needs_recovery(),
-        "the completed payment clears recovery"
-    );
     assert_eq!(
         result.work_id, interrupted.0,
         "the original accepted work resumes"
@@ -2128,11 +2109,7 @@ async fn provider_close_offline(
     input: PreparedInvocation,
 ) {
     use hellas_chain::{WorkBlocks, work_view::WorkChannelQuery};
-    let result = session
-        .run(Some(input), &empty_content(), false, None)
-        .await
-        .unwrap()
-        .unwrap();
+    let result = session.run(input, &empty_content(), None).await.unwrap();
     assert_eq!(result.credited_cumulative, PRICE);
     let certificate = session
         .with_state(|state| state.banked_certificate(hellas_kernel::Side::A))

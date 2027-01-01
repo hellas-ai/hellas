@@ -250,7 +250,8 @@ impl Home {
                     self.settlement.party_key(),
                     &options.config,
                 )?);
-                Ok(Target::paid(
+                Ok(Target::observed_paid(
+                    None,
                     None,
                     *options,
                     self.paid_endpoint().await?,

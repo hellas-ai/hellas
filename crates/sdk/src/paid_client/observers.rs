@@ -2,9 +2,9 @@
 //! until certified settlement, even when the provider or its route goes away.
 use super::*;
 use hellas_channel::model::offer::SignedPaidOffer;
-use hellas_channel::work_store::{Channel, ChannelStore};
+use hellas_channel::work_store::ChannelStore;
 use hellas_kernel::Side;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Mutex, Weak};
 use tokio::sync::{Semaphore, watch};
@@ -78,16 +78,9 @@ impl PayerChannels {
                 None => None,
             };
             check_client_party(&signed.offer().proposal, owner, signer.party_key())?;
+            let pair = self.provider(config, node);
             let initial = if let Some(channel) = channel {
-                let admission = PaidChannelAdmission::of(channel.state());
-                ChannelState::Funded(
-                    ClientService::new(
-                        context.child("paid_channel"),
-                        PaidEndpoint::recover(channel, signer.clone())?,
-                    ),
-                    admission,
-                    false,
-                )
+                ChannelState::Funded(payer(context, channel, signer)?, false)
             } else {
                 let resources = SetupResources {
                     signer: signer.clone(),
@@ -95,8 +88,7 @@ impl PayerChannels {
                 };
                 ChannelState::Armed(setups.open(setup.setup_id(), resources).await?.0)
             };
-            self.provider(config, node)
-                .start(context, initial, descriptor, signed, config, signer, None);
+            pair.start(context, initial, descriptor, signed, config, signer, None);
         }
         Ok(())
     }
@@ -109,22 +101,11 @@ impl PayerChannels {
     }
 }
 
-impl PaidChannelAdmission {
-    pub(super) fn of(state: &Channel) -> Self {
-        if state.is_settled() {
-            Self::Settled
-        } else if state.is_closing() || !state.has_job_window() {
-            Self::AwaitingSettlement
-        } else {
-            Self::Open
-        }
-    }
-}
-
 #[derive(Clone)]
 pub(super) enum ChannelState {
     Armed(SetupDriver),
-    Funded(ClientService, PaidChannelAdmission, bool),
+    /// The observer has confirmed readiness or found the channel closing.
+    Funded(ClientService, bool),
     Ended,
     /// The observer stopped on a store error. The channel may still hold
     /// funds, so it keeps its place and refuses work until the daemon restarts.
@@ -133,13 +114,46 @@ pub(super) enum ChannelState {
 
 pub(crate) struct ObservedChannel {
     pub(crate) exchanges: tokio::sync::Mutex<()>,
-    pub(crate) jobs: tokio::sync::RwLock<()>,
+    carrying: Mutex<BTreeSet<Digest>>,
+    /// A task of [`ProviderChannels::recover`] runs. Only its holder of
+    /// `exchanges` clears this, so it covers every proposal sent before.
+    recovering: AtomicBool,
+    /// The provider refused a payment for good. Every later payment would
+    /// have to follow that one, so the channel takes no more jobs.
+    pub(crate) unpayable: AtomicBool,
     pub(super) signed: SignedPaidOffer,
     pub(crate) descriptor: WorkChannelDescriptor,
     state: watch::Receiver<ChannelState>,
 }
 
+pub(crate) struct CarriedJob {
+    channel: Arc<ObservedChannel>,
+    work: Digest,
+}
+
+impl Drop for CarriedJob {
+    fn drop(&mut self) {
+        self.channel.carrying.lock().unwrap().remove(&self.work);
+    }
+}
+
 impl ObservedChannel {
+    pub(crate) fn ready(&self) -> bool {
+        matches!(*self.state.borrow(), ChannelState::Funded(_, true))
+    }
+
+    // The caller holds exchanges until the job has a carrier.
+    pub(crate) fn carry(self: &Arc<Self>, work: Digest) -> Option<CarriedJob> {
+        self.carrying
+            .lock()
+            .unwrap()
+            .insert(work)
+            .then(|| CarriedJob {
+                channel: self.clone(),
+                work,
+            })
+    }
+
     /// Waits until the observer stops and returns why the channel takes no more work.
     pub(crate) async fn stopped(&self) -> PaidClientError {
         let mut state = self.state.clone();
@@ -148,7 +162,7 @@ impl ObservedChannel {
             .await;
         match &*state.borrow() {
             ChannelState::Failed(reason) => self.unobserved(reason),
-            _ => PaidClientError::AwaitingSettlement(self.descriptor.channel().id()),
+            _ => PaidClientError::NoRetainedChannel,
         }
     }
 
@@ -179,22 +193,12 @@ impl ObservedChannel {
         }
         loop {
             match state.borrow_and_update().clone() {
-                ChannelState::Funded(
-                    _,
-                    PaidChannelAdmission::AwaitingSettlement | PaidChannelAdmission::Settled,
-                    _,
-                )
-                | ChannelState::Ended => {
-                    return Err(PaidClientError::AwaitingSettlement(
-                        self.descriptor.channel().id(),
-                    ));
-                }
+                ChannelState::Ended => return Err(PaidClientError::NoRetainedChannel),
                 ChannelState::Failed(reason) => return Err(self.unobserved(&reason)),
-                ChannelState::Funded(client, PaidChannelAdmission::Open, true) => {
+                ChannelState::Funded(client, true) => {
                     return Ok(client);
                 }
-                ChannelState::Armed(_)
-                | ChannelState::Funded(_, PaidChannelAdmission::Open, false) => {}
+                ChannelState::Armed(_) | ChannelState::Funded(_, false) => {}
             }
             state
                 .changed()
@@ -204,14 +208,57 @@ impl ObservedChannel {
     }
 }
 
+fn pending(state: &Channel) -> Option<Digest> {
+    if state.is_closing() {
+        return None;
+    }
+    state.job_book().pending_proposal()
+}
+
+fn leftovers(endpoint: &PaidEndpoint) -> impl Iterator<Item = Digest> + '_ {
+    endpoint
+        .unacknowledged_payment()
+        .into_iter()
+        .chain(unfinished(endpoint.state()).map(JobState::work_id))
+}
+
+impl PaidWorkSession {
+    async fn owes(&self, work: Digest) -> Result<bool> {
+        let mut client = self.client.clone();
+        let endpoint = client.client().await?;
+        Ok(leftovers(&endpoint).any(|left| left == work))
+    }
+
+    /// Has the provider answer an earlier proposal that never got its reply,
+    /// so that the next one can follow. Returns whether that job now runs.
+    pub(crate) async fn answer_pending(&self) -> Result<bool> {
+        let Some(work) = self.with_state(pending).await? else {
+            return Ok(false);
+        };
+        match resume_work_proposal(
+            self.dialer.work().await?,
+            &mut self.client.clone(),
+            work,
+            &empty_content(),
+            &Default::default(),
+        )
+        .await
+        {
+            Ok(_) => Ok(true),
+            Err(hellas_channel::work::ProposeError::Refused { .. }) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
 type Active = BTreeMap<SetupId, (Arc<ObservedChannel>, tokio::task::JoinHandle<()>)>;
 
 pub(crate) struct ProviderChannels {
     active: Mutex<Active>,
+    recovery: Mutex<Option<tokio::task::JoinSet<()>>>,
     floor: std::sync::atomic::AtomicU64,
     routes: Mutex<Vec<Weak<crate::Backend>>>,
-    generation: std::sync::atomic::AtomicU64,
-    pub(super) opening: tokio::sync::Mutex<()>,
+    pub(crate) opening: tokio::sync::Mutex<()>,
     reads: Arc<Semaphore>,
 }
 
@@ -225,6 +272,10 @@ impl Drop for ProviderChannels {
 
 impl ProviderChannels {
     pub(crate) async fn shutdown(&self) {
+        let recovery = self.recovery.lock().unwrap().take();
+        if let Some(mut tasks) = recovery {
+            tasks.shutdown().await;
+        }
         let channels = std::mem::take(&mut *self.active.lock().unwrap());
         for (_, (entry, task)) in channels {
             task.abort();
@@ -236,20 +287,19 @@ impl ProviderChannels {
     fn new(reads: Arc<Semaphore>) -> Self {
         Self {
             active: Default::default(),
+            recovery: Mutex::new(Some(Default::default())),
             floor: Default::default(),
             routes: Default::default(),
-            generation: Default::default(),
             opening: Default::default(),
             reads,
         }
     }
-    pub(super) fn current(&self) -> Result<Option<Arc<ObservedChannel>>> {
-        let active = self.active.lock().unwrap();
-        match active.len() {
-            0 => Ok(None),
-            1 => Ok(active.values().next().map(|(entry, _)| entry.clone())),
-            _ => Err(PaidClientError::AmbiguousRecovery),
-        }
+    pub(super) fn observed(&self, id: SetupId) -> Option<Arc<ObservedChannel>> {
+        self.active
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|(entry, _)| entry.clone())
     }
 
     pub(super) fn floor(&self) -> u64 {
@@ -271,26 +321,190 @@ impl ProviderChannels {
             .filter_map(Weak::upgrade)
             .collect::<Vec<_>>();
         for backend in routes {
-            backend.channel_changed();
+            backend.observer_failed();
         }
     }
 
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
+    pub(crate) fn check(&self) -> Result<()> {
+        for (entry, _) in self.active.lock().unwrap().values() {
+            if let ChannelState::Failed(reason) = &*entry.state.borrow() {
+                return Err(entry.unobserved(reason));
+            }
+        }
+        Ok(())
     }
 
-    pub(crate) fn admitting(&self) -> Result<Option<Arc<ObservedChannel>>> {
-        let Some(entry) = self.current()? else {
-            return Ok(None);
+    pub(crate) fn entries(&self) -> Vec<Arc<ObservedChannel>> {
+        self.active
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(entry, _)| entry.clone())
+            .collect()
+    }
+
+    pub(crate) async fn admitting(&self) -> Result<Option<Arc<ObservedChannel>>> {
+        self.check()?;
+        let mut funded = None;
+        let mut armed = None;
+        for entry in self.entries() {
+            let state = entry.state.borrow().clone();
+            match state {
+                ChannelState::Armed(_) => armed = Some(entry),
+                ChannelState::Funded(client, _) if !entry.unpayable.load(Ordering::Relaxed) => {
+                    if let Some(height) = client
+                        .with_state(|s| {
+                            s.admits_job(entry.descriptor.fixed_price())
+                                .then(|| s.origin_height())
+                        })
+                        .await?
+                        && funded.as_ref().is_none_or(|(best, _)| height >= *best)
+                    {
+                        funded = Some((height, entry));
+                    }
+                }
+                ChannelState::Funded(..) | ChannelState::Ended | ChannelState::Failed(_) => {}
+            }
+        }
+        Ok(funded.map(|(_, entry)| entry).or(armed))
+    }
+
+    fn spawn(&self, task: impl Future<Output = Result<()>> + Send + 'static) {
+        if let Some(tasks) = self.recovery.lock().unwrap().as_mut() {
+            while tasks.try_join_next().is_some() {}
+            tasks.spawn(async move {
+                if let Err(error) = task.await {
+                    tracing::warn!(%error, "resuming retained paid work");
+                }
+            });
+        }
+    }
+
+    /// The caller holds exchanges. Earlier jobs do not wait for the provider
+    /// to answer an earlier proposal.
+    pub(crate) async fn take_up(
+        &self,
+        channel: &Arc<ObservedChannel>,
+        session: &Arc<PaidWorkSession>,
+    ) -> Result<()> {
+        self.finish_leftovers(channel, session).await?;
+        if session.answer_pending().await? {
+            self.finish_leftovers(channel, session).await?;
+        }
+        Ok(())
+    }
+
+    async fn finish_leftovers(
+        &self,
+        channel: &Arc<ObservedChannel>,
+        session: &Arc<PaidWorkSession>,
+    ) -> Result<()> {
+        let mut client = session.client.clone();
+        let endpoint = client.client().await?;
+        for work in leftovers(&endpoint) {
+            if let Some(job) = channel.carry(work) {
+                self.finish(session.clone(), job);
+            }
+        }
+        Ok(())
+    }
+
+    /// Works on a job nobody waits for until it is done, too late, or fails
+    /// in a way that time does not cure.
+    pub(crate) fn finish(&self, session: Arc<PaidWorkSession>, job: CarriedJob) {
+        self.spawn(async move {
+            while session.owes(job.work).await? {
+                let result = tokio::select! {
+                    refusal = job.channel.stopped() => return Err(refusal),
+                    result = session.recover_job(job.work) => result,
+                };
+                match result {
+                    Err(error) if may_pass(&error) => {
+                        tracing::debug!(work = %job.work, %error, "trying retained paid work again");
+                    }
+                    result => return result,
+                }
+                session.args.context.sleep(OBSERVATION_SETUP_POLL).await;
+            }
+            Ok(())
+        });
+    }
+
+    /// Gives work that no request waits for an owner. One task per channel
+    /// tries until every job and proposal has ended or has its own owner, or
+    /// it fails in a way that time does not cure.
+    pub(crate) fn recover(&self, paid: &crate::PaidBackend, channel: Arc<ObservedChannel>) {
+        let ChannelState::Funded(mut client, _) = channel.state.borrow().clone() else {
+            return;
         };
-        let refusal = match &*entry.state.borrow() {
-            ChannelState::Funded(_, PaidChannelAdmission::AwaitingSettlement, _) => Some(
-                PaidClientError::AwaitingSettlement(entry.descriptor.channel().id()),
-            ),
-            ChannelState::Failed(reason) => Some(entry.unobserved(reason)),
-            _ => None,
-        };
-        refusal.map_or(Ok(Some(entry)), Err)
+        if channel.recovering.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let paid = paid.clone();
+        self.spawn(async move {
+            loop {
+                let attempt = async {
+                    let _exchange = channel.exchanges.lock().await;
+                    let result = Self::take_up_unowned(&paid, &channel, &mut client).await;
+                    let again = matches!(&result, Err(error) if may_pass(error));
+                    channel.recovering.store(again, Ordering::Relaxed);
+                    result
+                };
+                let result = tokio::select! {
+                    refusal = channel.stopped() => return Err(refusal),
+                    result = attempt => result,
+                };
+                match result {
+                    Err(error) if may_pass(&error) => {
+                        tracing::debug!(%error, "trying to take up retained paid work again");
+                    }
+                    result => return result,
+                }
+                paid.options.context.sleep(OBSERVATION_SETUP_POLL).await;
+            }
+        });
+    }
+
+    async fn take_up_unowned(
+        paid: &crate::PaidBackend,
+        channel: &Arc<ObservedChannel>,
+        client: &mut ClientService,
+    ) -> Result<()> {
+        {
+            let endpoint = client.client().await?;
+            let carried = channel.carrying.lock().unwrap();
+            if pending(endpoint.state()).is_none()
+                && leftovers(&endpoint).all(|work| carried.contains(&work))
+            {
+                return Ok(());
+            }
+        }
+        let session = Self::session(paid, channel).await?;
+        paid.channels.take_up(channel, &session).await
+    }
+
+    async fn session(
+        paid: &crate::PaidBackend,
+        channel: &ObservedChannel,
+    ) -> Result<Arc<PaidWorkSession>> {
+        let id = channel.signed.offer().proposal.setup_id();
+        let mut args = paid.options.clone();
+        args.expected_price = channel.descriptor.fixed_price();
+        PaidWorkSession::open_inner(
+            args,
+            paid.dialer.clone(),
+            paid.settlement_key.clone(),
+            paid.owner.clone(),
+            OpenIntent {
+                bound: Some(id),
+                channels: Some(&paid.channels),
+                ..Default::default()
+            },
+            SessionFundingOptions::default(),
+            None,
+        )
+        .await
+        .map(Arc::new)
     }
 
     #[expect(
@@ -310,13 +524,15 @@ impl ProviderChannels {
         let id = signed.offer().proposal.setup_id();
         let target = match &initial {
             ChannelState::Armed(setup) => ObserverTarget::Setup(setup.clone()),
-            ChannelState::Funded(client, _, _) => ObserverTarget::Channel(client.observer()),
+            ChannelState::Funded(client, _) => ObserverTarget::Channel(client.observer()),
             ChannelState::Ended | ChannelState::Failed(_) => unreachable!(),
         };
         let (state, receiver) = watch::channel(initial);
         let entry = Arc::new(ObservedChannel {
             exchanges: Default::default(),
-            jobs: Default::default(),
+            carrying: Default::default(),
+            recovering: Default::default(),
+            unpayable: Default::default(),
             signed,
             descriptor: descriptor.clone(),
             state: receiver,
@@ -357,21 +573,17 @@ impl DaemonObserver {
             .await
             .expect("observer semaphore stays open")
     }
-    pub(super) async fn publish(&self, client: &ChannelObserver, admission: PaidChannelAdmission) {
-        let ready = client.readiness().await.is_ok();
-        let changed = self.state.send_if_modified(|state| {
-            if let ChannelState::Funded(_, previous, confirmed) = state
-                && (*previous != admission || *confirmed != ready)
+    pub(super) async fn publish(&self, client: &ChannelObserver, closing: bool) {
+        let ready = closing || client.readiness().await.is_ok();
+        self.state.send_if_modified(|state| {
+            if let ChannelState::Funded(_, confirmed) = state
+                && *confirmed != ready
             {
-                *previous = admission;
                 *confirmed = ready;
                 return true;
             }
             false
         });
-        if changed && let Some(pair) = self.pair.upgrade() {
-            pair.notify_routes();
-        }
     }
 
     /// Releases the channel before it leaves the active set: an open that no
@@ -384,15 +596,11 @@ impl DaemonObserver {
             let mut active = pair.active.lock().unwrap();
             pair.floor.fetch_max(floor, Ordering::Release);
             active.remove(&self.id);
-            pair.generation.fetch_add(1, Ordering::Release);
-            drop(active);
-            pair.notify_routes();
         }
         self.state.send_replace(ChannelState::Ended);
     }
 
-    /// Stop on a store error. The entry stays so no second channel is funded
-    /// beside one that may still hold funds; routes report the reason.
+    /// The entry stays so routes report the store error and refuse work.
     pub(super) fn fail(&self, error: &impl std::fmt::Display) {
         tracing::error!(%error, "paid channel observer stopped");
         self.state
@@ -406,7 +614,7 @@ impl DaemonObserver {
 /// Closes the channel a state holds, for every handle sharing it.
 async fn release(state: ChannelState) {
     match state {
-        ChannelState::Funded(mut client, _, _) => {
+        ChannelState::Funded(mut client, _) => {
             if let Err(error) = client.close().await {
                 tracing::warn!(%error, "paid client channel did not close cleanly");
             }

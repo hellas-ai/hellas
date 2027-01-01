@@ -345,14 +345,10 @@ fn work_error(error: WorkGatewayError) -> Response {
 }
 
 fn payment_header(mut response: Response, error: &BackendError) -> Response {
-    if let BackendError::PaymentRequired(reason) = error {
-        let code = match reason {
-            PaymentRequired::ChannelCapacity => "channel_capacity_exhausted",
-            PaymentRequired::BuyerFunds => "insufficient_buyer_funds",
-        };
+    if let BackendError::PaymentRequired(_) = error {
         response.headers_mut().insert(
             "x-hellas-payment-required",
-            axum::http::HeaderValue::from_static(code),
+            axum::http::HeaderValue::from_static("insufficient_buyer_funds"),
         );
     }
     response

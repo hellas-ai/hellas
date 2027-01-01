@@ -619,15 +619,13 @@ pub(crate) async fn unless_stopped<T>(
 
 /// What a paid session is opened for. Only a job may fund a new channel.
 pub enum PaidOpen<'a> {
-    Retained,
     Job(&'a Job, Option<&'a crate::paid_client::PaidQuote>),
     /// A tracked job: its target binds at the funding boundary, after quote
     /// and preflight. A bound attempt reopens its retained channel only.
     Attempt(&'a Job, &'a mut ExecutionAttempt),
 }
 
-/// The one paid channel opener, for commands and gateway pools alike. Any
-/// error is before this request's proposal.
+/// Opens a paid session for a command before its proposal.
 pub async fn open_paid_session(
     mut options: PaidWorkOptions,
     endpoint: iroh::Endpoint,
@@ -640,27 +638,28 @@ pub async fn open_paid_session(
     if deadline.is_some_and(|at| options.context.current() >= at) {
         return Err(RequestStopped::Deadline.into());
     }
-    let PaidOpen::Attempt(job, attempt) = open else {
-        let (job, quote, allow_funding) = match open {
-            PaidOpen::Job(job, quote) => (Some(job), quote.cloned(), true),
-            _ => (None, None, false),
-        };
-        return Ok(PaidWorkSession::open_inner(
-            options,
-            endpoint,
-            settlement_key,
-            owner,
-            crate::paid_client::OpenIntent {
-                job: job.map(|job| Box::new(job.clone())),
-                allow_funding,
-                quote,
-                channels: None,
-                before_open: None,
-            },
-            funding,
-            deadline,
-        )
-        .await?);
+    let (PaidOpen::Job(job, _) | PaidOpen::Attempt(job, _)) = &open;
+    options.require_job(job)?;
+    let dialer = options.dialer(endpoint);
+    let (job, attempt) = match open {
+        PaidOpen::Attempt(job, attempt) => (job, attempt),
+        PaidOpen::Job(job, quote) => {
+            return Ok(PaidWorkSession::open_inner(
+                options,
+                dialer,
+                settlement_key,
+                owner,
+                crate::paid_client::OpenIntent {
+                    job: Some(Box::new(job.clone())),
+                    allow_funding: true,
+                    quote: quote.cloned(),
+                    ..Default::default()
+                },
+                funding,
+                deadline,
+            )
+            .await?);
+        }
     };
     attempt.matches(
         job.input(),
@@ -682,26 +681,22 @@ pub async fn open_paid_session(
         return Err(ExecutionError::Identity);
     }
     let fresh = !purchase.has_target() || attempt.newly_bound;
-    if !fresh {
-        // Bound recovery skips the fresh-job preflight, never the trust check.
-        options.require_job(job)?;
-    }
     let newly_bound = &mut attempt.newly_bound;
     let mut session = PaidWorkSession::open_inner(
         options,
-        endpoint,
+        dialer,
         settlement_key,
         owner,
         crate::paid_client::OpenIntent {
             job: fresh.then(|| Box::new(job.clone())),
             allow_funding: fresh,
-            quote: None,
-            channels: None,
+            bound: purchase.bound_channel().map(|(_, id)| id),
             before_open: Some(Box::new(|| {
                 purchase.bind_target(target)?;
                 *newly_bound = false;
                 Ok(())
             })),
+            ..Default::default()
         },
         funding,
         deadline,
@@ -895,7 +890,7 @@ impl ExecutionSession<'_> {
         let completed = match (self, terms) {
             (Self::Paid(session), ExecutionTerms::Paid { price }) => {
                 run_paid(
-                    SessionSource::Direct(session),
+                    session,
                     request,
                     price,
                     signer,
@@ -932,29 +927,17 @@ impl ExecutionSession<'_> {
 /// collecting output, then takes it again for the accounting transition.
 pub(crate) enum SessionSource<'a, S> {
     Direct(&'a mut S),
-    Shared(
-        &'a tokio::sync::Mutex<Option<S>>,
-        Option<&'a tokio::sync::Mutex<()>>,
-    ),
+    Shared(&'a tokio::sync::Mutex<Option<S>>),
 }
 enum SessionBorrow<'a, S> {
     Direct(&'a mut S),
-    Shared {
-        session: tokio::sync::MutexGuard<'a, Option<S>>,
-        _exchange: Option<tokio::sync::MutexGuard<'a, ()>>,
-    },
+    Shared(tokio::sync::MutexGuard<'a, Option<S>>),
 }
 impl<S> SessionSource<'_, S> {
     async fn borrow(&mut self) -> SessionBorrow<'_, S> {
         match self {
             Self::Direct(session) => SessionBorrow::Direct(session),
-            Self::Shared(session, exchanges) => SessionBorrow::Shared {
-                session: session.lock().await,
-                _exchange: match exchanges {
-                    Some(lock) => Some(lock.lock().await),
-                    None => None,
-                },
-            },
+            Self::Shared(session) => SessionBorrow::Shared(session.lock().await),
         }
     }
 }
@@ -962,7 +945,7 @@ impl<S> SessionBorrow<'_, S> {
     fn get(&mut self) -> Result<&mut S> {
         match self {
             Self::Direct(session) => Ok(session),
-            Self::Shared { session, .. } => session.as_mut().ok_or(ExecutionError::Identity),
+            Self::Shared(session) => session.as_mut().ok_or(ExecutionError::Identity),
         }
     }
 }
@@ -977,25 +960,14 @@ type RunControls<'a> = (
     &'a Arc<AtomicBool>,
 );
 
-pub(crate) async fn run_paid(
-    mut source: SessionSource<'_, PaidWorkSession>,
+async fn run_paid(
+    session: &mut PaidWorkSession,
     request: &WorkRequest,
     price: u64,
     signer: &ProducerSigningKey,
     (context, deadline, stop, observers, proposed): RunControls<'_>,
     mut attempt: Option<&mut ExecutionAttempt>,
 ) -> Attempted<Completed> {
-    let recover = matches!(source, SessionSource::Direct(_));
-    let mut held = before_proposal(context, deadline, stop, None, source.borrow()).await?;
-    let session = held.get().map_err(pre)?;
-    let input = request
-        .admitted(
-            session.descriptor().invocation_policy(),
-            session.assurance(),
-            true,
-        )
-        .map_err(pre);
-    let tracked = attempt.is_some();
     let mut purchase = match attempt.as_deref_mut() {
         Some(attempt) => {
             let purchase = attempt.paid_on(session).map_err(pre)?;
@@ -1007,84 +979,26 @@ pub(crate) async fn run_paid(
         None => None,
     };
     // Fresh admission runs only after any prior proposal intent is routed to recovery.
-    let job = Job::from_input(price, input?)
-        .map_err(pre)?
-        .with_source_hints(request.source_hints());
-    // An untracked request first resumes the channel's retained work; it
-    // never proposes this request, so its failure leaves fallback open. A
-    // tracked attempt recovers only itself.
-    if recover && !tracked && session.needs_recovery() {
-        before_proposal(
-            context,
-            deadline,
-            stop,
-            None,
-            session.run(None, &crate::paid_client::empty_content(), true, None),
-        )
+    let job = request.paid_job(session, price).map_err(pre)?;
+    // An earlier command's unanswered proposal holds the place of this one.
+    before_proposal(context, deadline, stop, None, session.answer_pending())
         .await?
         .map_err(pre)?;
-    }
-    // The proposal nonce is committed before its signature is released.
-    let floor = session
-        .with_state(|state| state.proposal_nonce_high_water(state.side()))
-        .await
-        .map_err(pre)?;
-    let result = before_proposal(
-        context,
-        deadline,
-        stop,
-        Some(proposed),
-        session.propose_job(&job, signer, proposed, purchase.as_deref_mut()),
+    let delivery = propose_paid(
+        session,
+        &job,
+        signer,
+        (context, deadline, stop, proposed),
+        purchase.as_deref_mut(),
     )
     .await?;
-    let result = match result {
-        Ok(result) => result,
-        Err(error) => {
-            let uncertain = matches!(
-                &error,
-                crate::transact::TransactError::Client(
-                    crate::paid_client::PaidClientError::Propose(
-                        hellas_channel::work::ProposeError::Store(
-                            hellas_channel::work_store::WorkStoreError::Database(_)
-                                | hellas_channel::work_store::WorkStoreError::Stale,
-                        )
-                    )
-                )
-            );
-            let after = session
-                .with_state(|state| state.proposal_nonce_high_water(state.side()))
-                .await
-                .ok();
-            return Err(
-                if !proposed.load(Ordering::Acquire) && !uncertain && after == Some(floor) {
-                    pre(error)
-                } else {
-                    committed(error)
-                },
-            );
-        }
-    };
-    drop(held);
-    let collected = within(
-        context,
-        deadline,
-        result.collect(
-            observers.progress.as_ref(),
-            observers.accepted.as_ref(),
-            observers.verified.as_ref(),
-        ),
-    )
-    .await?
-    .map_err(committed)?;
-    let mut held = within(context, deadline, source.borrow()).await?;
-    let session = held.get().map_err(committed)?;
-    let result = within(context, deadline, session.pay(collected))
+    let result = collect_paid(delivery, context, deadline, &observers).await?;
+    let result = within(context, deadline, session.pay(result))
         .await?
         .map_err(committed)?;
     if let Some(purchase) = purchase {
         purchase.refresh().await.map_err(committed)?;
     }
-    drop(held);
     let finished = result.payable;
     let completed = paid_completed(result);
     if let Some(attempt) = attempt {
@@ -1103,6 +1017,82 @@ pub(crate) async fn run_paid(
             .map_err(committed)?;
     }
     Ok(completed)
+}
+
+/// Has the provider accept one job. The gateway holds the channel's exchange
+/// lock from the nonce read until this returns.
+pub(crate) async fn propose_paid(
+    session: &PaidWorkSession,
+    job: &Job,
+    signer: &ProducerSigningKey,
+    (context, deadline, stop, proposed): (
+        &commonware_runtime::tokio::Context,
+        Option<SystemTime>,
+        &Stop,
+        &Arc<AtomicBool>,
+    ),
+    purchase: Option<&mut Purchase>,
+) -> Attempted<crate::paid_client::PaidDelivery> {
+    // The proposal nonce is committed before its signature is released.
+    let floor = session
+        .with_state(|state| state.proposal_nonce_high_water(state.side()))
+        .await
+        .map_err(pre)?;
+    let result = before_proposal(
+        context,
+        deadline,
+        stop,
+        Some(proposed),
+        session.propose_job(job, signer, proposed, purchase),
+    )
+    .await?;
+    match result {
+        Ok(delivery) => Ok(delivery),
+        Err(error) => {
+            let uncertain = matches!(
+                &error,
+                crate::transact::TransactError::Client(
+                    crate::paid_client::PaidClientError::Propose(
+                        hellas_channel::work::ProposeError::Store(
+                            hellas_channel::work_store::WorkStoreError::Database(_)
+                                | hellas_channel::work_store::WorkStoreError::Stale,
+                        )
+                    )
+                )
+            );
+            let after = session
+                .with_state(|state| state.proposal_nonce_high_water(state.side()))
+                .await
+                .ok();
+            Err(
+                if !proposed.load(Ordering::Acquire) && !uncertain && after == Some(floor) {
+                    pre(error)
+                } else {
+                    committed(error)
+                },
+            )
+        }
+    }
+}
+
+/// Collects and checks the result of an accepted job. The caller pays.
+pub(crate) async fn collect_paid(
+    delivery: crate::paid_client::PaidDelivery,
+    context: &commonware_runtime::tokio::Context,
+    deadline: Option<SystemTime>,
+    observers: &ExecutionObservers,
+) -> Attempted<PaidWorkResult> {
+    within(
+        context,
+        deadline,
+        delivery.collect(
+            observers.progress.as_ref(),
+            observers.accepted.as_ref(),
+            observers.verified.as_ref(),
+        ),
+    )
+    .await?
+    .map_err(committed)
 }
 
 pub(crate) fn paid_completed(result: crate::paid_client::PaidWorkResult) -> Completed {

@@ -733,6 +733,10 @@ async fn payment_waits_for_observation_before_signing_but_not_for_retransmission
     use hellas_channel::work::ClientService;
     let fixture = checked_job().await;
     let mut client = ClientService::new(context(), fixture.client);
+    assert!(matches!(
+        client.worker().prepare_close().await,
+        Err(hellas_channel::work_close::CloseError::Draining)
+    ));
     let observer = client.observer();
     let (transport, server) = transport_pair();
     let serving = serve(server, fixture.service.clone());

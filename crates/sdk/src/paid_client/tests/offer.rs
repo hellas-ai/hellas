@@ -237,9 +237,8 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
             )),
             client,
             observer: None,
-            needs_recovery: false,
         };
-        let error = session.run(Some(fixture.proposal().prepared_input), &hellas_channel::test_support::channel::program_content().await, false, None).await.err().expect("interrupted before acknowledgement");
+        let error = session.run(fixture.proposal().prepared_input, &hellas_channel::test_support::channel::program_content().await, None).await.err().expect("interrupted before acknowledgement");
         assert!(matches!(error, PaidClientError::Payment(hellas_channel::work::PaymentError::Transport(ref status)) if status.code() == hellas_wire::WireCode::Cancelled), "{error:?}");
         let first = session.with_state(|state| {
             assert_eq!(state.proposal_nonce_high_water(hellas_kernel::Side::A), 1);
@@ -259,7 +258,7 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
         let client = ClientService::new(hellas_channel::test_support::context(), PaidEndpoint::recover(store, signer(1)).unwrap());
         fixture.advance_observer(&client.observer(), 2).await;
         fixture.advance_observer(&service, 2).await;
-        let mut session = PaidWorkSession { provider_assurance: Assurance::ProducerSigned, setup_id: fixture.proposal.setup_id(), args, descriptor, policy, dialer, client, observer: None, needs_recovery: true };
+        let mut session = PaidWorkSession { provider_assurance: Assurance::ProducerSigned, setup_id: fixture.proposal.setup_id(), args, descriptor, policy, dialer, client, observer: None };
         let job = crate::job::Job::fetch(hellas_rpc::fetch::FetchTarget::Generic,
 crate::test_support::PRICE, hellas_rpc::FetchContract::http().unwrap(), "openai".into(), "responses".into(), crate::test_support::BODY.to_vec(), Assurance::ProducerSigned).unwrap();
         let hints = hellas_store::content::SourceHints::new([(

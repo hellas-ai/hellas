@@ -2267,11 +2267,11 @@ async fn a_poisoned_endpoint_is_unavailable() {
         service.with_state(|state| state.cursor()).await,
         Err(EndpointError::Poisoned)
     ));
-    // And the refusal that answer becomes on the wire is unavailability,
-    // not an accusation about the proposal.
+    // It cannot say whether the job was accepted, so it does not refuse it.
+    let error = service.accept(&signed_request(1, 1), None).await;
     assert_eq!(
-        refusal_code(&service.accept(&signed_request(1, 1), None).await.unwrap()),
-        WorkRefusalCode::Unavailable,
+        error.unwrap_err().code(),
+        hellas_wire::WireCode::Unavailable
     );
 }
 

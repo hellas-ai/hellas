@@ -493,35 +493,6 @@ async fn both_paid_connections_open_before_disclosure_and_refuse_wrong_assurance
     .await;
 }
 
-#[test]
-fn recovery_skips_only_permanent_delivery_refusals() {
-    use hellas_channel::work::{DeliverError, WorkRefusal};
-    use hellas_client::work::CollectResultError;
-
-    for (refusal, permanent) in [
-        (WorkRefusal::Declined, true),
-        (WorkRefusal::Expired, true),
-        (WorkRefusal::NotReady, false),
-        (WorkRefusal::Unavailable, false),
-    ] {
-        let delivery = || DeliverError::Refused {
-            refusal,
-            reason: "provider diagnostic".to_owned(),
-        };
-        assert_eq!(permanently_refused_delivery(&delivery().into()), permanent);
-        assert_eq!(
-            permanently_refused_delivery(&CollectResultError::Deliver(delivery()).into()),
-            permanent,
-        );
-    }
-    assert!(!permanently_refused_delivery(
-        &DeliverError::Malformed("result").into()
-    ));
-    assert!(!permanently_refused_delivery(&PaidClientError::Timeout {
-        stage: "connection"
-    }));
-}
-
 fn fetch_events(
     assurance: Assurance,
     retention: hellas_rpc::Retention,
@@ -656,7 +627,6 @@ async fn gateway_keeps_each_requests_quote_until_session_open() {
     use hellas_gateway::{WorkExecutionBackend, WorkFetchRequest, WorkGatewayError};
     use hellas_rpc::pb::work::{Quote, RequestOfferResponse, request_offer_response};
     use hellas_rpc::services::work_setup::{Open, RequestOffer, WorkSetup};
-    use std::sync::atomic::{AtomicUsize, Ordering};
     let (policy, _, _) = fetch_request(Assurance::ProducerSigned);
     let fixture = crate::test_support::PaidFixture::on_network(policy.network);
     let server = Endpoint::builder(presets::Minimal)
@@ -669,21 +639,18 @@ async fn gateway_keeps_each_requests_quote_until_session_open() {
     let endpoint = bind_paid_endpoint(SecretKey::generate()).await.unwrap();
     let (bundle, producer) = enrollment(server.id());
     let address = hellas_client::ProviderAddress::of(&bundle).unwrap();
-    let quotes = Arc::new(AtomicUsize::new(0));
-    let (completed, mut completions) = tokio::sync::mpsc::unbounded_channel();
     let serving = tokio::spawn({
         let server = server.clone();
-        let quotes = quotes.clone();
         let policy = policy.clone();
         async move {
-            while let Some(incoming) = server.accept().await {
-                let connection = incoming.await.unwrap();
-                let transport = IrohTransport::new(connection.clone());
-                serve_open::<Open>(&transport, bundle.clone(), producer.clone()).await;
+            let connection = server.accept().await.unwrap().await.unwrap();
+            let transport = IrohTransport::new(connection);
+            serve_open::<Open>(&transport, bundle, producer).await;
+            for quote in 0..2 {
                 let inbound = transport.accept().await.unwrap().unwrap();
                 assert_eq!(inbound.method_id, RequestOffer::METHOD_ID);
                 let mut policy = policy.clone();
-                if quotes.fetch_add(1, Ordering::SeqCst) == 0 {
+                if quote == 0 {
                     policy.fixed_price -= 1;
                 } else {
                     policy.invocation_policy.limits.max_steps += 1;
@@ -748,7 +715,6 @@ async fn gateway_keeps_each_requests_quote_until_session_open() {
                 )
                 .await
                 .unwrap();
-                completed.send(()).unwrap();
             }
         }
     });
@@ -812,14 +778,9 @@ async fn gateway_keeps_each_requests_quote_until_session_open() {
             matches!(output.next().await, Some(Err(WorkGatewayError::PreProposal(error))) if matches!(*error, WorkGatewayError::Rejected(_)))
         );
     }
-    assert_eq!(quotes.load(Ordering::SeqCst), 2);
-    // Receiving the quote can precede QUIC acknowledging the server's End.
-    // Wait for successful dispatch before closing its endpoint.
-    completions.recv().await.unwrap();
-    completions.recv().await.unwrap();
+    serving.await.unwrap();
     gateway.drain().await.unwrap();
     server.close().await;
-    serving.await.unwrap();
     endpoint.close().await;
     content.close().await;
 }
