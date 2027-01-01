@@ -334,7 +334,7 @@ pub struct PaidWorkResult {
     pub input: hellas_rpc::InputCommitment,
 }
 
-/// A funded channel. Its owner serializes proposal and payment exchanges;
+/// A funded channel. Its owner sends one proposal and one payment at a time;
 /// accepted jobs collect concurrently through the shared channel.
 pub struct PaidWorkSession {
     provider_assurance: hellas_rpc::Assurance,
@@ -1060,10 +1060,10 @@ impl PaidWorkSession {
         self.provider_assurance
     }
 
-    async fn pay_work(&self, work: Digest) -> Result<u64> {
+    pub(crate) async fn pay_work(&self, work: Digest) -> Result<u64> {
         let channel = self.managed_channel();
-        let _exchange = match &channel {
-            Some(channel) => Some(channel.exchanges.lock().await),
+        let _turn = match &channel {
+            Some(channel) => Some(channel.payments.lock().await),
             None => None,
         };
         let paid = pay_for_result(self.dialer.work().await?, &mut self.client.clone(), work).await;

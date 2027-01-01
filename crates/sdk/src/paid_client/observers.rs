@@ -113,10 +113,12 @@ pub(super) enum ChannelState {
 }
 
 pub(crate) struct ObservedChannel {
-    pub(crate) exchanges: tokio::sync::Mutex<()>,
+    pub(crate) proposals: tokio::sync::Mutex<()>,
+    // Its own lock, so a slow proposal never holds up a payment.
+    pub(crate) payments: tokio::sync::Mutex<()>,
     carrying: Mutex<BTreeSet<Digest>>,
     /// A task of [`ProviderChannels::recover`] runs. Only its holder of
-    /// `exchanges` clears this, so it covers every proposal sent before.
+    /// `proposals` clears this, so it covers every proposal sent before.
     recovering: AtomicBool,
     /// The provider refused a payment for good. Every later payment would
     /// have to follow that one, so the channel takes no more jobs.
@@ -142,7 +144,7 @@ impl ObservedChannel {
         matches!(*self.state.borrow(), ChannelState::Funded(_, true))
     }
 
-    // The caller holds exchanges until the job has a carrier.
+    // The caller holds the proposals lock until the job has a carrier.
     pub(crate) fn carry(self: &Arc<Self>, work: Digest) -> Option<CarriedJob> {
         self.carrying
             .lock()
@@ -380,7 +382,7 @@ impl ProviderChannels {
         }
     }
 
-    /// The caller holds exchanges. Earlier jobs do not wait for the provider
+    /// The caller holds the proposals lock. Earlier jobs do not wait for the provider
     /// to answer an earlier proposal.
     pub(crate) async fn take_up(
         &self,
@@ -444,7 +446,7 @@ impl ProviderChannels {
         self.spawn(async move {
             loop {
                 let attempt = async {
-                    let _exchange = channel.exchanges.lock().await;
+                    let _turn = channel.proposals.lock().await;
                     let result = Self::take_up_unowned(&paid, &channel, &mut client).await;
                     let again = matches!(&result, Err(error) if may_pass(error));
                     channel.recovering.store(again, Ordering::Relaxed);
@@ -529,7 +531,8 @@ impl ProviderChannels {
         };
         let (state, receiver) = watch::channel(initial);
         let entry = Arc::new(ObservedChannel {
-            exchanges: Default::default(),
+            proposals: Default::default(),
+            payments: Default::default(),
             carrying: Default::default(),
             recovering: Default::default(),
             unpayable: Default::default(),

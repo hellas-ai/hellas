@@ -76,7 +76,7 @@ pub async fn interrupt_jobs(
     };
     let session = paid.session.lock().unwrap().clone().unwrap();
     let channel = session.managed_channel().unwrap();
-    let _exchange = channel.exchanges.lock().await;
+    let _turn = channel.proposals.lock().await;
     session
         .propose_job(job, signer, &Default::default(), None)
         .await
@@ -108,13 +108,13 @@ pub async fn hold_verified_job(
     };
     let session = paid.session.lock().unwrap().clone().unwrap();
     let channel = session.managed_channel().unwrap();
-    let exchange = channel.exchanges.lock().await;
+    let turn = channel.proposals.lock().await;
     let delivery = session
         .propose_job(job, signer, &Default::default(), None)
         .await
         .unwrap();
     let held = channel.carry(delivery.work_id).unwrap();
-    drop(exchange);
+    drop(turn);
     assert!(delivery.collect(None, None, None).await.unwrap().payable);
     held
 }

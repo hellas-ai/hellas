@@ -1019,8 +1019,8 @@ async fn run_paid(
     Ok(completed)
 }
 
-/// Has the provider accept one job. The gateway holds the channel's exchange
-/// lock from the nonce read until this returns.
+/// Has the provider accept one job. The gateway's requests take turns
+/// from the nonce read until this returns.
 pub(crate) async fn propose_paid(
     session: &PaidWorkSession,
     job: &Job,

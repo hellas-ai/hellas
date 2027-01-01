@@ -343,9 +343,8 @@ gateway.
 
 The provider reserves delivery credit before streaming signed output prefixes.
 The gateway verifies each prefix as it arrives, then authenticates and records
-the complete result and obtains the provider's durable payment acknowledgement
-before reporting completion. One open subscription replaces repeated result
-polls. Payment is an accumulating channel certificate. A paid Fetch result is
+the complete result before reporting completion, and then pays for it. One open
+subscription replaces repeated result polls. Payment is an accumulating channel certificate. A paid Fetch result is
 payable when its row in the outcome table (`crates/fetch/src/outcome.md`) pays
 usage or a request fee; it then pays the job's fixed price. A row that pays
 zero (a credential refusal, a 429, a 5xx, an exhausted account) retires the
@@ -359,8 +358,9 @@ the existing close protocol; nothing refills them automatically.
 
 Each channel observes finalized history independently of its requests. Jobs
 on the same channel collect output concurrently and pay one at a time.
-Proposals and payment exchanges take turns on that channel. Each job stays
-on the channel where it was proposed, including after an HTTP disconnect.
+Proposals take turns on a channel, and so do payments. A payment or a result
+that gets lost on the way is sent or fetched again until the provider answers.
+Each job stays on the channel where it was proposed, including after an HTTP disconnect.
 An HTTP response that stays open after an application completion event holds
 its job until EOF. The generic HTTP route preserves those trailing bytes.
 Applying a close and crediting a certificate use the same short channel lock.
