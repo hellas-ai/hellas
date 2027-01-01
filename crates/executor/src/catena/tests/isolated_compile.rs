@@ -46,18 +46,19 @@ fn compile_env_and_lock_isolation() {
         return;
     };
     let (dir, idle) = (Path::new(&dir), Cancellation::default());
-    let (sh, none) = (dir.join("e.sh"), Path::new("/nonexistent"));
-    let body = "#!/bin/sh\necho \"$HELLAS_CATENA_COMPILE:${OPENAI_API_KEY-u}\" >&2\nexit 1\n";
-    fs::write(&sh, body).unwrap();
-    fs::set_permissions(&sh, fs::Permissions::from_mode(0o700)).unwrap();
-    let err = compile_cancellable(&["e".into()], &sh, &idle, hip).unwrap_err();
-    assert!(err.to_string().contains("hip:u"), "{err}");
+    let none = Path::new("/nonexistent");
     let (src_b, src_a) = (complete_sources(SOURCE), vec!["a".into()]);
     compile_cancellable(&src_a, none, &idle, hip).unwrap_err();
     let mut ls = fs::read_dir(dir.join("c/hex"))
         .unwrap()
         .map(|e| e.unwrap().path());
     let lock_a = ls.find(|p| p.extension() == Some("lock".as_ref())).unwrap();
+    let sh = dir.join("e.sh");
+    let body = "#!/bin/sh\necho \"$HELLAS_CATENA_COMPILE:${OPENAI_API_KEY-u}\" >&2\nexit 1\n";
+    fs::write(&sh, body).unwrap();
+    fs::set_permissions(&sh, fs::Permissions::from_mode(0o700)).unwrap();
+    let err = compile_cancellable(&["e".into()], &sh, &idle, hip).unwrap_err();
+    assert!(err.to_string().contains("hip:u"), "{err}");
     let cached_b = compile_cancellable(&src_b, &exe, &idle, hip).unwrap();
     let file_a = fs::File::open(&lock_a).unwrap();
     file_a.lock().unwrap();
