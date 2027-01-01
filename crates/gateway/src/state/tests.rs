@@ -1097,6 +1097,7 @@ async fn failover_renders_against_the_selected_backends_token_bound() {
             None,
             crate::test_support::job(),
         )
+        .await
         .unwrap();
     let adaptor = AnthropicMessagesAdaptor;
     let parsed = adaptor

@@ -474,10 +474,8 @@ async fn resource_repair_precedes_client_signing() {
 }
 
 /// A consumer that goes before the terminal no longer wants the result: the
-/// gateway asks the provider to cancel the job, the provider's execution
-/// stops, and the request's slot is free again while that execution is
-/// still winding down, not when a terminal nobody will read arrives. The job
-/// ends Failed, charged as a cancelled job is, and the backend stays up.
+/// gateway asks the provider to cancel the job, and the request's slot is free
+/// again once the provider's execution has stopped. The job ends Failed, charged as a cancelled job is, and the backend stays up.
 #[tokio::test]
 async fn a_disconnected_consumer_cancels_its_accepted_work() {
     // The cancelled job is charged its reservation; the budget leaves room
@@ -516,10 +514,12 @@ async fn a_disconnected_consumer_cancels_its_accepted_work() {
     ));
     assert_eq!(fixture.gateway.backends()[0].in_flight, 1);
     drop(stream);
-    // The provider's execution is cancelled, and the slot frees while that
-    // execution has not yet returned: its finish gate is still closed.
+    // The provider's execution is cancelled, and the slot frees once that
+    // execution has returned: a new proposal would find no room before.
     let cancelled = async {
         fixture.host.backend.cancelled.notified().await;
+        assert_eq!(fixture.gateway.backends()[0].in_flight, 1);
+        fixture.host.backend.finish.release();
         while fixture.gateway.backends()[0].in_flight != 0 {
             tokio::task::yield_now().await;
         }
@@ -531,7 +531,6 @@ async fn a_disconnected_consumer_cancels_its_accepted_work() {
             Duration::from_secs(10),
         ) => panic!("the dropped request was not cancelled, or kept its slot"),
     }
-    fixture.host.backend.finish.release();
     let channel = fixture.session().await.channel();
     let terminal = async {
         loop {
@@ -1584,10 +1583,17 @@ async fn a_full_grant_shares_one_connection_and_leaves_control_capacity() {
         held.push(response);
     }
     assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 24);
-    assert_eq!(
-        http.status().await,
-        reqwest::StatusCode::SERVICE_UNAVAILABLE
-    );
+    // One more waits, with nothing signed for it, until a slot frees.
+    let (_, mut events) = fixture.gateway.jobs.watch(|_| ());
+    let mut waiting = Box::pin(http.send());
+    tokio::select! {
+        response = &mut waiting => panic!("the gateway was full: {}", response.status()),
+        event = events.recv() => assert!(matches!(event.unwrap(),
+            hellas_gateway::jobs::Event::Job { job } if job.backend.is_none())),
+    }
+    let mut session = fixture.session().await;
+    assert_eq!(session.store_mut().next_nonce().await.unwrap(), 25);
+    drop(session);
     drop(held.pop());
     tokio::select! {
         () = fixture.host.backend.cancelled.notified() => {}
@@ -1595,9 +1601,14 @@ async fn a_full_grant_shares_one_connection_and_leaves_control_capacity() {
             &hellas_channel::test_support::context(), Duration::from_secs(10)
         ) => panic!("CancelWork blocked behind open result streams"),
     }
+    // The cancelled job holds its slot until its execution has stopped.
+    assert!(futures::poll!(&mut waiting).is_pending());
     for _ in 0..24 {
         fixture.host.backend.finish.release();
     }
+    held.push(waiting.await);
+    assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 25);
+    fixture.host.backend.finish.release();
     for response in held {
         assert!(response.text().await.unwrap().contains("[DONE]"));
     }
@@ -1972,15 +1983,19 @@ async fn direct_grant_stop_cancels_accepted_work() {
         stop: Some(stop_on(async move { started.notified().await })),
         ..Default::default()
     };
-    let result = ExecutionSession::Grant(&mut session)
-        .run(
-            &WorkRequest::Fetch(fixture.request(None)),
-            ExecutionTerms::Grant { resource },
-            &fixture.gateway.signer,
-            controls,
-            None,
-        )
-        .await;
+    let request = WorkRequest::Fetch(fixture.request(None));
+    let mut execution = ExecutionSession::Grant(&mut session);
+    let run = execution.run(
+        &request,
+        ExecutionTerms::Grant { resource },
+        &fixture.gateway.signer,
+        controls,
+        None,
+    );
+    let (result, ()) = futures::join!(run, async {
+        fixture.host.backend.cancelled.notified().await;
+        fixture.host.backend.finish.release();
+    });
     assert!(matches!(
         result,
         Err(AttemptError::Stopped(RequestStopped::Disconnected))
@@ -1988,7 +2003,5 @@ async fn direct_grant_stop_cancels_accepted_work() {
     assert_eq!(session.book().await.unwrap().jobs().len(), 0);
     assert_eq!(session.store_mut().next_nonce().await.unwrap(), 2);
     drop(session);
-    fixture.host.backend.cancelled.notified().await;
-    fixture.host.backend.finish.release();
     fixture.shutdown().await;
 }

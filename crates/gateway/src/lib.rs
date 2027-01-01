@@ -37,6 +37,7 @@ use serde::Serialize;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::Semaphore;
 
 pub use archive::ArchiveOptions;
 pub use hellas_adaptors::PaymentRequired;
@@ -191,6 +192,9 @@ impl BackendInfo {
 /// The source every presentation runs its jobs on.
 pub trait WorkExecutionBackend: Send + Sync {
     fn backends(&self) -> Vec<BackendInfo>;
+    /// The slots of one backend, granted in arrival order and closed once the
+    /// backend is replaced.
+    fn slots(&self, backend: &str) -> Arc<Semaphore>;
     /// The provider's acceptance, authenticated prefixes, the signed
     /// transcript, then durable completion. After proposal the backend owns
     /// collection and funding obligations across disconnects, unless it

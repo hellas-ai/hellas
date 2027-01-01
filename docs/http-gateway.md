@@ -268,10 +268,19 @@ node authority; a control credential is not an HTTP bearer. Embedders use
 
 ## Routing and sessions
 
-Repeating a model for several backends preserves their order. Selection skips
-unavailable or full candidates before a proposal. After a proposal, the job
-belongs to that backend: errors and connection loss never replay it elsewhere.
+Repeating a model for several backends preserves their order. Before a
+proposal, selection skips paused candidates, and full ones while another has
+room. After a proposal, the job belongs to that backend: errors and connection
+loss never replay it elsewhere.
 Several jobs can run on the same Grant or Paid backend within its capacity.
+
+A request waits when every eligible backend is full. Each backend gives its
+free slots to requests in the order they joined its queue. Nothing has been proposed
+or charged while a request waits, so a grant's job time starts after the wait.
+The gateway sets no deadline: the wait ends when the client disconnects, or
+with a 503 when `CancelJob` or a change of the backend's configuration ends it.
+A backend that the upstream asked to pause is not waited for.
+
 An iroh listener makes one exact lookup by Compute evaluator or Fetch service
 and method, and can serve only local and Fetch backends.
 
@@ -337,11 +346,11 @@ incomplete.
 Before proposal, disconnect or `CancelJob` prevents execution. After a grant
 job is accepted, either one cancels it: the gateway sends the seller
 `Work/CancelWork`, the seller stops the execution and closes its upstream
-request, and the job's slot is released once the seller confirms. The job
-ends with the terminal the seller records and is charged as that terminal
-says, usually its reservation; a job that had already ended is left as it
-was. If the seller does not confirm, the gateway keeps collecting the job to
-its terminal. Losing the shared Work connection cancels all running grant
+request, and it confirms once the job has given back its capacity. The gateway
+then releases the job's slot. The job ends with the terminal the seller records
+and is charged as that terminal says, usually its reservation; a job that had
+already ended is left as it was. If the seller does not confirm in
+time, the gateway collects the job until its delivery ends. Losing the shared Work connection cancels all running grant
 jobs on it, including CLI jobs. Dropping one HTTP request leaves other jobs
 on the connection alone. Once the seller hands the terminal to the stream
 and its last writer closes, the seller can discard the grant response body

@@ -64,7 +64,16 @@ async fn the_owner_cancels_running_work_and_it_settles_as_its_terminal_says() {
     );
     assert!(!cache::cached(&service, id).cancellation().is_cancelled());
 
-    let response = work.cancel(&cancel_request(&a, id)).await;
+    let cancel = cancel_request(&a, id);
+    let mut cancelling = std::pin::pin!(work.cancel(&cancel));
+    tokio::select! {
+        response = &mut cancelling => panic!("answered before the execution stopped: {response:?}"),
+        () = backend.cancelled.notified() => {}
+    }
+    assert!(futures::poll!(&mut cancelling).is_pending());
+    assert_eq!(backend.slots.available_permits(), 0);
+    backend.finish.release();
+    let response = cancelling.await;
     assert!(
         matches!(
             response.outcome,
@@ -72,9 +81,8 @@ async fn the_owner_cancels_running_work_and_it_settles_as_its_terminal_says() {
         ),
         "{response:?}"
     );
-    backend.cancelled.notified().await;
-    backend.finish.release();
-    service.drain().await.unwrap();
+    // The answer says that the job's room is free again.
+    assert_eq!(backend.slots.available_permits(), 1);
 
     let state = snapshot(&service).await;
     assert_eq!(terminal(&state, &a, id), GrantOutcome::Failed);

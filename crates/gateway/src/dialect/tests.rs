@@ -69,6 +69,7 @@ impl Mock {
 }
 impl crate::WorkExecutionBackend for Mock {
     crate::test_support::no_run!();
+    crate::test_support::unlimited!();
     fn backends(&self) -> Vec<crate::BackendInfo> {
         let mut bs = crate::test_support::backend(None);
         bs.push(bs[0].clone());

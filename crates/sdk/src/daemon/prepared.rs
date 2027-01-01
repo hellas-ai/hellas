@@ -172,6 +172,9 @@ impl WorkExecutionBackend for PreparedWork {
             .get()
             .map_or_else(|| self.info.clone(), |work| work.backends())
     }
+    fn slots(&self, backend: &str) -> Arc<tokio::sync::Semaphore> {
+        self.active().slots(backend)
+    }
     fn max_steps<'a>(
         &'a self,
         backend: &'a str,

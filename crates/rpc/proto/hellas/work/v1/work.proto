@@ -36,6 +36,7 @@ service Work {
   // job's channel may cancel it, proved as for StreamResult. The provider
   // cancels the execution, and the job ends with whatever terminal it
   // records; usage is charged as that terminal says, never refunded.
+  // The answer follows once the job has given back its capacity.
   // Cancelling a job that has already ended changes nothing.
   rpc CancelWork(CancelWorkRequest) returns (CancelWorkResponse);
 

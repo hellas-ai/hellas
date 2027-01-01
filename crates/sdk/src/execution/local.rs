@@ -3,7 +3,7 @@
 use super::{Completed, ExecutionError, ExecutionObservers, Result, Stop, before_proposal};
 use crate::job::{JobError, JobInput};
 use hellas_auth::ProducerSigningKey;
-use hellas_channel::work::{WorkBackend, admission::WorkAdmission};
+use hellas_channel::work::admission::WorkAdmission;
 use hellas_rpc::protocol::invocation::{InvocationPolicy, Limits, MAX_INVOCATION_BYTES};
 use hellas_store::content::{DiskStore, LocalStore, Scope};
 
@@ -110,12 +110,10 @@ pub(crate) async fn run(
         .commitment()
         .map_err(JobError::from)?
         .digest();
-    let permit = backend
-        .try_admit(
-            &hellas_channel::work::admission::BackendKey::of(&prepared)
-                .map_err(|error| ExecutionError::LocalAdmission(error.to_string()))?,
-            key,
-        )
+    let destination = hellas_channel::work::admission::BackendKey::of(&prepared)
+        .map_err(|error| ExecutionError::LocalAdmission(error.to_string()))?;
+    let permit = before_proposal(context, deadline, stop, None, backend.reserve(&destination))
+        .await?
         .map_err(|error| ExecutionError::LocalAdmission(error.to_string()))?;
     if let Some(accepted) = &observers.accepted {
         accepted(hellas_rpc::provenance::ExecutionProvenance {

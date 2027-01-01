@@ -668,6 +668,9 @@ async fn compressed_requests_on_a_configured_upstream_are_signed_decoded() {
     use tower::ServiceExt as _;
     struct Upstream(Mutex<Vec<hellas_fetch::http::HttpFetchRequest>>);
     impl hellas_gateway::WorkExecutionBackend for Upstream {
+        fn slots(&self, _: &str) -> Arc<tokio::sync::Semaphore> {
+            tokio::sync::Semaphore::new(tokio::sync::Semaphore::MAX_PERMITS).into()
+        }
         fn backends(&self) -> Vec<hellas_gateway::BackendInfo> {
             vec![hellas_gateway::BackendInfo {
                 instance: 1,

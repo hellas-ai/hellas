@@ -201,7 +201,7 @@ where
     use futures::StreamExt;
     let mut last = WorkGatewayError::Busy(crate::WorkGatewayBusy);
     let mut payment_required = None;
-    while let Some(id) = selection.next() {
+    while let Some(id) = selection.next().await? {
         let started = async {
             let (target, mut stream) = attempt(id.clone(), selection.job.clone()).await?;
             let first = stream.next().await.ok_or_else(|| {
