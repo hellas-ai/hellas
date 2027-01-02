@@ -904,11 +904,11 @@ async fn a_new_proposal_waits_for_the_outstanding_reply() {
 }
 
 #[tokio::test]
-async fn a_known_refusal_releases_only_the_proposal_slot_durably() {
+async fn a_refused_proposal_is_retired_on_restart() {
     let root = temp();
     let mut endpoint = client_endpoint(root.path()).await;
     let content = hellas_channel::test_support::channel::program_content().await;
-    let first = endpoint.propose(&proposal(1), &content).await.unwrap();
+    endpoint.propose(&proposal(1), &content).await.unwrap();
     let id = endpoint
         .with_state(|state| state.job_book().pending_proposal().unwrap())
         .await
@@ -934,27 +934,14 @@ async fn a_known_refusal_releases_only_the_proposal_slot_durably() {
     close_client(&mut endpoint).await;
     drop(endpoint);
     let mut reopened = client_endpoint(root.path()).await;
-    {
-        let mut client = reopened.client().await.unwrap();
-        assert_eq!(client.state().job_book().pending_proposal(), None);
-        assert_eq!(client.resume_proposal(id).await.unwrap(), first);
-        assert_eq!(client.state().job_book().pending_proposal(), Some(id));
-    }
-    assert!(matches!(
-        reopened.propose(&proposal(2), &content).await,
-        Err(ProposeError::Conflict)
-    ));
-    reopened
-        .client()
-        .await
-        .unwrap()
-        .accepted(&refused)
-        .await
-        .unwrap_err();
     reopened.propose(&proposal(1), &content).await.unwrap();
     let client = reopened.client().await.unwrap();
     let state = client.state();
-    assert_eq!(state.jobs().len(), 2);
+    assert!(matches!(
+        state.terminal_by_id(id).map(|job| &job.outcome),
+        Some(TerminalOutcome::Failed { .. })
+    ));
+    assert_eq!(state.jobs().len(), 1);
     assert_eq!(state.proposal_nonce_high_water(hellas_kernel::Side::A), 2);
 }
 
@@ -1138,8 +1125,6 @@ async fn a_refusal_is_read_back_as_the_refusal_it_names() {
 
 #[tokio::test]
 async fn every_proposal_code_reads_back_as_the_refusal_it_names() {
-    // A known refusal releases the proposal slot, so each code is read
-    // against its own fresh proposal.
     for (code, refusal) in [
         (WorkRefusalCode::NotReady, WorkRefusal::NotReady),
         (WorkRefusalCode::Expired, WorkRefusal::Expired),
@@ -1580,13 +1565,6 @@ async fn expired_upload_returns_the_typed_refusal_and_preserves_the_signed_propo
         job.authorization().retention,
         hellas_kernel::WorkRetention::Retain
     );
-    let signed = endpoint
-        .client()
-        .await
-        .unwrap()
-        .resume_proposal(id)
-        .await
-        .unwrap();
     let pins = content
         .pins(&Scope::Owner, "channel/", Cursor::default())
         .await
@@ -1602,50 +1580,7 @@ async fn expired_upload_returns_the_typed_refusal_and_preserves_the_signed_propo
             .as_str()
             .ends_with(&format!("/proposal/{id}"))
     );
-    // Clear the resumed exchange through the same real expired provider, then
-    // reopen the store to prove the refusal was durable without abandonment.
-    let response = service.accept(&signed, None).await.unwrap();
-    assert!(matches!(
-        endpoint.client().await.unwrap().accepted(&response).await,
-        Err(ProposeError::Refused {
-            refusal: WorkRefusal::Expired,
-            ..
-        })
-    ));
     content.close().await;
-    drop(endpoint);
-    let mut reopened = client_endpoint(client_root.path()).await;
-    assert_eq!(
-        reopened
-            .client()
-            .await
-            .unwrap()
-            .state()
-            .job_book()
-            .pending_proposal(),
-        None
-    );
-    assert_eq!(
-        reopened
-            .client()
-            .await
-            .unwrap()
-            .state()
-            .job_by_id(id)
-            .unwrap()
-            .phase(),
-        JobPhase::HalfSigned
-    );
-    assert_eq!(
-        reopened
-            .client()
-            .await
-            .unwrap()
-            .resume_proposal(id)
-            .await
-            .unwrap(),
-        signed
-    );
     serving.abort();
     let _ = serving.await;
 }
@@ -2374,7 +2309,7 @@ async fn a_refused_job_allows_a_different_upload_on_the_same_connection() {
         while !replies.next().await.unwrap().unwrap().complete {}
     }
     assert!(upload(older(), &connection).await.is_err());
-    let decline = async |wire: &AcceptWorkRequest| {
+    let busy = async |wire: &AcceptWorkRequest| {
         let response = service
             .accept(
                 wire,
@@ -2382,13 +2317,13 @@ async fn a_refused_job_allows_a_different_upload_on_the_same_connection() {
             )
             .await
             .unwrap();
-        assert_eq!(refusal_code(&response), WorkRefusalCode::Declined);
+        assert_eq!(refusal_code(&response), WorkRefusalCode::NotReady);
     };
-    decline(&first).await;
+    busy(&first).await;
     assert!(upload(older(), &connection).await.is_err());
     drive_upload(Ok(replies)).await.unwrap();
     // An abandoned opening cannot evict the first job's retryable input;
-    // the single decline above already freed it once the stream ended.
+    // the capacity refusal freed the slot once the stream ended.
     let abandoned = Cancellation::new();
     abandoned.cancel();
     assert!(upload(older(), &abandoned).await.is_err());

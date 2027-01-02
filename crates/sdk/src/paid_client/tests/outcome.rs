@@ -244,19 +244,14 @@ async fn a_restarted_buyer_settles_a_delivered_fetch_by_its_outcome_row() {
         drop(client);
 
         let store = fixture.store(Role::Client).await;
-        let outcome = store
-            .state()
-            .job_by_id(work)
-            .unwrap()
-            .result()
-            .unwrap()
-            .0
-            .outcome;
-        assert_eq!(
-            outcome == hellas_channel::model::work::WorkResultOutcome::Finished,
-            paid.is_some(),
-            "{status}"
-        );
+        let Some(price) = paid else {
+            // Reopening retires a signed failure without contacting the provider.
+            assert!(store.state().job_by_id(work).is_none(), "{status}");
+            assert!(matches!(number.status().await.unwrap(), Status::Try));
+            assert_eq!(credited(&provider).await, 0);
+            store.content_store().close().await;
+            continue;
+        };
         let content = store.content_store();
         let mut client = ClientService::new(
             hellas_channel::test_support::context(),
@@ -268,20 +263,18 @@ async fn a_restarted_buyer_settles_a_delivered_fetch_by_its_outcome_row() {
             number.status().await.unwrap(),
             Status::Open { .. }
         ));
-        if paid.is_some() {
-            // Crash between signing and sending the certificate. The provider
-            // knows nothing about it yet, but replay is already safe.
-            client
-                .client()
-                .await
-                .unwrap()
-                .pay(work, hellas_channel::test_support::current())
-                .await
-                .unwrap();
-            assert!(matches!(number.status().await.unwrap(),
-                Status::Finished { transcript: Some(bytes), .. } if bytes == delivery.transcript));
-            assert_eq!(credited(&provider).await, 0);
-        }
+        // Crash between signing and sending the certificate. The provider
+        // knows nothing about it yet, but replay is already safe.
+        client
+            .client()
+            .await
+            .unwrap()
+            .pay(work, hellas_channel::test_support::current())
+            .await
+            .unwrap();
+        assert!(matches!(number.status().await.unwrap(),
+            Status::Finished { transcript: Some(bytes), .. } if bytes == delivery.transcript));
+        assert_eq!(credited(&provider).await, 0);
         let endpoint = bind_paid_endpoint(SecretKey::from_bytes(&[5; 32]))
             .await
             .unwrap();
@@ -290,10 +283,7 @@ async fn a_restarted_buyer_settles_a_delivered_fetch_by_its_outcome_row() {
             super::concurrency::serve_channel(&fixture, &endpoint, mount, &provider).await;
         let mut session = session(&fixture, &server, dialer, client, content);
         session.recover_job(work).await.unwrap();
-        assert_eq!(credited(&provider).await, paid.unwrap_or(0), "{status}");
-        if paid.is_none() {
-            assert!(matches!(number.status().await.unwrap(), Status::Try));
-        }
+        assert_eq!(credited(&provider).await, price, "{status}");
         session
             .with_state(|state| assert_eq!(state.jobs().count(), 0, "{status}"))
             .await
@@ -303,7 +293,6 @@ async fn a_restarted_buyer_settles_a_delivered_fetch_by_its_outcome_row() {
         drop(session);
         endpoint.close().await;
         server.close().await;
-        // Retiring an unpaid result needs no provider exchange.
-        assert_eq!(serving.await.unwrap(), paid.is_some(), "{status}");
+        assert!(serving.await.unwrap(), "{status}");
     }
 }

@@ -185,8 +185,8 @@ use hellas_rpc::services::work::{WorkClientImpl, WorkHandler};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkRefusal {
     /// The provider cannot answer yet: it has not processed a finalized
-    /// block it can admit work at, or the job it accepted has not
-    /// finished. Retryable unchanged.
+    /// block it can admit work at, its workers are busy, or the job it
+    /// accepted has not finished. Retryable unchanged.
     NotReady,
     /// A deadline or the channel's admission horizon has passed.
     /// Permanent for these bytes; a fresh proposal may still be
@@ -714,7 +714,13 @@ impl PaidEndpoint {
                 )
             })
             .transpose()
-            .map_err(|error| Refusal::new(WorkRefusal::Declined, error.to_string()))?;
+            .map_err(|error| {
+                let code = match error.0.downcast_ref::<AdmissionError>() {
+                    Some(AdmissionError::Capacity) => WorkRefusal::NotReady,
+                    _ => WorkRefusal::Declined,
+                };
+                Refusal::new(code, error.to_string())
+            })?;
         if authorization.retention.should_retain() {
             self.store
                 .reserve_retained(work_id, Some(facts.max_spool_bytes))
@@ -1057,18 +1063,7 @@ impl PaidEndpoint {
 
     /// Release the reservation when execution or delivery failed.
     pub async fn fail(&mut self, work_id: Digest) -> Result<(), WorkStoreError> {
-        self.store
-            .commit(
-                ChannelRecord::JobTerminated {
-                    work_id,
-                    outcome: TerminalOutcome::Failed {
-                        code: PROVIDER_FAULT_CODE,
-                    },
-                },
-                &Secp256k1Verifier::new(),
-            )
-            .await?;
-        Ok(())
+        self.store.fail(work_id).await
     }
 }
 
@@ -1085,9 +1080,22 @@ const PROVIDER_FAULT_CODE: u32 = 1;
 const FAILED_RESULT_CODE: u32 = 2;
 
 impl ChannelStore {
-    /// Release reservations left by a refusal or signed failure before
-    /// deciding whether another job needs fresh funding.
-    pub async fn retire_refusals(&mut self) -> Result<(), WorkStoreError> {
+    async fn fail(&mut self, work_id: Digest) -> Result<(), WorkStoreError> {
+        self.commit(
+            ChannelRecord::JobTerminated {
+                work_id,
+                outcome: TerminalOutcome::Failed {
+                    code: PROVIDER_FAULT_CODE,
+                },
+            },
+            &Secp256k1Verifier::new(),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Release the buyer's refused proposals and signed failures on open.
+    pub(crate) async fn retire_refusals(&mut self) -> Result<(), WorkStoreError> {
         let state = self.state();
         let pending = state.job_book().pending_proposal();
         let retired = state
@@ -1100,16 +1108,7 @@ impl ChannelStore {
             .map(JobState::work_id)
             .collect::<Vec<_>>();
         for work_id in retired {
-            self.commit(
-                ChannelRecord::JobTerminated {
-                    work_id,
-                    outcome: TerminalOutcome::Failed {
-                        code: PROVIDER_FAULT_CODE,
-                    },
-                },
-                &Secp256k1Verifier::new(),
-            )
-            .await?;
+            self.fail(work_id).await?;
         }
         Ok(())
     }
@@ -2512,7 +2511,6 @@ impl WorkService {
                 }
                 if let Some((_, _, Some(upload))) = endpoint.store.contents.get_mut(&work)
                     && upload_generation == Some(upload.generation)
-                    && (!upload.active || refused.code == WorkRefusal::Declined)
                 {
                     upload.refused = true;
                 }
@@ -3118,11 +3116,15 @@ impl PaidEndpoint {
             return Err(ProposeError::JobInFlight { phase: job.phase() });
         }
         let request = wire_request(job.authorization(), job.client_signature());
-        self.mark_proposal_pending(work_id).await?;
+        self.set_proposal_pending(work_id, true).await?;
         Ok(request)
     }
 
-    async fn mark_proposal_pending(&mut self, work_id: Digest) -> Result<(), ProposeError> {
+    async fn set_proposal_pending(
+        &mut self,
+        work_id: Digest,
+        pending: bool,
+    ) -> Result<(), ProposeError> {
         if self
             .state()
             .job_book()
@@ -3133,10 +3135,7 @@ impl PaidEndpoint {
         }
         self.store
             .commit(
-                ChannelRecord::ProposalExchange {
-                    work_id,
-                    pending: true,
-                },
+                ChannelRecord::ProposalExchange { work_id, pending },
                 &Secp256k1Verifier::new(),
             )
             .await?;
@@ -3162,6 +3161,18 @@ impl PaidEndpoint {
         &mut self,
         response: &AcceptWorkResponse,
     ) -> Result<Digest, ProposeError> {
+        self.apply_answer(response, None).await
+    }
+
+    async fn apply_answer(
+        &mut self,
+        response: &AcceptWorkResponse,
+        lookup: Option<Digest>,
+    ) -> Result<Digest, ProposeError> {
+        let pending = self.state().job_book().pending_proposal();
+        if lookup.is_some() && lookup != pending {
+            return Err(ProposeError::Conflict);
+        }
         let (work_id, signature) = match response.outcome.as_ref() {
             Some(Outcome::Accepted(accepted)) => (
                 work_id_bytes(&accepted.work_id).ok_or(ProposeError::Malformed("work id"))?,
@@ -3171,20 +3182,15 @@ impl PaidEndpoint {
             Some(Outcome::Refused(refused)) => {
                 let refusal = WorkRefusal::from_code(refused.code)
                     .ok_or(ProposeError::Malformed("refusal code"))?;
-                let work_id = self
-                    .state()
-                    .job_book()
-                    .pending_proposal()
-                    .ok_or(ProposeError::NoOpenJob)?;
-                self.store
-                    .commit(
-                        ChannelRecord::ProposalExchange {
-                            work_id,
-                            pending: false,
-                        },
-                        &Secp256k1Verifier::new(),
-                    )
-                    .await?;
+                let work_id = pending.ok_or(ProposeError::NoOpenJob)?;
+                match (lookup, refusal) {
+                    (Some(_), WorkRefusal::Conflict) => self.mark_indeterminate(work_id).await?,
+                    (Some(_), _) => self.fail(work_id).await?,
+                    // A resend can conflict over input or find an unknown ending.
+                    // Leave it pending for the lookup that distinguishes them.
+                    (None, WorkRefusal::Conflict) => {}
+                    (None, _) => self.set_proposal_pending(work_id, false).await?,
+                }
                 return Err(ProposeError::Refused {
                     refusal,
                     reason: refused.reason.clone(),
@@ -3192,12 +3198,7 @@ impl PaidEndpoint {
             }
             None => return Err(ProposeError::Malformed("outcome")),
         };
-        if self
-            .state()
-            .job_book()
-            .pending_proposal()
-            .is_some_and(|pending| pending != work_id)
-        {
+        if pending.is_some_and(|pending| pending != work_id) {
             return Err(ProposeError::Conflict);
         }
         self.state()
@@ -3654,19 +3655,11 @@ where
     let response = hellas_rpc::services::work::WorkClientImpl::new(transport)
         .accept_work(request)
         .await?;
-    // Conflict means the provider has an ending we do not know. Expired
-    // means it has neither a signature nor an ending and cannot accept now.
-    let mut client = endpoint.client().await?;
-    if let Some(Outcome::Refused(refused)) = &response.outcome
-        && WorkRefusal::from_code(refused.code) == Some(WorkRefusal::Conflict)
-    {
-        client.mark_indeterminate(work_id).await?;
-        return Err(ProposeError::Refused {
-            refusal: WorkRefusal::Conflict,
-            reason: refused.reason.clone(),
-        });
-    }
-    client.accepted(&response).await
+    endpoint
+        .client()
+        .await?
+        .apply_answer(&response, Some(work_id))
+        .await
 }
 
 /// Resend a retained proposal over a live transport and commit its answer.

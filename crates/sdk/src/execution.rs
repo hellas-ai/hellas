@@ -351,7 +351,6 @@ pub(crate) async fn propose_paid(
     ),
     request: Option<Arc<Request>>,
 ) -> Attempted<crate::paid_client::PaidDelivery> {
-    let numbered = request.is_some();
     let signing = session.sign_job(job, signer, request);
     let mut delivery = before_proposal(context, deadline, stop, None, signing)
         .await?
@@ -371,11 +370,6 @@ pub(crate) async fn propose_paid(
             context
                 .sleep(hellas_channel::work::OBSERVATION_SETUP_POLL)
                 .await;
-            // After a lost reply the job might already have ended. A lookup
-            // distinguishes that case before sending any input again.
-            if numbered && session.answer_pending().await.map_err(committed)? {
-                return Ok(());
-            }
             let again = session.takes_proposal(work).await;
             if !again.map_err(committed)? {
                 return Err(committed(error));
@@ -385,7 +379,7 @@ pub(crate) async fn propose_paid(
     let sent = before_proposal(context, deadline, stop, None, proposal).await;
     if !matches!(sent, Ok(Ok(())) | Err(RequestStopped::Deadline)) {
         // The provider can have accepted the job all the same.
-        let accepted = within(context, deadline, session.has_accepted(work)).await?;
+        let accepted = within(context, deadline, session.finish_proposal(work)).await?;
         if accepted.map_err(committed)? {
             return Ok(delivery);
         }

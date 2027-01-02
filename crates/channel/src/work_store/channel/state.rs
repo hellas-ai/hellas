@@ -329,7 +329,11 @@ impl Channel<PaymentFunding> {
             .map(|job| (job.authorization(), job.phase().name()));
         let unpaid = self
             .terminals()
-            .filter(|job| !matches!(job.outcome, TerminalOutcome::Certified { .. }))
+            .filter(|job| match job.outcome {
+                TerminalOutcome::Certified { .. } => false,
+                TerminalOutcome::Failed { .. } => job.phase != JobPhase::HalfSigned,
+                _ => true,
+            })
             .map(|job| (&job.proposal.authorization, "unpaid"));
         for (authorization, phase) in open.chain(unpaid) {
             if authorization.worker != self.side
@@ -1747,17 +1751,10 @@ mod tests {
         drop(store);
         let store =
             fixture::store_at(root.path(), &ready, hellas_kernel::Side::A, fixture::CURSOR).await;
-        assert_eq!(
-            store
-                .state()
-                .job_by_id(id)
-                .unwrap()
-                .result()
-                .unwrap()
-                .0
-                .outcome,
-            WorkResultOutcome::Failed
-        );
+        assert!(matches!(
+            store.state().terminal_by_id(id).map(|job| &job.outcome),
+            Some(TerminalOutcome::Failed { .. })
+        ));
         let mut endpoint = fixture::endpoint(ready, store, fixture::client()).unwrap();
         let now = crate::test_support::current();
         assert!(endpoint.pay(id, now).await.is_err());

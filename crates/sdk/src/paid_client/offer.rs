@@ -765,10 +765,9 @@ impl RetainedSetups {
                 }
                 continue;
             }
-            if let SetupAdvance::Mounted(mut store) =
+            if let SetupAdvance::Mounted(store) =
                 setup.advance(&read, &chain, args.context.current()).await?
             {
-                store.retire_refusals().await?;
                 let admits = store.state().admits_job(state.descriptor().fixed_price());
                 let key = (admits, store.state().origin_height());
                 if (admits || !intent.allow_funding)

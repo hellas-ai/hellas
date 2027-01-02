@@ -1891,26 +1891,30 @@ async fn completed_grants_do_not_fill_the_live_job_table() {
 #[tokio::test]
 async fn direct_grant_stop_cancels_accepted_work() {
     use crate::execution::{AttemptError, RequestStopped, SessionSource, stop_on};
-    let fixture = Fixture::builder().stopping_on_cancel().build().await;
-    let mut session = fixture.session().await;
-    let resource = session.offer().offer().grant.policies[0].resource;
+    let fixture = Fixture::builder()
+        .with_budget(100)
+        .stopping_on_cancel()
+        .build()
+        .await;
+    let target = fixture.backend();
+    let mut session = GrantSession::open(target.options.clone(), target.transport.clone())
+        .await
+        .unwrap();
+    let policy = &target.policy;
     let started = fixture.host.backend.started.clone();
     let stop = stop_on(async move { started.notified().await });
     let request = WorkRequest::Fetch(fixture.request(None));
     let context = &fixture.options().context;
     let proposed = Arc::default();
     use hellas_channel::work_store::channel::request::{Request, Status};
-    let number = Arc::new(
-        Request::open(
-            &fixture.options().database,
-            hellas_auth::Digest::hash(b"stop"),
-        )
-        .unwrap(),
-    );
+    let open = |id: &[u8]| {
+        Arc::new(Request::open(&fixture.options().database, hellas_auth::Digest::hash(id)).unwrap())
+    };
+    let number = open(b"stop");
     let run = crate::execution::run_grant(
         SessionSource::Direct(&mut session),
         &request,
-        resource,
+        policy.resource,
         (context, None, &stop, Default::default(), &proposed),
         Some((&number, None)),
     );
@@ -1925,6 +1929,57 @@ async fn direct_grant_stop_cancels_accepted_work() {
     assert!(matches!(number.status().await.unwrap(), Status::Unclear));
     assert_eq!(session.book().await.unwrap().jobs().len(), 0);
     assert_eq!(session.store_mut().next_nonce().await.unwrap(), 2);
+
+    // Only a numbered request can come back for its answer after a restart.
+    let number = open(b"resume");
+    let backend = &fixture.host.backend;
+    let input = request
+        .admitted(&policy.invocation_policy, session.assurance(), false)
+        .unwrap();
+    let content = input.content();
+    let hints = request.source_hints();
+    let mut propose = async |number: Option<&Request>| {
+        let prepared = crate::execution::prepare_grant_input(
+            &input,
+            policy,
+            session.offer(),
+            session.execution_signer(),
+            session.assurance(),
+            rand::random(),
+        )
+        .unwrap();
+        let controls = hellas_authority::work_store::grant::ProposalControls {
+            proposed: &proposed,
+            request: number,
+        };
+        let delivery = session
+            .propose_resource(policy.resource, prepared, &content, &hints, Some(&controls))
+            .await
+            .unwrap();
+        backend.started.notified().await;
+        delivery
+    };
+    propose(None).await;
+    let numbered = propose(Some(&number)).await;
+    drop(session);
+
+    futures::join!(async { fixture.result(None).await.unwrap() }, async {
+        backend.cancelled.notified().await;
+        backend.finish.release();
+        backend.finish.release();
+        backend.started.notified().await;
+        backend.finish.release();
+    });
+    let mut session = fixture.session().await;
+    session
+        .complete(numbered.collect(None, None, None).await)
+        .await
+        .unwrap();
+    assert!(matches!(
+        number.status().await.unwrap(),
+        Status::Finished { .. }
+    ));
+    assert_eq!(session.book().await.unwrap().jobs().len(), 0);
     drop(session);
     fixture.shutdown().await;
 }

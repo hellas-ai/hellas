@@ -44,7 +44,9 @@ use hellas_auth::{
 use hellas_authority::model::grant::records::{
     check_grant_provider, grant_producer, grant_transport,
 };
-use hellas_channel::work_store::{JobBook, channel::funding::GrantFunding};
+use hellas_channel::work_store::{
+    JobBook, JobPhase, channel::funding::GrantFunding, channel::request::Request,
+};
 use hellas_kernel::NetworkId;
 use hellas_rpc::protocol::invocation::{InvocationPolicy, PreparedInvocation, VerifiedOutput};
 use hellas_rpc::{ContentRef, protocol::content::encode_reference};
@@ -96,6 +98,8 @@ pub enum GrantClientError {
     Grant(#[from] GrantError),
     #[error(transparent)]
     Store(#[from] NodeStoreError),
+    #[error(transparent)]
+    Request(#[from] hellas_channel::work_store::WorkStoreError),
     #[error(transparent)]
     Protocol(#[from] GrantProtocolError),
     #[error(transparent)]
@@ -716,13 +720,13 @@ impl Link {
         id: Digest,
         context: &commonware_runtime::tokio::Context,
         control_timeout: Duration,
-    ) -> bool {
+    ) -> Result<bool> {
         let request = CancelWorkRequest {
             client_signature: Vec::new(),
             route: Some(WorkRoute::grant(channel.0)),
             work_id: id.as_bytes().to_vec(),
         };
-        let cancelled = control_call(
+        control_call(
             context,
             "Work/CancelWork",
             context.current() + control_timeout,
@@ -730,11 +734,10 @@ impl Link {
         )
         .await
         .and_then(|response| response)
-        .and_then(Self::cancelled);
-        cancelled.unwrap_or_else(|error| {
-            tracing::warn!(work = %id, %error, "provider did not confirm cancellation");
-            false
-        })
+        .and_then(Self::cancelled)
+        .inspect_err(
+            |error| tracing::warn!(work = %id, %error, "provider did not confirm cancellation"),
+        )
     }
     fn cancelled(response: CancelWorkResponse) -> Result<bool> {
         match response.outcome {
@@ -856,6 +859,18 @@ impl GrantSession {
             observed_at,
         })
     }
+    /// Open a gateway session, keeping accepted jobs that have a request number.
+    pub async fn take_over(
+        options: GrantSessionOptions,
+        transport: GrantTransport,
+    ) -> Result<Self> {
+        let mut session = Self::open(options, transport).await?;
+        // Even if the proposal is still unanswered, stop older abandoned jobs.
+        let recovery = session.recover().await;
+        recovery.and(session.cancel_abandoned().await)?;
+        Ok(session)
+    }
+
     pub fn offer(&self) -> &SignedOffer {
         &self.offer
     }
@@ -1447,16 +1462,48 @@ impl GrantSession {
                 .await
                 .is_ok_and(|book| book.pending_proposal() != Some(id))
         {
-            link.cancel_work(
-                a.channel_id,
-                id,
-                &self.options.context,
-                self.options.control_timeout,
-            )
-            .await;
+            let _ = link
+                .cancel_work(
+                    a.channel_id,
+                    id,
+                    &self.options.context,
+                    self.options.control_timeout,
+                )
+                .await;
         }
         accepted.map(|()| id)
     }
+
+    async fn cancel_abandoned(&mut self) -> Result<()> {
+        let mut jobs = Vec::new();
+        for job in self.store.book().await?.jobs() {
+            if job.phase() == JobPhase::Accepted
+                && !Request::pending(&self.options.database, job.work_id()).await?
+            {
+                jobs.push(job.work_id());
+            }
+        }
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let timeout = self.options.control_timeout;
+        let context = &self.options.context;
+        let link = self.link(context.current() + timeout).await?;
+        let channel = self.channel();
+        let calls = jobs
+            .iter()
+            .map(|&id| link.cancel_work(channel, id, context, timeout));
+        for (&id, reply) in jobs.iter().zip(futures::future::join_all(calls).await) {
+            // Both Cancelled and Ended tell us the provider is finished.
+            if reply.is_ok() {
+                self.store
+                    .retire(id, GrantEnding::Retry, self.now())
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Wait for a local service's running work, then free the channel.
     pub async fn shutdown(self) -> Result<()> {
         if let SessionTransport::Local { service, .. } = &self.transport {
@@ -1674,7 +1721,8 @@ impl GrantDelivery {
         let cancellation = async {
             Ok(link
                 .cancel_work(channel, id, &context, control_timeout)
-                .await)
+                .await
+                .unwrap_or(false))
         };
         tokio::select! {
             biased;
