@@ -116,7 +116,6 @@ impl PaidEndpoint {
         authorization: &WorkAuthorization,
         prepared: &PreparedInvocation,
         policy: &hellas_rpc::protocol::invocation::InvocationPolicy,
-        facts: hellas_rpc::protocol::invocation::AdmissionFacts,
         source: &(LocalStore, Scope),
     ) -> Result<(), ProposeError> {
         if !authorization.retention.should_retain() {
@@ -149,14 +148,12 @@ impl PaidEndpoint {
             .store
             .open_content(
                 work,
-                hellas_rpc::Retention::from(authorization.retention.should_retain()),
+                hellas_rpc::Retention::Retain,
                 share,
                 policy.limits.max_upload_bytes,
             )
             .await?;
-        self.store
-            .reserve_retained(work, facts.max_spool_bytes)
-            .await?;
+        self.store.reserve_retained(work, None).await?;
         crate::content::upload_bytes(
             &store,
             &scope,
@@ -711,7 +708,7 @@ impl WorkService {
                     endpoint.check_upload_authority(&authorization).map_err(status)?;
                     if endpoint.store.upload_generation(id) != Some(generation) {Err(status(Error::Denied))?;}
                     let (_, scope) = endpoint.store.widen_content(id, closure, policy.limits.max_upload_bytes).await.map_err(status)?;
-                    if authorization.retention.should_retain() { endpoint.store.reserve_retained(id, facts.max_spool_bytes).await.map_err(status)?; }
+                    if authorization.retention.should_retain() { endpoint.store.reserve_retained(id, Some(facts.max_spool_bytes)).await.map_err(status)?; }
                     service.replace_scope(host.bound_content_scope(scope, authorization, Some(connection.clone())))?;
                     widened = true;
                 }

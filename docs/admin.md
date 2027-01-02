@@ -540,9 +540,7 @@ resource. The provider address comes from the signed offer. An explicit
 `--provider ENROLLMENT_ID@NODE_ID` must match it. Job commands use the
 [requester's Apple policy](paid-gateway.md#buy) to verify Apple providers.
 Use `--assurance apple-app-attest` to require a Secure Enclave provider.
-Repeated jobs reuse durable attempts by provider, grant and job; `--attempt
-FILE` selects an explicit record. See [jobs](jobs.md) for recovery and results.
-The file holds the credential secret: keep it private.
+Keep the access file private. It holds the credential secret.
 
 ### Renew a share
 
@@ -561,19 +559,10 @@ ceiling that permits that duration. Deliver the new file privately to the same
 device. Each call issues a new credential while retaining the pool, allowance
 and grant identifiers and their used counters.
 
-On that device, use the new file. To re-run a saved job with the new credential
-rather than replay its retained result, name a new attempt:
+Renewing the credential keeps the same grant and
+[request numbers](jobs.md#folder-rules-and-retries).
 
-```sh
-hellas transact --job ./saved-job --access me-renewed.access \
-  --attempt ./renewed-attempt.json --output ./renewed-result
-```
-
-The default attempt for an identical provider, grant and job replays its
-retained result. Keep old attempt records until unresolved work has been
-recovered. When retiring the previous credential, the administrator can use
-`admin revoke-credential` with its old credential ID; the shared grant remains
-the same.
+To retire the previous credential, use `admin revoke-credential` with its ID.
 
 `admin work` and `admin grant` remain the typed primitive commands for custom
 administration.

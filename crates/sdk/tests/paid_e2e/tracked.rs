@@ -1,141 +1,7 @@
 use super::*;
-use commonware_cryptography::{Hasher as _, Sha256};
-use hellas_sdk::execution::{
-    Acceptance, ExecutionAttempt, ExecutionError, ExecutionObservers, ExecutionResult,
-    ExecutionSession, ExecutionTerms, Payment, Terminal,
-};
-use hellas_sdk::paid_client::{PaidClientError, SessionFundingOptions, SessionOpenMode};
-
-#[test]
-fn paid_public_boundaries_reject_another_chain_before_proposal() {
-    run(|runtime| {
-        Box::pin(async move {
-            let mut case = paid_fixture(runtime).await;
-            fund(&mut case).await;
-            let job = job();
-            let b_chain = &case.options.config.chain;
-            let mut a_genesis = b_chain.genesis().clone();
-            a_genesis.allocations[0].balance += 1;
-            let a_genesis_json = serde_json::to_string(&a_genesis).unwrap();
-            let mut a_trust = b_chain.trust().clone();
-            a_trust.genesis_sha256 = hex::encode(Sha256::hash(&[a_genesis_json.as_bytes()]));
-            let a_profile = hellas_chain::genesis::ChainProfile::custom(
-                hellas_chain::genesis::CustomChainFile {
-                    genesis_json: a_genesis_json,
-                    trust: a_trust,
-                    validators: b_chain.validators().to_vec(),
-                },
-            )
-            .unwrap();
-            let a_chain =
-                WorkConfig::for_chain(a_profile, case.options.config.database.home()).unwrap();
-            assert_eq!(a_chain.chain.network_id(), b_chain.network_id());
-            assert_ne!(a_chain.chain.state_key(), b_chain.state_key());
-            let path = hellas_sdk::transact::PaidAttemptPath::new(
-                &a_chain,
-                case.options.provider,
-                case.owner.principal(),
-                job.digest(),
-            );
-            let mut session = PaidWorkSession::open(
-                capped(&case.options, 0),
-                case.endpoint.clone(),
-                client_settlement(),
-                case.owner.clone(),
-                SessionOpenMode::Job(&job),
-                SessionFundingOptions {
-                    on_quote: None,
-                    approval: None,
-                },
-            )
-            .await
-            .unwrap();
-            let proposals_before = session
-                .with_state(|state| state.proposal_nonce_high_water(hellas_kernel::Side::A))
-                .await
-                .unwrap();
-            let approvals_before = case.approvals.0.lock().unwrap().len();
-            let target = hellas_sdk::execution::ExecutionTarget {
-                network: case.options.config.network(),
-                provider: case.options.provider,
-            };
-
-            let recover_path = path.with_nonce([1; 16]);
-            let mut recover_attempt =
-                ExecutionAttempt::open_paid(&recover_path, job.input(), PRICE)
-                    .await
-                    .unwrap();
-            recover_attempt.bind_target(target).unwrap();
-            let recover_marker = std::fs::read(recover_path.as_path()).unwrap();
-            assert!(matches!(
-                recover_attempt
-                    .settle_paid(&case.options, case.owner.principal(), &client_settlement())
-                    .await,
-                Err(ExecutionError::Identity)
-                    | Err(ExecutionError::Purchase(
-                        hellas_sdk::transact::PurchaseError::Identity
-                    ))
-            ));
-            assert_eq!(
-                std::fs::read(recover_path.as_path()).unwrap(),
-                recover_marker
-            );
-            assert!(matches!(
-                ExecutionSession::Paid(&mut session)
-                    .recover(&mut recover_attempt)
-                    .await,
-                Err(ExecutionError::Identity)
-                    | Err(ExecutionError::Purchase(
-                        hellas_sdk::transact::PurchaseError::Identity
-                    ))
-            ));
-            assert_eq!(
-                std::fs::read(recover_path.as_path()).unwrap(),
-                recover_marker
-            );
-
-            let execute_path = path.with_nonce([2; 16]);
-            let mut execute_attempt =
-                ExecutionAttempt::open_paid(&execute_path, job.input(), PRICE)
-                    .await
-                    .unwrap();
-            execute_attempt.bind_target(target).unwrap();
-            let execute_marker = std::fs::read(execute_path.as_path()).unwrap();
-            let signer = ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap();
-            assert!(matches!(
-                execute(
-                    ExecutionSession::Paid(&mut session),
-                    job.input().clone(),
-                    ExecutionTerms::Paid { price: PRICE },
-                    &signer,
-                    ExecutionObservers::default(),
-                    Some(&mut execute_attempt),
-                )
-                .await,
-                Err(ExecutionError::Identity)
-                    | Err(ExecutionError::Purchase(
-                        hellas_sdk::transact::PurchaseError::Identity
-                    ))
-            ));
-            assert_eq!(
-                std::fs::read(execute_path.as_path()).unwrap(),
-                execute_marker
-            );
-
-            assert_eq!(
-                session
-                    .with_state(|state| state.proposal_nonce_high_water(hellas_kernel::Side::A))
-                    .await
-                    .unwrap(),
-                proposals_before
-            );
-            assert_eq!(case.approvals.0.lock().unwrap().len(), approvals_before);
-            session.shutdown().await;
-            case.endpoint.close().await;
-            case.provider.shutdown().await.unwrap();
-        })
-    });
-}
+use hellas_sdk::execution::{ExecutionError, ExecutionObservers, Executor, stop_on};
+use hellas_sdk::paid_client::PaidClientError;
+use hellas_sdk::paid_client::{SessionFundingOptions, SessionOpenMode};
 
 pub(super) fn job() -> hellas_sdk::job::Job {
     hellas_sdk::job::Job::fetch(
@@ -150,164 +16,88 @@ pub(super) fn job() -> hellas_sdk::job::Job {
     .unwrap()
 }
 
-fn paid_path<S>(
-    case: &PaidScenario<S>,
-    job: &hellas_sdk::job::Job,
-    label: &str,
-) -> hellas_sdk::transact::PaidAttemptPath {
-    let digest = Digest::hash(label.as_bytes());
-    let nonce = digest.as_bytes()[..16].try_into().unwrap();
-    hellas_sdk::transact::PaidAttemptPath::new(
-        &case.options.config,
-        case.options.provider,
-        case.owner.principal(),
-        job.digest(),
+fn command(case: &PaidScenario<()>, options: PaidWorkOptions, number: u32) -> Executor {
+    let mut executor = hellas_sdk::Backend::paid(
+        None,
+        options,
+        case.endpoint.clone(),
+        client_settlement(),
+        case.owner.clone(),
     )
-    .with_nonce(nonce)
+    .executor();
+    executor.attempt = std::num::NonZeroU32::new(number).unwrap();
+    executor
 }
 
 #[test]
-fn paid_attempt_reopens_after_input_is_purged() {
+fn accepted_fetch_resumes_without_replacing_the_job() {
     run(|runtime| {
         Box::pin(async move {
             let mut case = paid_fixture(runtime).await;
-            let upstream = case.upstream.clone();
             fund(&mut case).await;
             let job = job();
-            let job_root = case.root.path().join("caller-job");
-            job.save(&job_root).await.unwrap();
-            let identity_path = case.root.path().join("recovery.json");
-            std::fs::write(
-                &identity_path,
-                serde_json::to_vec(&(job.digest(), job.input().tracking_digest(), job.price()))
-                    .unwrap(),
-            )
-            .unwrap();
-            let path = paid_path(&case, &job, "purged-input");
-            let mut attempt = ExecutionAttempt::open_paid(&path, job.input(), PRICE)
-                .await
-                .unwrap();
-            let mut session = open_attempt(
-                &mut attempt,
-                job.input(),
-                case.options.clone(),
-                case.endpoint.clone(),
-                client_settlement(),
-                case.owner.clone(),
-                Default::default(),
-            )
-            .await
-            .unwrap();
-            let signer = ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap();
-            let (work, nonce) =
-                accept_paused(&mut session, &mut attempt, &job, &signer, &upstream).await;
-            session.shutdown().await;
-            drop(session);
-            drop(attempt);
-            drop(job);
-            std::fs::remove_dir_all(&job_root).unwrap();
-            assert!(!job_root.exists());
-
-            let (job, input, price): (Digest, Digest, u64) =
-                serde_json::from_slice(&std::fs::read(&identity_path).unwrap()).unwrap();
-            let missing = path.with_nonce([0xff; 16]);
-            assert!(
-                ExecutionAttempt::reopen_paid(&missing, job, input, price)
-                    .await
-                    .is_err()
-            );
-            assert!(!missing.as_path().exists());
-            assert!(
-                ExecutionAttempt::reopen_paid(&path, Digest::hash(b"other"), input, price)
-                    .await
-                    .is_err()
-            );
-            assert!(
-                ExecutionAttempt::reopen_paid(&path, job, input, price + 1)
-                    .await
-                    .is_err()
-            );
-            let mut attempt = ExecutionAttempt::reopen_paid(&path, job, input, price)
-                .await
-                .unwrap();
-            assert_eq!(attempt.inspect().unwrap().work, Some(work));
-            let mut session = PaidWorkSession::open(
-                capped(&case.options, 0),
-                case.endpoint.clone(),
-                client_settlement(),
-                case.owner.clone(),
-                SessionOpenMode::Retained,
-                SessionFundingOptions {
-                    on_quote: None,
-                    approval: None,
-                },
-            )
-            .await
-            .unwrap();
-            assert!(
-                session
-                    .with_state(|state| state.job_by_id(work).unwrap().prepared_input().is_empty())
-                    .await
-                    .unwrap()
-            );
-            let facts = ExecutionSession::Paid(&mut session)
-                .recover(&mut attempt)
-                .await
-                .unwrap();
-            assert_eq!(facts.work, Some(work));
-            assert_eq!(facts.acceptance, Acceptance::Accepted);
-            assert_eq!(facts.payment, Payment::Pending);
-            assert!(!facts.result_available);
-            assert_eq!(
-                session
-                    .with_state(|state| (
-                        state.proposal_nonce_high_water(hellas_kernel::Side::A),
-                        state.ledger(hellas_kernel::Side::A).credited_cumulative()
-                    ))
-                    .await
-                    .unwrap(),
-                (nonce, 0)
-            );
-            assert_eq!(case.approvals.0.lock().unwrap().len(), 1);
-            assert_eq!(upstream.calls(), 1);
-            let setup_id = session.setup_id();
-            session.shutdown().await;
-            drop(session);
-            sealing_while(
-                &mut case.devnet,
-                Duration::from_millis(100),
-                hellas_sdk::paid_client::settle_channel(
-                    &case.options,
-                    setup_id,
-                    case.owner.principal(),
-                    &client_settlement(),
-                ),
-            )
-            .await
-            .unwrap();
-            drop(attempt);
-            let mut attempt = ExecutionAttempt::reopen_paid(&path, job, input, price)
-                .await
-                .unwrap();
-            assert_eq!(
-                attempt.inspect().unwrap().payment,
-                Payment::Unpaid,
-                "the channel's close ended the job"
-            );
-            let facts = attempt
-                .settle_paid(&case.options, case.owner.principal(), &client_settlement())
-                .await
-                .unwrap();
-            assert_eq!(facts.work, Some(work));
-            assert_eq!(facts.payment, Payment::Unpaid);
-            assert!(!facts.result_available);
-            assert_eq!(case.approvals.0.lock().unwrap().len(), 1);
-            assert_eq!(upstream.calls(), 1);
-            upstream
-                .pause
-                .store(false, std::sync::atomic::Ordering::SeqCst);
+            let upstream = case.upstream.clone();
+            upstream.pause.store(true, SeqCst);
+            let (accepted, work) = tokio::sync::oneshot::channel();
+            let accepted = std::sync::Mutex::new(Some(accepted));
+            let run = || command(&case, capped(&case.options, 0), 1);
+            let id = {
+                let running = execute(
+                    run(),
+                    &job,
+                    ExecutionObservers {
+                        accepted: Some(Arc::new(move |proof| {
+                            accepted
+                                .lock()
+                                .unwrap()
+                                .take()
+                                .unwrap()
+                                .send(proof.commitment_id)
+                                .unwrap();
+                        })),
+                        ..Default::default()
+                    },
+                );
+                tokio::pin!(running);
+                tokio::select! {
+                    result = &mut running => panic!("request ended before interruption: {:?}", result.err()),
+                    (id, ()) = async { (work.await.unwrap(), upstream.started.notified().await) } => Digest::from_bytes(id),
+                }
+            };
+            upstream.pause.store(false, SeqCst);
             upstream.release.notify_one();
+            let retry = execute(run(), &job, Default::default()).await.unwrap();
+            assert_eq!(retry.work_id, id);
+            assert_eq!(case.approvals.0.lock().unwrap().len(), 1);
+            assert_eq!(upstream.calls(), 1);
+
+            // Only an explicit stop can charge without a transcript.
+            upstream.pause.store(true, SeqCst);
+            let started = upstream.started.clone();
+            let second = || command(&case, capped(&case.options, 0), 2);
+            let stopped = second()
+                .run(
+                    &case.options.context,
+                    &job,
+                    &ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap(),
+                    None,
+                    stop_on(async move { started.notified().await }),
+                    Default::default(),
+                    Box::new(|_| panic!("cancelled work delivered an answer")),
+                )
+                .await;
+            assert!(matches!(
+                stopped,
+                Err(ExecutionError::Stopped(
+                    hellas_sdk::execution::RequestStopped::Disconnected
+                ))
+            ));
             case.endpoint.close().await;
+            assert!(matches!(
+                execute(second(), &job, Default::default()).await,
+                Err(ExecutionError::Charged)
+            ));
+            assert_eq!(upstream.calls(), 2);
             case.provider.shutdown().await.unwrap();
             case.provider_content.close().await;
             case.relays.shutdown().await;
@@ -317,133 +107,45 @@ fn paid_attempt_reopens_after_input_is_purged() {
 }
 
 #[test]
-fn paid_output_survives_settlement_identity_failure_and_replays_offline() {
+fn signed_failure_frees_the_number_and_paid_output_replays_offline() {
     run(|runtime| {
         Box::pin(async move {
             let mut case = paid_fixture(runtime).await;
             fund(&mut case).await;
             let job = job();
-            let terms = ExecutionTerms::Paid { price: PRICE };
-            let paid_path = paid_path(&case, &job, "retained-paid");
-            let path = paid_path.as_path().to_path_buf();
-            let mut attempt = ExecutionAttempt::open_paid(&paid_path, job.input(), PRICE)
-                .await
-                .unwrap();
-            let mut session = open_attempt(
-                &mut attempt,
-                job.input(),
-                case.options.clone(),
-                case.endpoint.clone(),
-                client_settlement(),
-                case.owner.clone(),
+            case.upstream.fail.store(true, SeqCst);
+            let first = command(&case, case.options.clone(), 1);
+            let failed = execute(first, &job, Default::default()).await;
+            let Err(ExecutionError::Paid(PaidClientError::InvocationFailed { work_id, .. })) =
+                failed
+            else {
+                panic!("expected a signed failure, got {:?}", failed.err());
+            };
+            let retry = command(&case, case.options.clone(), 1);
+            let result = sealing_while(
+                &mut case.devnet,
+                PAID_JOB_SEAL_PERIOD,
+                execute(retry, &job, Default::default()),
+            )
+            .await
+            .unwrap();
+            assert_ne!(work_id, result.work_id);
+            let output = result.output.content_id().unwrap();
+            let channel = result.paid.unwrap().channel_id;
+            let setup_id = result.paid.unwrap().setup_id;
+            case.endpoint.close().await;
+            let approvals = case.approvals.0.lock().unwrap().len();
+            let replay = execute(
+                command(&case, case.options.clone(), 1),
+                &job,
                 Default::default(),
             )
             .await
             .unwrap();
-            let signer = ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap();
-            sealing_while(
-                &mut case.devnet,
-                PAID_JOB_SEAL_PERIOD,
-                execute(
-                    ExecutionSession::Paid(&mut session),
-                    job.input().clone(),
-                    terms,
-                    &signer,
-                    Default::default(),
-                    Some(&mut attempt),
-                ),
-            )
-            .await
-            .unwrap();
-            assert_eq!(attempt.inspect().unwrap().payment, Payment::Paid);
-            let paid_marker = std::fs::read(&path).unwrap();
-            let result = attempt.retained_paid_result().unwrap().unwrap();
-            let output = result.output.content_id().unwrap();
-            let channel = result.paid.unwrap().channel_id;
-            let setup_id = result.paid.unwrap().setup_id;
-            attempt.reported().unwrap();
-            session.shutdown().await;
-            drop(session);
-            // An actual settlement error must not take already-paid output away.
-            let wrong_delegate =
-                hellas_kernel::Secp256k1Signer::from_secret_scalar([0x7d; 32]).unwrap();
-            assert!(matches!(
-                hellas_sdk::paid_client::settle_channel(
-                    &case.options,
-                    setup_id,
-                    case.owner.principal(),
-                    &wrong_delegate,
-                )
-                .await,
-                Err(PaidClientError::InputMismatch("client settlement identity"))
-            ));
-            drop(attempt);
-            case.endpoint.close().await;
-            let approvals = case.approvals.0.lock().unwrap().len();
-            let mut attempt = ExecutionAttempt::open_existing_paid(&paid_path, job.input(), PRICE)
-                .await
-                .unwrap();
-            let replay = attempt.retained_paid_result().unwrap().unwrap();
             assert_eq!(replay.output.content_id().unwrap(), output);
             let paid = replay.paid.unwrap();
             assert_eq!((paid.channel_id, paid.setup_id), (channel, setup_id));
-            attempt.reported().unwrap();
-            assert_eq!(case.approvals.0.lock().unwrap().len(), approvals);
-            let result_path = path
-                .parent()
-                .unwrap()
-                .join(".hellas-execution")
-                .join(format!(
-                    "{}.result",
-                    hex::encode(
-                        Digest::hash(path.file_name().unwrap().as_encoded_bytes()).as_bytes()
-                    ),
-                ));
-            let interrupted = result_path.with_file_name(format!(
-                ".{}.interrupted.writing",
-                result_path.file_name().unwrap().to_str().unwrap()
-            ));
-            std::fs::write(&interrupted, b"partial private output").unwrap();
-            let other_result = result_path.with_file_name("another-attempt.result");
-            std::fs::write(&other_result, b"another attempt's output").unwrap();
-            let identity = (job.digest(), job.input().tracking_digest(), job.price());
-            drop(job);
-            attempt.purge_result().unwrap();
-            attempt.purge_result().unwrap();
-            assert!(!result_path.exists());
-            assert!(!interrupted.exists());
-            assert!(other_result.exists());
-            assert_eq!(std::fs::read(&path).unwrap(), paid_marker);
-            drop(attempt);
-            let attempt =
-                ExecutionAttempt::reopen_paid(&paid_path, identity.0, identity.1, identity.2)
-                    .await
-                    .unwrap();
-            let facts = attempt.inspect().unwrap();
-            assert_eq!(facts.payment, Payment::Paid);
-            assert!(facts.reported);
-            assert!(!facts.result_available);
-            assert!(matches!(
-                attempt.retained_paid_result(),
-                Err(ExecutionError::ResultUnavailable)
-            ));
-            drop(attempt);
-            // A crash can leave a paid marker and output without a completion receipt.
-            std::fs::remove_file(result_path.with_extension("receipt")).unwrap();
-            std::fs::write(&result_path, b"orphan private output").unwrap();
-            let mut attempt =
-                ExecutionAttempt::reopen_paid(&paid_path, identity.0, identity.1, identity.2)
-                    .await
-                    .unwrap();
-            attempt.purge_result().unwrap();
-            assert!(!result_path.exists());
-            let facts = attempt.inspect().unwrap();
-            assert_eq!(facts.payment, Payment::Paid);
-            assert!(!facts.reported);
-            assert!(matches!(
-                attempt.retained_paid_result(),
-                Err(ExecutionError::ResultUnavailable)
-            ));
+            assert_eq!(replay.transcript, result.transcript);
             assert_eq!(case.approvals.0.lock().unwrap().len(), approvals);
             case.provider.shutdown().await.unwrap();
             case.relays.shutdown().await;
@@ -452,7 +154,7 @@ fn paid_output_survives_settlement_identity_failure_and_replays_offline() {
     });
 }
 
-// Establish fixture funding separately from the tracked attempts under test.
+// Establish fixture funding separately from the numbered requests.
 // The SDK owns bounded funding retries on the original connection.
 async fn fund(case: &mut PaidScenario<()>) {
     let mut session = include_submissions(
@@ -471,35 +173,26 @@ async fn fund(case: &mut PaidScenario<()>) {
     session.shutdown().await;
 }
 
-/// The command lifecycle through the paid backend: an attempt that fails
-/// before spending stays unbound and the same attempt then succeeds; a
-/// rerun delivers the retained result without proposing again; and a
-/// settlement that cannot finalize still ends at the command deadline,
-/// after delivery and its report.
+/// Preflight failure permits another try. Settlement can time out after delivery.
 #[test]
-fn executor_retries_unspent_attempts_replays_and_bounds_settlement() {
-    use hellas_sdk::execution::{Executor, stop_on};
+fn executor_retries_after_preflight_replays_and_bounds_settlement() {
     run(|runtime| {
         Box::pin(async move {
             let mut case = paid_fixture(runtime).await;
             let job = job();
-            let path = paid_path(&case, &job, "executor");
             let signer = ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap();
             let delivered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let executor = |attempt, options, settle| Executor {
-                backend: hellas_sdk::Backend::paid(
+            let executor = |options, settle| {
+                let mut executor = hellas_sdk::Backend::paid(
                     None,
                     options,
                     case.endpoint.clone(),
                     client_settlement(),
                     case.owner.clone(),
-                ),
-                funding: SessionFundingOptions {
-                    on_quote: None,
-                    approval: None,
-                },
-                attempt: Some(attempt),
-                settle,
+                )
+                .executor();
+                executor.settle = settle;
+                executor
             };
             let deliver = || -> hellas_sdk::execution::Delivery<'static> {
                 let delivered = delivered.clone();
@@ -509,15 +202,12 @@ fn executor_retries_unspent_attempts_replays_and_bounds_settlement() {
                 })
             };
             let context = hellas_channel::test_support::context();
-            let attempt = ExecutionAttempt::open_paid(&path, job.input(), PRICE)
-                .await
-                .unwrap();
             let pinned = job
                 .clone()
                 .with_requirements(job.assurance(), None, Some(vec![[0xab; 32].into()]))
                 .unwrap();
-            let reject_pins = async |attempt| {
-                let result = executor(attempt, case.options.clone(), false)
+            let reject_pins = async || {
+                let result = executor(case.options.clone(), false)
                     .run(
                         &context,
                         &pinned,
@@ -533,27 +223,20 @@ fn executor_retries_unspent_attempts_replays_and_bounds_settlement() {
                     Err(ExecutionError::Paid(PaidClientError::Client(_)))
                 ));
             };
-            reject_pins(attempt).await;
+            reject_pins().await;
             // A quote obtained under looser requirements cannot authorize funding.
-            let cached = hellas_sdk::execution::open_paid_session(
+            let cached = hellas_sdk::daemon::testing::open_quoted(
                 case.options.clone(),
                 case.endpoint.clone(),
                 client_settlement(),
                 case.owner.clone(),
-                SessionFundingOptions::default(),
-                hellas_sdk::execution::PaidOpen::Job(&pinned, Some(&case.quote)),
-                None,
+                &pinned,
+                &case.quote,
             )
             .await;
-            assert!(matches!(
-                cached,
-                Err(ExecutionError::Paid(PaidClientError::Client(_)))
-            ));
+            assert!(matches!(cached, Err(PaidClientError::Client(_))));
             assert!(case.approvals.0.lock().unwrap().is_empty());
-            let attempt = ExecutionAttempt::open_existing_paid(&path, job.input(), PRICE)
-                .await
-                .unwrap();
-            let refused = executor(attempt, capped(&case.options, 0), false)
+            let refused = executor(capped(&case.options, 0), false)
                 .run(
                     &context,
                     &job,
@@ -570,14 +253,10 @@ fn executor_retries_unspent_attempts_replays_and_bounds_settlement() {
                     hellas_channel::model::acceptance::TermsRefusal::Funding { .. }
                 )))
             ));
-            let attempt = ExecutionAttempt::open_existing_paid(&path, job.input(), PRICE)
-                .await
-                .unwrap();
-            assert!(!attempt.inspect().unwrap().target_bound);
             let completed = sealing_while(
                 &mut case.devnet,
                 PAID_JOB_SEAL_PERIOD,
-                Box::pin(executor(attempt, case.options.clone(), false).run(
+                Box::pin(executor(case.options.clone(), false).run(
                     &context,
                     &job,
                     &signer,
@@ -589,47 +268,11 @@ fn executor_retries_unspent_attempts_replays_and_bounds_settlement() {
             )
             .await
             .unwrap();
-            assert!(completed.live.is_some());
-            let attempt = ExecutionAttempt::open_existing_paid(&path, job.input(), PRICE)
-                .await
-                .unwrap();
-            assert_eq!(attempt.inspect().unwrap().payment, Payment::Paid);
-            assert!(attempt.inspect().unwrap().reported);
-            reject_pins(attempt).await;
-            // Another job on this provider cannot be answered with these bytes.
-            let mut input = job.input().clone();
-            let hellas_sdk::job::JobInput::Fetch { request, .. } = &mut input else {
-                panic!("a Fetch job");
-            };
-            *request = String::from_utf8(BODY.to_vec())
-                .unwrap()
-                .replace("4096", "4095")
-                .into();
-            for (price, input) in [(PRICE, input), (PRICE + 1, job.input().clone())] {
-                let other = hellas_sdk::job::Job::from_input(price, input).unwrap();
-                let attempt = ExecutionAttempt::open_existing_paid(&path, job.input(), PRICE)
-                    .await
-                    .unwrap();
-                let result = executor(attempt, case.options.clone(), false)
-                    .run(
-                        &context,
-                        &other,
-                        &signer,
-                        None,
-                        stop_on(std::future::pending()),
-                        Default::default(),
-                        deliver(),
-                    )
-                    .await;
-                assert!(matches!(result, Err(ExecutionError::Identity)));
-            }
+            reject_pins().await;
             assert_eq!(delivered.load(std::sync::atomic::Ordering::SeqCst), 1);
-            let attempt = ExecutionAttempt::open_existing_paid(&path, job.input(), PRICE)
-                .await
-                .unwrap();
             // Nothing is sealed while settling: finality never arrives.
             let deadline = context.current() + Duration::from_secs(3);
-            let replayed = executor(attempt, case.options.clone(), true)
+            let replayed = executor(case.options.clone(), true)
                 .run(
                     &context,
                     &job,
@@ -648,10 +291,14 @@ fn executor_retries_unspent_attempts_replays_and_bounds_settlement() {
             ));
             assert!(context.current() < deadline + Duration::from_secs(1));
             assert_eq!(delivered.load(std::sync::atomic::Ordering::SeqCst), 2);
-            let attempt = ExecutionAttempt::open_existing_paid(&path, job.input(), PRICE)
-                .await
-                .unwrap();
-            assert_eq!(attempt.inspect().unwrap().work, Some(completed.work_id));
+            let replay = execute(
+                executor(case.options.clone(), false),
+                &job,
+                Default::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(replay.work_id, completed.work_id);
             case.endpoint.close().await;
             case.provider.shutdown().await.unwrap();
             case.relays.shutdown().await;
@@ -661,723 +308,74 @@ fn executor_retries_unspent_attempts_replays_and_bounds_settlement() {
 }
 
 #[test]
-fn tracked_attempts_reuse_retained_policy_with_zero_funding_cap() {
+fn numbered_requests_reuse_retained_policy_with_zero_funding_cap() {
     run(|runtime| {
         Box::pin(async move {
             let mut case = paid_fixture(runtime).await;
             let job = job();
-            let terms = ExecutionTerms::Paid { price: PRICE };
             let gate = Arc::new(RetryFunding::default());
-            let mut mismatch = ExecutionAttempt::open_paid(
-                &paid_path(&case, &job, "target-mismatch"),
-                job.input(),
-                PRICE,
-            )
-            .await
-            .unwrap();
-            mismatch
-                .bind_target(hellas_sdk::execution::ExecutionTarget {
-                    network: case.options.config.network(),
-                    provider: case.options.provider,
-                })
-                .unwrap();
-            let mut elsewhere = case.options.clone();
-            elsewhere.provider.node = iroh::SecretKey::from_bytes(&[0x77; 32]).public();
-            assert!(matches!(
-                open_attempt(
-                    &mut mismatch,
-                    job.input(),
-                    capped(&elsewhere, CLIENT_FUNDING),
-                    case.endpoint.clone(),
-                    client_settlement(),
-                    case.owner.clone(),
-                    SessionFundingOptions {
-                        on_quote: None,
-                        approval: Some(gate.clone())
-                    }
-                )
-                .await,
-                Err(ExecutionError::Identity)
-            ));
-            assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-            drop(mismatch);
-            let unfunded_path = paid_path(&case, &job, "unfunded");
-            let mut unfunded = ExecutionAttempt::open_paid(&unfunded_path, job.input(), PRICE)
-                .await
-                .unwrap();
-            assert!(matches!(
-                open_attempt(
-                    &mut unfunded,
-                    job.input(),
-                    capped(&case.options, 0),
-                    case.endpoint.clone(),
-                    client_settlement(),
-                    case.owner.clone(),
-                    SessionFundingOptions {
-                        on_quote: None,
-                        approval: None
-                    },
-                )
-                .await,
-                Err(ExecutionError::Paid(PaidClientError::TermsRefused(
-                    hellas_channel::model::acceptance::TermsRefusal::Funding { .. }
-                )))
-            ));
+            let mut denied = command(&case, capped(&case.options, CLIENT_FUNDING), 1);
+            denied.funding.approval = Some(gate.clone());
+            assert!(execute(denied, &job, Default::default()).await.is_err());
             assert!(case.approvals.0.lock().unwrap().is_empty());
-            assert!(!unfunded.inspect().unwrap().target_bound);
-            assert!(
-                open_attempt(
-                    &mut unfunded,
-                    job.input(),
-                    capped(&case.options, CLIENT_FUNDING),
-                    case.endpoint.clone(),
-                    client_settlement(),
-                    case.owner.clone(),
-                    SessionFundingOptions {
-                        on_quote: None,
-                        approval: Some(gate.clone())
-                    }
-                )
-                .await
-                .is_err()
-            );
-            assert!(!unfunded.inspect().unwrap().target_bound);
-            assert!(case.approvals.0.lock().unwrap().is_empty());
-            assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-            gate.allow.store(true, std::sync::atomic::Ordering::SeqCst);
-            drop(unfunded);
-            // Correcting a non-spending preflight failure on this same marker
-            // can still open a fresh funded channel, including after restart.
-            let mut unfunded =
-                ExecutionAttempt::open_existing_paid(&unfunded_path, job.input(), PRICE)
-                    .await
-                    .unwrap();
-            let mut funded = sealing_while(
-                &mut case.devnet,
-                Duration::from_millis(100),
-                open_attempt(
-                    &mut unfunded,
-                    job.input(),
-                    capped(&case.options, CLIENT_FUNDING),
-                    case.endpoint.clone(),
-                    client_settlement(),
-                    case.owner.clone(),
-                    SessionFundingOptions {
-                        on_quote: None,
-                        approval: Some(gate.clone()),
-                    },
-                ),
-            )
-            .await
-            .unwrap();
-            assert!(unfunded.inspect().unwrap().target_bound);
-            assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
-            funded.shutdown().await;
-            drop(funded);
-            drop(unfunded);
-            let signer = ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap();
-            let mut setup_id = None;
-            for n in 0..2 {
-                let attempt_path = paid_path(&case, &job, &format!("tracked-{n}"));
-                let lost_path = paid_path(&case, &job, &format!("result-never-saved-{n}"));
-                let mut attempt = ExecutionAttempt::open_paid(&attempt_path, job.input(), PRICE)
-                    .await
-                    .unwrap();
-                let mut session = open_attempt(
-                    &mut attempt,
-                    job.input(),
-                    capped(&case.options, if n == 0 { CLIENT_FUNDING } else { 0 }),
-                    case.endpoint.clone(),
-                    client_settlement(),
-                    case.owner.clone(),
-                    SessionFundingOptions {
-                        on_quote: None,
-                        approval: None,
-                    },
+            assert_eq!(gate.calls.load(SeqCst), 1);
+            gate.allow.store(true, SeqCst);
+            let mut setup = None;
+            for n in 1..=2 {
+                let mut buy = command(
+                    &case,
+                    capped(&case.options, if n == 1 { CLIENT_FUNDING } else { 0 }),
+                    n,
+                );
+                buy.funding.approval = Some(gate.clone());
+                let completed = sealing_while(
+                    &mut case.devnet,
+                    PAID_JOB_SEAL_PERIOD,
+                    execute(buy, &job, Default::default()),
                 )
                 .await
                 .unwrap();
-                assert_eq!(
-                    *setup_id.get_or_insert(session.setup_id()),
-                    session.setup_id()
-                );
-                let result = execute(
-                    ExecutionSession::Paid(&mut session),
-                    job.input().clone(),
-                    terms,
-                    &signer,
-                    Default::default(),
-                    Some(&mut attempt),
-                )
-                .await
-                .unwrap();
-                let Some(ExecutionResult::Paid {
-                    credited_cumulative,
-                    ..
-                }) = result.live
-                else {
-                    panic!("paid result");
-                };
-                assert_eq!(credited_cumulative, PRICE * (n + 1));
-                assert_eq!(attempt.inspect().unwrap().payment, Payment::Paid);
-                assert!(
-                    session
-                        .with_state(|state| state.terminal_by_id(result.work_id).is_some())
-                        .await
-                        .unwrap()
-                );
-                // The same purchase, by a caller that died before saving its result.
-                std::fs::copy(attempt_path.as_path(), lost_path.as_path()).unwrap();
-                let mut lost = ExecutionAttempt::open_existing_paid(&lost_path, job.input(), PRICE)
-                    .await
-                    .unwrap();
-                let facts = ExecutionSession::Paid(&mut session)
-                    .recover(&mut lost)
-                    .await
-                    .unwrap();
-                assert_eq!(facts.work, Some(result.work_id));
-                assert_eq!(facts.payment, Payment::Paid);
-                assert!(!facts.result_available);
-                assert_eq!(
-                    session
-                        .with_state(|state| state
-                            .ledger(hellas_kernel::Side::A)
-                            .credited_cumulative())
-                        .await
-                        .unwrap(),
-                    PRICE * (n + 1)
-                );
+                let result = completed.paid.unwrap();
+                assert_eq!(*setup.get_or_insert(result.setup_id), result.setup_id);
+                assert_eq!(result.price, PRICE);
+                assert_eq!(gate.calls.load(SeqCst), 2);
                 assert_eq!(case.approvals.0.lock().unwrap().len(), 1);
-                session.shutdown().await;
             }
-            // Selection must validate the job against this channel's signed policy.
-            let wrong = other_contract_job();
-            let mut attempt = ExecutionAttempt::open_paid(
-                &paid_path(&case, &wrong, "wrong-policy"),
-                wrong.input(),
-                PRICE,
-            )
-            .await
-            .unwrap();
             assert!(
-                open_attempt(
-                    &mut attempt,
-                    wrong.input(),
-                    capped(&case.options, 0),
-                    case.endpoint.clone(),
-                    client_settlement(),
-                    case.owner.clone(),
-                    SessionFundingOptions {
-                        on_quote: None,
-                        approval: None
-                    },
+                execute(
+                    command(&case, capped(&case.options, 0), 1),
+                    &other_contract_job(),
+                    Default::default()
                 )
                 .await
                 .is_err()
             );
-            assert!(!attempt.inspect().unwrap().target_bound);
-            drop(attempt);
-            // Retained selection does not require a fresh quote from the provider.
-            let offline_path = paid_path(&case, &job, "provider-offline");
             case.provider.shutdown().await.unwrap();
             case.provider_content.close().await;
-            let mut attempt = ExecutionAttempt::open_paid(&offline_path, job.input(), PRICE)
-                .await
-                .unwrap();
-            let mut session = open_attempt(
-                &mut attempt,
-                job.input(),
+            let mut session = PaidWorkSession::open(
                 capped(&case.options, 0),
                 case.endpoint.clone(),
                 client_settlement(),
                 case.owner.clone(),
-                SessionFundingOptions {
-                    on_quote: None,
-                    approval: None,
-                },
-            )
-            .await
-            .unwrap();
-            assert_eq!(Some(session.setup_id()), setup_id);
-            assert_eq!(case.approvals.0.lock().unwrap().len(), 1);
-            session.shutdown().await;
-            case.endpoint.close().await;
-            case.relays.shutdown().await;
-            case.devnet.shutdown().await;
-        })
-    });
-}
-
-#[test]
-fn tracked_recovery_reports_how_far_its_own_proposal_came() {
-    run(|runtime| {
-        Box::pin(async move {
-            let mut case = paid_fixture(runtime).await;
-            let upstream = case.upstream.clone();
-            fund(&mut case).await;
-            let job = job();
-            let terms = ExecutionTerms::Paid { price: PRICE };
-            let interrupted_path = paid_path(&case, &job, "interrupted");
-            let path = interrupted_path.as_path().to_path_buf();
-            let mut attempt = ExecutionAttempt::open_paid(&interrupted_path, job.input(), PRICE)
-                .await
-                .unwrap();
-            let mut session = open_attempt(
-                &mut attempt,
-                job.input(),
-                case.options.clone(),
-                case.endpoint.clone(),
-                client_settlement(),
-                case.owner.clone(),
+                SessionOpenMode::Job(&job),
                 SessionFundingOptions::default(),
             )
             .await
             .unwrap();
-            let signer = ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap();
-            let (work, nonce) =
-                accept_paused(&mut session, &mut attempt, &job, &signer, &upstream).await;
-            session.shutdown().await;
-            drop(session);
-            drop(attempt);
-            let mut attempt =
-                ExecutionAttempt::open_existing_paid(&interrupted_path, job.input(), PRICE)
-                    .await
-                    .unwrap();
-            let mut session = open_attempt(
-                &mut attempt,
-                job.input(),
-                capped(&case.options, 0),
-                case.endpoint.clone(),
-                client_settlement(),
-                case.owner.clone(),
-                SessionFundingOptions {
-                    on_quote: None,
-                    approval: None,
-                },
-            )
-            .await
-            .unwrap();
-            assert!(
-                session
-                    .with_state(|state| state.job_by_id(work).unwrap().prepared_input().is_empty())
-                    .await
-                    .unwrap(),
-                "after a restart the channel no longer has the job's input"
-            );
-            // A nonce the channel never used: the proposal did not leave.
-            let saved: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            let mut pending = saved.clone();
-            pending["proposal"]["nonce"] = serde_json::json!(nonce + 1);
-            let pending_path = paid_path(&case, &job, "not-proposed");
-            write_marker(pending_path.as_path(), &pending);
-            let mut pending_attempt =
-                ExecutionAttempt::open_existing_paid(&pending_path, job.input(), PRICE)
-                    .await
-                    .unwrap();
-            assert_pending(&mut session, &mut pending_attempt, &job, &signer).await;
-            drop(pending_attempt);
-            let facts = ExecutionSession::Paid(&mut session)
-                .recover(&mut attempt)
-                .await
-                .unwrap();
-            assert_eq!(facts.work, Some(work));
-            assert_eq!(facts.acceptance, Acceptance::Accepted);
-            assert_eq!(facts.terminal, Terminal::Unknown);
-            assert_eq!(facts.payment, Payment::Pending);
-            assert!(!facts.result_available);
-            assert!(matches!(
-                execute(
-                    ExecutionSession::Paid(&mut session),
-                    job.input().clone(),
-                    terms,
-                    &signer,
-                    Default::default(),
-                    Some(&mut attempt),
-                )
-                .await,
-                Err(ExecutionError::RecoveryRequired)
-            ));
+            assert_eq!(Some(session.setup_id()), setup);
             assert_eq!(
                 session
-                    .with_state(|state| (
-                        state.proposal_nonce_high_water(hellas_kernel::Side::A),
-                        state.ledger(hellas_kernel::Side::A).credited_cumulative()
-                    ))
+                    .with_state(|state| state.ledger(hellas_kernel::Side::A).credited_cumulative())
                     .await
                     .unwrap(),
-                (nonce, 0)
+                2 * PRICE
             );
-            assert_eq!(upstream.calls(), 1);
-            assert_eq!(case.approvals.0.lock().unwrap().len(), 1);
-            let setup_id = session.setup_id();
-            session.shutdown().await;
-            drop(session);
-            drop(attempt);
-            // A client signature alone does not establish provider acceptance.
-            let (unsigned, request_commitment) =
-                record_unsigned_proposal(&case, &job, &signer, setup_id, nonce + 1).await;
-            pending["proposal"]["request_commitment"] =
-                serde_json::json!(request_commitment.as_bytes());
-            let unsigned_path = paid_path(&case, &job, "unsigned");
-            write_marker(unsigned_path.as_path(), &pending);
-            let mut attempt =
-                ExecutionAttempt::open_existing_paid(&unsigned_path, job.input(), PRICE)
-                    .await
-                    .unwrap();
-            let mut session = open_attempt(
-                &mut attempt,
-                job.input(),
-                capped(&case.options, 0),
-                case.endpoint.clone(),
-                client_settlement(),
-                case.owner.clone(),
-                SessionFundingOptions {
-                    on_quote: None,
-                    approval: None,
-                },
-            )
-            .await
-            .unwrap();
-            assert!(
-                session
-                    .with_state(|state| state
-                        .job_by_id(unsigned)
-                        .unwrap()
-                        .provider_signature()
-                        .is_none())
-                    .await
-                    .unwrap()
-            );
-            assert_pending(&mut session, &mut attempt, &job, &signer).await;
-            assert_eq!(
-                session
-                    .with_state(|state| (
-                        state.proposal_nonce_high_water(hellas_kernel::Side::A),
-                        state.ledger(hellas_kernel::Side::A).credited_cumulative()
-                    ))
-                    .await
-                    .unwrap(),
-                (nonce + 1, 0)
-            );
-            assert_eq!(upstream.calls(), 1);
-            assert_eq!(case.approvals.0.lock().unwrap().len(), 1);
-            upstream
-                .pause
-                .store(false, std::sync::atomic::Ordering::SeqCst);
-            upstream.release.notify_one();
             session.shutdown().await;
             case.endpoint.close().await;
-            case.provider.shutdown().await.unwrap();
-            case.provider_content.close().await;
             case.relays.shutdown().await;
             case.devnet.shutdown().await;
         })
     });
-}
-
-fn write_marker(path: &std::path::Path, record: &serde_json::Value) {
-    hellas_private::write_atomically(path, ".writing", &serde_json::to_vec(record).unwrap())
-        .unwrap();
-}
-
-async fn assert_pending(
-    session: &mut PaidWorkSession,
-    attempt: &mut ExecutionAttempt,
-    job: &hellas_sdk::job::Job,
-    signer: &ProducerSigningKey,
-) {
-    let facts = ExecutionSession::Paid(session)
-        .recover(attempt)
-        .await
-        .unwrap();
-    assert_eq!(facts.work, None);
-    assert_eq!(facts.acceptance, Acceptance::Unknown);
-    assert_eq!(facts.terminal, Terminal::Unknown);
-    assert_eq!(facts.payment, Payment::Pending);
-    assert!(!facts.result_available);
-    assert!(matches!(
-        execute(
-            ExecutionSession::Paid(session),
-            job.input().clone(),
-            ExecutionTerms::Paid { price: PRICE },
-            signer,
-            Default::default(),
-            Some(attempt),
-        )
-        .await,
-        Err(ExecutionError::RecoveryRequired)
-    ));
-}
-
-async fn record_unsigned_proposal(
-    case: &PaidScenario<()>,
-    job: &hellas_sdk::job::Job,
-    signer: &ProducerSigningKey,
-    setup_id: hellas_channel::model::bundle::SetupId,
-    nonce: u64,
-) -> (Digest, Digest) {
-    use hellas_channel::work_store::ChannelRecord;
-    let mut channel = claim(&case.options, setup_id).await.unwrap();
-    let setups = case.options.config.setups(hellas_kernel::Side::A);
-    let descriptor = setups.get(setup_id).await.unwrap().unwrap();
-    let descriptor = descriptor.descriptor().clone();
-    let input = job
-        .prepare(
-            signer,
-            job.purchase_nonce(descriptor.channel().id(), nonce),
-            hellas_auth::PublicKey::Secp256k1(
-                descriptor
-                    .channel()
-                    .signer(hellas_kernel::Side::B)
-                    .to_bytes(),
-            ),
-            descriptor.invocation_policy(),
-        )
-        .unwrap();
-    let (height, payload) = channel.state().cursor();
-    let authorization = hellas_channel::job::propose(
-        descriptor.channel(),
-        hellas_kernel::Side::B,
-        descriptor.invocation_policy(),
-        descriptor.fixed_price(),
-        &input,
-        nonce,
-        hellas_kernel::WorkAnchor {
-            height: hellas_kernel::BlockHeight::new(height),
-            payload: hellas_kernel::PayloadHash::from_bytes(payload),
-        },
-    )
-    .unwrap();
-    let work = hellas_channel::model::work::work_id(descriptor.channel(), &authorization);
-    channel
-        .commit(
-            ChannelRecord::JobProposed {
-                authorization,
-                client_signature: client_settlement().sign(
-                    descriptor
-                        .channel()
-                        .job_consent(work, hellas_kernel::Side::A),
-                ),
-                prepared_input: input.canonical_bytes().unwrap().into(),
-            },
-            &hellas_kernel::Secp256k1Verifier::new(),
-        )
-        .await
-        .unwrap();
-    (work, authorization.request_commitment)
-}
-
-async fn accept_paused(
-    session: &mut PaidWorkSession,
-    attempt: &mut ExecutionAttempt,
-    job: &hellas_sdk::job::Job,
-    signer: &ProducerSigningKey,
-    upstream: &PausedFetch,
-) -> (Digest, u64) {
-    upstream
-        .pause
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    let accepted = Arc::new(tokio::sync::Notify::new());
-    let signal = accepted.clone();
-    {
-        let running = execute(
-            ExecutionSession::Paid(session),
-            job.input().clone(),
-            ExecutionTerms::Paid { price: PRICE },
-            signer,
-            ExecutionObservers {
-                accepted: Some(Arc::new(move |_| signal.notify_one())),
-                ..Default::default()
-            },
-            Some(attempt),
-        );
-        tokio::pin!(running);
-        tokio::select! {
-            result = &mut running => panic!("request ended before interruption: {:?}", result.err()),
-            () = async { accepted.notified().await; upstream.started.notified().await; } => {},
-        }
-    }
-    session
-        .with_state(|state| {
-            let job = state.jobs().next().unwrap();
-            assert!(job.provider_signature().is_some());
-            assert!(!job.prepared_input().is_empty());
-            assert_eq!(
-                state.ledger(hellas_kernel::Side::A).credited_cumulative(),
-                0
-            );
-            (job.work_id(), job.authorization().proposal_nonce)
-        })
-        .await
-        .unwrap()
-}
-
-/// Identical jobs are the hard case: only the attempt binding differs, so
-/// recovery that matched on the job input alone would wrongly attach.
-#[test]
-fn an_attempt_whose_nonce_went_to_an_identical_job_was_never_accepted() {
-    run(reused_nonce_scenario);
-}
-
-fn reused_nonce_scenario(
-    runtime: commonware_runtime::tokio::Context,
-) -> impl std::future::Future<Output = ()> {
-    Box::pin(async move {
-        let mut case = paid_fixture(runtime).await;
-        let upstream = case.upstream.clone();
-        fund(&mut case).await;
-        let first = job();
-        let terms = ExecutionTerms::Paid { price: PRICE };
-        let first_paid_path = paid_path(&case, &first, "before-proposal");
-        let first_path = first_paid_path.as_path().to_path_buf();
-        let mut first_attempt = ExecutionAttempt::open_paid(&first_paid_path, first.input(), PRICE)
-            .await
-            .unwrap();
-        let mut session = open_attempt(
-            &mut first_attempt,
-            first.input(),
-            capped(&case.options, 0),
-            case.endpoint.clone(),
-            client_settlement(),
-            case.owner.clone(),
-            SessionFundingOptions {
-                on_quote: None,
-                approval: None,
-            },
-        )
-        .await
-        .unwrap();
-        // Suspending readiness stops public execution after its durable nonce
-        // intent but before JobProposed: the pre-proposal crash prefix.
-        session.shutdown().await;
-        let signer = ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap();
-        assert!(
-            execute(
-                ExecutionSession::Paid(&mut session),
-                first.input().clone(),
-                terms,
-                &signer,
-                Default::default(),
-                Some(&mut first_attempt)
-            )
-            .await
-            .is_err()
-        );
-        let first_record: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&first_path).unwrap()).unwrap();
-        assert_eq!(first_record["proposal"]["nonce"], 1);
-        assert_eq!(
-            session
-                .with_state(|state| (
-                    state.proposal_nonce_high_water(hellas_kernel::Side::A),
-                    state.jobs().len()
-                ))
-                .await
-                .unwrap(),
-            (0, 0)
-        );
-        drop(session);
-        drop(first_attempt);
-        // A deliberate later attempt uses the still-free channel nonce.
-        let second = job();
-        let second_paid_path = paid_path(&case, &second, "later-attempt");
-        let mut second_attempt =
-            ExecutionAttempt::open_paid(&second_paid_path, second.input(), PRICE)
-                .await
-                .unwrap();
-        let mut session = open_attempt(
-            &mut second_attempt,
-            second.input(),
-            capped(&case.options, 0),
-            case.endpoint.clone(),
-            client_settlement(),
-            case.owner.clone(),
-            SessionFundingOptions {
-                on_quote: None,
-                approval: None,
-            },
-        )
-        .await
-        .unwrap();
-        let (work, nonce) = accept_paused(
-            &mut session,
-            &mut second_attempt,
-            &second,
-            &signer,
-            &upstream,
-        )
-        .await;
-        assert_eq!(nonce, 1);
-        let second_record: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(second_paid_path.as_path()).unwrap()).unwrap();
-        assert_ne!(
-            first_record["attempt_nonce"],
-            second_record["attempt_nonce"]
-        );
-        assert_ne!(
-            first_record["proposal"]["request_commitment"],
-            second_record["proposal"]["request_commitment"]
-        );
-        session.shutdown().await;
-        drop(session);
-        drop(second_attempt);
-        let mut first_attempt =
-            ExecutionAttempt::open_existing_paid(&first_paid_path, first.input(), PRICE)
-                .await
-                .unwrap();
-        let mut session = open_attempt(
-            &mut first_attempt,
-            first.input(),
-            capped(&case.options, 0),
-            case.endpoint.clone(),
-            client_settlement(),
-            case.owner.clone(),
-            SessionFundingOptions {
-                on_quote: None,
-                approval: None,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(
-            session
-                .with_state(|state| state.job_by_id(work).unwrap().prepared_input().is_empty())
-                .await
-                .unwrap()
-        );
-        let facts = ExecutionSession::Paid(&mut session)
-            .recover(&mut first_attempt)
-            .await
-            .unwrap();
-        assert_eq!(
-            (facts.work, facts.acceptance, facts.payment),
-            (None, Acceptance::Rejected, Payment::Unpaid),
-            "another attempt's acceptance must not attach to the abandoned nonce"
-        );
-        assert_eq!(
-            session
-                .with_state(|state| (
-                    state.proposal_nonce_high_water(hellas_kernel::Side::A),
-                    state.ledger(hellas_kernel::Side::A).credited_cumulative()
-                ))
-                .await
-                .unwrap(),
-            (1, 0)
-        );
-        assert_eq!(upstream.calls(), 1);
-        assert_eq!(case.approvals.0.lock().unwrap().len(), 1);
-        upstream
-            .pause
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        upstream.release.notify_one();
-        session.shutdown().await;
-        case.endpoint.close().await;
-        case.provider.shutdown().await.unwrap();
-        case.provider_content.close().await;
-        case.relays.shutdown().await;
-        case.devnet.shutdown().await;
-    })
 }
 
 #[derive(Default)]

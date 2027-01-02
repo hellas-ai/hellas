@@ -1,44 +1,100 @@
-//! One job on one target: open it, run the one lifecycle, close. A command
-//! runs one; a gateway runs one per request.
+//! Run one command on one target, holding its request through settlement.
 use super::{
-    AttemptError, Completed, Controls, Delivery, ExecutionAttempt, ExecutionError,
-    ExecutionObservers, ExecutionSession, ExecutionTarget, ExecutionTerms, PaidOpen, Result, Stop,
-    Terminal, before_proposal, hand_over, open_paid_session, unless_stopped, within,
+    Completed, Delivery, ExecutionError, ExecutionObservers, PaidReceipt, Result, RunControls,
+    SessionSource, Stop, before_proposal, hand_over, run_grant, within,
 };
 use crate::job::Job;
-use crate::{BackendState, gateway_work::WorkRequest};
-use hellas_auth::ProducerSigningKey;
+use crate::{
+    BackendState,
+    gateway_work::WorkRequest,
+    grant_client::{GrantClientError, GrantSession},
+    paid_client::{OpenIntent, PaidWorkSession},
+};
+use hellas_auth::{Digest, ProducerSigningKey, hash_tuple};
+use hellas_channel::model::bundle::SetupId;
+use hellas_channel::work_store::JobPhase;
+use hellas_channel::work_store::channel::request::{Request, Status};
+use hellas_kernel::Side;
+use std::{num::NonZeroU32, sync::Arc};
 
 /// One invocation's lifecycle options, independent of the backend kind.
 pub struct Executor {
-    pub backend: crate::Backend,
+    backend: crate::Backend,
     pub funding: crate::paid_client::SessionFundingOptions,
-    pub attempt: Option<ExecutionAttempt>,
+    pub attempt: NonZeroU32,
     pub settle: bool,
 }
 
-impl Executor {
-    pub fn new(backend: crate::Backend) -> Self {
-        Self {
-            backend,
+impl crate::Backend {
+    pub fn executor(&self) -> Executor {
+        Executor {
+            backend: self.clone(),
             funding: Default::default(),
-            attempt: None,
+            attempt: NonZeroU32::MIN,
             settle: false,
         }
     }
+}
 
-    /// Run `job` once. A retained result is delivered again without opening
-    /// anything. One `deadline` on `context` covers opening, queueing,
-    /// execution, delivery, its report and settlement. After acceptance,
-    /// `stop` requests cancellation and pays any verified amount due.
-    /// An unresolved earlier attempt is reported with its facts. `observers`
-    /// see acceptance and signed output prefixes as they arrive.
+impl Executor {
+    fn open_request(&self, job: &Job) -> Result<Arc<Request>> {
+        let job = job.digest();
+        let number = self.attempt.get().to_be_bytes();
+        let (database, id) = match &self.backend.state {
+            BackendState::Paid(paid) => {
+                let config = &paid.options.config;
+                (
+                    &config.database,
+                    hash_tuple(
+                        "hellas.paid.request.v1",
+                        &[
+                            paid.options.provider.to_string().as_bytes(),
+                            &config.chain.state_key_bytes(),
+                            paid.owner.principal().as_bytes(),
+                            job.as_bytes(),
+                            &number,
+                        ],
+                    ),
+                )
+            }
+            BackendState::Grant(grant) => {
+                let offer = grant.options.target.offer();
+                let client = grant.options.client()?;
+                let provider = hellas_client::ProviderAddress::of(&offer.provider)
+                    .map_err(GrantClientError::from)?;
+                (
+                    &grant.options.database,
+                    hash_tuple(
+                        "hellas.grant.request.v1",
+                        &[
+                            provider.to_string().as_bytes(),
+                            offer.network.as_bytes(),
+                            client.principal.as_bytes(),
+                            client.node.as_bytes(),
+                            &offer.grant.id.0,
+                            grant.policy.resource.0.as_bytes(),
+                            job.as_bytes(),
+                            &number,
+                        ],
+                    ),
+                )
+            }
+            _ => return Err(ExecutionError::Identity),
+        };
+        match Request::open(database, id) {
+            Ok(request) => Ok(Arc::new(request)),
+            Err(hellas_storage::home::DatabaseError::Locked { .. }) => Err(ExecutionError::Running),
+            Err(error) => Err(hellas_channel::work_store::WorkStoreError::from(error).into()),
+        }
+    }
+
+    /// A numbered request holds its lease through delivery and settlement.
     #[expect(
         clippy::too_many_arguments,
         reason = "one invocation's whole lifecycle"
     )]
     pub async fn run(
-        self,
+        mut self,
         context: &commonware_runtime::tokio::Context,
         job: &Job,
         signer: &ProducerSigningKey,
@@ -47,274 +103,261 @@ impl Executor {
         observers: ExecutionObservers,
         deliver: Delivery<'_>,
     ) -> Result<Completed> {
-        let controls = Controls {
-            deadline,
-            stop: Some(stop.clone()),
-            observers,
-            deliver: Some(deliver),
-        };
         let local_policy;
-        // Box remote lifecycles to bound the caller's async state.
-        let (execution, content, policy) = match &self.backend.state {
+        let local = match &mut self.backend.state {
             BackendState::Unavailable(error) => return Err(ExecutionError::Local(error.clone())),
             BackendState::Paid(paid) => {
-                return Box::pin(async {
-                    let crate::PaidBackend {
-                        options,
-                        dialer,
-                        settlement_key,
-                        owner,
-                        ..
-                    } = paid.as_ref();
-                    // Opening, replay and settlement all trust the same provider.
-                    let mut options = options.clone();
-                    options.require_job(job)?;
-                    let open = |open| {
-                        unless_stopped(
-                            &stop,
-                            None,
-                            Box::pin(open_paid_session(
-                                options.clone(),
-                                dialer.endpoint.clone(),
-                                settlement_key.clone(),
-                                owner.clone(),
-                                self.funding,
-                                open,
-                                deadline,
-                            )),
-                        )
-                    };
-                    let request = WorkRequest::Job(job.input().clone(), job.source_hints().clone());
-                    let terms = ExecutionTerms::Paid { price: job.price() };
-                    if let Some(attempt) = &self.attempt {
-                        attempt.matches(job.input(), terms)?;
-                    }
-                    let mut completed = match self.attempt {
-                        None => {
-                            let mut session = open(PaidOpen::Job(job, None)).await??;
-                            let run = ExecutionSession::Paid(&mut session)
-                                .run(&request, terms, signer, controls, None)
-                                .await;
-                            session.shutdown().await;
-                            run?
-                        }
-                        Some(mut attempt) => match attempt.retained_paid_result()? {
-                            Some(completed) => {
-                                attempt.bind_target(ExecutionTarget {
-                                    network: options.config.network(),
-                                    provider: options.provider,
-                                })?;
-                                within(
-                                    context,
-                                    deadline,
-                                    options.check_replay(
-                                        owner.principal(),
-                                        settlement_key.party_key(),
-                                        &completed,
-                                    ),
-                                )
-                                .await??;
-                                replay(context, deadline, &mut attempt, completed, controls.deliver)
-                                    .await?
-                            }
-                            None => {
-                                if attempt.inspect()?.terminal == Terminal::Rejected {
-                                    return Err(ExecutionError::Terminal);
-                                }
-                                let mut session =
-                                    open(PaidOpen::Attempt(job, &mut attempt)).await??;
-                                let run = ExecutionSession::Paid(&mut session)
-                                    .run(&request, terms, signer, controls, Some(&mut attempt))
-                                    .await;
-                                let run = unresolved(run, context, deadline, async {
-                                    ExecutionSession::Paid(&mut session)
-                                        .recover(&mut attempt)
-                                        .await
-                                })
-                                .await;
-                                session.shutdown().await;
-                                run?
-                            }
-                        },
-                    };
-                    if self.settle
-                        && let Some(paid) = &mut completed.paid
-                    {
-                        let receipt = within(
-                            context,
-                            deadline,
-                            crate::paid_client::settle_channel(
-                                &options,
-                                paid.setup_id,
-                                owner.principal(),
-                                settlement_key,
-                            ),
-                        )
-                        .await??;
-                        if receipt.channel != paid.channel_id {
-                            return Err(ExecutionError::Identity);
-                        }
-                        paid.settled = Some(receipt.provider_payout);
-                    }
-                    Ok(completed)
-                })
-                .await;
+                paid.options.require_job(job)?;
+                None
             }
             BackendState::Grant(grant) => {
-                return Box::pin(async {
-                    let crate::GrantBackend {
-                        options,
-                        transport,
-                        policy,
-                        ..
-                    } = grant.as_ref();
-                    let mut options = options.clone();
-                    options
-                        .target
-                        .require_job(job)
-                        .map_err(crate::grant_client::GrantClientError::from)?;
-                    let request = WorkRequest::Job(job.input().clone(), job.source_hints().clone());
-                    let terms = ExecutionTerms::Grant {
-                        resource: policy.resource,
-                    };
-                    let Some(mut attempt) = self.attempt else {
-                        let mut session = before_proposal(
-                            context,
-                            deadline,
-                            &stop,
-                            None,
-                            crate::grant_client::GrantSession::open(options, transport.clone()),
-                        )
-                        .await??;
-                        let signer = session.execution_signer().clone();
-                        let run = ExecutionSession::Grant(&mut session)
-                            .run(&request, terms, &signer, controls, None)
-                            .await;
-                        let closed = session.shutdown().await;
-                        let completed = run?;
-                        closed?;
-                        return Ok(completed);
-                    };
-                    attempt.matches(job.input(), terms)?;
-                    attempt.bind_grant_target(&options)?;
-                    if let Some(retained) = attempt.retained_result()? {
-                        let (_, work_id) = attempt.recorded_proposal(&options)?;
-                        let provider_key = hellas_auth::PublicKey::Secp256k1(
-                            hellas_authority::model::grant::records::grant_producer(
-                                &options.target.offer().provider,
-                            )
-                            .map_err(crate::grant_client::GrantClientError::from)?
-                            .to_bytes(),
-                        );
-                        let completed = Completed {
-                            work_id,
-                            output: retained.output,
-                            transcript: retained.transcript,
-                            provider_key,
-                            paid: None,
-                            live: None,
-                        };
-                        return replay(
-                            context,
-                            deadline,
-                            &mut attempt,
-                            completed,
-                            controls.deliver,
-                        )
-                        .await;
-                    }
-                    let mut session = before_proposal(
-                        context,
-                        deadline,
-                        &stop,
-                        None,
-                        attempt.open_grant_session(options, transport.clone()),
-                    )
-                    .await??;
-                    let signer = session.execution_signer().clone();
-                    let run = ExecutionSession::Grant(&mut session)
-                        .run(&request, terms, &signer, controls, Some(&mut attempt))
-                        .await;
-                    let run = unresolved(run, context, deadline, async {
-                        ExecutionSession::Grant(&mut session)
-                            .recover(&mut attempt)
-                            .await
-                    })
-                    .await;
-                    let closed = session.shutdown().await;
-                    let completed = run?;
-                    closed?;
-                    Ok(completed)
-                })
-                .await;
+                grant
+                    .options
+                    .target
+                    .require_job(job)
+                    .map_err(GrantClientError::from)?;
+                None
             }
             BackendState::Local { execution, timeout } => {
                 job.check_local_requirements()?;
                 local_policy = super::local::policy(job.input(), *timeout)?;
-                (
+                Some((
                     &execution.backend,
                     super::local::prepare(&execution.content, job.input()).await?,
                     &local_policy,
-                )
+                ))
             }
             BackendState::Fetch { execution, policy } => {
                 job.check_local_requirements()?;
-                (execution, job.input().content(), policy)
+                Some((&*execution, job.input().content(), &*policy))
             }
         };
-        let completed = super::local::run(
-            execution,
-            content,
-            job.input(),
-            policy,
-            signer,
-            context,
-            deadline,
-            &stop,
-            controls.observers,
-        )
-        .await?;
-        if let Some(deliver) = controls.deliver {
+        if let Some((execution, content, policy)) = local {
+            let completed = super::local::run(
+                execution,
+                content,
+                job.input(),
+                policy,
+                signer,
+                context,
+                deadline,
+                &stop,
+                observers,
+            )
+            .await?;
             hand_over(context, deadline, &completed, deliver).await?;
+            return Ok(completed);
         }
-        Ok(completed)
-    }
-}
 
-/// Deliver retained bytes again; nothing is opened or proposed.
-async fn replay(
-    context: &commonware_runtime::tokio::Context,
-    deadline: Option<std::time::SystemTime>,
-    attempt: &mut ExecutionAttempt,
-    completed: Completed,
-    deliver: Option<Delivery<'_>>,
-) -> Result<Completed> {
-    if let Some(deliver) = deliver {
-        hand_over(context, deadline, &completed, deliver).await?;
+        Box::pin(async {
+            let request = self.open_request(job)?;
+            let mut status = within(context, deadline, request.status()).await??;
+            let mut completed = loop {
+                let open = match status {
+                    Status::Finished {
+                        work,
+                        setup,
+                        transcript,
+                    } => {
+                        break within(context, deadline, self.replay(work, setup, transcript))
+                            .await??;
+                    }
+                    Status::Unclear => return Err(ExecutionError::Unclear),
+                    Status::Open { work, setup } => Some((work, setup)),
+                    Status::Try => None,
+                };
+                let proposed = Default::default();
+                let controls = (context, deadline, &stop, observers.clone(), &proposed);
+                let error =
+                    match Box::pin(self.attempt(job, signer, controls, &request, open)).await {
+                        Ok(completed) => break completed,
+                        Err(error @ ExecutionError::Stopped(_)) => return Err(error),
+                        Err(error) => error,
+                    };
+                // Recovery may have freed the number, or a payment may have been
+                // signed before the link failed. Only a returning job gets a new try.
+                status = within(context, deadline, request.status()).await??;
+                if matches!(status, Status::Open { .. })
+                    || (open.is_none() && matches!(status, Status::Try))
+                {
+                    return Err(error);
+                }
+            };
+            hand_over(context, deadline, &completed, deliver).await?;
+            if self.settle
+                && let BackendState::Paid(target) = &self.backend.state
+                && let Some(paid) = &mut completed.paid
+            {
+                let receipt = within(
+                    context,
+                    deadline,
+                    crate::paid_client::settle_channel(
+                        &target.options,
+                        paid.setup_id,
+                        target.owner.principal(),
+                        &target.settlement_key,
+                    ),
+                )
+                .await??;
+                paid.settled = Some(receipt.provider_payout);
+            }
+            Ok(completed)
+        })
+        .await
     }
-    attempt.reported()?;
-    Ok(completed)
-}
 
-/// An earlier proposal for this attempt is reconciled, never proposed again;
-/// its facts are surfaced instead of a bare refusal.
-async fn unresolved(
-    run: std::result::Result<Completed, AttemptError>,
-    context: &commonware_runtime::tokio::Context,
-    deadline: Option<std::time::SystemTime>,
-    recover: impl std::future::Future<Output = Result<super::ExecutionFacts>>,
-) -> Result<Completed> {
-    match run {
-        Err(AttemptError::Committed(error))
-            if matches!(*error, ExecutionError::RecoveryRequired) =>
-        {
-            Err(ExecutionError::Unresolved(Box::new(
-                within(context, deadline, recover).await??,
-            )))
+    async fn attempt(
+        &self,
+        job: &Job,
+        signer: &ProducerSigningKey,
+        controls: RunControls<'_>,
+        request: &Arc<Request>,
+        open: Option<(Digest, Option<SetupId>)>,
+    ) -> Result<Completed> {
+        let (context, deadline, stop, ..) = controls;
+        let resume = open.map(|(work, _)| work);
+        let numbered = Some((request, resume));
+        match &self.backend.state {
+            BackendState::Paid(target) => {
+                let bound = open.and_then(|(_, setup)| setup);
+                let intent = OpenIntent {
+                    job: open.is_none().then(|| Box::new(job.clone())),
+                    allow_funding: open.is_none(),
+                    bound,
+                    ..Default::default()
+                };
+                let open = PaidWorkSession::open_inner(
+                    target.options.clone(),
+                    target.options.dialer(target.dialer.endpoint.clone()),
+                    target.settlement_key.clone(),
+                    target.owner.clone(),
+                    intent,
+                    self.funding.clone(),
+                    deadline,
+                );
+                let mut session = before_proposal(context, deadline, stop, None, open).await??;
+                let result = async {
+                    if let Some(id) = resume {
+                        let recover = async {
+                            let phase = session
+                                .with_state(|s| s.job_by_id(id).map(|job| job.phase()))
+                                .await?;
+                            match phase {
+                                Some(JobPhase::HalfSigned) => session.answer_pending().await,
+                                Some(JobPhase::Ready | JobPhase::Verified) => {
+                                    session.recover_job(id).await?;
+                                    Ok(false)
+                                }
+                                Some(_) => Ok(true),
+                                None => Ok(false),
+                            }
+                        };
+                        if !before_proposal(context, deadline, stop, None, recover).await?? {
+                            return Err(ExecutionError::RecoveryRequired);
+                        }
+                    }
+                    Ok(
+                        Box::pin(super::run_paid(&session, job, signer, controls, numbered))
+                            .await?,
+                    )
+                }
+                .await;
+                session.shutdown().await;
+                result
+            }
+            BackendState::Grant(target) => {
+                let open = GrantSession::open(target.options.clone(), target.transport.clone());
+                let mut session = before_proposal(context, deadline, stop, None, open).await??;
+                if let Some(id) = resume {
+                    let book = session.book().await?;
+                    if book.pending_proposal() == Some(id) {
+                        before_proposal(context, deadline, stop, None, session.recover()).await??;
+                        if session.book().await?.job_by_id(id).is_none() {
+                            return Err(ExecutionError::RecoveryRequired);
+                        }
+                    } else if book.job_by_id(id).is_none() {
+                        // A new generation cannot say what became of the old job.
+                        return Err(ExecutionError::Unclear);
+                    }
+                }
+                Box::pin(run_grant(
+                    SessionSource::Direct(&mut session),
+                    &WorkRequest::Job(job.input().clone(), job.source_hints().clone()),
+                    target.policy.resource,
+                    controls,
+                    numbered,
+                ))
+                .await
+                .map_err(Into::into)
+            }
+            _ => Err(ExecutionError::Identity),
         }
-        run => Ok(run?),
+    }
+
+    async fn replay(
+        &self,
+        work: Digest,
+        setup: Option<SetupId>,
+        transcript: Option<Vec<u8>>,
+    ) -> Result<Completed> {
+        match &self.backend.state {
+            BackendState::Paid(target) => {
+                let setup_id = setup.ok_or(ExecutionError::Identity)?;
+                let setup = target
+                    .options
+                    .check_replay(
+                        target.owner.principal(),
+                        target.settlement_key.party_key(),
+                        setup_id,
+                    )
+                    .await?;
+                let descriptor = setup.descriptor();
+                let channel = descriptor.channel();
+                let receipt = PaidReceipt {
+                    price: descriptor.fixed_price(),
+                    channel_id: channel.id(),
+                    setup_id,
+                    settled: None,
+                };
+                replay(
+                    work,
+                    transcript.ok_or(ExecutionError::Charged)?,
+                    channel.signer(Side::B).to_bytes(),
+                    Some(receipt),
+                )
+            }
+            BackendState::Grant(target) => {
+                let producer = hellas_authority::model::grant::records::grant_producer(
+                    &target.options.target.offer().provider,
+                )
+                .map_err(GrantClientError::from)?;
+                replay(
+                    work,
+                    transcript.ok_or(ExecutionError::GrantFinished)?,
+                    producer.to_bytes(),
+                    None,
+                )
+            }
+            _ => Err(ExecutionError::Identity),
+        }
     }
 }
 
-#[cfg(test)]
-mod tests;
+fn replay(
+    work_id: hellas_auth::Digest,
+    transcript: Vec<u8>,
+    producer: [u8; 33],
+    paid: Option<PaidReceipt>,
+) -> Result<Completed> {
+    let events = hellas_channel::model::work::decode_transcript(&transcript, transcript.len())
+        .map_err(std::io::Error::other)?;
+    let output = hellas_rpc::protocol::invocation::output::decode_retained(&events)
+        .map_err(std::io::Error::other)?;
+    Ok(Completed {
+        work_id,
+        transcript,
+        output,
+        provider_key: hellas_auth::PublicKey::Secp256k1(producer),
+        paid,
+    })
+}

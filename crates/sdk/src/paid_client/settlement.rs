@@ -409,36 +409,6 @@ async fn settle_channel_inner(
     Ok(value)
 }
 
-/// Resolve only the attempt's original channel, including a close from an earlier process.
-pub(crate) async fn settle_attempt(
-    args: &PaidWorkOptions,
-    purchase: &mut crate::transact::Purchase,
-    owner: PrincipalId,
-    signer: &Secp256k1Signer,
-) -> Result<()> {
-    let Some((channel, setup_id)) = purchase.bound_channel() else {
-        return Ok(());
-    };
-    let recovery = open_settlement(args, setup_id, owner, signer.party_key()).await?;
-    let mut endpoint = PaidEndpoint::recover(recovery.store, signer.clone())?;
-    let result: Result<()> = async {
-        if endpoint.state().channel().id() != channel {
-            return Err(PaidClientError::InputMismatch("attempt channel"));
-        }
-        purchase.refresh().await?;
-        if !purchase.ended() {
-            settle_close(&mut endpoint, &args.config, &args.context).await?;
-            purchase.refresh().await?;
-        }
-        Ok(())
-    }
-    .await;
-    let closed = endpoint.close().await;
-    result?;
-    closed?;
-    Ok(())
-}
-
 struct SettlementRecovery {
     store: ChannelStore,
     chain: WorkBlocks<RemoteLightClient>,
@@ -458,13 +428,6 @@ fn check_opened(
         .ok_or(PaidClientError::MissingState("settlement channel origin"))
 }
 
-#[cfg(test)]
-tokio::task_local! {
-    /// The enrollment a test's retained offer names. A recorded Apple device
-    /// keeps its producer key, so the test cannot sign that offer itself.
-    pub(crate) static RECORDED_ENROLLMENT: hellas_rpc::ProviderEnrollmentBundle;
-}
-
 async fn retained_setup(args: &PaidWorkOptions, setup_id: SetupId) -> Result<SetupState> {
     let opening = args
         .config
@@ -473,10 +436,6 @@ async fn retained_setup(args: &PaidWorkOptions, setup_id: SetupId) -> Result<Set
         .await?;
     let opening = opening.ok_or(PaidClientError::MissingState("settlement channel opening"))?;
     let provider = &opening.offer().offer().provider;
-    #[cfg(test)]
-    let recorded = RECORDED_ENROLLMENT.try_with(Clone::clone).ok();
-    #[cfg(test)]
-    let provider = recorded.as_ref().unwrap_or(provider);
     args.trust().verify_enrollment(provider)?;
     if hellas_client::ProviderAddress::of(provider)? != args.provider {
         return Err(PaidClientError::InputMismatch(
@@ -493,28 +452,11 @@ impl PaidWorkOptions {
         &self,
         owner: PrincipalId,
         delegate: Key,
-        completed: &crate::execution::Completed,
-    ) -> Result<()> {
-        if self.assurance == hellas_rpc::Assurance::ProducerSigned
-            && !self.apple_policy.has_explicit_pins()
-        {
-            return Ok(());
-        }
-        let paid = completed
-            .paid
-            .ok_or(PaidClientError::MissingState("paid receipt"))?;
-        let setup = retained_setup(self, paid.setup_id).await?;
+        setup_id: SetupId,
+    ) -> Result<SetupState> {
+        let setup = retained_setup(self, setup_id).await?;
         check_opened(&setup, owner, delegate)?;
-        let channel = setup.descriptor().channel();
-        if channel.id() != paid.channel_id
-            || hellas_auth::PublicKey::Secp256k1(channel.signer(hellas_kernel::Side::B).to_bytes())
-                != completed.provider_key
-        {
-            return Err(PaidClientError::InputMismatch(
-                "retained result signer or channel",
-            ));
-        }
-        Ok(())
+        Ok(setup)
     }
 }
 

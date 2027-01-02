@@ -153,7 +153,6 @@ pub(crate) async fn run(
         transcript,
         provider_key: key,
         paid: None,
-        live: None,
     })
 }
 

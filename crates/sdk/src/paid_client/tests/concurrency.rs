@@ -141,37 +141,10 @@ async fn paid_jobs_collect_concurrently_and_pay_in_completion_order() {
             .unwrap();
         let (server, dialer, serving) = serve_channel(&fixture, &endpoint, mount, &provider).await;
         let content = client_content(&mut client).await;
-        let session = Arc::new(Mutex::new(PaidWorkSession {
-            provider_assurance: Assurance::ProducerSigned,
-            setup_id: fixture.proposal.setup_id(),
-            args: PaidWorkOptions {
-                content,
-                config: fixture.config.clone(),
-                provider: crate::test_support::address(server.id()),
-                provider_addrs: server.bound_sockets(),
-                apple_policy: Default::default(),
-                assurance: Assurance::ProducerSigned,
-                expected_price: PRICE,
-                acceptance: Default::default(),
-                timeout: None,
-                context: std::sync::Arc::new(hellas_channel::test_support::context()),
-            },
-            descriptor: fixture.descriptor.clone(),
-            policy: fixture.policy.clone(),
-            dialer,
-            client,
-            observer: None,
-        }));
-        let job = crate::job::Job::fetch(
-            hellas_rpc::fetch::FetchTarget::Generic,
-            PRICE,
-            hellas_rpc::FetchContract::http().unwrap(),
-            "openai".into(),
-            "responses".into(),
-            BODY.to_vec(),
-            Assurance::ProducerSigned,
-        )
-        .unwrap();
+        let session = Arc::new(Mutex::new(outcome::session(
+            &fixture, &server, dialer, client, content,
+        )));
+        let job = fetch_job();
         let key = ProducerSigningKey::from_secret_bytes([1; 32]).unwrap();
         let mut tasks = Vec::new();
         for index in 0..2 {
@@ -215,7 +188,6 @@ async fn paid_jobs_collect_concurrently_and_pay_in_completion_order() {
             .unwrap();
         gates[1].add_permits(1);
         let second = tasks.pop().unwrap().await.unwrap();
-        assert_eq!(second.credited_cumulative, PRICE);
         provider
             .with_state(|state| {
                 assert_eq!(
@@ -252,7 +224,6 @@ async fn paid_jobs_collect_concurrently_and_pay_in_completion_order() {
         gates[0].add_permits(1);
         let first = tasks.pop().unwrap().await.unwrap();
         assert_ne!(first.work_id, second.work_id);
-        assert_eq!(first.credited_cumulative, 2 * PRICE);
         provider
             .with_state(|state| {
                 assert_eq!(
@@ -635,7 +606,6 @@ async fn cached_paid_backend() -> (
         dialer: paid.dialer.clone(),
         args: options,
         descriptor: fixture.descriptor.clone(),
-        policy: fixture.policy.clone(),
         client,
         observer: Some(SessionObserver::Daemon(channel)),
     }));

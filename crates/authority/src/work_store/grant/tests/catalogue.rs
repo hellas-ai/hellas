@@ -32,7 +32,7 @@ async fn signed_model_and_settings_limits_reject_before_client_signing_and_provi
                     &valid_input,
                     &principal(1).1,
                     now,
-                    None
+                    None,
                 )
                 .await,
             NodeStoreError::Grant(GrantError::OutOfScope)

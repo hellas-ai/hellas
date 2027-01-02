@@ -4192,17 +4192,15 @@ async fn offline_clients_restore_all_half_signed_obligations_before_collection()
     for offer in offers {
         write_half_signed_client_job(offer, &config, &node).await;
     }
-    let before = node.stats().unwrap().outstanding;
-    assert!(before > 0);
+    assert_eq!(node.stats().unwrap().outstanding, 0);
     node.close().await;
     drop(node);
     let node = content_store(root.path()).await;
-    assert_eq!(node.stats().unwrap().outstanding, 0);
     crate::chain_home::recover_content(&config.setups(Side::A), &node)
         .await
         .unwrap();
     assert!(node.collect(&Scope::Owner).await.is_err());
-    assert_eq!(node.stats().unwrap().outstanding, before);
+    assert_eq!(node.stats().unwrap().outstanding, 0);
     assert_eq!(
         node.pins(&Scope::Owner, "channel/", Cursor::default())
             .await
@@ -4213,8 +4211,7 @@ async fn offline_clients_restore_all_half_signed_obligations_before_collection()
     );
     node.finish_recovery().await.unwrap();
     assert_eq!(node.collect(&Scope::Owner).await.unwrap().bytes, 0);
-    // The offline handles are gone. Reopening a channel online reuses its
-    // reservations rather than doubling them.
+    // The buyer keeps the input pins without reserving space for answers.
     let setups = config.setups(Side::A);
     for opening in setups.all().await.unwrap() {
         ChannelStore::open(
@@ -4226,7 +4223,7 @@ async fn offline_clients_restore_all_half_signed_obligations_before_collection()
         )
         .await
         .unwrap();
-        assert_eq!(node.stats().unwrap().outstanding, before);
+        assert_eq!(node.stats().unwrap().outstanding, 0);
     }
     node.close().await;
 }

@@ -21,8 +21,6 @@ use std::sync::Arc;
 #[derive(Debug, thiserror::Error)]
 pub enum ClientOwnerError {
     #[error(transparent)]
-    Purchase(#[from] crate::transact::PurchaseError),
-    #[error(transparent)]
     Approval(#[from] AuthorityError),
     #[error(transparent)]
     Plan(#[from] CoinOwnerError),
@@ -47,16 +45,6 @@ pub struct ClientOwner {
     delegate: Key,
     wallet: Wallet,
     serial: tokio::sync::Mutex<()>,
-}
-
-pub(crate) type FundingBinding<'a> =
-    Box<dyn FnOnce() -> Result<(), crate::transact::PurchaseError> + Send + 'a>;
-
-/// Funding waits for its transaction to finalize; its caller bounds it.
-pub(crate) struct FundingControls<'a> {
-    pub approval: Option<&'a dyn crate::paid_client::FundingApproval>,
-    /// Runs after application reservation, before owner signing or replay submission.
-    pub before_sign: Option<FundingBinding<'a>>,
 }
 
 impl ClientOwner {
@@ -102,16 +90,7 @@ impl ClientOwner {
         provider: iroh::EndpointId,
         need: u64,
     ) -> Result<Funding, ClientOwnerError> {
-        self.fund_with_approval(
-            chain,
-            provider,
-            need,
-            FundingControls {
-                approval: None,
-                before_sign: None,
-            },
-        )
-        .await
+        self.fund_with_approval(chain, provider, need, None).await
     }
 
     #[cfg(all(test, feature = "integration-tests"))]
@@ -120,14 +99,14 @@ impl ClientOwner {
         chain: &'a RemoteLightClient,
         provider: iroh::EndpointId,
         need: u64,
-        controls: FundingControls<'a>,
+        approval: Option<&'a dyn crate::paid_client::FundingApproval>,
     ) -> impl Future<Output = Result<Funding, ClientOwnerError>> + 'a {
         self.fund_scoped(
             chain,
             provider,
             need,
             CoinDelegation::Plain(self.delegate),
-            controls,
+            approval,
         )
     }
 
@@ -139,7 +118,7 @@ impl ClientOwner {
         provider: iroh::EndpointId,
         need: u64,
         delegation: CoinDelegation,
-        controls: FundingControls<'_>,
+        approval: Option<&dyn crate::paid_client::FundingApproval>,
     ) -> Result<Funding, ClientOwnerError> {
         if need == 0 && delegation == CoinDelegation::None {
             let empty = List::empty(CoinId::from_bytes([0; CoinId::LENGTH]));
@@ -152,10 +131,6 @@ impl ClientOwner {
         }
         let network = self.network;
         let peer = PeerId::from_bytes(*provider.as_bytes());
-        let FundingControls {
-            approval,
-            mut before_sign,
-        } = controls;
         let _serial = self.serial.lock().await;
         if let Some(signed) = self.wallet.waiting(peer).await? {
             let output = signed.split.outputs().as_slice()[0];
@@ -163,15 +138,10 @@ impl ClientOwner {
             let wanted = output.value() == need
                 && output.delegation() == delegation
                 && (approval.is_none() || signed.reservation.is_some());
-            if wanted {
-                if let Some((gate, reservation)) = approval.zip(signed.reservation) {
-                    gate.recover(reservation, need).await.map_err(|_| {
-                        ClientOwnerError::Refused("the application did not recover its approval")
-                    })?;
-                }
-                if let Some(bind) = before_sign.take() {
-                    bind()?;
-                }
+            if wanted && let Some((gate, reservation)) = approval.zip(signed.reservation) {
+                gate.recover(reservation, need).await.map_err(|_| {
+                    ClientOwnerError::Refused("the application did not recover its approval")
+                })?;
             }
             // The split of an earlier quote is finished too: it can still
             // land, and then its coin is there to be split again.
@@ -217,9 +187,6 @@ impl ClientOwner {
             gate.reserve(reservation, need)
                 .await
                 .map_err(|_| ClientOwnerError::Refused("the application denied the amount"))?;
-        }
-        if let Some(bind) = before_sign.take() {
-            bind()?;
         }
         let assertion = self
             .authenticator

@@ -380,7 +380,7 @@ pub(crate) fn paid_result(
 /// request fee, and nothing when the row pays zero, whatever the response
 /// status. A Compute result pays when it succeeded. A cancelled execution pays
 /// nothing here: only the reply to the buyer's `CancelWork` charges for one.
-fn payable(
+pub fn payable(
     policy: &InvocationPolicy,
     facts: AdmissionFacts,
     output: &hellas_rpc::protocol::invocation::output::InvocationOutput,

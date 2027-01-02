@@ -110,25 +110,12 @@ async fn an_empty_home_resumes_above_the_provider_high_water_through_one_resync(
         Box::pin(async { None })
     });
 
-    let result = ACCEPT_HOOK.scope(hook, f.run(&mut session)).await.unwrap();
+    ACCEPT_HOOK.scope(hook, f.run(&mut session)).await.unwrap();
 
     // Exactly two proposals reached the provider: the stale one and its resend.
     assert_eq!(*sent.lock().unwrap(), [1, 8]);
     let book = session.book().await.unwrap();
-    let nonces = |phase| {
-        book.jobs()
-            .filter(|job| job.phase() == phase)
-            .map(|job| job.authorization().proposal_nonce)
-            .collect::<Vec<_>>()
-    };
-    // The refused proposal stays durably refused; the channel fast-forwarded
-    // to the provider's mark and proposed just above it.
-    assert_eq!(
-        nonces(hellas_channel::work_store::JobPhase::HalfSigned),
-        [1]
-    );
-    let accepted = book.job_by_id(result.work_id).unwrap();
-    assert_eq!(accepted.authorization().proposal_nonce, 8);
+    assert_eq!(book.jobs().len(), 0);
     assert_eq!(book.pending_proposal(), None);
     session.shutdown().await.unwrap();
 

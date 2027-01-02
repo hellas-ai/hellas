@@ -18,7 +18,7 @@ pub struct StoreArgs {
     /// Private Owner credential and independently provisioned daemon trust.
     #[arg(long, global = true)]
     pub profile: Option<PathBuf>,
-    /// Local daemon socket; defaults to <home>/provider/control.sock.
+    /// Local daemon socket. Defaults to `<home>/provider/control.sock`.
     #[arg(
         long,
         global = true,

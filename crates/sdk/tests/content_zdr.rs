@@ -9,7 +9,7 @@ use hellas_channel::{
     },
     work::{
         Admitted, BackendFault, JobProposal, RunOutcome, WorkBackend, WorkService,
-        fetch_result_stream, propose_work,
+        fetch_result_stream,
     },
 };
 use hellas_rpc::protocol::invocation::output::SignedOutput;
@@ -383,7 +383,7 @@ async fn child(root: &Path, funding: &str, phase: &str, seed: &str) -> ! {
                 loop {
                     std::thread::park();
                 }
-            }) as hellas_sdk::transact::Accepted
+            }) as hellas_client::work::Accepted
         });
         let result = session
             .run(
@@ -443,14 +443,13 @@ async fn child(root: &Path, funding: &str, phase: &str, seed: &str) -> ! {
         .await;
         let (transport, server) = hellas_channel::test_support::transport::transport_pair();
         let _serving = fixture::serve_work(server, service.clone());
-        let work = propose_work(
+        let work = fixture::propose_work(
             transport.clone(),
             &mut client,
             &JobProposal {
                 prepared_input: input.clone(),
             },
             &content(),
-            &Default::default(),
         )
         .await
         .unwrap();

@@ -91,7 +91,7 @@ async fn local_grant(
             local: None,
         }),
         database,
-        // The admission window includes the attempt journal flush.
+        // The admission window includes the proposal commit.
         control_timeout: AccessOptions::default().control_timeout,
         context: Arc::new(hellas_channel::test_support::context()),
     };
@@ -99,14 +99,18 @@ async fn local_grant(
 }
 
 #[tokio::test]
-async fn granted_compute_executes_through_the_native_facade() {
+async fn cancelled_compute_can_run_again_under_the_same_number() {
+    use hellas_sdk::execution::{ExecutionError, RequestStopped, stop_on};
     let root = tempfile::tempdir().unwrap();
     let mut grant = definition(GrantId([1; 16]), principal(1).0);
     grant.policies = vec![hellas_authority::test_support::compute::Compute.policy()];
     let backend = Backend {
-        finish: Completion::Immediate,
+        stop_on_cancel: true,
         ..Backend::default()
     };
+    let started = backend.started.clone();
+    let cancelled = backend.cancelled.clone();
+    let finish = backend.finish.clone();
     let calls = backend.calls.clone();
     let (service, options) = local_grant(root.path(), &grant, backend).await;
     let environment = hellas_channel::test_support::channel::environment();
@@ -118,39 +122,37 @@ async fn granted_compute_executes_through_the_native_facade() {
         inputs: vec![],
         content: content.into(),
     };
-    let terms = hellas_sdk::execution::ExecutionTerms::Grant {
-        resource: grant.policies[0].resource,
-    };
-    let mut attempt = hellas_sdk::execution::ExecutionAttempt::open(
-        &root.path().join("compute-attempt"),
-        &input,
-        terms,
-    )
-    .unwrap();
-    let mut session = attempt
-        .open_grant_session(options, GrantTransport::Local(service.clone().into()))
+    let job = hellas_sdk::job::Job::from_input(0, input).unwrap();
+    let target = hellas_sdk::Backend::grant(
+        grant.policies[0].clone(),
+        options,
+        GrantTransport::Local(service.clone().into()),
+    );
+    let context = hellas_channel::test_support::context();
+    let signer = &principal(1).1;
+    let stop = target.executor().run(
+        &context,
+        &job,
+        signer,
+        None,
+        stop_on(async move { started.notified().await }),
+        Default::default(),
+        Box::new(|_| panic!("cancelled job delivered an answer")),
+    );
+    let (stopped, ()) = tokio::join!(stop, async {
+        cancelled.notified().await;
+        finish.release();
+    });
+    assert!(matches!(
+        stopped,
+        Err(ExecutionError::Stopped(RequestStopped::Disconnected))
+    ));
+    finish.release();
+    let result = super::execute(target.executor(), &job, Default::default())
         .await
         .unwrap();
-    let result = super::execute(
-        hellas_sdk::execution::ExecutionSession::Grant(&mut session),
-        input,
-        terms,
-        &principal(1).1,
-        Default::default(),
-        Some(&mut attempt),
-    )
-    .await
-    .unwrap();
-    let Some(hellas_sdk::execution::ExecutionResult::Grant { .. }) = result.live else {
-        panic!("grant result")
-    };
     assert_eq!(result.output.artifacts[0].bytes.as_bytes(), &[0]);
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        attempt.inspect().unwrap().terminal,
-        hellas_sdk::execution::Terminal::Verified
-    );
-    session.shutdown().await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
     service.shutdown().await.unwrap();
 }
 
@@ -162,7 +164,7 @@ async fn local_grant_session_executes_without_http() {
     let backend = Backend {
         slots: Arc::new(Semaphore::new(2)),
         finish: finish.clone(),
-        reply: Reply::text("fixture output", 1),
+        reply: Reply::usage(200),
         ..Backend::default()
     };
     let calls = backend.calls.clone();
@@ -182,210 +184,28 @@ async fn local_grant_session_executes_without_http() {
         request: serde_json::to_vec(&request).unwrap(),
         assurance: Assurance::ProducerSigned,
     };
-    let terms = hellas_sdk::execution::ExecutionTerms::Grant {
-        resource: grant.policies[0].resource,
+    let job = hellas_sdk::job::Job::from_input(0, input).unwrap();
+    let target = hellas_sdk::Backend::grant(
+        grant.policies[0].clone(),
+        options,
+        GrantTransport::Local(service.clone().into()),
+    );
+    let run = |n, observers| {
+        let mut executor = target.executor();
+        executor.attempt = std::num::NonZeroU32::new(n).unwrap();
+        super::execute(executor, &job, observers)
     };
-    let path = root.path().join("attempt.json");
-    let mut attempt = hellas_sdk::execution::ExecutionAttempt::open(&path, &input, terms).unwrap();
-    let mut session = attempt
-        .open_grant_session(
-            options.clone(),
-            GrantTransport::Local(service.clone().into()),
-        )
-        .await
-        .unwrap();
     finish.release();
-    let result = super::execute(
-        hellas_sdk::execution::ExecutionSession::Grant(&mut session),
-        input.clone(),
-        terms,
-        &principal(1).1,
-        Default::default(),
-        Some(&mut attempt),
-    )
-    .await
-    .unwrap();
-    let Some(hellas_sdk::execution::ExecutionResult::Grant {
-        acceptance_signature,
-        result: signed,
-        result_signature,
-    }) = result.live
-    else {
-        panic!("grant result")
-    };
-    hellas_auth::signature::verify_digest_signature(
-        &result.provider_key,
-        &acceptance_signature,
-        result.work_id,
-    )
-    .unwrap();
-    hellas_auth::signature::verify_digest_signature(
-        &result.provider_key,
-        &result_signature,
-        signed.digest(network(), session.channel().0),
-    )
-    .unwrap();
+    let result = run(1, Default::default()).await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        hellas_rpc::ContentRef::for_bytes(&result.transcript),
-        hellas_channel::model::work::rpc_content(signed.transcript_content),
-    );
-    assert!(attempt.inspect().unwrap().result_available);
-    // Restart after receipt commit but before the caller acknowledges delivery.
-    drop(attempt);
-    let mut attempt =
-        hellas_sdk::execution::ExecutionAttempt::open_existing(&path, &input, terms).unwrap();
-    assert!(attempt.retained_result().unwrap().is_some());
-    assert!(!attempt.inspect().unwrap().reported);
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    attempt.reported().unwrap();
-    assert!(attempt.inspect().unwrap().reported);
-    assert!(
-        super::execute(
-            hellas_sdk::execution::ExecutionSession::Grant(&mut session),
-            input.clone(),
-            terms,
-            &principal(1).1,
-            Default::default(),
-            Some(&mut attempt)
-        )
-        .await
-        .is_err()
-    );
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    drop(attempt);
-    let reopened = hellas_sdk::execution::ExecutionAttempt::open(&path, &input, terms).unwrap();
-    assert!(reopened.inspect().unwrap().reported);
-    assert!(reopened.retained_result().unwrap().is_some());
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    // Simulate losing the process after attempt intent was persisted, but
-    // before the provider saved the corresponding proposal.
-    use hellas_channel::model::work::PrivateRecord as _;
-    let mut orphan: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let encoded: Vec<u8> = serde_json::from_value(orphan["authorization"].clone()).unwrap();
-    let mut authorization =
-        hellas_channel::model::grant::GrantJobAuthorizationV1::decode(&encoded).unwrap();
-    authorization.proposal_nonce = 1000;
-    let orphan_work = hellas_channel::model::grant::grant_work_id(network(), &authorization);
-    orphan["authorization"] = serde_json::json!(authorization.encode());
-    orphan["work"] = serde_json::json!(orphan_work.as_bytes());
-    let orphan_path = root.path().join("orphan.json");
-    hellas_private::write_atomically(
-        &orphan_path,
-        ".writing",
-        &serde_json::to_vec(&orphan).unwrap(),
-    )
-    .unwrap();
-    let mut orphan_attempt =
-        hellas_sdk::execution::ExecutionAttempt::open_existing(&orphan_path, &input, terms)
-            .unwrap();
-    assert!(matches!(
-        super::execute(
-            hellas_sdk::execution::ExecutionSession::Grant(&mut session),
-            input.clone(),
-            terms,
-            &principal(1).1,
-            Default::default(),
-            Some(&mut orphan_attempt)
-        )
-        .await,
-        Err(hellas_sdk::execution::ExecutionError::RecoveryRequired)
-    ));
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    // A durable refusal tombstone also remains terminal after reopening.
-    orphan["rejected"] = serde_json::json!(true);
-    let rejected_path = root.path().join("rejected.json");
-    hellas_private::write_atomically(
-        &rejected_path,
-        ".writing",
-        &serde_json::to_vec(&orphan).unwrap(),
-    )
-    .unwrap();
-    let mut rejected_attempt =
-        hellas_sdk::execution::ExecutionAttempt::open_existing(&rejected_path, &input, terms)
-            .unwrap();
-    assert_eq!(
-        rejected_attempt.inspect().unwrap().acceptance,
-        hellas_sdk::execution::Acceptance::Rejected
-    );
-    assert_eq!(
-        rejected_attempt.inspect().unwrap().terminal,
-        hellas_sdk::execution::Terminal::Rejected
-    );
-    assert!(matches!(
-        super::execute(
-            hellas_sdk::execution::ExecutionSession::Grant(&mut session),
-            input.clone(),
-            terms,
-            &principal(1).1,
-            Default::default(),
-            Some(&mut rejected_attempt)
-        )
-        .await,
-        Err(hellas_sdk::execution::ExecutionError::RecoveryRequired)
-    ));
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    let artifact = root.path().join(".hellas-execution").join(format!(
-        "{}.result",
-        hex::encode(hellas_auth::Digest::hash(b"attempt.json").as_bytes())
-    ));
-    let mut bytes = std::fs::read(&artifact).unwrap();
-    bytes.truncate(bytes.len() / 2);
-    std::fs::write(&artifact, bytes).unwrap();
-    assert!(reopened.retained_result().is_err());
-    std::fs::remove_file(&artifact).unwrap();
-    let facts = reopened.inspect().unwrap();
-    assert!(facts.reported);
-    assert!(!facts.result_available);
-    assert_eq!(facts.terminal, hellas_sdk::execution::Terminal::Verified);
-    let mut second = hellas_sdk::execution::ExecutionAttempt::open(
-        &root.path().join("second.json"),
-        &input,
-        terms,
-    )
-    .unwrap();
-    second
-        .bind_target(hellas_sdk::execution::ExecutionTarget {
-            network: network(),
-            provider: session.provider().unwrap(),
-        })
-        .unwrap();
-    finish.release();
-    super::execute(
-        hellas_sdk::execution::ExecutionSession::Grant(&mut session),
-        input.clone(),
-        terms,
-        &principal(1).1,
-        Default::default(),
-        Some(&mut second),
-    )
-    .await
-    .unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
-    let mut third = hellas_sdk::execution::ExecutionAttempt::open(
-        &root.path().join("third.json"),
-        &input,
-        terms,
-    )
-    .unwrap();
-    third
-        .bind_target(hellas_sdk::execution::ExecutionTarget {
-            network: network(),
-            provider: session.provider().unwrap(),
-        })
-        .unwrap();
-    // Disconnect only after this invocation starts. Acceptance alone can precede
-    // dispatch, in which case dropping the request can prevent execution.
+    assert!(!result.transcript.is_empty());
+    // Drop the connection as the provider saves the terminal decision.
+    // Fetch needs the lost events to determine the charge.
     let first_output = Arc::new(tokio::sync::Notify::new());
     {
         let notified = first_output.clone();
-        let signer = principal(1).1;
-        let operation = super::execute(
-            hellas_sdk::execution::ExecutionSession::Grant(&mut session),
-            input.clone(),
-            terms,
-            &signer,
+        let operation = run(
+            2,
             hellas_sdk::execution::ExecutionObservers {
                 progress: Some(Arc::new(move |_| {
                     notified.notify_one();
@@ -393,184 +213,30 @@ async fn local_grant_session_executes_without_http() {
                 })),
                 ..Default::default()
             },
-            Some(&mut third),
         );
         tokio::pin!(operation);
         tokio::select! {
-            result = &mut operation => panic!("held grant ended before cancellation: {:?}", result.err()),
+            result = &mut operation => panic!("held grant ended before disconnect: {:?}", result.err()),
             () = first_output.notified() => (),
         }
+        assert!(matches!(
+            run(2, Default::default()).await,
+            Err(hellas_sdk::execution::ExecutionError::Running)
+        ));
+        let (saving, release) =
+            hellas_authority::test_support::pause_next_commit(&service.node()).await;
+        finish.release();
+        saving.await.unwrap();
+        drop(release);
     }
-    let facts = hellas_sdk::execution::ExecutionSession::Grant(&mut session)
-        .recover(&mut third)
-        .await
-        .unwrap();
-    assert_eq!(
-        facts.acceptance,
-        hellas_sdk::execution::Acceptance::Accepted
-    );
-    assert_eq!(facts.terminal, hellas_sdk::execution::Terminal::Unknown);
-    assert!(!facts.result_available);
-    assert!(
-        super::execute(
-            hellas_sdk::execution::ExecutionSession::Grant(&mut session),
-            input.clone(),
-            terms,
-            &principal(1).1,
-            Default::default(),
-            Some(&mut third)
-        )
-        .await
-        .is_err()
-    );
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
-    finish.release();
-    session.shutdown().await.unwrap();
-    let unresolved = orphan_attempt.inspect_grant(&options).await.unwrap();
-    assert_eq!(
-        unresolved.acceptance,
-        hellas_sdk::execution::Acceptance::Unknown
-    );
-    assert_eq!(
-        unresolved.terminal,
-        hellas_sdk::execution::Terminal::Unknown
-    );
-    // Simulate a crash after the signed terminal was saved but before
-    // application completion metadata was committed.
-    std::fs::remove_file(root.path().join(".hellas-execution").join(format!(
-        "{}.receipt",
-        hex::encode(hellas_auth::Digest::hash(b"second.json").as_bytes())
-    )))
-    .unwrap();
-    let attempt_path = root.path().join("second.json");
-    let before_inspection = std::fs::read(&attempt_path).unwrap();
-    let facts = second.inspect_grant(&options).await.unwrap();
-    assert_eq!(std::fs::read(&attempt_path).unwrap(), before_inspection);
-    assert_eq!(
-        facts.acceptance,
-        hellas_sdk::execution::Acceptance::Accepted
-    );
-    assert_eq!(facts.terminal, hellas_sdk::execution::Terminal::Verified);
-    assert!(!facts.result_available);
-    let pending = third.inspect_grant(&options).await.unwrap();
-    assert_eq!(
-        pending.acceptance,
-        hellas_sdk::execution::Acceptance::Accepted
-    );
-    assert_eq!(pending.terminal, hellas_sdk::execution::Terminal::Unknown);
-    assert!(!pending.result_available);
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
-    let mut recovered_session = third
-        .open_grant_session(
-            options.clone(),
-            GrantTransport::Local(service.clone().into()),
-        )
-        .await
-        .unwrap();
-    let recovered = hellas_sdk::execution::ExecutionSession::Grant(&mut recovered_session)
-        .recover(&mut third)
-        .await
-        .unwrap();
-    assert_eq!(
-        recovered.acceptance,
-        hellas_sdk::execution::Acceptance::Accepted
-    );
-    assert!(!recovered.result_available);
-    assert!(
-        super::execute(
-            hellas_sdk::execution::ExecutionSession::Grant(&mut recovered_session),
-            input,
-            terms,
-            &principal(1).1,
-            Default::default(),
-            Some(&mut third)
-        )
-        .await
-        .is_err()
-    );
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
-    recovered_session.shutdown().await.unwrap();
+    assert!(matches!(
+        run(2, Default::default()).await,
+        Err(hellas_sdk::execution::ExecutionError::Unclear)
+    ));
     service.shutdown().await.unwrap();
-}
-
-#[test]
-fn attempt_identity_and_exclusive_lock_are_enforced() {
-    use hellas_sdk::execution::{ExecutionAttempt, ExecutionTerms};
-    let root = tempfile::tempdir().unwrap();
-    let child_path = std::env::var_os("HELLAS_ATTEMPT_LOCK_TEST_PATH");
-    let path = child_path
-        .as_ref()
-        .map_or_else(|| root.path().join("attempt"), std::path::PathBuf::from);
-    let input = hellas_sdk::job::JobInput::Fetch {
-        target: hellas_rpc::fetch::FetchTarget::Generic,
-        contract: hellas_rpc::FetchContract::http().unwrap(),
-        service: "fixture".into(),
-        method: "responses".into(),
-        request: br#"{"model":"fixture","input":"one"}"#.to_vec(),
-        assurance: Assurance::ProducerSigned,
-    };
-    let resource = hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"resource"));
-    let terms = ExecutionTerms::Grant { resource };
-    if child_path.is_some() {
-        assert!(ExecutionAttempt::open(&path, &input, terms).is_err());
-        return;
-    }
-    assert!(ExecutionAttempt::open_existing(&root.path().join("missing"), &input, terms).is_err());
-    assert!(!root.path().join("missing").exists());
-    assert!(
-        ExecutionAttempt::open_existing(
-            &root.path().join("missing-paid"),
-            &input,
-            ExecutionTerms::Paid { price: 1 }
-        )
-        .is_err()
-    );
-    assert!(!root.path().join("missing-paid").exists());
-    assert!(
-        ExecutionAttempt::open(
-            &root.path().join(".hellas-execution").join("other"),
-            &input,
-            terms
-        )
-        .is_err()
-    );
-    let mut attempt = ExecutionAttempt::open(&path, &input, terms).unwrap();
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "grant::attempt_identity_and_exclusive_lock_are_enforced",
-        ])
-        .env("HELLAS_ATTEMPT_LOCK_TEST_PATH", &path)
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
-    attempt
-        .bind_target(hellas_sdk::execution::ExecutionTarget {
-            network: network(),
-            provider: hellas_client::ProviderAddress::of(&software_enrollment(
-                2,
-                *iroh::SecretKey::from_bytes(&[2; 32]).public().as_bytes(),
-            ))
-            .unwrap(),
-        })
-        .unwrap();
-    assert!(ExecutionAttempt::open(&path, &input, terms).is_err());
-    drop(attempt);
-    let mut changed = input.clone();
-    if let hellas_sdk::job::JobInput::Fetch { request, .. } = &mut changed {
-        *request = br#"{"model":"fixture","input":"two"}"#.to_vec();
-    }
-    assert!(ExecutionAttempt::open(&path, &changed, terms).is_err());
-    assert!(
-        ExecutionAttempt::open(
-            &path,
-            &input,
-            ExecutionTerms::Grant {
-                resource: hellas_auth::authority::ResourceId(hellas_auth::Digest::hash(b"other"))
-            }
-        )
-        .is_err()
-    );
-    assert!(ExecutionAttempt::open(&path, &input, ExecutionTerms::Paid { price: 1 }).is_err());
+    assert!(matches!(
+        run(2, Default::default()).await,
+        Err(hellas_sdk::execution::ExecutionError::Unclear)
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }

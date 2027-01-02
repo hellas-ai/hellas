@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT\n    work, authorization, selection, client_signature, provider_signature,\n    result\nFROM grant_client_job\nWHERE channel = ?;\n",
+  "query": "SELECT work, authorization, selection, client_signature, provider_signature\nFROM grant_client_job\nWHERE channel = ?;\n",
   "describe": {
     "columns": [
       {
@@ -57,17 +57,6 @@
             "name": "provider_signature"
           }
         }
-      },
-      {
-        "name": "result",
-        "ordinal": 5,
-        "type_info": "Blob",
-        "origin": {
-          "Table": {
-            "table": "grant_client_job",
-            "name": "result"
-          }
-        }
       }
     ],
     "parameters": {
@@ -78,9 +67,8 @@
       false,
       true,
       false,
-      true,
       true
     ]
   },
-  "hash": "b16567a8c4f709a2a5a42f04e691999b67eb6125050ba46e209801f1cb4adce5"
+  "hash": "d23e9e5705759d831991e1c3b5436e15518290d126c0c8911fa03dcfde2f5f42"
 }

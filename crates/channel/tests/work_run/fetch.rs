@@ -1002,7 +1002,6 @@ async fn app_attest_paid_fetch_uses_the_signed_scheme_without_disk_payloads() {
 
 #[tokio::test]
 async fn the_generic_proposal_helper_ignores_unneeded_cached_root_openings_for_fetch() {
-    use hellas_channel::work::propose_work;
     use hellas_store::content::{LocalStore, MemoryStore, Reservations, Scope};
     for cached in [false, true] {
         let provider_dir = temp();
@@ -1027,15 +1026,9 @@ async fn the_generic_proposal_helper_ignores_unneeded_cached_root_openings_for_f
         let content = (LocalStore::Memory(memory), Scope::Owner);
         let (transport, server) = transport::transport_pair();
         let serving = hellas_channel::test_support::channel::serve_work(server, service.clone());
-        let id = propose_work(
-            transport,
-            &mut client,
-            &proposal(),
-            &content,
-            &Default::default(),
-        )
-        .await
-        .unwrap();
+        let id = fixture::propose_work(transport, &mut client, &proposal(), &content)
+            .await
+            .unwrap();
         assert_eq!(
             client
                 .client()

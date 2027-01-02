@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO buyer_request (id, work, setup) VALUES (?, ?, ?)\nON CONFLICT (id) DO UPDATE SET\n    work = excluded.work,\n    setup = excluded.setup,\n    outcome = NULL,\n    transcript = NULL\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "b011cbb665e0971986033684b324305d18dc1508d4c1d474405ce3ef585e6b82"
+}

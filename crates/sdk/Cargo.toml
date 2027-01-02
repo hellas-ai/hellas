@@ -91,7 +91,6 @@ iroh = { workspace = true, features = ["tls-aws-lc-rs"] }
 iroh-mdns-address-lookup = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true }
-serde_bytes = { workspace = true }
 serde_json = { workspace = true }
 subtle = "2"
 thiserror.workspace = true

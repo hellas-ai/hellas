@@ -23,7 +23,6 @@ struct Expected {
     provider_roots: Vec<ContentRef>,
     client_roots: Vec<ContentRef>,
     provider_allowance: u64,
-    client_allowance: u64,
 }
 
 async fn child(root: &Path, phase: &str) -> ! {
@@ -75,7 +74,7 @@ async fn child(root: &Path, phase: &str) -> ! {
         assert!(!provider.state().retained_roots().is_empty());
     }
     let node = provider.content_store();
-    let client_node = client.content_store();
+    assert_eq!(client.content_store().stats().unwrap().outstanding, 0);
     let roots = |store: &ChannelStore| store.state().retained_roots().values().copied().collect();
     let provider_roots = if phase == "result" {
         let service = WorkService::new(
@@ -99,7 +98,6 @@ async fn child(root: &Path, phase: &str) -> ! {
         provider_roots,
         client_roots: roots(&client),
         provider_allowance: node.stats().unwrap().outstanding,
-        client_allowance: client_node.stats().unwrap().outstanding,
     };
     std::fs::write(
         root.join("ready.pending"),
@@ -210,7 +208,7 @@ async fn retained_process_loss_restores_authority_before_collect_and_sdk_deliver
             assert_eq!(client.state().retained_roots().values().copied().collect::<Vec<_>>(), expected.client_roots);
             assert_eq!(node.stats().unwrap().outstanding,
                 if phase == "proposal" { 0 } else { expected.provider_allowance });
-            assert_eq!(client_node.stats().unwrap().outstanding, expected.client_allowance);
+            assert_eq!(client_node.stats().unwrap().outstanding, 0);
             // Every channel in these two independent node roots is restored first.
             node.finish_recovery().await.unwrap();
             client_node.finish_recovery().await.unwrap();

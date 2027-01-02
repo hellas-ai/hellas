@@ -1,7 +1,6 @@
 //! A channel's rows in the home database. The bodies of its jobs are not among
 //! them.
 use super::codec::*;
-use super::purchase::{BoughtJob, PurchaseState};
 use super::*;
 use crate::model::bundle::SetupId;
 use crate::model::work::encode_kernel;
@@ -335,22 +334,28 @@ pub(super) async fn save(
         )
         .execute(&mut *db)
         .await?;
-        let bought = BoughtJob::of(next, work);
-        if let Some(bought) = bought.filter(|_| bought != BoughtJob::of(saved, work)) {
-            let nonce = bought.nonce.cast_signed();
-            let (request, state) = (bought.request.as_bytes().as_slice(), bought.state.name());
-            query_file!(
-                "queries/paid_purchase_save.sql",
-                chain,
-                side,
-                setup,
-                nonce,
-                row.work,
-                request,
-                state
-            )
-            .execute(&mut *db)
-            .await?;
+        use request::{Outcome, Request};
+        if let Some(job) = next.job_by_id(*work)
+            && job.authorization().worker != next.side
+            && job.phase() == JobPhase::Verified
+            && !job.transcript().is_empty()
+        {
+            Request::save_transcript(db, *work, job.transcript(), None).await?;
+        } else if let Some(ended) = next.book.terminals.get(work)
+            && ended.proposal.authorization.worker != next.side
+        {
+            let outcome = match ended.outcome {
+                TerminalOutcome::Certified { .. } => Outcome::Finished,
+                // The provider could have run an accepted or unanswered job.
+                TerminalOutcome::Expired { .. } | TerminalOutcome::Indeterminate
+                    if ended.phase == JobPhase::Accepted
+                        || saved.book.pending_proposal() == Some(*work) =>
+                {
+                    Outcome::Unclear
+                }
+                _ => continue,
+            };
+            outcome.record(db, *work).await?;
         }
     }
     for work in works(saved) {
@@ -394,31 +399,6 @@ impl Setups {
             settlement: decoded(row.settlement, decode_settlement)?,
         }))
     }
-
-    /// The job this side proposed on the opening's channel with `nonce`.
-    pub async fn bought(
-        &self,
-        id: SetupId,
-        nonce: u64,
-    ) -> Result<Option<BoughtJob>, WorkStoreError> {
-        let Some(mut db) = self.database().read().await? else {
-            return Ok(None);
-        };
-        let (chain, side, setup) = self.key(&id);
-        let key = nonce.cast_signed();
-        let row = query_file!("queries/paid_purchase.sql", chain, side, setup, key)
-            .fetch_optional(&mut *db)
-            .await?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        Ok(Some(BoughtJob {
-            nonce,
-            work: digest(row.work)?,
-            request: digest(row.request)?,
-            state: PurchaseState::from_name(&row.state).ok_or(ChannelStateError::Malformed)?,
-        }))
-    }
 }
 
 fn decoded<T>(
@@ -429,10 +409,10 @@ fn decoded<T>(
         .map(|bytes| decode(&bytes).ok_or(ChannelStateError::Malformed))
         .transpose()
 }
-fn array<const N: usize>(stored: Vec<u8>) -> Result<[u8; N], ChannelStateError> {
+pub(super) fn array<const N: usize>(stored: Vec<u8>) -> Result<[u8; N], ChannelStateError> {
     stored.try_into().map_err(|_| ChannelStateError::Malformed)
 }
-fn digest(stored: Vec<u8>) -> Result<Digest, ChannelStateError> {
+pub(super) fn digest(stored: Vec<u8>) -> Result<Digest, ChannelStateError> {
     array(stored).map(Digest::from_bytes)
 }
 fn signature(stored: Vec<u8>) -> Result<Sig, ChannelStateError> {

@@ -1,7 +1,7 @@
 //! One paid Fetch job through the SDK, against the six-validator devnet.
 //!
-//! The provider creates its offer over RPC under its owner-approved policy; the client runs `transact`, then settles
-//! through a recovered `PaidWorkSession`.
+//! The provider creates its offer over RPC under its owner-approved policy.
+//! The client runs the job, then settles the channel.
 //! Both parties hold genesis allocations owned by software passkeys and
 //! authenticate remote reads; only the provider runs a full node. The devnet
 //! produces signed source history and the upstream HTTP response is a fixture.
@@ -57,11 +57,11 @@ use hellas_channel::model::work::PaidChannelPolicy;
 use hellas_channel::test_support::{HANG_GUARD, enrollment};
 use hellas_executor::{BoundHttpRoute, CheckedHttpRequest, HttpTransport};
 use hellas_kernel::{CoinId, Key, Secp256k1Signer};
+use hellas_rpc::Assurance;
 #[cfg(target_os = "linux")]
 use hellas_rpc::ContentId;
 use hellas_rpc::output::OutputEvent;
-use hellas_rpc::protocol::invocation::{self as invocation, InvocationPolicy, PreparedInvocation};
-use hellas_rpc::{Assurance, Retention};
+use hellas_rpc::protocol::invocation::{self as invocation, InvocationPolicy};
 use hellas_sdk::paid_client::{
     PaidWorkOptions, PaidWorkSession, SessionFundingOptions, SessionOpenMode,
 };
@@ -97,22 +97,16 @@ async fn fresh_client_content(root: &std::path::Path) -> hellas_store::content::
     content
 }
 
-fn empty_content() -> (LocalStore, Scope) {
-    (
-        LocalStore::Memory(MemoryStore::new(Reservations::ram(
-            hellas_channel::content::DEFAULT_MAX_STAGING_BYTES,
-        ))),
-        Scope::Owner,
-    )
-}
 async fn source_content(objects: impl IntoIterator<Item = Vec<u8>>) -> (LocalStore, Scope) {
-    let (store, scope) = empty_content();
+    let store = LocalStore::Memory(MemoryStore::new(Reservations::ram(
+        hellas_channel::content::DEFAULT_MAX_STAGING_BYTES,
+    )));
     for bytes in objects {
         hellas_channel::content::upload_object(&store, &bytes)
             .await
             .unwrap();
     }
-    (store, scope)
+    (store, Scope::Owner)
 }
 
 /// The job's flat price.
@@ -151,58 +145,59 @@ const CLIENT_OWNER: GenesisOwner = GenesisOwner {
     balance: 3 * CLIENT_FUNDING,
 };
 
-/// The one lifecycle without a delivery callback: the test reports.
 #[expect(
     clippy::result_large_err,
     reason = "tests match the SDK's own error type"
 )]
 async fn execute(
-    mut session: hellas_sdk::execution::ExecutionSession<'_>,
-    input: hellas_sdk::job::JobInput,
-    terms: hellas_sdk::execution::ExecutionTerms,
-    signer: &ProducerSigningKey,
+    executor: hellas_sdk::execution::Executor,
+    job: &hellas_sdk::job::Job,
     observers: hellas_sdk::execution::ExecutionObservers,
-    attempt: Option<&mut hellas_sdk::execution::ExecutionAttempt>,
 ) -> Result<hellas_sdk::execution::Completed, hellas_sdk::execution::ExecutionError> {
-    Ok(session
+    executor
         .run(
-            &hellas_sdk::WorkRequest::Job(input, Default::default()),
-            terms,
-            signer,
-            hellas_sdk::execution::Controls {
-                observers,
-                ..Default::default()
-            },
-            attempt,
+            &hellas_channel::test_support::context(),
+            job,
+            &ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap(),
+            None,
+            hellas_sdk::execution::stop_on(std::future::pending()),
+            observers,
+            Box::new(|_| Box::pin(std::future::ready(Ok(())))),
         )
-        .await?)
+        .await
 }
 
-/// Open a paid channel for a tracked attempt through the shared opener.
 #[expect(
     clippy::result_large_err,
     reason = "tests match the SDK's own error type"
 )]
-async fn open_attempt(
-    attempt: &mut hellas_sdk::execution::ExecutionAttempt,
-    input: &hellas_sdk::job::JobInput,
-    options: PaidWorkOptions,
-    endpoint: iroh::Endpoint,
-    settlement_key: Secp256k1Signer,
-    owner: Arc<hellas_sdk::client_owner::ClientOwner>,
-    funding: hellas_sdk::paid_client::SessionFundingOptions,
-) -> Result<PaidWorkSession, hellas_sdk::execution::ExecutionError> {
-    let job = hellas_sdk::job::Job::from_input(options.expected_price, input.clone())?;
-    hellas_sdk::execution::open_paid_session(
-        options,
-        endpoint,
-        settlement_key,
-        owner,
-        funding,
-        hellas_sdk::execution::PaidOpen::Attempt(&job, attempt),
-        None,
+async fn execute_paid(
+    session: &PaidWorkSession,
+    job: &hellas_sdk::job::Job,
+    observers: hellas_sdk::execution::ExecutionObservers,
+) -> Result<hellas_sdk::execution::Completed, hellas_sdk::execution::ExecutionError> {
+    hellas_sdk::daemon::testing::execute_paid(
+        &hellas_channel::test_support::context(),
+        session,
+        job,
+        observers,
     )
     .await
+}
+
+async fn paid_credit(session: &PaidWorkSession) -> u64 {
+    session
+        .with_state(|state| state.ledger(hellas_kernel::Side::A).credited_cumulative())
+        .await
+        .unwrap()
+}
+
+async fn pay_once(session: &mut PaidWorkSession) -> Digest {
+    let result = execute_paid(session, &tracked::job(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(paid_credit(session).await, PRICE);
+    result.paid.unwrap().channel_id
 }
 
 fn client_settlement() -> Secp256k1Signer {
@@ -1142,7 +1137,6 @@ struct PaidScenario<S = PaidWorkSession, Q = hellas_sdk::paid_client::PaidQuote>
     endpoint: iroh::Endpoint,
     provider_config: WorkConfig,
     options: PaidWorkOptions,
-    prepared_input: PreparedInvocation,
     quote: Q,
     session: S,
 }
@@ -1360,29 +1354,6 @@ async fn paid_fixture_with<Q>(
     let client_transport = iroh::SecretKey::generate();
     let provider_addrs = addresses(&provider);
 
-    // The client: one job, paid, then settled.
-    let client_producer = ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap();
-    let events = hellas_rpc::fetch::build_input_events_with_retention(
-        shared_http_target(),
-        "openai",
-        "responses",
-        BODY,
-        hellas_rpc::FetchContract::http().unwrap().manifest_id(),
-        Assurance::ProducerSigned,
-        &client_producer,
-        Retention::Ephemeral,
-    )
-    .unwrap();
-    let prepared_input = invocation::fetch::prepare(
-        &events,
-        &hellas_rpc::FetchContract::http().unwrap(),
-        ProducerSigningKey::from_secret_bytes([2; 32])
-            .unwrap()
-            .public_key(),
-        work_policy().canonical_bytes().unwrap(),
-        [0; 32],
-    )
-    .unwrap();
     let client_home = root.path().join("requester");
     let client_config = WorkConfig::for_chain(
         devnet
@@ -1439,7 +1410,6 @@ async fn paid_fixture_with<Q>(
         endpoint,
         provider_config: config,
         options,
-        prepared_input,
         quote,
         session: (),
     }
@@ -1466,7 +1436,6 @@ async fn paid_setup(
         endpoint,
         provider_config,
         options,
-        prepared_input,
         quote,
         session: (),
     } = paid_fixture(runtime).await;
@@ -1515,14 +1484,13 @@ async fn paid_setup(
         // but holdings proofs unavailable, owner funding waits out the open's
         // one deadline.
         let job = tracked::job();
-        let error = Box::pin(hellas_sdk::execution::open_paid_session(
+        let error = Box::pin(hellas_sdk::daemon::testing::open_quoted(
             options,
             endpoint.clone(),
             client_settlement(),
             owner,
-            SessionFundingOptions::default(),
-            hellas_sdk::execution::PaidOpen::Job(&job, Some(&quote)),
-            None,
+            &job,
+            &quote,
         ))
         .await
         .err()
@@ -1530,9 +1498,7 @@ async fn paid_setup(
         assert!(
             matches!(
                 error,
-                hellas_sdk::execution::ExecutionError::Paid(
-                    hellas_sdk::paid_client::PaidClientError::Timeout { stage: "paid open" }
-                )
+                hellas_sdk::paid_client::PaidClientError::Timeout { stage: "paid open" }
             ),
             "the open's deadline: {error}"
         );
@@ -1608,7 +1574,6 @@ async fn paid_setup(
         endpoint,
         provider_config,
         options,
-        prepared_input,
         quote,
         session,
     })
@@ -1632,7 +1597,6 @@ async fn paid_finish(case: PaidScenario) {
         endpoint,
         provider_config,
         options,
-        prepared_input,
         quote,
         mut session,
     } = case;
@@ -1817,17 +1781,7 @@ async fn paid_finish(case: PaidScenario) {
     ))
     .await;
     endpoint.close().await;
-    let client_producer = ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap();
-    let job = hellas_sdk::job::Job::fetch(
-        shared_http_target(),
-        PRICE,
-        hellas_rpc::FetchContract::http().unwrap(),
-        "openai".into(),
-        "responses".into(),
-        BODY.to_vec(),
-        Assurance::ProducerSigned,
-    )
-    .unwrap();
+    let job = tracked::job();
     let job_folder = root.path().join("job");
     job.save(&job_folder).await.unwrap();
     let endpoint = bind_paid_endpoint(client_transport).await.unwrap();
@@ -1845,16 +1799,11 @@ async fn paid_finish(case: PaidScenario) {
     upstream
         .fail
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let failed = hellas_sdk::transact::transact(
-        &mut session,
-        &job,
-        &client_producer,
-        hellas_sdk::transact::TransactionOptions::default(),
-    )
-    .await
-    .err()
-    .expect("signed failure is reported without payment");
-    let hellas_sdk::transact::TransactError::Client(
+    let failed = execute_paid(&session, &job, Default::default())
+        .await
+        .err()
+        .expect("signed failure is reported without payment");
+    let hellas_sdk::execution::ExecutionError::Paid(
         hellas_sdk::paid_client::PaidClientError::InvocationFailed { work_id, .. },
     ) = failed
     else {
@@ -1874,89 +1823,10 @@ async fn paid_finish(case: PaidScenario) {
         })
         .await
         .unwrap();
-    session.shutdown().await;
-    drop(session);
-    let mut session = PaidWorkSession::open(
-        options.clone(),
-        endpoint.clone(),
-        client_settlement(),
-        owner.clone(),
-        SessionOpenMode::Any,
-        SessionFundingOptions::default(),
-    )
-    .await
-    .unwrap();
-    upstream
-        .pause
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    {
-        let first = hellas_sdk::transact::transact(
-            &mut session,
-            &job,
-            &client_producer,
-            hellas_sdk::transact::TransactionOptions::default(),
-        );
-        tokio::pin!(first);
-        tokio::select! {
-            result = &mut first => panic!("job completed before interruption: {:?}", result.err()),
-            () = upstream.started.notified() => {},
-        }
-        // The provider has accepted and dispatched, but has exposed no output.
-    }
-    let interrupted = session
-        .with_state(|state| {
-            let jobs = state.jobs().collect::<Vec<_>>();
-            assert_eq!(jobs.len(), 1);
-            (jobs[0].work_id(), jobs[0].authorization().proposal_nonce)
-        })
-        .await
-        .unwrap();
-    session.shutdown().await;
-    drop(session);
-    upstream
-        .pause
-        .store(false, std::sync::atomic::Ordering::SeqCst);
-    upstream.release.notify_one();
-    let mut session = PaidWorkSession::open(
-        options.clone(),
-        endpoint.clone(),
-        client_settlement(),
-        owner.clone(),
-        SessionOpenMode::Any,
-        SessionFundingOptions::default(),
-    )
-    .await
-    .unwrap();
-    session
-        .with_state(|state| {
-            assert!(
-                state.jobs().all(|job| job.prepared_input().is_empty()),
-                "reopened Fetch jobs retain metadata only"
-            );
-        })
-        .await
-        .unwrap();
     let loaded = hellas_sdk::job::Job::load(&job_folder).await.unwrap();
-    let result = hellas_sdk::transact::transact(
-        &mut session,
-        &loaded,
-        &client_producer,
-        hellas_sdk::transact::TransactionOptions::default(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        result.work_id, interrupted.0,
-        "the original accepted work resumes"
-    );
-    assert_eq!(
-        session
-            .with_state(|state| state.proposal_nonce_high_water(hellas_kernel::Side::A))
-            .await
-            .unwrap(),
-        interrupted.1,
-        "retry creates no second proposal"
-    );
+    let result = execute_paid(&session, &loaded, Default::default())
+        .await
+        .unwrap();
     session.shutdown().await;
     drop(session);
     let settled_provider_payout = sealing_while(
@@ -1973,9 +1843,9 @@ async fn paid_finish(case: PaidScenario) {
     .unwrap()
     .provider_payout;
 
-    assert_eq!(result.setup_id, setup_id);
-    assert_eq!(result.job_price, PRICE);
-    assert_eq!(result.credited_cumulative, PRICE, "one job at its price");
+    let receipt = result.paid.unwrap();
+    assert_eq!(receipt.setup_id, setup_id);
+    assert_eq!(receipt.price, PRICE);
     assert_eq!(
         settled_provider_payout, PRICE,
         "the settled close paid the provider the price",
@@ -2014,14 +1884,13 @@ async fn paid_finish(case: PaidScenario) {
     // A kept quote is used only if it can still fund a channel. A session
     // opened with one that cannot asks for a fresh quote instead, which a
     // zero funding limit refuses and the real limits fund.
-    let refused = hellas_sdk::execution::open_paid_session(
+    let refused = hellas_sdk::daemon::testing::open_quoted(
         capped(&options, 0),
         endpoint.clone(),
         client_settlement(),
         owner.clone(),
-        SessionFundingOptions::default(),
-        hellas_sdk::execution::PaidOpen::Job(&job, Some(&later_quote)),
-        None,
+        &job,
+        &later_quote,
     )
     .await
     .err()
@@ -2029,10 +1898,8 @@ async fn paid_finish(case: PaidScenario) {
     assert!(
         matches!(
             refused,
-            hellas_sdk::execution::ExecutionError::Paid(
-                hellas_sdk::paid_client::PaidClientError::TermsRefused(
-                    hellas_channel::model::acceptance::TermsRefusal::Funding { .. }
-                )
+            hellas_sdk::paid_client::PaidClientError::TermsRefused(
+                hellas_channel::model::acceptance::TermsRefusal::Funding { .. }
             )
         ),
         "{refused}"
@@ -2041,14 +1908,13 @@ async fn paid_finish(case: PaidScenario) {
     let mut second = sealing_while(
         &mut devnet,
         Duration::from_millis(100),
-        hellas_sdk::execution::open_paid_session(
+        hellas_sdk::daemon::testing::open_quoted(
             options.clone(),
             endpoint.clone(),
             client_settlement(),
             owner.clone(),
-            SessionFundingOptions::default(),
-            hellas_sdk::execution::PaidOpen::Job(&job, Some(&quote)),
-            None,
+            &job,
+            &quote,
         ),
     )
     .await
@@ -2083,7 +1949,7 @@ async fn paid_finish(case: PaidScenario) {
     )
     .await
     .unwrap();
-    Box::pin(provider_close_offline(&mut devnet, second, prepared_input)).await;
+    Box::pin(provider_close_offline(&mut devnet, second)).await;
     assert_eq!(
         approvals.0.lock().unwrap().len(),
         2,
@@ -2126,14 +1992,9 @@ async fn wait_for_channel(
     .await
 }
 
-async fn provider_close_offline(
-    devnet: &mut Devnet,
-    mut session: PaidWorkSession,
-    input: PreparedInvocation,
-) {
+async fn provider_close_offline(devnet: &mut Devnet, mut session: PaidWorkSession) {
     use hellas_chain::{WorkBlocks, work_view::WorkChannelQuery};
-    let result = session.run(input, &empty_content(), None).await.unwrap();
-    assert_eq!(result.credited_cumulative, PRICE);
+    pay_once(&mut session).await;
     let certificate = session
         .with_state(|state| state.banked_certificate(hellas_kernel::Side::A))
         .await

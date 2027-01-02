@@ -158,14 +158,10 @@ fn an_operator_closes_a_paid_channel_from_the_provider_side() {
             .await
             .unwrap();
             let setup_id = session.setup_id();
-            let result = session
-                .run(case.prepared_input.clone(), &empty_content(), None)
-                .await
-                .unwrap();
-            assert_eq!(result.credited_cumulative, PRICE);
+            let channel_id = pay_once(&mut session).await;
             session.shutdown().await;
             drop(session);
-            assert!(case.provider.close_channel(result.channel_id).await);
+            assert!(case.provider.close_channel(channel_id).await);
             assert!(
                 !case
                     .provider
@@ -193,7 +189,7 @@ fn an_operator_closes_a_paid_channel_from_the_provider_side() {
                 }
             })
             .await;
-            assert_eq!(receipt.channel, result.channel_id);
+            assert_eq!(receipt.channel, channel_id);
             assert_eq!(receipt.provider_payout, PRICE);
             assert_eq!(receipt.client_returned, CLIENT_FUNDING - PRICE);
             case.provider.shutdown().await.unwrap();
@@ -224,11 +220,7 @@ fn paid_settlement_finishes_after_full_provider_shutdown() {
             let setup_id = session.setup_id();
             // The devnet keeps certifying on its own; sealing fast here would
             // only advance the chain past the proposal's acceptance deadline.
-            let result = session
-                .run(case.prepared_input.clone(), &empty_content(), None)
-                .await
-                .unwrap();
-            assert_eq!(result.credited_cumulative, PRICE);
+            pay_once(&mut session).await;
             session.shutdown().await;
             drop(session);
             let discovered = hellas_sdk::paid_client::retained_settlement_channels(
@@ -399,16 +391,7 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
                 }
             }
             let mut case = paid_fixture(runtime).await;
-            let job = hellas_sdk::job::Job::fetch(
-                shared_http_target(),
-                PRICE,
-                hellas_rpc::FetchContract::http().unwrap(),
-                "openai".into(),
-                "responses".into(),
-                BODY.to_vec(),
-                Assurance::ProducerSigned,
-            )
-            .unwrap();
+            let job = tracked::job();
             let gate = Arc::new(Gate {
                 amounts: std::sync::Mutex::new(vec![]),
                 allow: std::sync::atomic::AtomicBool::new(false),
@@ -458,50 +441,6 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
             ));
             assert_eq!(*gate.amounts.lock().unwrap(), vec![CLIENT_FUNDING]);
             assert!(case.approvals.0.lock().unwrap().is_empty());
-            // A crash after target binding cannot authorize fresh funding on reopen.
-            let path = hellas_sdk::transact::PaidAttemptPath::new(
-                &case.options.config,
-                case.options.provider,
-                case.owner.principal(),
-                job.digest(),
-            );
-            let mut attempt =
-                hellas_sdk::execution::ExecutionAttempt::open_paid(&path, job.input(), PRICE)
-                    .await
-                    .unwrap();
-            attempt
-                .bind_target(hellas_sdk::execution::ExecutionTarget {
-                    network: case.options.config.network(),
-                    provider: case.options.provider,
-                })
-                .unwrap();
-            drop(attempt);
-            let mut attempt = hellas_sdk::execution::ExecutionAttempt::open_existing_paid(
-                &path,
-                job.input(),
-                PRICE,
-            )
-            .await
-            .unwrap();
-            assert!(
-                open_attempt(
-                    &mut attempt,
-                    job.input(),
-                    capped(&case.options, CLIENT_FUNDING),
-                    case.endpoint.clone(),
-                    client_settlement(),
-                    case.owner.clone(),
-                    hellas_sdk::paid_client::SessionFundingOptions {
-                        on_quote: None,
-                        approval: Some(gate.clone()),
-                    }
-                )
-                .await
-                .is_err()
-            );
-            assert_eq!(*gate.amounts.lock().unwrap(), vec![CLIENT_FUNDING]);
-            assert!(case.approvals.0.lock().unwrap().is_empty());
-            drop(attempt);
             gate.allow.store(true, std::sync::atomic::Ordering::SeqCst);
             let mut session = sealing_while(
                 &mut case.devnet,
@@ -549,28 +488,6 @@ fn empty_channel_settlement_recovers_exact_return_and_rejects_wrong_identity() {
                 case.options.config.database.home(),
                 &b_profile,
             );
-            let mut cross_chain_attempt =
-                hellas_sdk::execution::ExecutionAttempt::open_existing_paid(
-                    &path,
-                    job.input(),
-                    PRICE,
-                )
-                .await
-                .unwrap();
-            assert!(matches!(
-                open_attempt(
-                    &mut cross_chain_attempt,
-                    job.input(),
-                    case.options.clone(),
-                    case.endpoint.clone(),
-                    client_settlement(),
-                    case.owner.clone(),
-                    hellas_sdk::paid_client::SessionFundingOptions::default(),
-                )
-                .await,
-                Err(hellas_sdk::execution::ExecutionError::Identity)
-            ));
-            drop(cross_chain_attempt);
             assert!(
                 hellas_sdk::paid_client::recover_funding_channels(&case.options, &case.owner)
                     .await
@@ -895,11 +812,7 @@ fn cli_settles_paid_channel_without_provider() {
             let setup_id = session.setup_id();
             // The devnet keeps certifying on its own; sealing fast here would
             // only advance the chain past the proposal's acceptance deadline.
-            let result = session
-                .run(case.prepared_input.clone(), &empty_content(), None)
-                .await
-                .unwrap();
-            assert_eq!(result.credited_cumulative, PRICE);
+            pay_once(&mut session).await;
             session.shutdown().await;
             drop(session);
             let state = case.client_home.clone();
@@ -1084,11 +997,7 @@ fn settlement_replays_a_finalized_response_after_full_provider_shutdown() {
             .unwrap();
             // The devnet keeps certifying on its own; sealing fast here would
             // only advance the chain past the proposal's acceptance deadline.
-            let result = session
-                .run(case.prepared_input.clone(), &empty_content(), None)
-                .await
-                .unwrap();
-            assert_eq!(result.credited_cumulative, PRICE);
+            pay_once(&mut session).await;
             let certificate = session
                 .with_state(|state| state.banked_certificate(hellas_kernel::Side::A))
                 .await
@@ -1259,11 +1168,7 @@ fn a_client_understatement_is_answered_by_the_provider_clock_within_the_window()
             )
             .await
             .unwrap();
-            let result = session
-                .run(case.prepared_input.clone(), &empty_content(), None)
-                .await
-                .unwrap();
-            assert_eq!(result.credited_cumulative, PRICE);
+            pay_once(&mut session).await;
             let channel = session.descriptor().channel().clone();
             let setup_id = session.setup_id();
             session.shutdown().await;
@@ -1440,16 +1345,7 @@ fn cli_buys_a_paid_job_end_to_end() {
             let state = root.join("cli-buyer");
             std::fs::create_dir_all(&state).unwrap();
             let (passkey, chain_path) = write_cli_home(&case, &state);
-            let job = hellas_sdk::job::Job::fetch(
-                shared_http_target(),
-                PRICE,
-                hellas_rpc::FetchContract::http().unwrap(),
-                "openai".into(),
-                "responses".into(),
-                BODY.to_vec(),
-                Assurance::ProducerSigned,
-            )
-            .unwrap();
+            let job = tracked::job();
             let job_dir = root.join("cli-job");
             job.save(&job_dir).await.unwrap();
             let mut command = tokio::process::Command::new(&binary);
@@ -1643,11 +1539,7 @@ async fn buyer_dies_after_one_job(
     )
     .await
     .unwrap();
-    let result = session
-        .run(case.prepared_input.clone(), &empty_content(), None)
-        .await
-        .unwrap();
-    assert_eq!(result.credited_cumulative, PRICE);
+    pay_once(&mut session).await;
     let channel = session.descriptor().channel().clone();
     drop(session);
     case.endpoint.close().await;
@@ -1776,11 +1668,7 @@ fn a_buyer_that_lost_its_home_is_served_while_its_old_channel_settles() {
                 case.devnet.height() < old.payment_terms().horizon.get(),
                 "served before the old channel's horizon"
             );
-            let result = session
-                .run(case.prepared_input.clone(), &empty_content(), None)
-                .await
-                .unwrap();
-            assert_eq!(result.credited_cumulative, PRICE);
+            pay_once(&mut session).await;
             session.shutdown().await;
             drop(session);
             endpoint.close().await;

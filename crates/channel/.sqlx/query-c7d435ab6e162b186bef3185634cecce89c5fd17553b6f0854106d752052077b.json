@@ -1,0 +1,57 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n    r.work,\n    r.setup,\n    r.outcome AS \"outcome: Outcome\",\n    CASE\n        WHEN r.outcome = 'finished' THEN r.transcript\n    END AS \"transcript?: Vec<u8>\"\nFROM buyer_request r\nLEFT JOIN paid_job p ON p.side = 'client' AND p.work = r.work\nLEFT JOIN paid_channel pc\n    ON (pc.chain, pc.side, pc.setup) = (p.chain, p.side, p.setup)\nLEFT JOIN grant_client_job g ON g.work = r.work\nWHERE r.id = ? AND (\n    r.outcome IS NOT NULL\n    OR (p.outcome IS NULL AND (p.phase != 0 OR pc.pending_proposal = p.work))\n    OR g.work IS NOT NULL\n)\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "work",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "buyer_request",
+            "name": "work"
+          }
+        }
+      },
+      {
+        "name": "setup",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "buyer_request",
+            "name": "setup"
+          }
+        }
+      },
+      {
+        "name": "outcome: Outcome",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "buyer_request",
+            "name": "outcome"
+          }
+        }
+      },
+      {
+        "name": "transcript?: Vec<u8>",
+        "ordinal": 3,
+        "type_info": "Blob",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "c7d435ab6e162b186bef3185634cecce89c5fd17553b6f0854106d752052077b"
+}

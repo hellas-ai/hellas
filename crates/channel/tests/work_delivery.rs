@@ -134,7 +134,7 @@ async fn collect(
     }
     frames
 }
-fn refusal(frames: &[WorkStreamEvent]) -> (&str, WorkRefusalCode) {
+fn refusal(frames: &[WorkStreamEvent]) -> WorkRefusalCode {
     let [
         WorkStreamEvent {
             outcome: Some(Outcome::Refused(r)),
@@ -143,7 +143,7 @@ fn refusal(frames: &[WorkStreamEvent]) -> (&str, WorkRefusalCode) {
     else {
         panic!("expected only refusal: {frames:?}")
     };
-    (&r.reason, WorkRefusalCode::try_from(r.code).unwrap())
+    WorkRefusalCode::try_from(r.code).unwrap()
 }
 fn delivery_request(
     channel: &hellas_channel::model::work::PaidChannel,
@@ -233,7 +233,7 @@ async fn one_answer_crosses_the_wire_and_is_debited_once() {
     close_client(endpoint).await;
     close_service(&service).await;
     drop(service);
-    let mut recovered = store_at(client_root.path(), &ready, hellas_kernel::Side::A, CURSOR).await;
+    let recovered = store_at(client_root.path(), &ready, hellas_kernel::Side::A, CURSOR).await;
     assert!(
         recovered
             .state()
@@ -242,11 +242,9 @@ async fn one_answer_crosses_the_wire_and_is_debited_once() {
             .transcript()
             .is_empty()
     );
-    recovered.load_retained_transcript(id).await.unwrap();
     let job = recovered.state().job_by_id(id).unwrap();
     assert_eq!(job.phase(), JobPhase::Verified);
     assert_eq!(job.result().map(|(r, _)| *r), Some(delivered.result));
-    assert_eq!(job.transcript(), delivered.transcript);
     let mut endpoint = fixture::endpoint(ready, recovered, client()).unwrap();
     assert!(endpoint.pay(id, current()).await.is_ok());
 }
@@ -293,10 +291,10 @@ async fn the_last_height_the_delivery_margin_fits_is_the_last_that_may_release()
             assert!(stream.next().await.is_none());
             // A fresh request needs the full delivery margin again.
             let frames = collect(&service, request, Some(EXPORTER)).await;
-            assert_eq!(refusal(&frames).1, WorkRefusalCode::Expired);
+            assert_eq!(refusal(&frames), WorkRefusalCode::Expired);
         } else {
             let frames = collect(&service, request, Some(EXPORTER)).await;
-            assert_eq!(refusal(&frames).1, WorkRefusalCode::Expired);
+            assert_eq!(refusal(&frames), WorkRefusalCode::Expired);
         }
         assert_eq!(
             service
@@ -370,9 +368,11 @@ async fn a_failed_job_returns_its_terminal_after_authentication() {
         }
     }
     let root = temp();
+    let client_root = temp();
     let ready = ready();
+    let mut cs = store_at(client_root.path(), &ready, hellas_kernel::Side::A, CURSOR).await;
     let mut ps = store_at(root.path(), &ready, hellas_kernel::Side::B, CURSOR).await;
-    let (id, _) = accept(&work_policy(), &mut [&mut ps], 1).await;
+    let (id, _) = accept(&work_policy(), &mut [&mut cs, &mut ps], 1).await;
     let service = WorkService::new(context(), endpoint(ready.clone(), ps, provider()).unwrap());
     assert!(matches!(
         run_accepted_work(&service, &ready, &FailingBackend, id, None).await,
@@ -391,31 +391,30 @@ async fn a_failed_job_returns_its_terminal_after_authentication() {
         CloseEndpoint::new(recovered, provider()).unwrap(),
     );
     let before = service.with_state(|s| s.clone()).await.unwrap();
-    for authenticated in [false, true] {
-        let mut request = delivery_request(ready.channel(), id);
-        if !authenticated {
-            request.client_signature = provider()
-                .sign(signing_hash(delivery_request_digest(
-                    ready.channel(),
-                    id,
-                    &EXPORTER,
-                )))
-                .as_bytes()
-                .to_vec();
-        }
-        let frames = collect(&service, request, Some(EXPORTER)).await;
-        assert_eq!(
-            refusal(&frames).1,
-            if authenticated {
-                WorkRefusalCode::Declined
-            } else {
-                WorkRefusalCode::Invalid
-            }
-        );
-        if authenticated {
-            assert_eq!(refusal(&frames).0, "the job ended permanently as failed");
-        }
-    }
+    let mut forged = delivery_request(ready.channel(), id);
+    forged.client_signature = provider()
+        .sign(signing_hash(delivery_request_digest(
+            ready.channel(),
+            id,
+            &EXPORTER,
+        )))
+        .as_bytes()
+        .to_vec();
+    assert_eq!(
+        refusal(&collect(&service, forged, Some(EXPORTER)).await),
+        WorkRefusalCode::Invalid
+    );
+
+    let mut buyer = endpoint(ready.clone(), cs, client()).unwrap();
+    let (transport, server) = transport_pair();
+    let serving = serve(server, service.clone());
+    let result = fetch_result_stream(transport, &mut buyer, &ready, id, |_| Ok(())).await;
+    serving.abort();
+    assert!(matches!(result, Err(DeliverError::Failed)));
+    assert!(matches!(
+        buyer.state().terminal_by_id(id).map(|t| &t.outcome),
+        Some(TerminalOutcome::Failed { .. })
+    ));
     assert_eq!(service.with_state(|s| s.clone()).await.unwrap(), before);
 }
 
@@ -521,7 +520,7 @@ async fn a_work_id_alone_releases_nothing() {
             _ => unreachable!(),
         }
         assert_eq!(
-            refusal(&collect(&service, request, Some(EXPORTER)).await).1,
+            refusal(&collect(&service, request, Some(EXPORTER)).await),
             WorkRefusalCode::Invalid,
             "{fault}"
         );
@@ -564,8 +563,7 @@ async fn a_delivery_named_for_another_job_finds_nothing() {
                 Some(EXPORTER)
             )
             .await
-        )
-        .1,
+        ),
         WorkRefusalCode::Declined
     );
     assert_eq!(
@@ -1262,9 +1260,12 @@ async fn one_channel_runs_fetch_then_compute_with_per_job_retention_and_durable_
             hellas_channel::model::work::rpc_content(result.transcript_content),
             result.transcript_content.bytes,
         )
-        .await
-        .unwrap();
-        assert_eq!(body.as_ref(), transcript);
+        .await;
+        if role == hellas_kernel::Side::B {
+            assert_eq!(body.unwrap().as_ref(), transcript);
+        } else {
+            assert!(matches!(body, Err(hellas_store::content::Error::Missing)));
+        }
         assert_absent(root, &private_needles);
     }
 }

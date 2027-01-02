@@ -392,12 +392,14 @@ provider failed or stopped itself costs nothing, and so does one whose answer
 breaks the rules. If completion won, the buyer checks the output and applies the
 usual payment rule.
 
-After a restart, the gateway sends missing payments and pays verified results.
-It cancels other accepted jobs, including Compute. Fetch keeps no bodies.
-The buyer can verify the reply to its own cancellation without a body. An
-unseen completion it can no longer verify stays unpaid. A proposal whose input
-is gone expires at its acceptance deadline, unfinished accepted work at its
-terminal deadline and work with a result at its payment deadline.
+After a restart, the daemon sends missing payments and pays verified results.
+It cancels other accepted gateway jobs, including Compute. It collects an
+accepted [numbered job](jobs.md#folder-rules-and-retries) only if it still
+has the input. Fetch loses its input on restart. To resume it, repeat the
+command with the saved job folder and the same number. The buyer can verify
+a cancellation reply without the input. An unseen completion it can no longer
+verify stays unpaid. Unanswered proposals and unfinished accepted jobs expire
+at the terminal deadline, jobs with results at the payment deadline.
 
 Each backend bounds its running requests with `max_in_flight`. When every
 eligible backend is full, [requests wait](http-gateway.md#routing-and-sessions)

@@ -159,7 +159,6 @@ fn restart_cancels_a_bodyless_fetch_and_pays_once() {
 }
 
 async fn cancel_fetch(runtime: commonware_runtime::tokio::Context, restart: bool) {
-    use hellas_channel::work_store::channel::purchase::PurchaseState;
     use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent};
     let mut case = paid_fixture_with(
         runtime,
@@ -208,19 +207,20 @@ async fn cancel_fetch(runtime: commonware_runtime::tokio::Context, restart: bool
     let [opened]: [_; 1] = openings(&case.options).await.try_into().unwrap();
     let channel = opened.descriptor().channel();
     let setups = case.options.config.setups(hellas_kernel::Side::A);
-    let purchase = async |nonce| {
+    let stored = async || {
         setups
-            .bought(opened.setup_id(), nonce)
+            .channel_for_test(channel, opened.origin().unwrap())
             .await
             .unwrap()
-            .unwrap()
-            .state
     };
     let completed = async |nonce| {
         loop {
-            let state = purchase(nonce).await;
-            if state != PurchaseState::Accepted {
-                return state;
+            let state = stored().await;
+            if !state
+                .jobs()
+                .any(|job| job.authorization().proposal_nonce == nonce)
+            {
+                return state.ledger(hellas_kernel::Side::A).credited_cumulative();
             }
             case.options
                 .context
@@ -239,13 +239,16 @@ async fn cancel_fetch(runtime: commonware_runtime::tokio::Context, restart: bool
             stopped.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         ));
-        assert_eq!(purchase(1).await, PurchaseState::Accepted);
+        assert_eq!(
+            stored().await.jobs().next().unwrap().phase(),
+            hellas_channel::work_store::JobPhase::Accepted
+        );
         let core = hellas_sdk::daemon::Core::open(options, buyer_route(&case.options))
             .await
             .unwrap();
         assert!(!core.execution().backends()[0].down);
         stopped.await.unwrap_err();
-        assert_eq!(completed(1).await, PurchaseState::Paid);
+        assert_eq!(completed(1).await, PRICE);
         // The next payment leaves only after the provider has this one.
         fetch(&core.execution()).await.unwrap();
         core.shutdown().await.unwrap();
@@ -257,13 +260,13 @@ async fn cancel_fetch(runtime: commonware_runtime::tokio::Context, restart: bool
             WorkEvent::Accepted(_)
         ));
         drop(queued);
-        assert_eq!(completed(2).await, PurchaseState::Unpaid);
+        assert_eq!(completed(2).await, 0);
         assert_eq!(case.upstream.calls(), 1);
         drop(stream);
         stopped.await.unwrap_err();
-        assert_eq!(completed(1).await, PurchaseState::Paid);
+        assert_eq!(completed(1).await, PRICE);
         fetch(&gateway).await.unwrap();
-        assert_eq!(purchase(3).await, PurchaseState::Paid);
+        assert_eq!(completed(3).await, 2 * PRICE);
         gateway.drain().await.unwrap();
         case.endpoint.close().await;
     }
@@ -364,7 +367,6 @@ async fn turnover(runtime: commonware_runtime::tokio::Context, cap: bool) {
                 .await;
         }
     };
-    use hellas_channel::work_store::channel::purchase::PurchaseState;
     use hellas_sdk::daemon::testing::hold_verified_job;
 
     let jobs = if cap { terms.side[0].cap / PRICE } else { 2 };
@@ -404,20 +406,18 @@ async fn turnover(runtime: commonware_runtime::tokio::Context, cap: bool) {
         // first job waits.
         drop(hold_verified_job(&gateway, "test", &job, &signer).await);
         fetch(&gateway).await.unwrap();
-        for nonce in jobs - 2..jobs {
-            while setups
-                .bought(old.setup_id(), nonce)
-                .await
-                .unwrap()
-                .unwrap()
-                .state
-                != PurchaseState::Paid
-            {
-                case.options
-                    .context
-                    .sleep(hellas_channel::work::OBSERVATION_SETUP_POLL)
-                    .await;
-            }
+        while setups
+            .channel_for_test(channel, old.origin().unwrap())
+            .await
+            .unwrap()
+            .ledger(hellas_kernel::Side::A)
+            .credited_cumulative()
+            != (jobs - 2) * PRICE
+        {
+            case.options
+                .context
+                .sleep(hellas_channel::work::OBSERVATION_SETUP_POLL)
+                .await;
         }
         Some(hold_verified_job(&gateway, "test", &job, &signer).await)
     } else {
@@ -450,12 +450,12 @@ async fn turnover(runtime: commonware_runtime::tokio::Context, cap: bool) {
         .unwrap();
     assert_eq!(
         setups
-            .bought(new.setup_id(), 2)
+            .channel_for_test(new.descriptor().channel(), new.origin().unwrap())
             .await
             .unwrap()
-            .unwrap()
-            .state,
-        PurchaseState::Paid
+            .ledger(hellas_kernel::Side::A)
+            .credited_cumulative(),
+        2 * PRICE
     );
     case.upstream.release.notify_one();
     held.await.unwrap();
@@ -477,14 +477,14 @@ async fn turnover(runtime: commonware_runtime::tokio::Context, cap: bool) {
         drop(gateway);
         drop(case.owner);
         case.endpoint.close().await;
-        assert_eq!(
+        assert!(
             setups
-                .bought(old.setup_id(), jobs)
+                .channel_for_test(channel, old.origin().unwrap())
                 .await
                 .unwrap()
-                .unwrap()
-                .state,
-            PurchaseState::Accepted
+                .jobs()
+                .any(|job| job.authorization().proposal_nonce == jobs
+                    && job.phase() == hellas_channel::work_store::JobPhase::Verified)
         );
         let document = buyer_route(&case.options);
         let core = hellas_sdk::daemon::Core::open(options.unwrap(), document)

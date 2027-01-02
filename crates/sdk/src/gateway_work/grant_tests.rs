@@ -318,10 +318,8 @@ impl Fixture {
     }
 }
 
-/// The gateway names the accepted work and its provider before any output,
-/// and hands over the transcript that provider signed: every envelope
-/// verifies under the announced key, and the bytes are exactly those the
-/// provider's signed result for that work id names.
+/// The gateway names the provider before any output. Every envelope in
+/// the transcript verifies under the announced key.
 #[tokio::test]
 async fn delivered_transcripts_verify_against_the_accepting_provider() {
     let fixture = Fixture::builder().build().await;
@@ -378,20 +376,6 @@ async fn delivered_transcripts_verify_against_the_accepting_provider() {
         .public_key();
     assert!(envelopes[0].verify(&stranger).is_err());
 
-    let mut session = fixture.session().await;
-    let job = session
-        .book()
-        .await
-        .unwrap()
-        .job_by_id(hellas_auth::Digest::from_bytes(accepted.commitment_id))
-        .expect("the commitment names the accepted job");
-    let (result, _) = job.result().expect("the provider signed a result");
-    assert_eq!(result.work_id.as_bytes(), &accepted.commitment_id);
-    assert_eq!(
-        hellas_rpc::ContentRef::for_bytes(transcript),
-        hellas_channel::model::work::rpc_content(result.transcript_content)
-    );
-    drop(session);
     fixture.shutdown().await;
 }
 
@@ -1218,16 +1202,9 @@ fn grant_job(template: &hellas_fetch::HttpResource, policy: &GrantPolicy) -> cra
     crate::job::Job::from_input(0, input).unwrap()
 }
 
-/// A command's grant target runs a job once through the same lifecycle, and
-/// a rerun of its attempt delivers the retained result without executing,
-/// even when earlier deliveries stalled or finished late.
-#[tokio::test]
-async fn the_command_executor_runs_a_grant_once_and_replays_it() {
-    use crate::execution::{
-        ExecutionAttempt, ExecutionError, ExecutionTerms, Executor, RequestStopped, stop_on,
-    };
-    use commonware_runtime::Clock as _;
-    use futures::{FutureExt as _, future::BoxFuture};
+async fn command_grant(
+    status: u16,
+) -> (crate::test_support::Host, crate::Backend, crate::job::Job) {
     let template = chat_resource("https://private.fixture", 6);
     let mut allowance = Allowance::chat(ids::ALLOWANCE, FRIEND);
     use_http(&mut allowance.definition.policies[0], template.clone());
@@ -1236,7 +1213,7 @@ async fn the_command_executor_runs_a_grant_once_and_replays_it() {
         .with_backend(Backend {
             finish: Completion::Immediate,
             reply: Reply::Events(Reply::http(
-                200,
+                status,
                 "application/json",
                 r#"{"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
             )),
@@ -1247,178 +1224,119 @@ async fn the_command_executor_runs_a_grant_once_and_replays_it() {
     let options = host.options(vec![]);
     let policy = options.target.offer().grant.policies[0].clone();
     let job = grant_job(&template, &policy);
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("attempt.json");
-    let terms = ExecutionTerms::Grant {
-        resource: policy.resource,
-    };
-    let delivered = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let backend = crate::Backend::grant(
+        policy,
+        options,
+        GrantTransport::Local(host.world.service.clone().into()),
+    );
+    (host, backend, job)
+}
+
+#[tokio::test]
+async fn a_zero_charge_grant_answer_runs_again_with_the_same_number() {
+    let (host, backend, job) = command_grant(503).await;
+    let context = hellas_channel::test_support::context();
+    for calls in 1..=2 {
+        let completed = backend
+            .executor()
+            .run(
+                &context,
+                &job,
+                &ProducerSigningKey::generate(),
+                None,
+                crate::execution::stop_on(std::future::pending()),
+                Default::default(),
+                Box::new(|_| Box::pin(std::future::ready(Ok(())))),
+            )
+            .await
+            .unwrap();
+        assert!(!completed.transcript.is_empty());
+        assert_eq!(host.backend.calls.load(Ordering::SeqCst), calls);
+    }
+    host.world.service.shutdown().await.unwrap();
+}
+
+/// Failed handover leaves the answer available under the same number.
+#[tokio::test]
+async fn the_command_executor_runs_a_grant_once_and_replays_it() {
+    let (host, backend, job) = command_grant(200).await;
     let signer = ProducerSigningKey::generate();
     let context = hellas_channel::test_support::context();
-    let run = |attempt, timeout: Option<Duration>, delivery: BoxFuture<'static, _>| {
-        let delivered = delivered.clone();
-        Executor {
-            backend: crate::Backend::grant(
-                policy.clone(),
-                options.clone(),
-                GrantTransport::Local(host.world.service.clone().into()),
-            ),
-            funding: Default::default(),
-            attempt: Some(attempt),
-            settle: false,
-        }
-        .run(
+    let run = |deliver| {
+        backend.executor().run(
             &context,
             &job,
             &signer,
-            timeout.map(|timeout| context.current() + timeout),
-            stop_on(std::future::pending()),
+            None,
+            crate::execution::stop_on(std::future::pending()),
             Default::default(),
-            Box::new(move |_| {
-                delivered.fetch_add(1, Ordering::SeqCst);
-                delivery
-            }),
+            deliver,
         )
     };
-    let retained = || ExecutionAttempt::open_existing(&path, job.input(), terms).unwrap();
-    // A stalled first delivery or replay, and a success after the deadline,
-    // stay unreported and can be delivered again without executing.
-    let mut attempt = ExecutionAttempt::open(&path, job.input(), terms).unwrap();
-    let mut transcript = None;
-    let short = Duration::from_millis(50);
-    let clock = hellas_channel::test_support::context();
-    // Ready on its first poll, but only once the deadline has passed.
-    let late = async move {
-        let end = clock.current() + short;
-        while clock.current() < end {
-            std::thread::yield_now();
-        }
-        Ok(())
-    };
-    for (timeout, delivery) in [
-        (Duration::from_secs(2), std::future::pending().boxed()),
-        (short, std::future::pending().boxed()),
-        (short, late.boxed()),
-        (Duration::ZERO, std::future::ready(Ok(())).boxed()),
-    ] {
-        let calls = delivered.load(Ordering::SeqCst);
-        let error = run(attempt, Some(timeout), delivery).await.err().unwrap();
-        assert!(
-            matches!(error, ExecutionError::Stopped(RequestStopped::Deadline)),
-            "{error}"
-        );
-        if timeout.is_zero() {
-            assert_eq!(delivered.load(Ordering::SeqCst), calls);
-        }
-        attempt = retained();
-        let facts = attempt.inspect().unwrap();
-        assert!(facts.result_available && !facts.reported);
-        transcript = Some(attempt.retained_result().unwrap().unwrap().transcript);
-    }
-    let calls = delivered.load(Ordering::SeqCst);
-    let ready = std::future::ready(Ok(())).boxed();
-    let replay = run(attempt, None, ready).await.unwrap();
-    assert!(replay.live.is_none());
-    assert_eq!(Some(replay.transcript), transcript);
+    let failed = run(Box::new(|_| {
+        Box::pin(async { Err("output closed".into()) })
+    }))
+    .await;
+    assert!(matches!(
+        failed,
+        Err(crate::execution::ExecutionError::Delivery(_))
+    ));
+    let replay = run(Box::new(|_| Box::pin(std::future::ready(Ok(())))))
+        .await
+        .unwrap();
+    assert!(!replay.transcript.is_empty());
     assert_eq!(host.backend.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(delivered.load(Ordering::SeqCst), calls + 1);
-    assert!(retained().inspect().unwrap().reported);
+    host.world.service.shutdown().await.unwrap();
 }
 
-/// An access file names the generation it was issued at. After the owner resets
-/// the grant, the same file replays, runs and recovers jobs, but still answers
-/// only its own job, provider, grant and channel.
+/// A reset keeps results available through both the old and renewed access files.
 #[tokio::test]
-async fn one_access_file_replays_and_recovers_across_a_grant_reset() {
-    use crate::execution::{
-        ExecutionAttempt, ExecutionError, ExecutionTerms, Executor, Terminal, stop_on,
-    };
+async fn old_and_renewed_access_files_replay_across_a_grant_reset() {
+    use crate::execution::stop_on;
     let fixture = Fixture::builder().with_budget(100).build().await;
     let (options, policy) = (fixture.options(), &fixture.backend().policy);
     let job = grant_job(&fixture.template, policy);
-    let terms = ExecutionTerms::Grant {
-        resource: policy.resource,
-    };
-    let root = tempfile::tempdir().unwrap();
-    let [first, second] = ["first", "second"].map(|name| root.path().join(name));
+    let first = std::num::NonZeroU32::MIN;
+    let second = std::num::NonZeroU32::new(2).unwrap();
     let signer = ProducerSigningKey::generate();
     let context = hellas_channel::test_support::context();
-    let run = async |path: &std::path::Path,
-                     options: &crate::grant_client::GrantSessionOptions,
-                     run_job: &crate::job::Job| {
-        Executor {
-            backend: crate::Backend::grant(
-                policy.clone(),
-                options.clone(),
-                fixture.backend().transport.clone(),
-            ),
-            funding: Default::default(),
-            attempt: Some(ExecutionAttempt::open(path, job.input(), terms).unwrap()),
-            settle: false,
-        }
-        .run(
-            &context,
-            run_job,
-            &signer,
-            None,
-            stop_on(std::future::pending()),
-            Default::default(),
-            Box::new(|_| Box::pin(std::future::ready(Ok(())))),
+    let run = async |number, options: &crate::grant_client::GrantSessionOptions| {
+        let mut executor = crate::Backend::grant(
+            policy.clone(),
+            options.clone(),
+            fixture.backend().transport.clone(),
         )
-        .await
+        .executor();
+        executor.attempt = number;
+        executor
+            .run(
+                &context,
+                &job,
+                &signer,
+                None,
+                stop_on(std::future::pending()),
+                Default::default(),
+                Box::new(|_| Box::pin(std::future::ready(Ok(())))),
+            )
+            .await
     };
-    assert!(run(&first, options, &job).await.unwrap().live.is_some());
+    let original = run(first, options).await.unwrap();
     fixture
         .command(WorkControlCommand::NewGeneration {
             id: ids::ALLOWANCE,
             expected_generation: 0,
         })
         .await;
-    assert!(run(&first, options, &job).await.unwrap().live.is_none());
-    assert!(run(&second, options, &job).await.unwrap().live.is_some());
-    assert!(run(&second, options, &job).await.unwrap().live.is_none());
-
-    let other = async |key, grant| {
-        crate::test_support::Host::builder()
-            .with_transport_key(key)
-            .with_allowance(Allowance::chat(grant, FRIEND))
-            .build()
-            .await
-            .options(vec![])
-    };
-    let other_provider = other(6, ids::ALLOWANCE).await;
-    let other_grant = other(5, hellas_auth::authority::GrantId([99; 16])).await;
-    let mut other_client = options.clone();
-    other_client.principal = ROOT.principal();
-    let newer = |generation| fixture.host.options_for_generation(vec![], generation);
-    let mut input = job.input().clone();
-    let crate::job::JobInput::Fetch { method, .. } = &mut input else {
-        panic!("expected a Fetch job");
-    };
-    method.push_str("-other");
-    let other_job = crate::job::Job::from_input(0, input).unwrap();
-    for (path, options, job) in [
-        (&second, &other_provider, &job),
-        (&second, &other_grant, &job),
-        (&second, &other_client, &job),
-        (&second, options, &other_job),
-        (&second, &newer(2), &job),
-        (&first, &newer(1), &job),
-    ] {
-        let refused = run(path, options, job).await;
-        assert!(matches!(refused, Err(ExecutionError::Identity)));
+    let next = run(second, options).await.unwrap();
+    assert_ne!(original.work_id, next.work_id);
+    for (number, saved, generation) in [(first, original, 1), (second, next, 2)] {
+        let newer = fixture.host.options_for_generation(vec![], generation);
+        for access in [options, &newer] {
+            let replay = run(number, access).await.unwrap();
+            assert_eq!(replay.work_id, saved.work_id);
+            assert_eq!(replay.transcript, saved.transcript);
+        }
     }
-
-    // A crash before the result was saved recovers from the provider on the
-    // new generation, without executing again.
-    std::fs::remove_dir_all(root.path().join(".hellas-execution")).unwrap();
-    let Err(ExecutionError::Unresolved(facts)) = run(&second, options, &job).await else {
-        panic!("expected the accepted job's recovered facts");
-    };
-    assert_eq!(facts.terminal, Terminal::Verified);
-    let attempt = ExecutionAttempt::open(&second, job.input(), terms).unwrap();
-    let facts = attempt.inspect_grant(options).await.unwrap();
-    assert_eq!(facts.terminal, Terminal::Verified);
     assert_eq!(fixture.host.backend.calls.load(Ordering::SeqCst), 2);
     fixture.shutdown().await;
 }
@@ -1972,25 +1890,29 @@ async fn completed_grants_do_not_fill_the_live_job_table() {
 
 #[tokio::test]
 async fn direct_grant_stop_cancels_accepted_work() {
-    use crate::execution::{
-        AttemptError, Controls, ExecutionSession, ExecutionTerms, RequestStopped, stop_on,
-    };
+    use crate::execution::{AttemptError, RequestStopped, SessionSource, stop_on};
     let fixture = Fixture::builder().stopping_on_cancel().build().await;
     let mut session = fixture.session().await;
     let resource = session.offer().offer().grant.policies[0].resource;
     let started = fixture.host.backend.started.clone();
-    let controls = Controls {
-        stop: Some(stop_on(async move { started.notified().await })),
-        ..Default::default()
-    };
+    let stop = stop_on(async move { started.notified().await });
     let request = WorkRequest::Fetch(fixture.request(None));
-    let mut execution = ExecutionSession::Grant(&mut session);
-    let run = execution.run(
+    let context = &fixture.options().context;
+    let proposed = Arc::default();
+    use hellas_channel::work_store::channel::request::{Request, Status};
+    let number = Arc::new(
+        Request::open(
+            &fixture.options().database,
+            hellas_auth::Digest::hash(b"stop"),
+        )
+        .unwrap(),
+    );
+    let run = crate::execution::run_grant(
+        SessionSource::Direct(&mut session),
         &request,
-        ExecutionTerms::Grant { resource },
-        &fixture.gateway.signer,
-        controls,
-        None,
+        resource,
+        (context, None, &stop, Default::default(), &proposed),
+        Some((&number, None)),
     );
     let (result, ()) = futures::join!(run, async {
         fixture.host.backend.cancelled.notified().await;
@@ -2000,6 +1922,7 @@ async fn direct_grant_stop_cancels_accepted_work() {
         result,
         Err(AttemptError::Stopped(RequestStopped::Disconnected))
     ));
+    assert!(matches!(number.status().await.unwrap(), Status::Unclear));
     assert_eq!(session.book().await.unwrap().jobs().len(), 0);
     assert_eq!(session.store_mut().next_nonce().await.unwrap(), 2);
     drop(session);

@@ -2,7 +2,7 @@
 use super::*;
 use crate::model::work::decode_transcript;
 use futures::{FutureExt, StreamExt};
-use hellas_rpc::pb::work::{WorkStreamEvent, work_stream_event};
+use hellas_rpc::pb::work::{WorkEnded, WorkStreamEvent, work_stream_event};
 use hellas_rpc::protocol::invocation::output;
 use std::collections::BTreeMap;
 use std::sync::{MutexGuard, PoisonError};
@@ -87,9 +87,12 @@ enum Output {
     Running(watch::Receiver<Progress>),
 }
 
-fn stream_refusal(error: DeliverError) -> WorkStreamEvent {
+fn stream_error(error: DeliverError) -> WorkStreamEvent {
     WorkStreamEvent {
-        outcome: Some(work_stream_event::Outcome::Refused(refused(error))),
+        outcome: Some(match error {
+            DeliverError::Failed => work_stream_event::Outcome::Ended(WorkEnded {}),
+            error => work_stream_event::Outcome::Refused(refused(error)),
+        }),
     }
 }
 
@@ -259,13 +262,13 @@ impl PaidEndpoint {
     ) -> Result<(), DeliverError> {
         let state = self.state();
         let job = state.job_by_id(work_id).ok_or_else(|| {
-            state
-                .terminal_by_id(work_id)
-                .map_or(DeliverError::NoSuchJob, |terminal| {
-                    DeliverError::Terminated {
-                        outcome: terminal.outcome.name(),
-                    }
-                })
+            match state.terminal_by_id(work_id).map(|t| &t.outcome) {
+                Some(TerminalOutcome::Failed { .. }) => DeliverError::Failed,
+                Some(outcome) => DeliverError::Terminated {
+                    outcome: outcome.name(),
+                },
+                None => DeliverError::NoSuchJob,
+            }
         })?;
         if job
             .result()
@@ -424,14 +427,14 @@ impl WorkService {
                 Err(error) => Err(error.into()),
             };
             if let Err(error) = authenticated {
-                yield Ok(stream_refusal(error)); return;
+                yield Ok(stream_error(error)); return;
             }
             let mut position = 0;
             loop {
                 let changed = service.endpoint.changed().notified();
                 let mut live = match service.output(work_id, position != 0).await {
                     Ok(None) => { changed.await; continue; }
-                    Err(error) => { yield Ok(stream_refusal(error)); return; }
+                    Err(error) => { yield Ok(stream_error(error)); return; }
                     Ok(Some(Output::Running(live))) => live,
                     Ok(Some(Output::Finished(delivery))) => {
                         let (SignedWorkResult { result, signature }, transcript, limit) = *delivery;
@@ -449,7 +452,7 @@ impl WorkService {
                                 Ok(frame) if frame.encoded_len() <= limit as usize => frame,
                                 _ => { yield Err(WireStatus::new(hellas_wire::WireCode::Internal, "result frame exceeds bound")); return; }
                             };
-                            if let Err(error) = service.release(work_id, position != 0 || index != 0).await { yield Ok(stream_refusal(error)); return; }
+                            if let Err(error) = service.release(work_id, position != 0 || index != 0).await { yield Ok(stream_error(error)); return; }
                             yield Ok(frame);
                         }
                         // A released failure is never paid for; end it now
@@ -474,7 +477,7 @@ impl WorkService {
                     if frame.encoded_len() > limit as usize {
                         yield Err(WireStatus::new(hellas_wire::WireCode::Internal, "prefix exceeds frame bound")); return;
                     }
-                    if let Err(error) = service.release(work_id, position != 0).await { yield Ok(stream_refusal(error)); return; }
+                    if let Err(error) = service.release(work_id, position != 0).await { yield Ok(stream_error(error)); return; }
                     position += batch.len(); yield Ok(frame);
                 }
                 tokio::select! {
@@ -485,14 +488,43 @@ impl WorkService {
         })
     }
 }
-/// Collects one result. A provider whose answer breaks the rules is not paid
-/// for the job. An error from `progress` says that it cannot read the answer,
-/// which counts as that. A lost connection or a refusal leaves the job open.
+/// Collects one result. A recorded failure, invalid output or an error from
+/// `progress` ends the job unpaid. A refusal or lost connection leaves it open.
 pub async fn fetch_result_stream<T>(
     transport: T,
     endpoint: &mut impl ClientChannel,
     ready: &ReadyChannel,
     work_id: Digest,
+    progress: impl FnMut(&OutputEventEnvelope) -> Result<(), PaidWorkError>,
+) -> Result<Delivery, DeliverError>
+where
+    T: StreamTransport + Sync,
+    T::Error: std::error::Error + Send + Sync + 'static,
+    T::Stream: 'static,
+{
+    let input = {
+        let mut client = endpoint.client().await?;
+        client.load_retained_input(work_id).await?;
+        client
+            .state()
+            .job_by_id(work_id)
+            .ok_or(DeliverError::NoSuchJob)?
+            .prepared_input
+            .clone()
+    };
+    let prepared =
+        PreparedInvocation::from_canonical_bytes(&input, crate::content::MAX_CONTENT_BYTES)
+            .map_err(PaidWorkError::from)?;
+    fetch_prepared_result(transport, endpoint, ready, work_id, &prepared, progress).await
+}
+
+/// A returning buyer can reconstruct an ephemeral input from the original job.
+pub async fn fetch_prepared_result<T>(
+    transport: T,
+    endpoint: &mut impl ClientChannel,
+    ready: &ReadyChannel,
+    work_id: Digest,
+    prepared: &PreparedInvocation,
     mut progress: impl FnMut(&OutputEventEnvelope) -> Result<(), PaidWorkError>,
 ) -> Result<Delivery, DeliverError>
 where
@@ -505,9 +537,8 @@ where
         .open_exporter
         .ok_or(DeliverError::Unbindable)?;
     let (request, job) = {
-        let mut endpoint = endpoint.client().await?;
+        let endpoint = endpoint.client().await?;
         bind(ready, &endpoint.store, &endpoint.signer)?;
-        endpoint.load_retained_input(work_id).await?;
         let job = endpoint
             .state()
             .job_by_id(work_id)
@@ -517,12 +548,7 @@ where
         }
         (endpoint.request_delivery(work_id, &exporter)?, job.clone())
     };
-    let prepared = PreparedInvocation::from_canonical_bytes(
-        job.prepared_input(),
-        crate::content::MAX_CONTENT_BYTES,
-    )
-    .map_err(PaidWorkError::from)?;
-    let (policy, facts) = job.accepted_facts(ready.channel(), &prepared)?;
+    let (policy, facts) = job.accepted_facts(ready.channel(), prepared)?;
     if &policy != ready.invocation_policy() {
         return Err(DeliverError::Policy);
     }
@@ -555,6 +581,7 @@ where
             let bytes = match frame.outcome {
                 Some(work_stream_event::Outcome::Prefix(bytes)) => bytes,
                 Some(work_stream_event::Outcome::Terminal(terminal)) => break terminal,
+                Some(work_stream_event::Outcome::Ended(_)) => return Err(DeliverError::Failed),
                 Some(work_stream_event::Outcome::Refused(refused)) => {
                     return Err(DeliverError::Refused {
                         refusal: WorkRefusal::from_code(refused.code)
@@ -599,12 +626,12 @@ where
                 .map_err(|_| DeliverError::Malformed("invalid stream terminal"))?;
             verifier.push(end).map_err(PaidWorkError::from)?;
             let verified = verifier
-                .finish_admitted(&prepared, &policy, facts)
+                .finish_admitted(prepared, &policy, facts)
                 .map_err(PaidWorkError::from)?;
             CheckedResult::received(
                 ready.channel(),
                 &authorization,
-                &prepared,
+                prepared,
                 facts,
                 &policy,
                 verified,
@@ -642,7 +669,8 @@ where
     }
     .await;
     if let Err(
-        DeliverError::Malformed(_)
+        DeliverError::Failed
+        | DeliverError::Malformed(_)
         | DeliverError::OverFrame { .. }
         | DeliverError::Record(_)
         | DeliverError::Store(WorkStoreError::Channel(_)),
@@ -1015,8 +1043,7 @@ mod tests {
         client_node.close().await;
         drop(client_node);
 
-        // Recovery matches against the caller's original input while
-        // a charged transcript snapshot outlives the endpoint's cache changes.
+        // The buyer can pay after a restart from the verified result alone.
         let client_store = reopen(
             client_root.path(),
             &ready,
@@ -1024,38 +1051,10 @@ mod tests {
             pool_bytes,
         )
         .await;
-        let client_node = client_store.content_store();
         let mut client = fixture::endpoint(ready.clone(), client_store, fixture::client()).unwrap();
-        let saved = Delivery::retained(&mut client, &ready, work, &input)
-            .await
-            .unwrap()
-            .unwrap();
-        let retained = saved.transcript;
-        assert_eq!(client_node.ram_pool().held(), transcript_len);
-        let roots = client.state().retained_roots().clone();
-        let mut wrong = input.clone();
-        wrong.request.nonce = [2; 32];
-        assert!(
-            Delivery::retained(&mut client, &ready, work, &wrong)
-                .await
-                .is_err()
-        );
-        assert_eq!(client.state().retained_roots(), &roots);
         assert_eq!(
             client.state().job_by_id(work).unwrap().phase(),
             JobPhase::Verified
-        );
-        assert_eq!(client_node.ram_pool().held(), transcript_len);
-        assert_eq!(
-            crate::model::work::work_content(ContentRef::for_bytes(&retained)),
-            client
-                .state()
-                .job_by_id(work)
-                .unwrap()
-                .result()
-                .unwrap()
-                .0
-                .transcript_content
         );
         let now = crate::test_support::current();
         let payment = client.pay(work, now).await.unwrap();

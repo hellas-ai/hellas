@@ -211,34 +211,19 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
                 }
             }
         });
-        let mut session = PaidWorkSession {
-            provider_assurance: Assurance::ProducerSigned,
-            setup_id: fixture.proposal.setup_id(),
-            args: PaidWorkOptions {
-                content,
-                config: fixture.config.clone(),
-                provider: crate::test_support::address(server.id()),
-                provider_addrs: server.bound_sockets(),
-                apple_policy: Default::default(),
-                assurance: Assurance::ProducerSigned,
-                expected_price: crate::test_support::PRICE,
-                acceptance: Default::default(),
-                timeout: Some(Duration::from_secs(5)),
-                context: std::sync::Arc::new(hellas_channel::test_support::context()),
-            },
-            descriptor: fixture.descriptor.clone(),
-            policy: fixture.policy.clone(),
-            dialer: Arc::new(ProviderDialer::new(
-                server.id(),
-                server.bound_sockets(),
-                client_endpoint.clone(),
-                trust.clone(),
-                std::sync::Arc::new(hellas_channel::test_support::context()),
-            )),
-            client,
-            observer: None,
-        };
-        let error = session.run(fixture.proposal().prepared_input, &hellas_channel::test_support::channel::program_content().await, None).await.err().expect("interrupted before acknowledgement");
+        let dialer = Arc::new(ProviderDialer::new(
+            server.id(),
+            server.bound_sockets(),
+            client_endpoint.clone(),
+            trust.clone(),
+            Arc::new(hellas_channel::test_support::context()),
+        ));
+        let mut session = outcome::session(&fixture, &server, dialer.clone(), client, content);
+        let job = fetch_job();
+        let key = ProducerSigningKey::from_secret_bytes([1; 32]).unwrap();
+        let delivery = crate::daemon::testing::accepted_job(&session, &job, &key).await;
+        let result = delivery.collect(None, None).await.unwrap();
+        let error = session.pay(result).await.err().expect("interrupted before acknowledgement");
         assert!(matches!(error, PaidClientError::Payment(hellas_channel::work::PaymentError::Transport(ref status)) if status.code() == hellas_wire::WireCode::Cancelled), "{error:?}");
         let first = session.with_state(|state| {
             assert_eq!(state.proposal_nonce_high_water(hellas_kernel::Side::A), 1);
@@ -248,39 +233,38 @@ async fn paid_offer_pins_open_and_runs_a_job_while_wrong_pin_and_missing_open_re
         assert_eq!(service.with_state(|state| state.ledger(hellas_kernel::Side::A).credited_cumulative()).await.unwrap(), 0);
         session.shutdown().await;
         session.args.content.close().await;
-        let mut args = session.args.clone();
-        let descriptor = session.descriptor.clone();
-        let policy = session.policy.clone();
-        let dialer = std::mem::replace(&mut session.dialer, Arc::new(ProviderDialer::new(server.id(), server.bound_sockets(), client_endpoint.clone(), trust.clone(), std::sync::Arc::new(hellas_channel::test_support::context()))));
         drop(session);
         let store = fixture.store(Role::Client).await;
-        args.content = store.content_store();
+        let content = store.content_store();
         let client = ClientService::new(hellas_channel::test_support::context(), PaidEndpoint::recover(store, signer(1)).unwrap());
         fixture.advance_observer(&client.observer(), 2).await;
         fixture.advance_observer(&service, 2).await;
-        let mut session = PaidWorkSession { provider_assurance: Assurance::ProducerSigned, setup_id: fixture.proposal.setup_id(), args, descriptor, policy, dialer, client, observer: None };
-        let job = crate::job::Job::fetch(hellas_rpc::fetch::FetchTarget::Generic,
-crate::test_support::PRICE, hellas_rpc::FetchContract::http().unwrap(), "openai".into(), "responses".into(), crate::test_support::BODY.to_vec(), Assurance::ProducerSigned).unwrap();
+        let mut session = outcome::session(&fixture, &server, dialer, client, content);
         let hints = hellas_store::content::SourceHints::new([(
             job.manifest().root(),
             vec!["https://example.test/model".parse().unwrap()],
         )].into()).unwrap();
-        let job = job.with_source_hints(hints.clone());
         let (report, received_hints) = std::sync::mpsc::channel();
         observe_upload.set(report).unwrap();
         // The acceptance is reported once, before any output, and names the
         // work and the provider whose transcript the result carries.
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (on_accept, on_output) = (seen.clone(), seen.clone());
-        let options = crate::transact::TransactionOptions {
-            new_purchase: true,
+        let observers = crate::execution::ExecutionObservers {
             accepted: Some(Arc::new(move |provenance| on_accept.lock().unwrap().push(Some(provenance)))),
             progress: Some(Arc::new(move |_| {
                 on_output.lock().unwrap().push(None);
                 Ok(())
             })),
+            ..Default::default()
         };
-        let result = crate::transact::transact(&mut session, &job, &ProducerSigningKey::from_secret_bytes([1; 32]).unwrap(), options).await.unwrap();
+        let result = crate::execution::run_paid(
+                &session,
+                &job.with_source_hints(hints.clone()),
+                &key,
+                (&session.args.context, None, &crate::execution::stop_on(std::future::pending()), observers, &Default::default()),
+                None,
+            ).await.unwrap();
         assert_eq!(received_hints.try_recv().unwrap(), hints.encode());
         let seen = std::mem::take(&mut *seen.lock().unwrap());
         assert!(seen.len() > 1, "acceptance and output were reported");
@@ -293,7 +277,6 @@ crate::test_support::PRICE, hellas_rpc::FetchContract::http().unwrap(), "openai"
             envelope.verify(&result.provider_key).unwrap();
         }
         assert_ne!(result.work_id, first);
-        assert_eq!(result.credited_cumulative, 2 * crate::test_support::PRICE);
         assert_eq!(session.with_state(|state| state.proposal_nonce_high_water(hellas_kernel::Side::A)).await.unwrap(), 2);
         service.with_state(|state| {
             assert_eq!(state.ledger(hellas_kernel::Side::A).credited_cumulative(), 2 * crate::test_support::PRICE);

@@ -8,7 +8,7 @@ use hellas_rpc::{
 use hellas_rpc::{PlatformEnrollment, ProviderEnrollmentBundle};
 use iroh::SecretKey;
 use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use tracing::info;
 
@@ -71,10 +71,6 @@ pub fn load_existing(path: &Path) -> anyhow::Result<LocalIdentity> {
     let bytes = hellas_private::read_secret_input(path, 64 * 1024)
         .with_context(|| format!("failed to read identity file {}", path.display()))?;
     decode(path, &bytes)
-}
-
-pub fn grant_data_path(home: &Path) -> PathBuf {
-    home.join("grants")
 }
 
 fn create_root(_installation_nonce: [u8; 32]) -> anyhow::Result<PlatformRoot> {

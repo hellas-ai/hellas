@@ -19,7 +19,7 @@ use hellas_sdk::{
 use std::{
     io::Write as _,
     net::SocketAddr,
-    num::NonZeroU64,
+    num::{NonZeroU32, NonZeroU64},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime},
@@ -216,9 +216,6 @@ pub struct ClientArgs {
     /// Wait for channel settlement after the job.
     #[arg(long)]
     settle: bool,
-    /// Deliberately purchase again after a paid result was lost.
-    #[arg(long)]
-    buy_again: bool,
     /// Validator WebSocket URL; repeat to override the selected chain defaults.
     #[arg(long = "validator")]
     validators: Vec<String>,
@@ -261,18 +258,18 @@ pub struct TransactArgs {
 pub(super) struct TargetArgs {
     /// The access file someone shared with you (`hellas share`); the job runs
     /// under its grant on the sharing node.
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["settle", "buy_again", "validators", "addresses"])]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["settle", "validators", "addresses"])]
     access: Option<PathBuf>,
     /// Select a resource ID when the access file's offer has several.
     #[arg(long, requires = "access")]
     resource: Option<ResourceId>,
-    /// Durable attempt record (default: under the client state, by offer and job).
-    #[arg(long, requires = "access", value_name = "FILE")]
-    attempt: Option<PathBuf>,
+    /// Select a request number (default 1). Use a fresh number for another execution.
+    #[arg(long, value_name = "N")]
+    attempt: Option<NonZeroU32>,
     /// Run on this machine's executor under your own limits; nothing is
     /// paid, granted or tracked.
     #[cfg(feature = "compute")]
-    #[arg(long, conflicts_with_all = ["access", "provider", "backend", "settle", "buy_again", "validators", "addresses", "require_apple_app_id", "require_apple_cdhash", "assurance", "source_hints"])]
+    #[arg(long, conflicts_with_all = ["access", "provider", "backend", "settle", "attempt", "validators", "addresses", "require_apple_app_id", "require_apple_cdhash", "assurance", "source_hints"])]
     local: bool,
     #[cfg(feature = "compute")]
     #[command(flatten)]
@@ -400,9 +397,7 @@ impl ClientArgs {
 }
 
 #[cfg(test)]
-use hellas_sdk::home::select_attempt;
-#[cfg(test)]
-use hellas_sdk::{home::select_policy, transact::PaidAttemptPath};
+use hellas_sdk::home::select_policy;
 
 /// One deadline for the whole command, from `--timeout` on the command's
 /// clock; without one, wait until it is done.
@@ -412,19 +407,17 @@ async fn bounded<T>(
     work: impl AsyncFnOnce(Option<SystemTime>) -> super::CliResult<T>,
 ) -> super::CliResult<T> {
     let deadline = timeout.map(|timeout| context.current() + timeout);
-    work(deadline).await.map_err(|error| {
-        match (timeout, error.downcast_ref::<ExecutionError>()) {
+    work(deadline).await.map_err(
+        |error| match (timeout, error.downcast_ref::<ExecutionError>()) {
             (_, Some(e)) if e.unsupported_method() => {
                 error.context(hellas_gateway::WorkGatewayError::IncompatiblePeer)
             }
             (Some(timeout), Some(ExecutionError::Stopped(RequestStopped::Deadline))) => {
-                anyhow::anyhow!(
-                    "exceeded --timeout {timeout:?}; rerun with the same job folder to recover its attempt"
-                )
+                anyhow::anyhow!("exceeded --timeout {timeout:?}")
             }
             _ => error,
-        }
-    })
+        },
+    )
 }
 
 /// Preparation under the command's deadline.
@@ -438,10 +431,10 @@ async fn within<T>(
         .map_err(ExecutionError::Stopped)?
 }
 
-/// A resolved backend and the command-owned attempt.
+/// The command’s target and request number.
 struct ResolvedBackend {
     backend: Backend,
-    attempt: Option<PathBuf>,
+    attempt: Option<NonZeroU32>,
     displayed_quote: Option<(hellas_kernel::TermsHash, u64, u64)>,
 }
 
@@ -732,17 +725,15 @@ impl ResolvedBackend {
         Ok(quote.policy.fixed_price)
     }
 
-    /// Commands add their durable attempt to the same executor gateways use.
-    async fn executor(
+    fn executor(
         &self,
         client: &ClientArgs,
         context: &Context,
-        job: &Job,
     ) -> super::CliResult<(Executor, String)> {
-        let mut executor = self
-            .backend
-            .executor(job, self.attempt.as_deref(), client.buy_again)
-            .await?;
+        let mut executor = self.backend.executor();
+        if let Some(number) = self.attempt {
+            executor.attempt = number;
+        }
         executor.settle = client.settle;
         let displayed = self.displayed_quote;
         executor.funding.on_quote = Some(Arc::new(move |actual| {
@@ -987,8 +978,7 @@ async fn execute(
         .clone()
         .with_source_hints(hellas_store::content::SourceHints::new(sources)?);
     let runtime = &context.context;
-    let (executor, provider) =
-        within(runtime, deadline, target.executor(client, context, job)).await?;
+    let (executor, provider) = target.executor(client, context)?;
     let stop = hellas_sdk::execution::stop_on(async {
         let _ = tokio::signal::ctrl_c().await;
     });
@@ -1003,22 +993,20 @@ async fn execute(
         }
         present(completed, &provider)
     };
-    // The executor applies --timeout to this wait, and reports the attempt only
-    // once its output is written. Ctrl-C ends the wait too.
+    // The executor applies --timeout to this wait. Ctrl-C ends it too.
     let deliver: Delivery<'_> = Box::new(|completed| {
         let sink = result(completed);
-        let cut = is_cut(job, completed).then_some(completed.work_id);
+        let cut = is_cut(job, completed);
         let shown = async move {
             tokio::select! {
                 biased;
                 shown = show(sink?) => shown?,
                 _ = tokio::signal::ctrl_c() => bail!("interrupted while writing the result"),
             }
-            // The caller's cap cut a response it still pays for: the prefix is
-            // delivered above, and the exit status says it is incomplete.
-            if let Some(work) = cut {
-                bail!(
-                    "work {work}: the response was cut by the response cap you signed; its delivered prefix is the output"
+            if cut {
+                note(
+                    "The response reached the cap you signed. Only the prefix was delivered."
+                        .into(),
                 );
             }
             Ok(())
@@ -1044,12 +1032,16 @@ async fn execute(
             paid.channel_id
         ));
     }
+    if is_cut(job, &completed) {
+        bail!("work {} returned an incomplete response", completed.work_id);
+    }
     Ok(())
 }
 
 pub async fn run(args: TransactArgs, context: &Context) -> super::CliResult<()> {
     // Load every input before network activity or an owner approval.
     let Some(job) = args.job.as_deref() else {
+        ensure!(args.target.attempt.is_none(), "--attempt requires --job");
         let runtime = &context.context;
         return bounded(runtime, args.client.timeout, async |deadline| {
             within(runtime, deadline, client::settle(&args.client, context)).await

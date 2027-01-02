@@ -228,8 +228,8 @@ async fn model_job_restart(provider_held: bool) {
 async fn model_job_restart_inner(provider_held: bool) {
     use futures::StreamExt as _;
     use hellas_channel::model::work::{PrivateRecord as _, WorkAuthorization, work_id};
-    use hellas_channel::test_support::channel::{advance, origin};
-    use hellas_channel::work::{ClientChannel, JobProposal, propose_work, resume_work_proposal};
+    use hellas_channel::test_support::channel::{advance, origin, propose_work};
+    use hellas_channel::work::{ClientChannel, JobProposal, resume_work_proposal};
     use hellas_client::model::{ModelPackage, ModelRequest};
     use hellas_rpc::protocol::invocation::{
         InvocationInput, InvocationRequest, PreparedInvocation,
@@ -505,14 +505,7 @@ async fn model_job_restart_inner(provider_held: bool) {
         }
     });
 
-    let failed = propose_work(
-        transport,
-        &mut endpoint,
-        &proposal,
-        &content,
-        &Default::default(),
-    )
-    .await;
+    let failed = propose_work(transport, &mut endpoint, &proposal, &content).await;
 
     serving.abort();
     let _ = serving.await;

@@ -503,13 +503,9 @@ pub(crate) async fn end_open_jobs<V: SigVerifier>(
 /// Both roles apply the deadlines, because each is conclusive for the
 /// store that reached it. A provider's job past one can no longer be
 /// paid for. A client's accepted job past its terminal deadline can no
-/// longer receive a receipt, so it is over. A client's half-signed
-/// proposal is over at the same terminal deadline; at its acceptance
-/// deadline it is over only when its exact bytes did not survive a restart,
-/// because a proposal that can still be retried may still recover a
-/// co-signature the provider released before that deadline. A client's
-/// result-bearing job is over at its payment deadline: the result can no
-/// longer be paid for, and an unpaid result is not a funding obligation.
+/// longer receive a receipt. Until then the client can ask about an
+/// unanswered proposal even if the input was lost on restart. After the
+/// payment deadline an unpaid result is no longer a funding obligation.
 pub(crate) fn expiry_at(
     state: &crate::work_store::Channel,
     height: u64,
@@ -559,6 +555,7 @@ pub(crate) fn expiry_at(
                     deadlines.terminal.get()
                 } else if height > deadlines.acceptance.get()
                     && job.phase() == JobPhase::HalfSigned
+                    && state.job_book().pending_proposal() != Some(job.work_id())
                     && job.prepared_input().is_empty()
                     && !state.retained_roots().contains_key(&job.work_id())
                 {

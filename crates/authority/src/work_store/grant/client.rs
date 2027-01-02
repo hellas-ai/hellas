@@ -1,5 +1,5 @@
-//! One proposal writer per grant channel. Bodies are never stored; an
-//! uncertain acceptance survives restart and cannot be replaced by a new nonce.
+//! One proposal writer per grant channel. An uncertain
+//! acceptance survives restart and cannot be replaced by a new nonce.
 mod rows;
 #[cfg(feature = "test-support")]
 #[allow(clippy::unwrap_used)]
@@ -13,8 +13,8 @@ use crate::model::grant::{
 use hellas_auth::authority::UnixMillis;
 use hellas_auth::{Digest, ProducerSigningKey, PublicKey, Signature};
 use hellas_channel::job::WorkContext;
-use hellas_channel::model::work::WorkResultOutcome;
 use hellas_channel::work_store::channel::funding::GrantFunding;
+use hellas_channel::work_store::channel::request::{Outcome, Request};
 use hellas_channel::work_store::{ChannelStateError, JobBook, JobPhase, JobStage, JobState, Role};
 use hellas_private::FileLock;
 use hellas_rpc::protocol::invocation::fetch::FetchSelection;
@@ -41,27 +41,22 @@ struct ClientState {
     book: JobBook<GrantFunding>,
     now: UnixMillis,
 }
-/// How far one job got, as far as this home knows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GrantWorkStatus {
-    /// Proposed, with no answer recorded.
-    Pending,
-    Refused,
-    Accepted,
-    Completed(WorkResultOutcome),
+pub struct ProposalControls<'a> {
+    pub proposed: &'a std::sync::atomic::AtomicBool,
+    pub request: Option<&'a Request>,
 }
-impl GrantWorkStatus {
-    /// `None` when `book` has no record of `work`.
-    pub fn of(book: &JobBook<GrantFunding>, work: Digest) -> Option<Self> {
-        let job = book.job_by_id(work)?;
-        Some(match (job.result(), job.phase()) {
-            (Some((result, _)), _) => Self::Completed(result.outcome),
-            (None, JobPhase::HalfSigned) if book.pending_proposal() == Some(work) => Self::Pending,
-            (None, JobPhase::HalfSigned) => Self::Refused,
-            (None, _) => Self::Accepted,
-        })
-    }
+
+pub enum GrantEnding<'a> {
+    Retry,
+    Unclear,
+    Finished(Option<&'a [u8]>),
 }
+
+enum RequestStep<'a> {
+    Propose(&'a Request, Digest),
+    Retire(Digest, GrantEnding<'a>),
+}
+
 /// The co-signed job against which a live stream must finish.
 pub struct AcceptedGrant {
     context: WorkContext,
@@ -69,15 +64,9 @@ pub struct AcceptedGrant {
     input: PreparedInvocation,
     policy: InvocationPolicy,
     facts: AdmissionFacts,
-    acceptance: Signature,
 }
 
-pub struct CheckedGrant(SignedResult);
-
 impl AcceptedGrant {
-    pub fn acceptance(&self) -> Signature {
-        self.acceptance
-    }
     pub fn facts(&self) -> AdmissionFacts {
         self.facts
     }
@@ -96,7 +85,7 @@ impl AcceptedGrant {
         self,
         stream: StreamVerifier,
         signed: SignedResult,
-    ) -> Result<(CheckedGrant, VerifiedOutput, InvocationPolicy), NodeStoreError> {
+    ) -> Result<(SignedResult, VerifiedOutput, InvocationPolicy), NodeStoreError> {
         let verified = stream
             .finish_admitted(&self.input, &self.policy, self.facts)
             .map_err(hellas_channel::model::work::PaidWorkError::from)?;
@@ -112,23 +101,11 @@ impl AcceptedGrant {
                 .result
                 .digest(self.context.network, self.context.channel),
         )?;
-        Ok((CheckedGrant(signed), verified, self.policy))
+        Ok((signed, verified, self.policy))
     }
 }
 
 impl GrantClientStore {
-    /// Read one job without claiming the channel or changing its clock.
-    pub async fn inspect_work(
-        database: &HomeDatabase,
-        channel: ChannelId,
-        work: Digest,
-    ) -> Result<Option<GrantWorkStatus>, NodeStoreError> {
-        let Some(mut db) = database.read().await? else {
-            return Ok(None);
-        };
-        let state = rows::load(&mut db, channel).await?;
-        Ok(GrantWorkStatus::of(&state.book, work))
-    }
     /// The channel's node key, which this client's credential is bound to,
     /// signs every proposal on behalf of the channel's principal.
     pub async fn open(
@@ -208,7 +185,7 @@ impl GrantClientStore {
         high_water: u64,
         now: UnixMillis,
     ) -> Result<(), NodeStoreError> {
-        self.commit(now, |state| {
+        self.commit(now, None, |state| {
             if state.book.pending_proposal().is_some() {
                 return Err(ChannelStateError::Conflict {
                     what: "unanswered proposal",
@@ -236,7 +213,7 @@ impl GrantClientStore {
         input: &PreparedInvocation,
         signer: &ProducerSigningKey,
         now: UnixMillis,
-        proposed: Option<&std::sync::atomic::AtomicBool>,
+        controls: Option<&ProposalControls<'_>>,
     ) -> Result<Signature, NodeStoreError> {
         self.settle().await?;
         let now = now.max(self.now());
@@ -294,11 +271,20 @@ impl GrantClientStore {
         let signature = signer
             .sign_digest(work)
             .map_err(|_| GrantError::Signature)?;
-        if let Some(proposed) = proposed {
-            proposed.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(controls) = controls {
+            controls
+                .proposed
+                .store(true, std::sync::atomic::Ordering::Release);
         }
-        self.record_proposal(work, facts.fetch(), authorization, signature, now)
-            .await?;
+        self.record_proposal(
+            work,
+            facts.fetch(),
+            authorization,
+            signature,
+            now,
+            controls.and_then(|c| c.request),
+        )
+        .await?;
         Ok(signature)
     }
     async fn record_proposal(
@@ -308,22 +294,19 @@ impl GrantClientStore {
         authorization: GrantJobAuthorizationV1,
         client_signature: Signature,
         now: UnixMillis,
+        request: Option<&Request>,
     ) -> Result<(), NodeStoreError> {
-        self.commit(now, |state| {
-            if state.book.jobs.len() >= MAX_JOBS {
-                state.forget(|job| {
-                    matches!(
-                        job.phase(),
-                        JobPhase::HalfSigned | JobPhase::Ready | JobPhase::Verified
-                    )
-                });
-            }
-            state.book.propose(
-                JobState::proposed(authorization, work_id, selection, client_signature),
-                Role::Client,
-            )?;
-            Ok(())
-        })
+        self.commit(
+            now,
+            request.map(|r| RequestStep::Propose(r, work_id)),
+            |state| {
+                state.book.propose(
+                    JobState::proposed(authorization, work_id, selection, client_signature),
+                    Role::Client,
+                )?;
+                Ok(())
+            },
+        )
         .await
     }
     /// Call only for a decoded, authenticated refusal. A timeout or transport
@@ -331,7 +314,7 @@ impl GrantClientStore {
     /// lookup's refusal is conclusive only when the lookup starts after the
     /// signed acceptance deadline.
     pub async fn refused(&mut self, work: Digest, now: UnixMillis) -> Result<(), NodeStoreError> {
-        self.commit(now, |state| {
+        self.commit(now, None, |state| {
             state.book.proposal_exchange(work, false)?;
             Ok(())
         })
@@ -344,7 +327,7 @@ impl GrantClientStore {
         now: UnixMillis,
     ) -> Result<(), NodeStoreError> {
         verify(self.context.provider, signature, work)?;
-        self.commit(now, |state| {
+        self.commit(now, None, |state| {
             state.book.accept(work, signature)?;
             Ok(())
         })
@@ -361,8 +344,8 @@ impl GrantClientStore {
             .book()
             .await?
             .job_by_id(work)
+            .filter(|job| job.phase() == JobPhase::Accepted)
             .ok_or(GrantError::Unauthorized)?;
-        let acceptance = job.provider_signature().ok_or(GrantError::Unauthorized)?;
         let (a, selection) = (*job.authorization(), job.selection);
         let context = self.context;
         let facts = if let Some(selection) = selection {
@@ -388,43 +371,21 @@ impl GrantClientStore {
             policy,
             input,
             facts,
-            acceptance,
         })
     }
 
-    /// Persist only the signed decision. The buyer keeps the output.
-    pub async fn complete(
-        &mut self,
-        checked: CheckedGrant,
-        now: UnixMillis,
-    ) -> Result<SignedResult, NodeStoreError> {
-        let SignedResult { result, signature } = checked.0;
-        self.commit(now, |state| {
-            match state
-                .book
-                .job_by_id(result.work_id)
-                .and_then(|j| j.result())
-            {
-                Some(known) if *known == (result, signature) => {}
-                Some(_) => return Err(GrantError::Signature.into()),
-                None => {
-                    state
-                        .book
-                        .record_result(result, signature, bytes::Bytes::new())?;
-                }
-            }
-            Ok(())
-        })
-        .await?;
-        Ok(checked.0)
-    }
     pub async fn tick(&mut self, now: UnixMillis) -> Result<(), NodeStoreError> {
-        self.commit(now, |_| Ok(())).await
+        self.commit(now, None, |_| Ok(())).await
     }
-    /// Only after the provider confirms cancellation. The nonce stays spent.
-    pub async fn cancelled(&mut self, work: Digest) -> Result<(), NodeStoreError> {
-        self.commit(self.now(), |state| {
-            state.forget(|job| job.work_id == work && job.phase() == JobPhase::Accepted);
+    /// The nonce stays spent even when the request can be tried again.
+    pub async fn retire(
+        &mut self,
+        work: Digest,
+        ending: GrantEnding<'_>,
+        now: UnixMillis,
+    ) -> Result<(), NodeStoreError> {
+        self.commit(now, Some(RequestStep::Retire(work, ending)), |state| {
+            state.book.jobs.remove(&work);
             Ok(())
         })
         .await
@@ -434,6 +395,7 @@ impl GrantClientStore {
     async fn commit(
         &mut self,
         now: UnixMillis,
+        request: Option<RequestStep<'_>>,
         step: impl FnOnce(&mut ClientState) -> Result<(), NodeStoreError>,
     ) -> Result<(), NodeStoreError> {
         self.settle().await?;
@@ -441,7 +403,19 @@ impl GrantClientStore {
         next.now = next.now.max(now);
         step(&mut next)?;
         let now = next.now;
-        next.forget(|job| job.authorization.delivery_deadline_ms < now);
+        let mut expired = Vec::new();
+        let pending = next.book.pending_proposal();
+        next.book.jobs.retain(|work, job| {
+            if Some(*work) == pending {
+                return true;
+            }
+            // Even a refusal cannot rule out a forgotten acceptance by then.
+            if job.authorization.delivery_deadline_ms < now {
+                expired.push(*work);
+                return false;
+            }
+            job.phase() == JobPhase::Accepted
+        });
         if next.book.jobs.len() > MAX_JOBS {
             return Err(GrantError::StateCapacity.into());
         }
@@ -451,6 +425,26 @@ impl GrantClientStore {
         self.unsettled = true;
         let mut tx = self.database.write().await?;
         rows::save(tx.connection(), self.channel.id, &self.state, &next).await?;
+        for work in expired {
+            Outcome::Unclear.record(tx.connection(), work).await?;
+        }
+        match request {
+            Some(RequestStep::Propose(request, work)) => {
+                request.propose(tx.connection(), None, work).await?
+            }
+            Some(RequestStep::Retire(work, ending)) => match ending {
+                GrantEnding::Retry => {}
+                GrantEnding::Unclear => Outcome::Unclear.record(tx.connection(), work).await?,
+                GrantEnding::Finished(None) => {
+                    Outcome::Finished.record(tx.connection(), work).await?
+                }
+                GrantEnding::Finished(Some(bytes)) => {
+                    Request::save_transcript(tx.connection(), work, bytes, Some(Outcome::Finished))
+                        .await?;
+                }
+            },
+            None => {}
+        }
         tx.commit().await?;
         #[cfg(feature = "test-support")]
         test_support::after_commit(self.database.home(), &next.book).await;
@@ -459,16 +453,6 @@ impl GrantClientStore {
         Ok(())
     }
 }
-impl ClientState {
-    /// Drop the jobs that are `done`, but never an unanswered proposal.
-    fn forget(&mut self, done: impl Fn(&JobState<GrantFunding>) -> bool) {
-        let pending = self.book.pending_proposal();
-        self.book
-            .jobs
-            .retain(|id, job| Some(*id) == pending || !done(job));
-    }
-}
-
 fn verify(
     key: hellas_kernel::Key,
     signature: Signature,
@@ -494,13 +478,12 @@ mod tests {
         database: HomeDatabase,
         offer: SignedOffer,
         terms: GrantJobAuthorizationV1,
-        input: PreparedInvocation,
     }
     impl Fixture {
         async fn new() -> Self {
             let root = tempfile::tempdir().unwrap();
             let (provider, _) = setup(&root.path().join("provider")).await;
-            let (terms, _, input) = proposal(&provider, 1);
+            let (terms, ..) = proposal(&provider, 1);
             let granted = provider.state().granted(terms.grant_id).unwrap();
             Self {
                 database: HomeDatabase::at(&StoreLocation::for_test(&root.path().join("client"))),
@@ -508,7 +491,6 @@ mod tests {
                     .offer(granted, &principal(2).1, vec![], UnixMillis(1_000))
                     .unwrap(),
                 terms,
-                input,
                 _root: root,
             }
         }
@@ -533,40 +515,18 @@ mod tests {
             let work = grant_work_id(network(), &terms);
             let signature = principal(1).1.sign_digest(work).unwrap();
             store
-                .record_proposal(work, None, terms, signature, UnixMillis(now))
+                .record_proposal(work, None, terms, signature, UnixMillis(now), None)
                 .await
                 .unwrap();
             work
         }
     }
 
-    /// Reopening after any mix of steps finds the state they left, and a full
-    /// book still takes new jobs.
+    /// Reopening finds just the unanswered and accepted jobs, with their nonces.
     #[tokio::test]
     async fn reopening_finds_the_state_every_step_left() {
-        use hellas_rpc::output::{AdaptorEvent, HttpFraming, HttpResponseEvent, OutputEvent};
         let fixture = Fixture::new().await;
-        let head = hellas_rpc::fetch::encode_fetch_event_payload(&OutputEvent::Adaptor(
-            AdaptorEvent::Http(HttpResponseEvent::Head {
-                dropped_non_ascii: false,
-                status: 200,
-                headers: vec![],
-            }),
-        ))
-        .unwrap();
-        let end = hellas_rpc::fetch::encode_http_terminal(HttpFraming::Length).unwrap();
-        let signed = hellas_rpc::protocol::invocation::fetch::output(&[head], &end)
-            .unwrap()
-            .sign(&fixture.input.request, &principal(2).1, 1024)
-            .unwrap();
-        let policy =
-            InvocationPolicy::from_canonical_bytes(fixture.input.application_policy.as_bytes())
-                .unwrap();
-        let facts = policy
-            .admit(&fixture.input, &principal(1).1.public_key())
-            .unwrap();
-        let (verified, events) = signed.check(&fixture.input, &policy, facts).unwrap();
-        let (mut seed, mut now, mut full) = (0x9e37_79b9_7f4a_7c15_u64, 1_000, 0);
+        let (mut seed, mut now) = (0x9e37_79b9_7f4a_7c15_u64, 1_000);
         let mut next = |n: u64| {
             seed ^= seed << 13;
             seed ^= seed >> 7;
@@ -579,13 +539,11 @@ mod tests {
             let pending = store.state.book.pending_proposal();
             match (next(9), pending) {
                 (0..=3, None) => {
-                    let at_capacity = store.state.book.jobs().len() == MAX_JOBS;
                     // Deliveries outlast each other, so jobs both pile up and expire.
                     let work = fixture
                         .propose(&mut store, now, 1 + next(300_000 - 1))
                         .await;
                     assert!(store.state.book.job_by_id(work).is_some());
-                    full += usize::from(at_capacity);
                 }
                 (0..=3, Some(work)) => store
                     .accepted(work, provider_sign(work), UnixMillis(now))
@@ -604,27 +562,10 @@ mod tests {
                         continue;
                     }
                     let work = accepted[next(accepted.len() as u64) as usize];
-                    let job = store
-                        .accepted_job(work, policy.clone(), fixture.input.clone())
+                    store
+                        .retire(work, GrantEnding::Retry, UnixMillis(now))
                         .await
                         .unwrap();
-                    let result = hellas_channel::job::terminal_result(
-                        work,
-                        &fixture.input,
-                        job.facts(),
-                        &verified,
-                    )
-                    .unwrap();
-                    let signature =
-                        provider_sign(result.digest(network(), fixture.terms.channel_id.0));
-                    let mut stream = job.stream().unwrap();
-                    for event in &events {
-                        stream.push(event.clone()).unwrap();
-                    }
-                    let (checked, _, _) = job
-                        .finish(stream, SignedResult { result, signature })
-                        .unwrap();
-                    store.complete(checked, UnixMillis(now)).await.unwrap();
                 }
                 (7, _) => {
                     now += next(1_000);
@@ -638,9 +579,11 @@ mod tests {
                     assert_eq!(store.state, live);
                 }
             }
-            assert!(store.state.book.jobs().len() <= MAX_JOBS);
+            assert!(store.state.book.jobs().all(|job| {
+                job.phase() == JobPhase::Accepted
+                    || store.state.book.pending_proposal() == Some(job.work_id)
+            }));
         }
-        assert!(full > 0, "never reached MAX_JOBS");
     }
 
     /// A provider's high-water mark survives reopening, never moves backwards,
@@ -675,18 +618,13 @@ mod tests {
         assert_eq!(store.state.book.proposal_nonce_high_water(()), 8);
     }
 
-    /// Two processes must not both sign for a channel. Looking is always fine.
     #[tokio::test]
-    async fn a_channel_has_one_proposer_and_any_number_of_readers() {
+    async fn a_channel_has_one_proposer() {
         let fixture = Fixture::new().await;
-        let mut store = fixture.open(1_000).await.unwrap();
-        let work = fixture.propose(&mut store, 1_000, 1_000).await;
+        let _held = fixture.open(1_000).await.unwrap();
         assert!(matches!(
             fixture.open(1_000).await,
             Err(NodeStoreError::Database(DatabaseError::Locked { .. }))
         ));
-        let seen =
-            GrantClientStore::inspect_work(&fixture.database, fixture.terms.channel_id, work);
-        assert_eq!(seen.await.unwrap(), Some(GrantWorkStatus::Pending));
     }
 }

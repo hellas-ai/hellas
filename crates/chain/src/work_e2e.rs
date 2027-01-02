@@ -16,12 +16,11 @@ use hellas_channel::{
         setup::{ReadyChannel, Settlement},
     },
     test_support::{
-        channel::{AnsweringBackend, endpoint, serve_work as serve},
+        channel::{AnsweringBackend, endpoint, propose_work, serve_work as serve},
         current,
     },
     work::{
-        ClientChannel as _, JobProposal, PaymentError, RunOutcome, WorkService, propose_work,
-        run_accepted_work,
+        ClientChannel as _, JobProposal, PaymentError, RunOutcome, WorkService, run_accepted_work,
     },
     work_close::{CloseProgress, TxSink},
     work_open::SetupAdvance,
@@ -157,7 +156,6 @@ async fn run_one_paid_job(opened: &mut Opened) -> u64 {
         &mut opened.client,
         &proposal,
         &hellas_channel::test_support::channel::program_content().await,
-        &Default::default(),
     )
     .await
     .expect("the provider accepts the proposed job");

@@ -589,11 +589,13 @@ pub async fn seed_content(
         return;
     };
     if authorization.retention.should_retain() {
-        let facts = policy.classify_manifest(prepared.manifest()).unwrap();
-        store
-            .reserve_retained(work, facts.max_spool_bytes)
-            .await
-            .unwrap();
+        let output = (store.state().side() == authorization.worker).then(|| {
+            policy
+                .classify_manifest(prepared.manifest())
+                .unwrap()
+                .max_spool_bytes
+        });
+        store.reserve_retained(work, output).await.unwrap();
     }
     for bytes in (!root.is_empty())
         .then_some(root.as_slice())
@@ -637,6 +639,22 @@ pub fn endpoint(
     signer: Secp256k1Signer,
 ) -> Result<PaidEndpoint, crate::work::EndpointError> {
     PaidEndpoint::new(ready, store, signer, super::current())
+}
+
+pub async fn propose_work(
+    transport: MuxTransport,
+    client: &mut crate::work::ClientService,
+    proposal: &JobProposal,
+    content: &(
+        hellas_store::content::LocalStore,
+        hellas_store::content::Scope,
+    ),
+) -> Result<Digest, crate::work::ProposeError> {
+    client.propose(proposal, content).await?;
+    let id = client
+        .with_state(|state| state.job_book().pending_proposal().unwrap())
+        .await?;
+    crate::work::resume_work_proposal(transport, client, id, content, &Default::default()).await
 }
 
 /// Pays from a standalone client endpoint at the fixture's wall time: the
