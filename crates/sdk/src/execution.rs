@@ -449,14 +449,20 @@ pub struct Completed {
     pub provider_key: hellas_auth::PublicKey,
     /// Paid work only: what was paid, on which channel.
     pub paid: Option<PaidReceipt>,
-    /// Everything the protocol proved for a live run; absent when retained
-    /// bytes are delivered again.
+    /// Additional proof from a live run. Absent on replay.
     pub live: Option<ExecutionResult>,
 }
 
 pub enum ExecutionResult {
-    Paid(Box<PaidWorkResult>),
-    Grant(Box<crate::grant_client::GrantWorkResult>),
+    Paid {
+        acceptance_signature: hellas_kernel::Sig,
+        credited_cumulative: u64,
+    },
+    Grant {
+        acceptance_signature: hellas_auth::Signature,
+        result: Box<hellas_channel::model::work::WorkResult>,
+        result_signature: hellas_auth::Signature,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1005,7 +1011,7 @@ async fn run_paid(
             .complete(
                 completed.work_id,
                 &completed.output,
-                completed.transcript.clone(),
+                &completed.transcript,
                 finished,
                 completed.paid.map(|paid| PaidDelivery {
                     channel_id: paid.channel_id,
@@ -1096,8 +1102,8 @@ pub(crate) async fn collect_paid(
 pub(crate) fn paid_completed(result: crate::paid_client::PaidWorkResult) -> Completed {
     Completed {
         work_id: result.work_id,
-        output: result.output.clone(),
-        transcript: result.transcript.clone(),
+        output: result.output,
+        transcript: result.transcript,
         provider_key: result.provider_key,
         paid: Some(PaidReceipt {
             price: if result.payable { result.job_price } else { 0 },
@@ -1105,7 +1111,10 @@ pub(crate) fn paid_completed(result: crate::paid_client::PaidWorkResult) -> Comp
             setup_id: result.setup_id,
             settled: None,
         }),
-        live: Some(ExecutionResult::Paid(Box::new(result))),
+        live: Some(ExecutionResult::Paid {
+            acceptance_signature: result.acceptance_signature,
+            credited_cumulative: result.credited_cumulative,
+        }),
     }
 }
 
@@ -1212,33 +1221,30 @@ pub(crate) async fn run_grant(
     drop(held);
     let finished =
         result.result.outcome == hellas_channel::model::work::WorkResultOutcome::Finished;
-    let completed = grant_completed(result)?;
+    let completed = Completed {
+        work_id: result.work_id,
+        transcript: result.transcript,
+        output: result.output,
+        provider_key: result.provider_key,
+        paid: None,
+        live: Some(ExecutionResult::Grant {
+            acceptance_signature: result.acceptance_signature,
+            result: Box::new(result.result),
+            result_signature: result.result_signature,
+        }),
+    };
     if let Some(attempt) = attempt {
         attempt
             .complete(
                 completed.work_id,
                 &completed.output,
-                completed.transcript.clone(),
+                &completed.transcript,
                 finished,
                 None,
             )
             .map_err(committed)?;
     }
     Ok(completed)
-}
-
-pub(crate) fn grant_completed(
-    result: crate::grant_client::GrantWorkResult,
-) -> Attempted<Completed> {
-    Ok(Completed {
-        work_id: result.work_id,
-        transcript: hellas_channel::model::work::encode_transcript(&result.events)
-            .map_err(|_| committed(ExecutionError::Identity))?,
-        output: result.output.clone(),
-        provider_key: result.provider_key,
-        paid: None,
-        live: Some(ExecutionResult::Grant(Box::new(result))),
-    })
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1256,15 +1262,18 @@ struct CompletionReceipt {
     retained: bool,
     reported: bool,
 }
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RetainedResult {
-    output: hellas_rpc::protocol::invocation::output::InvocationOutput,
-    transcript: serde_bytes::ByteBuf,
+#[derive(Serialize)]
+struct RetainedResult<'a> {
+    output: &'a hellas_rpc::protocol::invocation::output::InvocationOutput,
+    #[serde(with = "serde_bytes")]
+    transcript: &'a [u8],
 }
 /// Verified bytes retained for repeated caller delivery without execution.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RetainedExecutionResult {
     pub output: hellas_rpc::protocol::invocation::output::InvocationOutput,
+    #[serde(with = "serde_bytes")]
     pub transcript: Vec<u8>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -1323,7 +1332,7 @@ impl ExecutionAttempt {
         &mut self,
         work: Digest,
         output: &hellas_rpc::protocol::invocation::output::InvocationOutput,
-        transcript: Vec<u8>,
+        transcript: &[u8],
         finished: bool,
         paid: Option<PaidDelivery>,
     ) -> Result<()> {
@@ -1334,11 +1343,8 @@ impl ExecutionAttempt {
             return Err(ExecutionError::Identity);
         }
         let output_id = output.content_id().map_err(|_| ExecutionError::Identity)?;
-        let transcript_ref = hellas_rpc::ContentRef::for_bytes(&transcript);
-        let artifact = RetainedResult {
-            output: output.clone(),
-            transcript: transcript.into(),
-        };
+        let transcript_ref = hellas_rpc::ContentRef::for_bytes(transcript);
+        let artifact = RetainedResult { output, transcript };
         let bytes =
             hellas_rpc::protocol::value::encode_bounded(&artifact, MAX_RESULT_RECEIPT_BYTES)
                 .map_err(|_| ExecutionError::Identity)?;
@@ -1378,7 +1384,7 @@ impl ExecutionAttempt {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let artifact: RetainedResult =
+        let artifact: RetainedExecutionResult =
             hellas_rpc::protocol::value::decode_canonical_bounded(&bytes, MAX_RESULT_RECEIPT_BYTES)
                 .map_err(|_| ExecutionError::Identity)?;
         if artifact
@@ -1390,10 +1396,7 @@ impl ExecutionAttempt {
         {
             return Err(ExecutionError::Identity);
         }
-        Ok(Some(RetainedExecutionResult {
-            output: artifact.output,
-            transcript: artifact.transcript.into_vec(),
-        }))
+        Ok(Some(artifact))
     }
     /// Load paid delivery without opening a channel or proposing work again.
     pub fn retained_paid_result(&self) -> Result<Option<Completed>> {

@@ -17,9 +17,10 @@ use hellas_channel::model::work::WorkResultOutcome;
 use hellas_channel::work_store::channel::funding::GrantFunding;
 use hellas_channel::work_store::{ChannelStateError, JobBook, JobPhase, JobStage, JobState, Role};
 use hellas_private::FileLock;
-use hellas_rpc::OutputEventEnvelope;
 use hellas_rpc::protocol::invocation::fetch::FetchSelection;
-use hellas_rpc::protocol::invocation::{InvocationPolicy, PreparedInvocation};
+use hellas_rpc::protocol::invocation::{
+    AdmissionFacts, InvocationPolicy, PreparedInvocation, VerifiedOutput, output::StreamVerifier,
+};
 use hellas_storage::{Transaction as _, home::HomeDatabase};
 
 const MAX_JOBS: usize = 256;
@@ -61,6 +62,60 @@ impl GrantWorkStatus {
         })
     }
 }
+/// The co-signed job against which a live stream must finish.
+pub struct AcceptedGrant {
+    context: WorkContext,
+    work: Digest,
+    input: PreparedInvocation,
+    policy: InvocationPolicy,
+    facts: AdmissionFacts,
+    acceptance: Signature,
+}
+
+pub struct CheckedGrant(SignedResult);
+
+impl AcceptedGrant {
+    pub fn acceptance(&self) -> Signature {
+        self.acceptance
+    }
+    pub fn facts(&self) -> AdmissionFacts {
+        self.facts
+    }
+
+    pub fn stream(
+        &self,
+    ) -> Result<StreamVerifier, hellas_rpc::protocol::value::CanonicalDecodeError> {
+        StreamVerifier::admitted(
+            &self.input.request,
+            PublicKey::Secp256k1(self.context.provider.to_bytes()),
+            self.facts,
+        )
+    }
+
+    pub fn finish(
+        self,
+        stream: StreamVerifier,
+        signed: SignedResult,
+    ) -> Result<(CheckedGrant, VerifiedOutput, InvocationPolicy), NodeStoreError> {
+        let verified = stream
+            .finish_admitted(&self.input, &self.policy, self.facts)
+            .map_err(hellas_channel::model::work::PaidWorkError::from)?;
+        if hellas_channel::job::terminal_result(self.work, &self.input, self.facts, &verified)?
+            != signed.result
+        {
+            return Err(GrantError::OutOfScope.into());
+        }
+        verify(
+            self.context.provider,
+            signed.signature,
+            signed
+                .result
+                .digest(self.context.network, self.context.channel),
+        )?;
+        Ok((CheckedGrant(signed), verified, self.policy))
+    }
+}
+
 impl GrantClientStore {
     /// Read one job without claiming the channel or changing its clock.
     pub async fn inspect_work(
@@ -256,7 +311,12 @@ impl GrantClientStore {
     ) -> Result<(), NodeStoreError> {
         self.commit(now, |state| {
             if state.book.jobs.len() >= MAX_JOBS {
-                state.forget(|job| matches!(job.phase(), JobPhase::HalfSigned | JobPhase::Ready));
+                state.forget(|job| {
+                    matches!(
+                        job.phase(),
+                        JobPhase::HalfSigned | JobPhase::Ready | JobPhase::Verified
+                    )
+                });
             }
             state.book.propose(
                 JobState::proposed(authorization, work_id, selection, client_signature),
@@ -291,71 +351,54 @@ impl GrantClientStore {
         .await
     }
     /// Recover the admitted product from the buyer's co-signed proposal.
-    pub async fn accepted_facts(
+    pub async fn accepted_job(
         &mut self,
         work: Digest,
-        policy: &InvocationPolicy,
-        input: &PreparedInvocation,
-    ) -> Result<hellas_rpc::protocol::invocation::AdmissionFacts, NodeStoreError> {
-        let job = self.book().await?.job_by_id(work);
-        let job = job.ok_or(GrantError::Unauthorized)?;
+        policy: InvocationPolicy,
+        input: PreparedInvocation,
+    ) -> Result<AcceptedGrant, NodeStoreError> {
+        let job = self
+            .book()
+            .await?
+            .job_by_id(work)
+            .ok_or(GrantError::Unauthorized)?;
+        let acceptance = job.provider_signature().ok_or(GrantError::Unauthorized)?;
         let (a, selection) = (*job.authorization(), job.selection);
-        let Some(selection) = selection else {
-            return Ok(hellas_channel::job::check_input(
-                &self.context,
-                &(&a).into(),
-                policy,
-                input,
-            )?);
+        let context = self.context;
+        let facts = if let Some(selection) = selection {
+            if hellas_channel::job::policy_digest(context.network, context.channel, &policy)?
+                != a.work_policy_digest
+                || hellas_channel::job::bound_prepared_input_digest(
+                    context.network,
+                    context.channel,
+                    &input,
+                )? != a.prepared_input_digest
+            {
+                return Err(GrantError::OutOfScope.into());
+            }
+            policy
+                .accepted_fetch(&input, selection)
+                .map_err(hellas_channel::model::work::PaidWorkError::from)?
+        } else {
+            hellas_channel::job::check_input(&context, &(&a).into(), &policy, &input)?
         };
-        if hellas_channel::job::policy_digest(self.context.network, self.context.channel, policy)?
-            != a.work_policy_digest
-            || hellas_channel::job::bound_prepared_input_digest(
-                self.context.network,
-                self.context.channel,
-                input,
-            )? != a.prepared_input_digest
-        {
-            return Err(GrantError::OutOfScope.into());
-        }
-        policy
-            .accepted_fetch(input, selection)
-            .map_err(hellas_channel::model::work::PaidWorkError::from)
-            .map_err(Into::into)
-    }
-    /// Verifies the signed transcript live, then persists only its bound result.
-    pub async fn complete(
-        &mut self,
-        work: Digest,
-        policy: &InvocationPolicy,
-        input: &PreparedInvocation,
-        events: &[OutputEventEnvelope],
-        signed: SignedResult,
-        now: UnixMillis,
-    ) -> Result<(), NodeStoreError> {
-        let facts = self.accepted_facts(work, policy, input).await?;
-        if hellas_channel::job::admitted_terminal_result(
-            &self.context,
+        Ok(AcceptedGrant {
+            context,
             work,
             policy,
             input,
-            events,
             facts,
-        )?
-        .0 != signed.result
-        {
-            return Err(GrantError::OutOfScope.into());
-        }
-        self.record_result(signed, now).await
+            acceptance,
+        })
     }
-    async fn record_result(
+
+    /// Persist only the signed decision. The buyer keeps the output.
+    pub async fn complete(
         &mut self,
-        signed: SignedResult,
+        checked: CheckedGrant,
         now: UnixMillis,
-    ) -> Result<(), NodeStoreError> {
-        let SignedResult { result, signature } = signed;
-        let digest = result.digest(self.context.network, self.context.channel);
-        verify(self.context.provider, signature, digest)?;
+    ) -> Result<SignedResult, NodeStoreError> {
+        let SignedResult { result, signature } = checked.0;
         self.commit(now, |state| {
             match state
                 .book
@@ -365,15 +408,15 @@ impl GrantClientStore {
                 Some(known) if *known == (result, signature) => {}
                 Some(_) => return Err(GrantError::Signature.into()),
                 None => {
-                    let body = bytes::Bytes::new();
                     state
                         .book
-                        .record_result(result.work_id, result, signature, body)?;
+                        .record_result(result, signature, bytes::Bytes::new())?;
                 }
             }
             Ok(())
         })
-        .await
+        .await?;
+        Ok(checked.0)
     }
     pub async fn tick(&mut self, now: UnixMillis) -> Result<(), NodeStoreError> {
         self.commit(now, |_| Ok(())).await
@@ -451,12 +494,13 @@ mod tests {
         database: HomeDatabase,
         offer: SignedOffer,
         terms: GrantJobAuthorizationV1,
+        input: PreparedInvocation,
     }
     impl Fixture {
         async fn new() -> Self {
             let root = tempfile::tempdir().unwrap();
             let (provider, _) = setup(&root.path().join("provider")).await;
-            let (terms, _, _) = proposal(&provider, 1);
+            let (terms, _, input) = proposal(&provider, 1);
             let granted = provider.state().granted(terms.grant_id).unwrap();
             Self {
                 database: HomeDatabase::at(&StoreLocation::for_test(&root.path().join("client"))),
@@ -464,6 +508,7 @@ mod tests {
                     .offer(granted, &principal(2).1, vec![], UnixMillis(1_000))
                     .unwrap(),
                 terms,
+                input,
                 _root: root,
             }
         }
@@ -499,8 +544,28 @@ mod tests {
     /// book still takes new jobs.
     #[tokio::test]
     async fn reopening_finds_the_state_every_step_left() {
-        use hellas_channel::model::work::{WorkResult, WorkResultOutcome};
+        use hellas_rpc::output::{AdaptorEvent, HttpFraming, HttpResponseEvent, OutputEvent};
         let fixture = Fixture::new().await;
+        let head = hellas_rpc::fetch::encode_fetch_event_payload(&OutputEvent::Adaptor(
+            AdaptorEvent::Http(HttpResponseEvent::Head {
+                dropped_non_ascii: false,
+                status: 200,
+                headers: vec![],
+            }),
+        ))
+        .unwrap();
+        let end = hellas_rpc::fetch::encode_http_terminal(HttpFraming::Length).unwrap();
+        let signed = hellas_rpc::protocol::invocation::fetch::output(&[head], &end)
+            .unwrap()
+            .sign(&fixture.input.request, &principal(2).1, 1024)
+            .unwrap();
+        let policy =
+            InvocationPolicy::from_canonical_bytes(fixture.input.application_policy.as_bytes())
+                .unwrap();
+        let facts = policy
+            .admit(&fixture.input, &principal(1).1.public_key())
+            .unwrap();
+        let (verified, events) = signed.check(&fixture.input, &policy, facts).unwrap();
         let (mut seed, mut now, mut full) = (0x9e37_79b9_7f4a_7c15_u64, 1_000, 0);
         let mut next = |n: u64| {
             seed ^= seed << 13;
@@ -538,25 +603,28 @@ mod tests {
                     if accepted.is_empty() {
                         continue;
                     }
-                    let result = WorkResult {
-                        work_id: accepted[next(accepted.len() as u64) as usize],
-                        terminal_transcript_commitment: Digest::hash(b"terminal"),
-                        canonical_output_digest: Digest::hash(b"output"),
-                        outcome: WorkResultOutcome::Finished,
-                        transcript_content: hellas_channel::model::work::work_content(
-                            hellas_rpc::ContentRef::for_bytes(b"transcript"),
-                        ),
-                        request_commitment: Digest::hash(b"request"),
-                        environment_commitment: Digest::hash(b"environment"),
-                        route_commitment: Digest::hash(b"route"),
-                        contract_commitment: Digest::hash(b"contract"),
-                    };
-                    let signature =
-                        provider_sign(result.digest(network(), fixture.terms.channel_id.0));
-                    store
-                        .record_result(SignedResult { result, signature }, UnixMillis(now))
+                    let work = accepted[next(accepted.len() as u64) as usize];
+                    let job = store
+                        .accepted_job(work, policy.clone(), fixture.input.clone())
                         .await
                         .unwrap();
+                    let result = hellas_channel::job::terminal_result(
+                        work,
+                        &fixture.input,
+                        job.facts(),
+                        &verified,
+                    )
+                    .unwrap();
+                    let signature =
+                        provider_sign(result.digest(network(), fixture.terms.channel_id.0));
+                    let mut stream = job.stream().unwrap();
+                    for event in &events {
+                        stream.push(event.clone()).unwrap();
+                    }
+                    let (checked, _, _) = job
+                        .finish(stream, SignedResult { result, signature })
+                        .unwrap();
+                    store.complete(checked, UnixMillis(now)).await.unwrap();
                 }
                 (7, _) => {
                     now += next(1_000);

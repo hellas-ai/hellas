@@ -206,14 +206,6 @@ async fn run_one_paid_job(opened: &mut Opened) -> u64 {
     assert!(!transcript.is_empty());
 
     // The payment is signed only after the client records its own result check.
-    opened
-        .client
-        .client()
-        .await
-        .unwrap()
-        .verified(work_id, &proposal.prepared_input)
-        .await
-        .expect("the client records its result check");
     let (transport, server) = transport_pair();
     let serving = serve(server, opened.service.clone());
     let credited = pay_for_result(transport, &mut opened.client, work_id).await;

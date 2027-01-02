@@ -72,13 +72,8 @@ async fn an_authenticated_answer_is_paid_without_reexecution() {
     );
     assert_eq!(
         endpoint.state().jobs().next().map(JobState::phase),
-        Some(JobPhase::Ready),
-        "ordinary collection does not claim an independent match",
+        Some(JobPhase::Verified),
     );
-    endpoint
-        .verified(id, &hellas_channel::test_support::channel::bundle(1))
-        .await
-        .expect("the client records its result check");
 
     let (transport, server) = transport_pair();
     let serving = serve(server, service.clone());
@@ -158,10 +153,6 @@ async fn a_payment_signed_before_a_crash_is_re_sent_after_it() {
         matches!(collected, Ok(CollectResultOutcome::Collected(_))),
         "the answer is collected: {collected:?}",
     );
-    endpoint
-        .verified(id, &hellas_channel::test_support::channel::bundle(1))
-        .await
-        .expect("the client records its result check");
 
     // Signed, and then the process is gone before a byte of the
     // certificate leaves it.

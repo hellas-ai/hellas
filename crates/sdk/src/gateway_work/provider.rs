@@ -7,7 +7,7 @@ use hellas_channel::work::{
     admission::{AdmissionError, BackendKey, ReservedExecution, WorkPermit},
 };
 use hellas_gateway::jobs::{Job, Origin, Outcome, Request};
-use hellas_rpc::{OutputEventEnvelope, protocol::invocation::output::was_cancelled};
+use hellas_rpc::protocol::invocation::output::{FailureReason, Outcome as Ending, SignedOutput};
 use std::sync::{Arc, Weak};
 
 #[derive(Clone)]
@@ -126,7 +126,7 @@ impl WorkBackend for IrohBackend {
         Ok(permit.retaining(reserved(inner, job)))
     }
 
-    async fn execute(&self, input: Admitted) -> Result<Vec<OutputEventEnvelope>, BackendFault> {
+    async fn execute(&self, input: Admitted) -> Result<SignedOutput, BackendFault> {
         self.execute_stream(input, Arc::new(|_| Ok(()))).await
     }
 
@@ -134,7 +134,7 @@ impl WorkBackend for IrohBackend {
         &self,
         input: Admitted,
         progress: PaidProgress,
-    ) -> Result<Vec<OutputEventEnvelope>, BackendFault> {
+    ) -> Result<SignedOutput, BackendFault> {
         if input.invocation().request.assurance > self.assurance {
             return Err(BackendFault::caused_by(std::io::Error::other(
                 "invocation requires stronger assurance than this listener provides",
@@ -179,12 +179,10 @@ fn reserved(inner: Arc<Backend>, job: Arc<Job>) -> Arc<ReservedExecution> {
                     .execute_stream(input, progress)
                     .await;
                 job.finish(
-                    if result.as_ref().is_ok_and(|events| {
-                        events.last().is_some_and(|event| {
-                            event.event().body().kind()
-                                == hellas_rpc::protocol::invocation::output::TERMINAL
-                        })
-                    }) {
+                    if result
+                        .as_ref()
+                        .is_ok_and(|signed| signed.output().is_success())
+                    {
                         Outcome::Completed
                     } else {
                         Outcome::Failed
@@ -194,7 +192,9 @@ fn reserved(inner: Arc<Backend>, job: Arc<Job>) -> Arc<ReservedExecution> {
                 // stopped the job.
                 if owed
                     && job.is_cancelled()
-                    && result.as_ref().is_ok_and(|events| was_cancelled(events))
+                    && result.as_ref().is_ok_and(|signed| {
+                        signed.output().outcome == Ending::Failed(FailureReason::Cancelled)
+                    })
                 {
                     return Err(AdmissionError::Cancelled.into());
                 }

@@ -6,6 +6,7 @@ use hellas_auth::authority as auth;
 use hellas_auth::test_support::actors::ROOT;
 use hellas_kernel::NetworkId;
 use hellas_rpc::ProviderEnrollmentBundle;
+use hellas_rpc::protocol::invocation::output::SignedOutput;
 
 /// Administrative rights with fixture-specific validity, delegation and extra operations.
 pub use hellas_auth::test_support::admin_spec;
@@ -363,7 +364,7 @@ impl hellas_channel::work::WorkBackend for NoBackend {
     async fn execute(
         &self,
         input: hellas_channel::work::Admitted,
-    ) -> Result<Vec<hellas_rpc::OutputEventEnvelope>, hellas_channel::work::BackendFault> {
+    ) -> Result<SignedOutput, hellas_channel::work::BackendFault> {
         let domain = input.capacity_domain();
         Err(hellas_channel::work::admission::AdmissionError::Unsupported(domain).into())
     }

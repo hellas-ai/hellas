@@ -2,7 +2,7 @@ use crate::paid_provider::{MountedWork, WorkRunner, WorkRunnerConfig};
 use crate::work_config::WorkConfig;
 use hellas_chain::FinalizedWorkView;
 use hellas_channel::test_support::channel::{
-    certified, client, provider, provider_producer, signer, work_policy,
+    certified, client, paid_terminal_result, provider, provider_producer, signer, work_policy,
 };
 use hellas_channel::work::WorkBackend;
 use hellas_channel::work_close::TxSink;
@@ -15,6 +15,7 @@ use hellas_rpc::pb::work::{
     ExchangeSetupRequest, ExchangeSetupResponse, StreamResultRequest, WorkRefusalCode, WorkRefused,
     accept_work_response, admit_certificate_response, exchange_setup_response,
 };
+use hellas_rpc::protocol::invocation::output::SignedOutput;
 use hellas_rpc::services::{work::WorkHandler, work_setup::WorkSetupHandler};
 use hellas_storage::home::HomeDatabase;
 use hellas_wire::peers::{PeerDirectory, PeerId};
@@ -37,7 +38,7 @@ use hellas_channel::model::bundle::ChannelSetup;
 use hellas_channel::model::setup::ProviderChannelPolicy;
 use hellas_channel::model::work::{
     PrivateRecord as _, WorkAuthorization, decode_transcript, delivery_request_digest,
-    encode_transcript, next_payment, payment_binding_digest, result_digest, signing_hash, work_id,
+    next_payment, payment_binding_digest, result_digest, signing_hash, work_id,
 };
 use hellas_channel::work::{BackendFault, WorkRefusal};
 use hellas_channel::work_close::BlockSourceError;
@@ -1180,7 +1181,7 @@ fn authorization() -> WorkAuthorization {
 }
 
 /// One complete signed transcript for the fixture request.
-fn answer_transcript() -> Vec<OutputEventEnvelope> {
+fn answer_transcript() -> SignedOutput {
     hellas_channel::test_support::channel::transcript_for(
         &bundle().request,
         &[101, 102, 103, 104, 105],
@@ -1211,7 +1212,7 @@ impl WorkBackend for AnsweringPaidBackend {
     async fn execute(
         &self,
         input: hellas_channel::work::Admitted,
-    ) -> Result<Vec<hellas_rpc::OutputEventEnvelope>, hellas_channel::work::BackendFault> {
+    ) -> Result<SignedOutput, hellas_channel::work::BackendFault> {
         assert_eq!(
             input.invocation().request,
             bundle().request,
@@ -1266,7 +1267,7 @@ impl WorkBackend for BlockingPaidBackend {
         &self,
         input: hellas_channel::work::Admitted,
         progress: hellas_channel::work::PaidProgress,
-    ) -> Result<Vec<hellas_rpc::OutputEventEnvelope>, hellas_channel::work::BackendFault> {
+    ) -> Result<SignedOutput, hellas_channel::work::BackendFault> {
         let transcript = answer_transcript();
         for event in &transcript[..transcript.len() - 1] {
             progress(event.clone())?;
@@ -1277,7 +1278,7 @@ impl WorkBackend for BlockingPaidBackend {
     async fn execute(
         &self,
         _input: hellas_channel::work::Admitted,
-    ) -> Result<Vec<hellas_rpc::OutputEventEnvelope>, hellas_channel::work::BackendFault> {
+    ) -> Result<SignedOutput, hellas_channel::work::BackendFault> {
         self.entered.add_permits(1);
         match self.release.acquire().await {
             Ok(permit) => permit.forget(),
@@ -1342,27 +1343,21 @@ async fn write_contested_channel(root: &Path) -> StartId {
     let id = propose_and_accept(&mut store).await;
     commit(&mut store, ChannelRecord::JobRunning { work_id: id }).await;
     let transcript = answer_transcript();
-    let result = match hellas_channel::job::paid_terminal_result(
-        &channel,
-        &job,
-        &work_policy(),
-        &bundle(),
-        &transcript,
-    ) {
+    let result = match paid_terminal_result(&channel, &job, &work_policy(), &bundle(), &transcript)
+    {
         Ok(result) => result,
         Err(error) => panic!("the fixture result derives: {error}"),
     };
     commit(
         &mut store,
-        ChannelRecord::JobResult {
-            work_id: id,
+        hellas_channel::test_support::channel::result_record(
+            &channel,
+            &job,
+            &bundle(),
+            &transcript,
             result,
-            provider_signature: provider().sign(signing_hash(result_digest(&channel, &result))),
-            transcript: match encode_transcript(&transcript) {
-                Ok(bytes) => bytes.into(),
-                Err(error) => panic!("the fixture transcript encodes: {error}"),
-            },
-        },
+            &provider(),
+        ),
     )
     .await;
     commit(&mut store, ChannelRecord::PlaintextReleased { work_id: id }).await;
@@ -2435,7 +2430,7 @@ impl RunningPaidNode {
             }
         }
         .await;
-        let expected = match hellas_channel::job::paid_terminal_result(
+        let expected = match paid_terminal_result(
             descriptor().channel(),
             authorization,
             &work_policy(),
@@ -2602,7 +2597,7 @@ async fn run_advertised_paid_exchange(root: &Path, client_root: &Path, contested
     } else {
         assert_eq!(
             node.wait_for_result(&authorization).await,
-            answer_transcript(),
+            answer_transcript().into_events(),
             "the real delivery seam returns the executed transcript",
         );
         assert_eq!(
@@ -3777,8 +3772,7 @@ async fn grant_and_paid_work_share_a_peer_but_never_a_channel() {
         async fn execute(
             &self,
             input: hellas_channel::work::Admitted,
-        ) -> Result<Vec<hellas_rpc::OutputEventEnvelope>, hellas_channel::work::BackendFault>
-        {
+        ) -> Result<SignedOutput, hellas_channel::work::BackendFault> {
             let backend = hellas_channel::work::admission::BackendKey::of(input.invocation())?;
             let caller = input.invocation().request.runner_public_key;
             let (_, _, _, admission) = input

@@ -8,10 +8,11 @@ use hellas_channel::{
         channel as fixture, principal,
     },
     work::{
-        Admitted, BackendFault, ClientChannel as _, JobProposal, RunOutcome, WorkBackend,
-        WorkService, fetch_result_stream, propose_work,
+        Admitted, BackendFault, JobProposal, RunOutcome, WorkBackend, WorkService,
+        fetch_result_stream, propose_work,
     },
 };
+use hellas_rpc::protocol::invocation::output::SignedOutput;
 use hellas_rpc::{
     Assurance, Retention,
     protocol::invocation::{Admission, InvocationPolicy, PreparedInvocation},
@@ -279,10 +280,7 @@ fn http_events(output: &str) -> Vec<hellas_rpc::output::OutputEvent> {
     .map(|event| OutputEvent::Adaptor(AdaptorEvent::Http(event)))
     .collect()
 }
-fn output_events(
-    input: &PreparedInvocation,
-    output: String,
-) -> Vec<hellas_rpc::OutputEventEnvelope> {
+fn output_events(input: &PreparedInvocation, output: String) -> SignedOutput {
     let payloads = http_events(&output)
         .iter()
         .map(|event| hellas_rpc::fetch::encode_fetch_event_payload(event).unwrap())
@@ -343,7 +341,7 @@ async fn scanner_detects_canonical_payloads_and_partial_content_chunks() {
 }
 
 struct PaidBackend {
-    events: Vec<hellas_rpc::OutputEventEnvelope>,
+    events: SignedOutput,
     calls: Arc<AtomicUsize>,
 }
 impl WorkBackend for PaidBackend {
@@ -355,10 +353,7 @@ impl WorkBackend for PaidBackend {
         let domain = backend.domain();
         Err(hellas_channel::work::admission::AdmissionError::Unsupported(domain).into())
     }
-    async fn execute(
-        &self,
-        _: Admitted,
-    ) -> Result<Vec<hellas_rpc::OutputEventEnvelope>, BackendFault> {
+    async fn execute(&self, _: Admitted) -> Result<SignedOutput, BackendFault> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(self.events.clone())
     }
@@ -373,7 +368,7 @@ async fn child(root: &Path, funding: &str, phase: &str, seed: &str) -> ! {
     if funding == "grant" {
         let prefixes = http_events(&output);
         let fixture =
-            grant_content::Fixture::with_reply(false, Some(Reply::events(prefixes))).await;
+            grant_content::Fixture::with_reply(false, Some(Reply::Events(prefixes))).await;
         let mut session = GrantSession::open(
             fixture.options(vec![]),
             GrantTransport::Local(fixture.service.clone().into()),
@@ -477,13 +472,6 @@ async fn child(root: &Path, funding: &str, phase: &str, seed: &str) -> ! {
             RunOutcome::Completed { .. }
         ));
         fetch_result_stream(transport, &mut client, &channel, work, |_| Ok(()))
-            .await
-            .unwrap();
-        client
-            .client()
-            .await
-            .unwrap()
-            .verified(work, &input)
             .await
             .unwrap();
         // Delivering a multi-chunk transcript can outlive one certified age

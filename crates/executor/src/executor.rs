@@ -15,12 +15,10 @@ use hellas_channel::work::{
         AdmissionError, BackendKey, CapacityDomain, PreparedDispatch, RunningWork, WorkPermit,
     },
 };
-use hellas_rpc::{
-    OutputEventEnvelope,
-    protocol::invocation::{
-        PreparedInvocation, fetch,
-        output::{FailureReason, MAX_CHUNK_BYTES, OutputStream},
-    },
+use hellas_rpc::protocol::invocation::output::SignedOutput;
+use hellas_rpc::protocol::invocation::{
+    PreparedInvocation, fetch,
+    output::{FailureReason, MAX_CHUNK_BYTES, OutputStream},
 };
 use std::{
     sync::Arc,
@@ -212,7 +210,7 @@ impl ExecutorHandle {
         &self,
         input: Admitted<PreparedInvocation>,
         progress: Option<PaidProgress>,
-    ) -> Result<Vec<OutputEventEnvelope>, BackendFault> {
+    ) -> Result<SignedOutput, BackendFault> {
         #[cfg(feature = "otel")]
         let name = match input.capacity_domain() {
             CapacityDomain::Gpu => "compute",
@@ -232,7 +230,7 @@ impl ExecutorHandle {
         &self,
         input: Admitted<PreparedInvocation>,
         progress: Option<PaidProgress>,
-    ) -> Result<Vec<OutputEventEnvelope>, BackendFault> {
+    ) -> Result<SignedOutput, BackendFault> {
         let domain = input.capacity_domain();
         // Bind a Fetch to its route before it waits for a permit or charges a grant.
         let fetch = match domain {
@@ -415,16 +413,12 @@ impl ExecutorHandle {
                                     let reason = worker_phase
                                         .finish_failed(worker_clock.current())
                                         .map_or(FailureReason::Compilation, |i| i.reason());
-                                    let (_, events) = OutputStream::new(
+                                    return Ok(OutputStream::new(
                                         &prepared.request,
                                         &executor.config.producer_key,
                                         hellas_rpc::protocol::invocation::MAX_INVOCATION_BYTES,
                                     )?
-                                    .fail(reason)?;
-                                    if let Some(progress) = &progress {
-                                        progress(events.last().unwrap().clone())?;
-                                    }
-                                    return Ok(events);
+                                    .fail(reason)?);
                                 }
                             };
                             catena::driver::execute_signed_with_check(
@@ -444,7 +438,6 @@ impl ExecutorHandle {
                                     Ok(())
                                 },
                             )
-                            .map(|(_, events)| events)
                         })();
                         result.map_err(|error: Box<dyn std::error::Error>| {
                             ExecutorError::Execution(error.to_string())
@@ -479,7 +472,7 @@ impl ExecutorHandle {
         running: Arc<RunningWork>,
         deadline: SystemTime,
         progress: Option<PaidProgress>,
-    ) -> Result<Vec<OutputEventEnvelope>, ExecutorError> {
+    ) -> Result<SignedOutput, ExecutorError> {
         let AdmittedFetch {
             mut response,
             admission,
@@ -537,7 +530,7 @@ impl ExecutorHandle {
                 }
             }
         };
-        let (_, events) = match terminal {
+        let events = match terminal {
             Ok(terminal) => {
                 let mut output = fetch::output(&[], &terminal)?;
                 output.artifacts = stream.artifacts();
@@ -552,15 +545,20 @@ impl ExecutorHandle {
                 )
                 .err()
                 .map(|_| FailureReason::OutputLimit);
-                stream.finish_or_fail_checked(output, MAX_CHUNK_BYTES, || {
-                    if running.is_cancelled() {
-                        Some(FailureReason::Cancelled)
-                    } else if self.inner.clock.current() >= deadline {
-                        Some(FailureReason::ExecutionTimeout)
-                    } else {
-                        refused
-                    }
-                })?
+                stream.finish_or_fail_checked(
+                    output,
+                    MAX_CHUNK_BYTES,
+                    || {
+                        if running.is_cancelled() {
+                            Some(FailureReason::Cancelled)
+                        } else if self.inner.clock.current() >= deadline {
+                            Some(FailureReason::ExecutionTimeout)
+                        } else {
+                            refused
+                        }
+                    },
+                    |_| Ok(()),
+                )?
             }
             Err(reason) => stream.fail(reason)?,
         };
@@ -776,14 +774,14 @@ impl WorkBackend for ExecutorHandle {
     async fn execute(
         &self,
         input: Admitted<PreparedInvocation>,
-    ) -> Result<Vec<OutputEventEnvelope>, BackendFault> {
+    ) -> Result<SignedOutput, BackendFault> {
         self.invoke(input, None).await
     }
     async fn execute_stream(
         &self,
         input: Admitted<PreparedInvocation>,
         progress: PaidProgress,
-    ) -> Result<Vec<OutputEventEnvelope>, BackendFault> {
+    ) -> Result<SignedOutput, BackendFault> {
         self.invoke(input, Some(progress)).await
     }
 }

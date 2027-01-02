@@ -11,6 +11,7 @@ use hellas_rpc::fetch::{
     build_input_events_with_retention, encode_fetch_event_payload, verify_input_events,
 };
 use hellas_rpc::output::OutputEvent;
+use hellas_rpc::protocol::invocation::output::SignedOutput;
 use hellas_rpc::protocol::invocation::{
     Admission, Limits, PreparedInvocation,
     fetch::{self as invocation_fetch, FetchAdmission, FetchLimits, FetchRoutePolicy},
@@ -45,8 +46,7 @@ async fn fetch_streams_before_terminal_then_pays_once_with_metadata_only_stores(
         async fn execute(
             &self,
             _input: Admitted,
-        ) -> Result<Vec<hellas_rpc::OutputEventEnvelope>, hellas_channel::work::BackendFault>
-        {
+        ) -> Result<SignedOutput, hellas_channel::work::BackendFault> {
             unreachable!("paid fetch streams")
         }
 
@@ -54,8 +54,7 @@ async fn fetch_streams_before_terminal_then_pays_once_with_metadata_only_stores(
             &self,
             input: Admitted,
             progress: PaidProgress,
-        ) -> Result<Vec<hellas_rpc::OutputEventEnvelope>, hellas_channel::work::BackendFault>
-        {
+        ) -> Result<SignedOutput, hellas_channel::work::BackendFault> {
             let events = FetchBackend::default().execute(input).await?;
             progress(events[0].clone())?;
             self.0.notified().await;
@@ -135,13 +134,6 @@ async fn fetch_streams_before_terminal_then_pays_once_with_metadata_only_stores(
             worker.await.unwrap().unwrap(),
             RunOutcome::Completed { .. }
         ));
-        client
-            .client()
-            .await
-            .unwrap()
-            .verified(id, &proposal.prepared_input)
-            .await
-            .unwrap();
         let rpc = WorkClientImpl::new(transport);
         assert_eq!(admit_payment(&rpc, &mut client, id).await.unwrap(), PRICE);
         assert_eq!(admit_payment(&rpc, &mut client, id).await.unwrap(), PRICE);
@@ -309,7 +301,7 @@ fn http_payloads(bodies: &[String]) -> Vec<Vec<u8>> {
     })
     .collect()
 }
-fn signed_output(input: &PreparedInvocation, payloads: &[Vec<u8>]) -> Vec<OutputEventEnvelope> {
+fn signed_output(input: &PreparedInvocation, payloads: &[Vec<u8>]) -> SignedOutput {
     let output = invocation_fetch::output(
         payloads,
         &hellas_rpc::fetch::encode_http_terminal(hellas_rpc::output::HttpFraming::Length).unwrap(),
@@ -330,14 +322,13 @@ fn signed_output(input: &PreparedInvocation, payloads: &[Vec<u8>]) -> Vec<Output
             .unwrap();
         offset += bytes.len() as u64;
     }
-    stream.finish(&output, 64 << 10).unwrap()
+    stream.finish(output, 64 << 10).unwrap()
 }
 async fn receive(
     service: &WorkService,
     client: &mut ClientService,
     ready: &ReadyChannel,
     id: Digest,
-    input: &PreparedInvocation,
 ) -> hellas_channel::work::Delivery {
     let (transport, server) = transport::transport_pair();
     let serving = hellas_channel::test_support::channel::serve_work(server, service.clone());
@@ -346,13 +337,6 @@ async fn receive(
         .unwrap();
     serving.abort();
     let _ = serving.await;
-    client
-        .client()
-        .await
-        .unwrap()
-        .verified(id, input)
-        .await
-        .unwrap();
     result
 }
 
@@ -423,8 +407,7 @@ async fn paid_fetch_larger_than_a_wire_frame_streams_and_pays_without_disk_paylo
         async fn execute(
             &self,
             input: Admitted,
-        ) -> Result<Vec<hellas_rpc::OutputEventEnvelope>, hellas_channel::work::BackendFault>
-        {
+        ) -> Result<SignedOutput, hellas_channel::work::BackendFault> {
             let _request = request(input.invocation());
             let bodies: Vec<_> = (0..255).map(|_| RESPONSE.repeat(300)).collect();
             let payloads = http_payloads(&bodies);
@@ -511,13 +494,6 @@ async fn paid_fetch_larger_than_a_wire_frame_streams_and_pays_without_disk_paylo
     .await
     .unwrap();
     assert_eq!(received, 256);
-    client
-        .client()
-        .await
-        .unwrap()
-        .verified(id, &prepared)
-        .await
-        .unwrap();
     assert!(delivered.transcript.len() > hellas_wire::frame::MAX_FRAME_BYTES);
     // Payment uses a new certified read after delivery.
     height += 1;
@@ -542,7 +518,7 @@ async fn streamed_fetch_cannot_pay_without_a_complete_authenticated_terminal() {
     use hellas_rpc::pb::work::{WorkStreamEvent, WorkStreamTerminal, work_stream_event::Outcome};
     use hellas_rpc::services::work::StreamResult;
     use hellas_wire::{StreamTransport, WireCode, WireStatus, mux::MuxTransport};
-    for fault in ["missing-prefix", "signature", "duplicate", "status", "none"] {
+    for fault in ["missing-prefix", "signature", "lost", "none"] {
         let provider_dir = temp();
         let client_dir = temp();
         let mut client = client_endpoint(client_dir.path()).await;
@@ -597,19 +573,10 @@ async fn streamed_fetch_cannot_pay_without_a_complete_authenticated_terminal() {
             }
         }
         let source_terminal = source_terminal.unwrap();
-        let delivered = hellas_channel::work::Delivery {
-            result: hellas_channel::model::work::WorkResult::decode(&source_terminal.result)
-                .unwrap(),
-            signature: hellas_kernel::Sig::from_bytes(
-                source_terminal.provider_signature.try_into().unwrap(),
-            ),
-            transcript: encode_transcript(&source_prefix).unwrap().into(),
-        };
-        let events = decode_transcript(&delivered.transcript, 65536).unwrap();
+        let events = source_prefix;
         let mut terminal = WorkStreamTerminal {
-            result: delivered.result.encode(),
-            provider_signature: delivered.signature.as_bytes().to_vec(),
             terminal_transcript: encode_transcript(&events[1..]).unwrap(),
+            ..source_terminal
         };
         if fault == "signature" {
             terminal.provider_signature[0] ^= 1;
@@ -623,13 +590,11 @@ async fn streamed_fetch_cannot_pay_without_a_complete_authenticated_terminal() {
                 outcome: Some(Outcome::Prefix(encode_transcript(&events[..1]).unwrap())),
             }));
         }
-        frames.push(Ok(end.clone()));
-        if fault == "duplicate" {
-            frames.push(Ok(end));
-        }
-        if fault == "status" {
-            frames.push(Err(WireStatus::new(WireCode::Unavailable, "interrupted")));
-        }
+        frames.push(if fault == "lost" {
+            Err(WireStatus::new(WireCode::Unavailable, "interrupted"))
+        } else {
+            Ok(end)
+        });
         let (transport, server) = transport::transport_pair();
         let serving = tokio::spawn(async move {
             let inbound = server.accept().await.unwrap().unwrap();
@@ -649,13 +614,6 @@ async fn streamed_fetch_cannot_pay_without_a_complete_authenticated_terminal() {
         serving.await.unwrap();
         if fault == "none" {
             result.unwrap();
-            client
-                .client()
-                .await
-                .unwrap()
-                .verified(id, &proposal.prepared_input)
-                .await
-                .unwrap();
             let now = current();
             assert!(client.client().await.unwrap().pay(id, now).await.is_ok());
         } else {
@@ -667,7 +625,7 @@ async fn streamed_fetch_cannot_pay_without_a_complete_authenticated_terminal() {
             );
             // Only a lost connection leaves the job open.
             let buyer = client.client().await.unwrap();
-            assert_eq!(buyer.state().job_by_id(id).is_some(), fault == "status");
+            assert_eq!(buyer.state().job_by_id(id).is_some(), fault == "lost");
         }
         assert_no_bodies(client_dir.path());
     }
@@ -690,7 +648,7 @@ impl WorkBackend for FetchBackend {
     async fn execute(
         &self,
         input: Admitted,
-    ) -> Result<Vec<hellas_rpc::OutputEventEnvelope>, hellas_channel::work::BackendFault> {
+    ) -> Result<SignedOutput, hellas_channel::work::BackendFault> {
         self.0.fetch_add(1, Ordering::SeqCst);
         let request = request(input.invocation());
         assert_eq!(request.body.as_bytes(), PROMPT);
@@ -755,14 +713,7 @@ async fn fetch_is_run_delivered_and_paid_without_provider_disk_bodies() {
         .unwrap()
         .request_delivery(id, &[8; 32])
         .unwrap();
-    receive(
-        &service,
-        &mut client,
-        &fetch_ready(),
-        id,
-        &proposal.prepared_input,
-    )
-    .await;
+    receive(&service, &mut client, &fetch_ready(), id).await;
     assert_no_bodies(provider_dir.path());
     assert_no_bodies(client_dir.path());
     let now = current();
@@ -999,12 +950,6 @@ async fn fetch_output_limits_include_terminal_and_bad_results_are_never_payable(
             )
             .is_err()
     );
-    assert!(
-        service
-            .record_result(id, &transcript[..transcript.len() - 1])
-            .await
-            .is_err()
-    );
     let now = current();
     assert!(client.client().await.unwrap().pay(id, now).await.is_err());
     assert_no_bodies(provider_dir.path());
@@ -1038,14 +983,7 @@ async fn app_attest_paid_fetch_uses_the_signed_scheme_without_disk_payloads() {
             .unwrap(),
         RunOutcome::Completed { .. }
     ));
-    receive(
-        &service,
-        &mut client,
-        &fetch_ready(),
-        id,
-        &proposal.prepared_input,
-    )
-    .await;
+    receive(&service, &mut client, &fetch_ready(), id).await;
     let now = current();
     let payment = client.client().await.unwrap().pay(id, now).await.unwrap();
     use hellas_rpc::services::work::WorkHandler;

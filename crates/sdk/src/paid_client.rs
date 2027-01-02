@@ -1168,7 +1168,7 @@ impl PaidWorkSession {
         if self.cancel_job(work).await? {
             return Ok(());
         }
-        let prepared = {
+        let input = {
             let mut endpoint = client.client().await?;
             endpoint.load_retained_input(work).await?;
             let job = endpoint
@@ -1179,11 +1179,12 @@ impl PaidWorkSession {
                 // A Fetch input is gone after a restart.
                 return Ok(endpoint.fail(work).await?);
             }
-            PreparedInvocation::from_canonical_bytes(
-                job.prepared_input(),
-                hellas_channel::content::MAX_CONTENT_BYTES,
-            )?
+            job.prepared_input.clone()
         };
+        let prepared = PreparedInvocation::from_canonical_bytes(
+            &input,
+            hellas_channel::content::MAX_CONTENT_BYTES,
+        )?;
         let ready = fresh_readiness(&self.args, client).await?;
         let delivery = PaidDelivery::new(self, ready, work, prepared);
         match delivery.collect(None, None).await {
@@ -1377,13 +1378,10 @@ impl PaidDelivery {
         } = self;
         let client = &mut client;
         let ready = &ready;
-        let collected = client
-            .client()
-            .await?
-            .load_retained_transcript(work_id, &prepared)
-            .await?;
-        let transcript = if let Some(transcript) = collected {
-            transcript.to_vec()
+        let delivery = if let Some(saved) =
+            hellas_channel::work::Delivery::retained(client, ready, work_id, &prepared).await?
+        {
+            saved
         } else {
             let delivery = hellas_channel::work::fetch_result_stream(
                 dialer.work().await?,
@@ -1419,51 +1417,30 @@ impl PaidDelivery {
             }
             let delivery = delivery?;
             check_payment_window(client, work_id).await?;
-            delivery.transcript.to_vec()
+            delivery
         };
-        let policy = ready.invocation_policy();
-        // The channel checked the signed result against this transcript.
-        let (selection, acceptance_signature, payable, job_price) = client
+        let hellas_channel::work::Delivery {
+            result,
+            transcript,
+            output,
+            facts,
+        } = delivery;
+        let (acceptance_signature, job_price) = client
             .with_state(|state| {
                 let job = state.job_by_id(work_id)?;
-                Some((
-                    job.selection,
-                    job.provider_signature()?,
-                    job.result()?.0.outcome == WorkResultOutcome::Finished,
-                    job.authorization().price,
-                ))
+                Some((job.provider_signature()?, job.authorization().price))
             })
             .await?
             .ok_or(PaidClientError::MissingState("delivered result"))?;
-        let facts = match selection {
-            Some(selected) => policy.accepted_fetch(&prepared, selected)?,
-            None => policy.admit(
-                &prepared,
-                &hellas_auth::PublicKey::Secp256k1(
-                    ready.channel().signer(hellas_kernel::Side::A).to_bytes(),
-                ),
-            )?,
-        };
-        let verified = verify_transcript(
-            &prepared,
-            policy,
-            facts,
-            &hellas_auth::PublicKey::Secp256k1(
-                ready.channel().signer(hellas_kernel::Side::B).to_bytes(),
-            ),
-            &transcript,
-        )?;
         if let Some(observe) = observe {
-            observe(policy, facts, &verified.output);
+            observe(ready.invocation_policy(), facts, &output);
         }
-        let output = verified.output;
-        if payable {
-            client.client().await?.verified(work_id, &prepared).await?;
-        } else {
+        let payable = result.outcome == WorkResultOutcome::Finished;
+        if !payable {
             client
                 .client()
                 .await?
-                .rejected(work_id, verified.transcript.id().digest())
+                .rejected(work_id, result.transcript_content.id)
                 .await?;
             if let hellas_rpc::protocol::invocation::output::Outcome::Failed(reason) =
                 output.outcome
@@ -1480,7 +1457,7 @@ impl PaidDelivery {
             job_price,
             credited_cumulative: 0,
             payable,
-            transcript,
+            transcript: transcript.into(),
             output,
             provider_key: hellas_auth::PublicKey::Secp256k1(
                 ready.channel().signer(hellas_kernel::Side::B).to_bytes(),
@@ -1545,18 +1522,6 @@ async fn submit_retained_violation(
         }
     }
     Ok(())
-}
-
-fn verify_transcript(
-    prepared: &PreparedInvocation,
-    policy: &hellas_rpc::protocol::invocation::InvocationPolicy,
-    facts: hellas_rpc::protocol::invocation::AdmissionFacts,
-    provider: &hellas_auth::PublicKey,
-    transcript: &[u8],
-) -> Result<hellas_rpc::protocol::invocation::VerifiedOutput> {
-    let events =
-        hellas_channel::model::work::decode_transcript(transcript, facts.max_spool_bytes as usize)?;
-    Ok(prepared.verify_admitted_output(policy, facts, provider, &events)?)
 }
 
 pub(crate) fn check_request(

@@ -77,7 +77,7 @@ async fn quarantine_ends_delivery_even_when_a_resource_keeps_old_terms() {
         .unwrap();
     store.define(def, UnixMillis(1000)).await.unwrap();
     let backend = Backend {
-        reply: Reply::events(Reply::http(
+        reply: Reply::Events(Reply::http(
             200,
             "application/json",
             r#"{"usage":{"prompt_tokens":3,"completion_tokens":9}}"#,

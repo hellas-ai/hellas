@@ -14,21 +14,6 @@ fn ended((result, signature): &(WorkResult, Sig)) -> Outcome {
 }
 
 impl WorkService {
-    pub(super) async fn record_cancelled(&self, work_id: Digest) -> Result<RunOutcome, RunError> {
-        let _changed = self.endpoint.announce();
-        let mut endpoint = self.endpoint().await?;
-        let state = endpoint.state();
-        let result = state
-            .job_by_id(work_id)
-            .ok_or(RunError::NoSuchJob)?
-            .cancelled_result();
-        let signature = endpoint
-            .signer
-            .sign(signing_hash(result_digest(state.channel(), &result)));
-        endpoint.record_cancellation(work_id, signature).await?;
-        Ok(RunOutcome::Completed { result, signature })
-    }
-
     pub(super) async fn cancel(
         &self,
         request: CancelWorkRequest,
@@ -94,25 +79,6 @@ impl WorkService {
     }
 }
 
-impl PaidEndpoint {
-    async fn record_cancellation(
-        &mut self,
-        work_id: Digest,
-        provider_signature: Sig,
-    ) -> Result<(), WorkStoreError> {
-        self.store
-            .commit(
-                ChannelRecord::Cancelled {
-                    work_id,
-                    provider_signature,
-                },
-                &Secp256k1Verifier::new(),
-            )
-            .await?;
-        Ok(())
-    }
-}
-
 /// What remains for the buyer after asking the provider to stop.
 pub enum CancelOutcome {
     /// The job ended unpaid.
@@ -158,13 +124,25 @@ where
         Some(Outcome::Charged(signed)) => {
             // Only the reply to our own stop may authorize this payment.
             let mut endpoint = client.client().await?;
-            let result = endpoint
-                .state()
-                .job_by_id(work_id)
-                .ok_or(DeliverError::NoSuchJob)?
-                .cancelled_result();
-            let (_, signature) = endpoint.signed_reply(work_id, result, &signed).await?;
-            endpoint.record_cancellation(work_id, signature).await?;
+            let state = endpoint.state();
+            let job = state.job_by_id(work_id).ok_or(DeliverError::NoSuchJob)?;
+            let result = job.cancelled_result();
+            let signature =
+                signature(&signed).ok_or(DeliverError::Malformed("provider signature"))?;
+            let signed = SignedWorkResult { result, signature };
+            if !Secp256k1Verifier::new().verify_sig(
+                signature,
+                state.channel().signer(job.authorization.worker),
+                signing_hash(result_digest(state.channel(), &result)),
+            ) {
+                return Err(DeliverError::Malformed("provider signature"));
+            }
+            endpoint
+                .save_result(CheckedResult {
+                    signed,
+                    transcript: bytes::Bytes::new(),
+                })
+                .await?;
             Ok(CancelOutcome::Charged)
         }
         Some(Outcome::Refused(refused)) => Err(DeliverError::Refused {

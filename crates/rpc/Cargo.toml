@@ -20,6 +20,7 @@ ignored = [
 
 [features]
 default = []
+test-support = []
 http-tracing = ["dep:axum", "dep:http-body"]
 otel = ["dep:opentelemetry", "dep:tracing-opentelemetry"]
 

@@ -8,6 +8,7 @@ use hellas_channel::{
         WorkResult, WorkResultOutcome, check_result, next_payment, private_policy_commitment,
         result_digest, validate_payment, work_id,
     },
+    test_support::channel::paid_terminal_result,
 };
 use hellas_kernel::{
     BlockHeight, ChannelTerms, EdgeId, NetworkId, Parties, PartyKeys, Secp256k1Signer, Side,
@@ -300,12 +301,13 @@ fn output_transcript(input: &PreparedInvocation) -> Vec<OutputEventEnvelope> {
     output()
         .sign(&input.request, &producer_key(), 1024)
         .unwrap()
+        .into_events()
 }
 fn result(
     input: &PreparedInvocation,
     events: &[OutputEventEnvelope],
 ) -> Result<WorkResult, PaidWorkError> {
-    job::paid_terminal_result(
+    paid_terminal_result(
         &channel(),
         &propose(&channel(), &fetch_policy(), input),
         &fetch_policy(),
@@ -1020,8 +1022,7 @@ fn a_paid_fetch_pays_the_fixed_price_only_when_its_outcome_row_pays() {
         let mut output = invocation_fetch::output(&[head, body], &terminal_payload()).unwrap();
         let signed = |output: &InvocationOutput| {
             let transcript = output.sign(&input.request, &producer_key(), 4096).unwrap();
-            job::paid_terminal_result(&channel(), &authorization, &policy, &input, &transcript)
-                .unwrap()
+            paid_terminal_result(&channel(), &authorization, &policy, &input, &transcript).unwrap()
         };
         let result = signed(&output);
         assert_eq!(

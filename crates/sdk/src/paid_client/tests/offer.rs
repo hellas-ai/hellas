@@ -351,7 +351,7 @@ crate::test_support::PRICE, hellas_rpc::FetchContract::http().unwrap(), "openai"
             )
             .await
             .unwrap();
-        assert!(!result.events.is_empty());
+        assert!(!result.transcript.is_empty());
         authorized.shutdown().await.unwrap();
         grants.drain().await.unwrap();
         session

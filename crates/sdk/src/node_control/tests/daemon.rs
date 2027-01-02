@@ -302,7 +302,7 @@ async fn removing_a_backend_preserves_its_accepted_request_and_routes_the_next_o
                 .with_allowance(allowance)
                 .with_backend(Fake {
                     finish: completion,
-                    reply: Reply::events(Reply::http(
+                    reply: Reply::Events(Reply::http(
                         200,
                         "application/json",
                         r#"{"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,

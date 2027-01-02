@@ -222,20 +222,9 @@ fn fetch_invocation_preserves_the_signed_request_and_enforces_egress() {
     assert_eq!(input.caller_key, caller());
     assert_eq!(p.request.runner_public_key, runner().public_key());
     assert_ne!(input.caller_key, p.request.runner_public_key);
-    let output = output::InvocationOutput {
-        outcome: output::Outcome::Succeeded,
-        artifacts: vec![],
-        metadata: JsonBytes(vec![]),
-    };
-    let events = output.sign(&p.request, &runner(), 64).unwrap();
-    output::verify(
-        &p.request,
-        &runner().public_key(),
-        &events,
-        MAX_INVOCATION_BYTES,
-    )
-    .unwrap();
-    assert!(output::verify(&p.request, &caller(), &events, MAX_INVOCATION_BYTES).is_err());
+    assert!(
+        output::StreamVerifier::new(p.request.clone(), caller(), MAX_INVOCATION_BYTES).is_err()
+    );
     let events: Vec<crate::InputEventEnvelope> =
         crate::protocol::value::decode_canonical_dag_cbor(p.input.artifacts[0].bytes.as_bytes())
             .unwrap();
@@ -741,19 +730,21 @@ fn application_result_hook_checks_compute_stop_rule_and_exact_transcript_identit
     let p = policy();
     let prepared = compute_prepared(&p, &step_plan());
     let good = compute_result(&[7, 9], compute::StopReason::Matched(9));
-    let events = good.sign(&prepared.request, &runner(), 8).unwrap();
+    let events = good
+        .sign(&prepared.request, &runner(), 8)
+        .unwrap()
+        .into_events();
     let verified = prepared
         .verify_output(&p, &caller(), &runner().public_key(), &events)
         .unwrap();
-    assert_eq!(verified.output, good);
-    assert!(verified.output.is_success());
-    assert_eq!(verified.output_id, good.content_id().unwrap());
-    assert_eq!(verified.transcript_bytes, encode(&events).unwrap());
+    assert_eq!(verified.output(), &good);
+    assert!(verified.output().is_success());
+    assert_eq!(verified.output_id(), good.content_id().unwrap());
     assert_eq!(
-        verified.transcript,
-        crate::ContentRef::for_bytes(&verified.transcript_bytes)
+        verified.transcript(),
+        crate::ContentRef::for_bytes(&encode(&events).unwrap())
     );
-    assert_ne!(verified.transcript.id(), verified.output_id);
+    assert_ne!(verified.transcript().id(), verified.output_id());
     for invalid in [
         compute_result(&[9, 7], compute::StopReason::MaxSteps),
         compute_result(&[7], compute::StopReason::MaxSteps),
@@ -761,13 +752,6 @@ fn application_result_hook_checks_compute_stop_rule_and_exact_transcript_identit
     ] {
         let events = invalid.sign(&prepared.request, &runner(), 8).unwrap();
         // These are authentic provider results; only application checking refuses them.
-        output::verify(
-            &prepared.request,
-            &runner().public_key(),
-            &events,
-            MAX_INVOCATION_BYTES,
-        )
-        .unwrap();
         assert!(
             prepared
                 .verify_output(&p, &caller(), &runner().public_key(), &events)
@@ -789,9 +773,9 @@ fn application_result_hook_authenticates_failed_outcomes_without_promoting_them(
     let verified = prepared
         .verify_output(&p, &caller(), &runner().public_key(), &events)
         .unwrap();
-    assert!(!verified.output.is_success());
-    assert_eq!(verified.output.outcome, failed.outcome);
-    assert!(compute::validate_output(&step_plan(), &verified.output).is_err());
+    assert!(!verified.output().is_success());
+    assert_eq!(verified.output().outcome, failed.outcome);
+    assert!(compute::validate_output(&step_plan(), verified.output()).is_err());
     assert!(
         prepared
             .verify_output(&p, &caller(), &caller(), &events)
@@ -815,8 +799,8 @@ fn application_result_hook_preserves_http_payloads_and_checks_response_shapes() 
     let verified = prepared
         .verify_output(&p, &caller(), &runner().public_key(), &events)
         .unwrap();
-    assert!(verified.output.is_success());
-    let decoded = fetch::decode_output(&verified.output, &runner().public_key()).unwrap();
+    assert!(verified.output().is_success());
+    let decoded = fetch::decode_output(verified.output(), &runner().public_key()).unwrap();
     let payloads = decoded.output_event_payloads();
     assert_eq!(
         payloads.0[1],
@@ -836,13 +820,6 @@ fn application_result_hook_preserves_http_payloads_and_checks_response_shapes() 
         http_result(vec![http_head(), http_body(&[1; 65])]),
     ] {
         let events = invalid.sign(&prepared.request, &runner(), 64).unwrap();
-        output::verify(
-            &prepared.request,
-            &runner().public_key(),
-            &events,
-            MAX_INVOCATION_BYTES,
-        )
-        .unwrap();
         assert!(
             prepared
                 .verify_output(&p, &caller(), &runner().public_key(), &events)
@@ -988,7 +965,7 @@ fn signed_framing_and_the_outcome_distinguish_a_complete_body_from_a_cut() {
     let mut result = http_result(vec![http_head(), http_body(b"hi")]);
     let verified = verify(&result).unwrap();
     assert_eq!(
-        fetch::http_body_end(&verified.output).unwrap(),
+        fetch::http_body_end(verified.output()).unwrap(),
         HttpBodyEnd::Complete(HttpFraming::Length)
     );
     for field in ["content-length", "transfer-encoding"] {
@@ -1006,8 +983,11 @@ fn signed_framing_and_the_outcome_distinguish_a_complete_body_from_a_cut() {
     result.outcome = output::Outcome::Failed(output::FailureReason::CallerLimit);
     result.metadata = JsonBytes(vec![]);
     let cut = verify(&result).unwrap();
-    assert_eq!(fetch::http_body_end(&cut.output).unwrap(), HttpBodyEnd::Cut);
-    assert!(fetch::decode_output(&cut.output, &runner().public_key()).is_err());
+    assert_eq!(
+        fetch::http_body_end(cut.output()).unwrap(),
+        HttpBodyEnd::Cut
+    );
+    assert!(fetch::decode_output(cut.output(), &runner().public_key()).is_err());
 }
 
 #[test]
@@ -1059,7 +1039,7 @@ fn signed_failure_preserves_complete_http_events_at_each_partial_frame_boundary(
             .verify_output(&p, &caller(), &runner().public_key(), &signed)
             .unwrap();
         assert_eq!(
-            fetch::http_events(&result.output)
+            fetch::http_events(result.output())
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap()
@@ -1135,7 +1115,8 @@ fn compute_derived_reservation_covers_actual_signed_framing_and_retained_events(
         };
         let events = result
             .sign(&prepared.request, &runner(), output::MAX_CHUNK_BYTES)
-            .unwrap();
+            .unwrap()
+            .into_events();
         let payload: u64 = events
             .iter()
             .map(|event| event.payload().len() as u64)
@@ -1153,7 +1134,7 @@ fn compute_derived_reservation_covers_actual_signed_framing_and_retained_events(
         let verified = prepared
             .verify_output(&p, &caller(), &runner().public_key(), &events)
             .unwrap();
-        assert!(verified.output.is_success());
+        assert!(verified.output().is_success());
     }
 
     // The v1 artifact maximum includes empty outputs and full-length labels.
@@ -1250,23 +1231,14 @@ fn compute_event_cap_refuses_excessive_fragmentation_within_the_raw_byte_allowan
     prepared
         .verify_output(&p, &caller(), &runner().public_key(), &ordinary)
         .unwrap();
-    let fragmented = result.sign(&prepared.request, &runner(), 80).unwrap();
+    let fragmented = result
+        .sign(&prepared.request, &runner(), 80)
+        .unwrap()
+        .into_events();
     assert!(fragmented.len() as u64 > facts.max_output_events);
     assert!((encode(&fragmented).unwrap().len() as u64) < facts.max_spool_bytes);
-    let retained: usize = fragmented
-        .iter()
-        .map(|e| {
-            e.retained_heap_bytes().unwrap() + 4 * std::mem::size_of::<crate::OutputEventEnvelope>()
-        })
-        .sum();
-    assert!((retained as u64) < facts.max_spool_bytes);
-    output::verify(
-        &prepared.request,
-        &runner().public_key(),
-        &fragmented,
-        facts.max_transcript_payload_bytes as usize,
-    )
-    .unwrap();
+    let payload: usize = fragmented.iter().map(|event| event.payload().len()).sum();
+    assert!(payload as u64 <= facts.max_transcript_payload_bytes);
     assert!(
         prepared
             .verify_output(&p, &caller(), &runner().public_key(), &fragmented)
@@ -1592,10 +1564,11 @@ fn http_bounds_cover_raw_audio_headers_framing_and_retained_envelopes() {
             offset += bytes.len() as u64;
         }
     }
-    let (result, events) = stream
+    let signed = stream
         .finish_or_fail(output, output::MAX_CHUNK_BYTES)
         .unwrap();
-    assert!(result.is_success());
+    assert!(signed.output().is_success());
+    let events = signed.into_events();
     assert!(encode(&events).unwrap().len() as u64 <= limits.max_spool_bytes);
     let retained: usize = events
         .iter()

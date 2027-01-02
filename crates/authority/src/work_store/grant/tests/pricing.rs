@@ -3,13 +3,6 @@ use hellas_admission::{Pricing, UnitPrice};
 use std::num::NonZeroU64;
 use {crate::test_support::ids, hellas_channel::test_support::actors::FRIEND};
 
-fn kernel(public: hellas_auth::PublicKey) -> hellas_kernel::Key {
-    match public {
-        hellas_auth::PublicKey::Secp256k1(bytes) => hellas_kernel::Key::from_bytes(bytes),
-        _ => unreachable!(),
-    }
-}
-
 fn rate(meter: Meter, usd_micros: u64, units: u64) -> UnitPrice {
     UnitPrice {
         meter,
@@ -195,25 +188,20 @@ async fn open_egress_and_bound_operation_reserve_dispatch_and_read_the_signed_pr
         };
         let events = out.sign(&proposal.input.request, &provider, 1024).unwrap();
         let channel = proposal.authorization.channel_id;
-        let context = hellas_channel::job::WorkContext {
-            network: network(),
-            channel: channel.0,
-            client: kernel(caller.public_key()),
-            provider: kernel(provider.public_key()),
-        };
-        let (result, verified) = hellas_channel::job::admitted_terminal_result(
-            &context,
+        let (verified, _) = events
+            .check(&proposal.input, &resource.invocation_policy, facts)
+            .unwrap();
+        let result = hellas_channel::job::terminal_result(
             proposal.work(),
-            &resource.invocation_policy,
             &proposal.input,
-            &events,
             facts,
+            &verified,
         )
         .unwrap();
         let UsageObservation::Fetch(exchange) = crate::grant_service::accounting::usage(
             &resource,
             facts,
-            &verified.output,
+            verified.output(),
             record.reserved(),
         ) else {
             panic!("exchange")
@@ -255,12 +243,6 @@ async fn a_verified_cut_debits_requests_without_spending_money_after_replay() {
     let work = request.work();
     let channel = request.authorization.channel_id;
     let key = PROVIDER.node_key();
-    let context = hellas_channel::job::WorkContext {
-        network: network(),
-        channel: channel.0,
-        client: kernel(FRIEND.node_key().public_key()),
-        provider: kernel(key.public_key()),
-    };
     let policy = node
         .store
         .state()
@@ -291,20 +273,16 @@ async fn a_verified_cut_debits_requests_without_spending_money_after_replay() {
             &framed,
         )
         .unwrap();
-    let (_, events) = output.fail(FailureReason::Execution).unwrap();
-    let (result, verified) = hellas_channel::job::admitted_terminal_result(
-        &context,
-        work,
-        &policy.invocation_policy,
-        &request.input,
-        &events,
-        facts,
-    )
-    .unwrap();
+    let events = output.fail(FailureReason::Execution).unwrap();
+    let (verified, _) = events
+        .check(&request.input, &policy.invocation_policy, facts)
+        .unwrap();
+    let result =
+        hellas_channel::job::terminal_result(work, &request.input, facts, &verified).unwrap();
     let observation = crate::grant_service::accounting::usage(
         policy,
         facts,
-        &verified.output,
+        verified.output(),
         admission.reserved(),
     );
     let UsageObservation::Fetch(exchange) = observation else {

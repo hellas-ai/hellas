@@ -1,7 +1,7 @@
 //! Streaming delivery over the existing authorization and payment lifecycle.
 use super::*;
 use crate::model::work::decode_transcript;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use hellas_rpc::pb::work::{WorkStreamEvent, work_stream_event};
 use hellas_rpc::protocol::invocation::output;
 use std::collections::BTreeMap;
@@ -83,7 +83,7 @@ impl Drop for LiveRun {
 
 /// What an authorized stream delivers next.
 enum Output {
-    Finished(Box<Delivery>),
+    Finished(Box<(SignedWorkResult, bytes::Bytes, u32)>),
     Running(watch::Receiver<Progress>),
 }
 
@@ -164,7 +164,7 @@ pub fn output_budget(
 }
 
 // The terminal authenticates the complete stream without repeating it in one frame.
-pub(super) fn result_frames<'a>(
+fn result_frames<'a>(
     result: &'a WorkResult,
     signature: &'a Sig,
     events: &'a [OutputEventEnvelope],
@@ -227,21 +227,6 @@ fn prefix_batches(
     })
 }
 impl PaidEndpoint {
-    /// The facts this job was accepted under, from its retained input.
-    async fn job_facts(&mut self, work_id: Digest) -> Result<AdmissionFacts, DeliverError> {
-        self.store.load_retained_input(work_id).await?;
-        let job = self
-            .state()
-            .job_by_id(work_id)
-            .ok_or(DeliverError::NoSuchJob)?;
-        let input = PreparedInvocation::from_canonical_bytes(
-            job.prepared_input(),
-            crate::content::MAX_CONTENT_BYTES,
-        )
-        .map_err(PaidWorkError::from)?;
-        Ok(self.state().accepted_facts(job, &input)?.1)
-    }
-
     /// Checks who asks, on this connection: a work id by itself authorizes
     /// nobody.
     pub(super) fn authenticate(
@@ -393,12 +378,7 @@ impl WorkService {
 
     /// Where this job's stream reads on, or nothing while there is neither
     /// live output nor a result.
-    async fn output(
-        &self,
-        work_id: Digest,
-        sent: bool,
-        facts: Option<AdmissionFacts>,
-    ) -> Result<Option<(AdmissionFacts, Output)>, DeliverError> {
+    async fn output(&self, work_id: Digest, sent: bool) -> Result<Option<Output>, DeliverError> {
         let mut endpoint = self.releasable(work_id, sent).await?;
         let state = endpoint.state();
         let job = state.job_by_id(work_id).ok_or(DeliverError::NoSuchJob)?;
@@ -407,32 +387,19 @@ impl WorkService {
                 // An earlier process ran this job, and its output is lost.
                 return Err(DeliverError::NoSuchJob);
             }
-            let live = self.live.lock().get(&work_id).cloned();
-            return Ok(live.map(|live| {
-                let facts = live.borrow().facts;
-                (facts, Output::Running(live))
-            }));
+            return Ok(self.live.lock().get(&work_id).cloned().map(Output::Running));
         };
-        let facts = match facts {
-            Some(facts) => facts,
-            None => endpoint.job_facts(work_id).await?,
+        let ready = endpoint.ready.as_ref().ok_or(EndpointError::NotAdmitting)?;
+        let limit = ready
+            .invocation_policy()
+            .result_frame_limit(job.selection)
+            .map_err(PaidWorkError::from)?;
+        let Some(answer) = endpoint.load_answer(work_id).await? else {
+            return Err(DeliverError::NoSuchJob);
         };
-        endpoint
-            .store
-            .load_retained_transcript(work_id, facts.max_spool_bytes, false)
-            .await?;
-        let transcript = endpoint
-            .state()
-            .job_by_id(work_id)
-            .ok_or(DeliverError::NoSuchJob)?
-            .transcript
-            .clone();
-        let delivery = Delivery {
-            result,
-            signature,
-            transcript,
-        };
-        Ok(Some((facts, Output::Finished(Box::new(delivery)))))
+        let signed = SignedWorkResult { result, signature };
+        let delivery = (signed, answer.transcript.clone(), limit);
+        Ok(Some(Output::Finished(Box::new(delivery))))
     }
 
     pub(super) fn result_stream(
@@ -459,17 +426,16 @@ impl WorkService {
             if let Err(error) = authenticated {
                 yield Ok(stream_refusal(error)); return;
             }
-            let (mut position, mut known) = (0, None);
+            let mut position = 0;
             loop {
                 let changed = service.endpoint.changed().notified();
-                let output = service.output(work_id, position != 0, known).await;
-                let (facts, mut live) = match output {
+                let mut live = match service.output(work_id, position != 0).await {
                     Ok(None) => { changed.await; continue; }
                     Err(error) => { yield Ok(stream_refusal(error)); return; }
-                    Ok(Some((facts, Output::Running(live)))) => (facts, live),
-                    Ok(Some((facts, Output::Finished(delivery)))) => {
-                        let Delivery { result, signature, transcript } = *delivery;
-                        let events = match decode_transcript(&transcript, facts.max_spool_bytes as usize) {
+                    Ok(Some(Output::Running(live))) => live,
+                    Ok(Some(Output::Finished(delivery))) => {
+                        let (SignedWorkResult { result, signature }, transcript, limit) = *delivery;
+                        let events = match decode_transcript(&transcript, transcript.len()) {
                             Ok(events) => events,
                             Err(error) => { yield Err(WireStatus::new(hellas_wire::WireCode::Internal, error.to_string())); return; }
                         };
@@ -478,9 +444,9 @@ impl WorkService {
                         let Some(tail) = events.get(position..) else {
                             yield Err(WireStatus::new(hellas_wire::WireCode::Internal, "result shorter than streamed prefix")); return;
                         };
-                        for (index, frame) in result_frames(&result, &signature, tail, facts.max_encoded_result_frame).enumerate() {
+                        for (index, frame) in result_frames(&result, &signature, tail, limit).enumerate() {
                             let frame = match frame {
-                                Ok(frame) if frame.encoded_len() <= facts.max_encoded_result_frame as usize => frame,
+                                Ok(frame) if frame.encoded_len() <= limit as usize => frame,
                                 _ => { yield Err(WireStatus::new(hellas_wire::WireCode::Internal, "result frame exceeds bound")); return; }
                             };
                             if let Err(error) = service.release(work_id, position != 0 || index != 0).await { yield Ok(stream_refusal(error)); return; }
@@ -496,14 +462,16 @@ impl WorkService {
                         return;
                     }
                 };
-                known = Some(facts);
-                let pending = live.borrow_and_update().events[position..].to_vec();
-                for batch in prefix_batches(&pending, facts.max_encoded_result_frame) {
+                let (pending, limit) = {
+                    let live = live.borrow_and_update();
+                    (live.events[position..].to_vec(), live.facts.max_encoded_result_frame)
+                };
+                for batch in prefix_batches(&pending, limit) {
                     let frame = match encode_transcript(batch) {
                         Ok(prefix) => WorkStreamEvent { outcome: Some(work_stream_event::Outcome::Prefix(prefix)) },
                         Err(error) => { yield Err(WireStatus::new(hellas_wire::WireCode::Internal, error.to_string())); return; }
                     };
-                    if frame.encoded_len() > facts.max_encoded_result_frame as usize {
+                    if frame.encoded_len() > limit as usize {
                         yield Err(WireStatus::new(hellas_wire::WireCode::Internal, "prefix exceeds frame bound")); return;
                     }
                     if let Err(error) = service.release(work_id, position != 0).await { yield Ok(stream_refusal(error)); return; }
@@ -536,39 +504,47 @@ where
         .context()
         .open_exporter
         .ok_or(DeliverError::Unbindable)?;
-    let (request, prepared, facts, worker) = {
+    let (request, job) = {
         let mut endpoint = endpoint.client().await?;
+        bind(ready, &endpoint.store, &endpoint.signer)?;
         endpoint.load_retained_input(work_id).await?;
         let job = endpoint
             .state()
             .job_by_id(work_id)
             .ok_or(DeliverError::NoSuchJob)?;
-        let prepared = PreparedInvocation::from_canonical_bytes(
-            job.prepared_input(),
-            crate::content::MAX_CONTENT_BYTES,
-        )
-        .map_err(PaidWorkError::from)?;
-        let (_, facts) = endpoint.state().accepted_facts(job, &prepared)?;
-        (
-            endpoint.request_delivery(work_id, &exporter)?,
-            prepared,
-            facts,
-            job.authorization().worker,
-        )
+        if job.authorization.worker == endpoint.state().side() {
+            return Err(DeliverError::Malformed("cannot receive own work"));
+        }
+        (endpoint.request_delivery(work_id, &exporter)?, job.clone())
     };
-    let mut verifier = output::StreamVerifier::new(
-        prepared.request.clone(),
-        hellas_auth::PublicKey::Secp256k1(ready.channel().signer(worker).to_bytes()),
-        facts.max_transcript_payload_bytes as usize,
+    let prepared = PreparedInvocation::from_canonical_bytes(
+        job.prepared_input(),
+        crate::content::MAX_CONTENT_BYTES,
     )
     .map_err(PaidWorkError::from)?;
-    let mut events = Vec::new();
-    let mut size = TranscriptSize::default();
-    let mut stream = WorkClientImpl::new(transport)
-        .stream_result(request)
-        .await?;
+    let (policy, facts) = job.accepted_facts(ready.channel(), &prepared)?;
+    if &policy != ready.invocation_policy() {
+        return Err(DeliverError::Policy);
+    }
+    let authorization = job.authorization;
+    drop(job);
+    let mut verifier = output::StreamVerifier::admitted(
+        &prepared.request,
+        hellas_auth::PublicKey::Secp256k1(ready.channel().signer(authorization.worker).to_bytes()),
+        facts,
+    )
+    .map_err(PaidWorkError::from)?;
     let received = async {
-        while let Some(frame) = stream.next().await {
+        let mut stream = WorkClientImpl::new(transport)
+            .stream_result(request)
+            .await?;
+        let terminal = loop {
+            let Some(frame) = stream.next().await else {
+                stream.finish()?;
+                return Err(DeliverError::Malformed(
+                    "result stream ended without terminal result",
+                ));
+            };
             let frame = frame?;
             if frame.encoded_len() > facts.max_encoded_result_frame as usize {
                 return Err(DeliverError::OverFrame {
@@ -576,23 +552,9 @@ where
                     limit: facts.max_encoded_result_frame as u64,
                 });
             }
-            let (bytes, terminal) = match frame.outcome {
-                Some(work_stream_event::Outcome::Prefix(bytes)) => (bytes, None),
-                Some(work_stream_event::Outcome::Terminal(terminal)) => {
-                    let signed = endpoint
-                        .client()
-                        .await?
-                        .signed_reply(
-                            work_id,
-                            <WorkResult as PrivateRecord>::decode(&terminal.result)?,
-                            &terminal.provider_signature,
-                        )
-                        .await?;
-                    if signed.0.outcome == WorkResultOutcome::Cancelled {
-                        return Err(DeliverError::Malformed("unsolicited cancellation"));
-                    }
-                    (terminal.terminal_transcript, Some(signed))
-                }
+            let bytes = match frame.outcome {
+                Some(work_stream_event::Outcome::Prefix(bytes)) => bytes,
+                Some(work_stream_event::Outcome::Terminal(terminal)) => break terminal,
                 Some(work_stream_event::Outcome::Refused(refused)) => {
                     return Err(DeliverError::Refused {
                         refusal: WorkRefusal::from_code(refused.code)
@@ -603,59 +565,80 @@ where
                 _ => return Err(DeliverError::Malformed("invalid streaming result frame")),
             };
             let batch = decode_transcript(&bytes, facts.max_spool_bytes as usize)?;
-            if batch.is_empty() || (terminal.is_some() && batch.len() != 1) {
-                return Err(DeliverError::Malformed("invalid stream terminal"));
+            if batch.is_empty() {
+                return Err(DeliverError::Malformed("empty stream prefix"));
             }
             for event in batch {
-                verifier.push(event.clone()).map_err(PaidWorkError::from)?;
-                if terminal.is_none() && verifier.terminal_seen() {
-                    return Err(DeliverError::Malformed("terminal in prefix frame"));
-                }
-                size = size.appended(&event)?;
-                if size.events > facts.max_output_events
-                    || size.encoded_len()? as u64 > facts.max_spool_bytes
-                {
-                    return Err(DeliverError::Malformed(
-                        "live result exceeds authorized output",
-                    ));
-                }
-                if terminal.is_none() {
-                    progress(&event)?;
-                }
-                events.push(event);
+                let prefix = verifier
+                    .push(event)
+                    .map_err(PaidWorkError::from)?
+                    .ok_or(DeliverError::Malformed("terminal in prefix frame"))?;
+                progress(&prefix)?;
             }
-            if let Some((result, signature)) = terminal {
-                if stream.next().await.transpose()?.is_some() {
-                    return Err(DeliverError::Malformed("event after terminal result"));
-                }
-                stream.finish()?;
-                verifier.finish().map_err(PaidWorkError::from)?;
-                prepared
-                    .verify_admitted_output(
-                        ready.invocation_policy(),
-                        facts,
-                        &hellas_auth::PublicKey::Secp256k1(
-                            ready.channel().signer(worker).to_bytes(),
-                        ),
-                        &events,
-                    )
-                    .map_err(PaidWorkError::from)?;
-                let delivered = Delivery {
-                    result,
-                    signature,
-                    transcript: encode_transcript(&events)?.into(),
-                };
-                return endpoint
-                    .client()
-                    .await?
-                    .receive_stream(work_id, ready, delivered, &prepared)
-                    .await;
-            }
+        };
+        let result = <WorkResult as PrivateRecord>::decode(&terminal.result)?;
+        if result.work_id != work_id {
+            return Err(DeliverError::Malformed("signed result work ID"));
         }
-        stream.finish()?;
-        Err(DeliverError::Malformed(
-            "result stream ended without terminal result",
-        ))
+        let signed = SignedWorkResult {
+            result,
+            signature: signature(&terminal.provider_signature)
+                .ok_or(DeliverError::Malformed("provider signature"))?,
+        };
+        if result.outcome == WorkResultOutcome::Cancelled {
+            endpoint.client().await?.witness(signed).await?;
+            return Err(DeliverError::Malformed("unsolicited cancellation"));
+        }
+        let check = || {
+            let tail = decode_transcript(
+                &terminal.terminal_transcript,
+                facts.max_spool_bytes as usize,
+            )?;
+            let [end]: [OutputEventEnvelope; 1] = tail
+                .try_into()
+                .map_err(|_| DeliverError::Malformed("invalid stream terminal"))?;
+            verifier.push(end).map_err(PaidWorkError::from)?;
+            let verified = verifier
+                .finish_admitted(&prepared, &policy, facts)
+                .map_err(PaidWorkError::from)?;
+            CheckedResult::received(
+                ready.channel(),
+                &authorization,
+                &prepared,
+                facts,
+                &policy,
+                verified,
+                signed,
+            )
+            .map_err(DeliverError::from)
+        };
+        let (checked, output) = match check() {
+            Ok(answer) => answer,
+            Err(error) => {
+                // A rejected answer can still prove a violation.
+                endpoint.client().await?.witness(signed).await?;
+                return Err(error);
+            }
+        };
+        let delivery = Delivery {
+            result,
+            transcript: checked.transcript.clone(),
+            output,
+            facts,
+        };
+        endpoint
+            .client()
+            .await?
+            .receive_stream(ready, checked)
+            .await?;
+        // The provider ends a failed job after its last frame. After a success
+        // the trailer only closes the RPC span, so take it if it is here.
+        let _ = if result.outcome == WorkResultOutcome::Failed {
+            stream.next().await
+        } else {
+            stream.next().now_or_never().flatten()
+        };
+        Ok(delivery)
     }
     .await;
     if let Err(
@@ -974,24 +957,16 @@ mod tests {
         // Cut short while it saves, the result can be read on the same endpoint,
         // and no step is taken before the endpoint knows of it.
         let (entered, release) = provider.store.pause_next_commit_for_test().await;
+        drop(provider);
         tokio::select! {
-            result = provider.record_result(work, &transcript) => {
+            result = service.record_result(work, transcript, false) => {
                 panic!("the write was not paused: {:?}", result.err())
             }
             paused = entered => paused.unwrap(),
         }
         drop(release);
-        assert!(matches!(
-            provider.end_run(work).await,
-            Err(crate::work::RunError::Store(
-                crate::work_store::WorkStoreError::Stale
-            ))
-        ));
-        provider.settle().await.unwrap();
-        provider
-            .load_retained_transcript(work, &input)
-            .await
-            .unwrap();
+        let mut provider = service.endpoint().await.unwrap();
+        provider.store.load_retained_transcript(work).await.unwrap();
         let read = &provider.state().job_by_id(work).unwrap().transcript;
         assert_eq!(read.len() as u64, transcript_len);
         let pool_bytes = input_len + transcript_len - 1;
@@ -1040,7 +1015,7 @@ mod tests {
         client_node.close().await;
         drop(client_node);
 
-        // Ready recovery validates against the caller's original input while
+        // Recovery matches against the caller's original input while
         // a charged transcript snapshot outlives the endpoint's cache changes.
         let client_store = reopen(
             client_root.path(),
@@ -1051,19 +1026,25 @@ mod tests {
         .await;
         let client_node = client_store.content_store();
         let mut client = fixture::endpoint(ready.clone(), client_store, fixture::client()).unwrap();
-        client.load_retained_transcript(work, &input).await.unwrap();
-        let retained = client.state().job_by_id(work).unwrap().transcript.clone();
+        let saved = Delivery::retained(&mut client, &ready, work, &input)
+            .await
+            .unwrap()
+            .unwrap();
+        let retained = saved.transcript;
         assert_eq!(client_node.ram_pool().held(), transcript_len);
         let roots = client.state().retained_roots().clone();
         let mut wrong = input.clone();
         wrong.request.nonce = [2; 32];
-        assert!(client.verified(work, &wrong).await.is_err());
+        assert!(
+            Delivery::retained(&mut client, &ready, work, &wrong)
+                .await
+                .is_err()
+        );
         assert_eq!(client.state().retained_roots(), &roots);
         assert_eq!(
             client.state().job_by_id(work).unwrap().phase(),
-            JobPhase::Ready
+            JobPhase::Verified
         );
-        client.verified(work, &input).await.unwrap();
         assert_eq!(client_node.ram_pool().held(), transcript_len);
         assert_eq!(
             crate::model::work::work_content(ContentRef::for_bytes(&retained)),
@@ -1151,17 +1132,19 @@ mod tests {
         let mut provider = service.endpoint().await.unwrap();
         let now = crate::test_support::current();
         provider.begin_run(ids[0], &ready, now).await.unwrap();
-        provider
+        drop(provider);
+        service
             .record_result(
                 ids[0],
-                &fixture::transcript_for(&retained.request, &[9, 10]),
+                fixture::transcript_for(&retained.request, &[9, 10]),
+                false,
             )
             .await
             .unwrap();
-        let facts = provider.job_facts(ids[0]).await.unwrap();
+        let mut provider = service.endpoint().await.unwrap();
         provider
             .store
-            .load_retained_transcript(ids[0], facts.max_spool_bytes, false)
+            .load_retained_transcript(ids[0])
             .await
             .unwrap();
         assert_eq!(
@@ -1189,8 +1172,8 @@ mod tests {
             .unwrap()
             .sign(&ephemeral.request, &fixture::provider_producer(), 1024)
             .unwrap();
-        provider.record_result(ids[1], &output).await.unwrap();
         drop(provider);
+        service.record_result(ids[1], output, false).await.unwrap();
         let (transport, server) = crate::test_support::transport::transport_pair();
         let serving = fixture::serve_work(server, service);
         fetch_result_stream(transport, &mut client, &ready, ids[1], |_| Ok(()))
@@ -1199,15 +1182,6 @@ mod tests {
         assert_eq!(
             client.state().job_by_id(ids[1]).unwrap().prepared_input(),
             ephemeral.canonical_bytes().unwrap()
-        );
-        client.verified(ids[1], &ephemeral).await.unwrap();
-        assert!(
-            !client
-                .state()
-                .job_by_id(ids[1])
-                .unwrap()
-                .prepared_input()
-                .is_empty()
         );
         serving.abort();
     }
@@ -1262,15 +1236,24 @@ mod tests {
             let now = crate::test_support::current();
             provider.begin_run(work, &ready, now).await.unwrap();
             let events = fixture::transcript_for(&input.request, &[9, 10]);
-            provider.record_result(work, &events).await.unwrap();
+            drop(provider);
+            service.record_result(work, events, false).await.unwrap();
             jobs.push(work);
         }
         let mut provider = service.endpoint().await.unwrap();
-        provider.store.load_retained_content(jobs[0]).await.unwrap();
+        provider
+            .store
+            .load_retained_transcript(jobs[0])
+            .await
+            .unwrap();
         let job = provider.state().job_by_id(jobs[0]).unwrap();
         let expected = job.result().unwrap().0.transcript_content;
         let snapshot = job.transcript.clone();
-        provider.store.load_retained_content(jobs[1]).await.unwrap();
+        provider
+            .store
+            .load_retained_transcript(jobs[1])
+            .await
+            .unwrap();
         assert!(
             provider
                 .state()
@@ -1287,12 +1270,10 @@ mod tests {
         let pool = provider.store.content_store().ram_pool();
         assert_eq!(
             pool.held(),
-            snapshot.len() as u64
-                + current.prepared_input().len() as u64
-                + current.transcript().len() as u64
+            snapshot.len() as u64 + current.transcript().len() as u64
         );
         let events = decode_transcript(&snapshot, fixture::WIDE_FRAME as usize).unwrap();
-        let reconstructed = crate::job::paid_terminal_result(
+        let reconstructed = fixture::paid_terminal_result(
             ready.channel(),
             provider.state().job_by_id(jobs[0]).unwrap().authorization(),
             ready.invocation_policy(),
@@ -1438,7 +1419,10 @@ mod tests {
         assert!(prefix_batches(prefixes, facts.max_encoded_result_frame).count() > 1);
         let _live = match pause_at {
             PauseAt::Retained => {
-                service.record_result(work, &transcript).await.unwrap();
+                service
+                    .record_result(work, transcript.clone(), false)
+                    .await
+                    .unwrap();
                 None
             }
             PauseAt::Loop | PauseAt::LiveBatch => {
@@ -1475,7 +1459,10 @@ mod tests {
         service.suspend().await.unwrap();
         if !matches!(pause_at, PauseAt::Retained) {
             // Completion may be persisted while stale, but it must not be released.
-            service.record_result(work, &transcript).await.unwrap();
+            service
+                .record_result(work, transcript.clone(), false)
+                .await
+                .unwrap();
         }
         let mut frames = vec![first];
         let next = stream.next();
@@ -1585,31 +1572,40 @@ mod tests {
             };
             received.extend(decode_transcript(&bytes, facts.max_spool_bytes as usize).unwrap());
         }
-        assert_eq!(received, transcript, "no skipped or replayed envelopes");
+        assert_eq!(
+            received,
+            &transcript[..],
+            "no skipped or replayed envelopes"
+        );
         let completed = completed.expect("exactly one terminal");
         let mut buyer = client.client().await.unwrap();
-        let (result, signature) = buyer
-            .signed_reply(
-                work,
-                <WorkResult as PrivateRecord>::decode(&completed.result).unwrap(),
-                &completed.provider_signature,
+        let result = <WorkResult as PrivateRecord>::decode(&completed.result).unwrap();
+        let signature = signature(&completed.provider_signature).unwrap();
+        let job = buyer.state().job_by_id(work).unwrap();
+        let verified = input
+            .verify_output(
+                ready.invocation_policy(),
+                &hellas_auth::PublicKey::Secp256k1(
+                    ready
+                        .channel()
+                        .signer(job.authorization().worker.other())
+                        .to_bytes(),
+                ),
+                &input.request.runner_public_key,
+                &received,
             )
-            .await
             .unwrap();
-        buyer
-            .receive_stream(
-                work,
-                &ready,
-                Delivery {
-                    result,
-                    signature,
-                    transcript: encode_transcript(&received).unwrap().into(),
-                },
-                &input,
-            )
-            .await
-            .unwrap();
-        buyer.verified(work, &input).await.unwrap();
+        let (checked, _) = CheckedResult::received(
+            ready.channel(),
+            job.authorization(),
+            &input,
+            facts,
+            ready.invocation_policy(),
+            verified,
+            SignedWorkResult { result, signature },
+        )
+        .unwrap();
+        buyer.receive_stream(&ready, checked).await.unwrap();
         drop(buyer);
         let now = crate::test_support::current();
         let payment = client.client().await.unwrap().pay(work, now).await.unwrap();

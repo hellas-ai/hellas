@@ -597,8 +597,19 @@ pub struct OutputTranscriptBuilder<'a> {
 }
 
 impl<'a> OutputTranscriptBuilder<'a> {
-    pub(crate) fn event_count(&self) -> usize {
-        self.events.len()
+    pub(crate) fn events(&self) -> &[OutputEventEnvelope] {
+        &self.events
+    }
+
+    /// Discard a locally signed tail that never reached the caller.
+    pub(crate) fn truncate(&mut self, published: usize) {
+        self.events.truncate(published);
+        self.events.shrink_to(published + 1);
+        self.next_sequence = self.events.len() as u64;
+        self.previous_event = self.events.last().map_or_else(
+            || output_genesis(self.input, self.stream_id),
+            OutputEventEnvelope::event_commitment,
+        );
     }
 
     pub fn new(
@@ -618,34 +629,6 @@ impl<'a> OutputTranscriptBuilder<'a> {
             next_sequence: 0,
             events: Vec::new(),
         }
-    }
-
-    pub fn resume_verified(
-        scheme: SchemeId,
-        input: InputCommitment,
-        signing_key: &'a ProducerSigningKey,
-        canonicalization: CanonicalizationId,
-        events: Vec<OutputEventEnvelope>,
-    ) -> Result<Self, StreamVerifyError> {
-        let public_key = signing_key.public_key();
-        verify_output_event_envelopes(scheme, input, &public_key, &events)?;
-        let stream_id = StreamId::from_input_commitment(input);
-        let previous_event = events
-            .last()
-            .map(OutputEventEnvelope::event_commitment)
-            .ok_or(StreamVerifyError::EmptyTranscript)?;
-        let next_sequence =
-            u64::try_from(events.len()).map_err(|_| StreamVerifyError::SequenceOverflow)?;
-        Ok(Self {
-            scheme,
-            input,
-            stream_id,
-            signing_key,
-            canonicalization,
-            previous_event,
-            next_sequence,
-            events,
-        })
     }
 
     pub fn push(
@@ -784,7 +767,23 @@ pub fn verify_output_event_envelopes(
     producer_key: &PublicKey,
     events: &[OutputEventEnvelope],
 ) -> Result<EventCommitment, StreamVerifyError> {
-    verify_output_event_envelope_iter(scheme, input, producer_key, events.iter())
+    let mut previous = output_genesis(input, StreamId::from_input_commitment(input));
+    if events.is_empty() {
+        return Err(StreamVerifyError::EmptyTranscript);
+    }
+    for (expected_sequence, event) in events.iter().enumerate() {
+        let expected_sequence =
+            u64::try_from(expected_sequence).map_err(|_| StreamVerifyError::SequenceOverflow)?;
+        previous = verify_output_event_continuation(
+            scheme,
+            input,
+            producer_key,
+            expected_sequence,
+            previous,
+            event,
+        )?;
+    }
+    Ok(previous)
 }
 
 /// Verify one signed output envelope as the exact next link in a stream.
@@ -817,34 +816,6 @@ pub fn verify_output_event_continuation(
         return Err(StreamVerifyError::PreviousEventMismatch);
     }
     Ok(event.event_commitment())
-}
-
-pub(crate) fn verify_output_event_envelope_iter<'a>(
-    scheme: SchemeId,
-    input: InputCommitment,
-    producer_key: &PublicKey,
-    events: impl Iterator<Item = &'a OutputEventEnvelope>,
-) -> Result<EventCommitment, StreamVerifyError> {
-    let mut previous = output_genesis(input, StreamId::from_input_commitment(input));
-    let mut saw_event = false;
-    for (expected_sequence, event) in events.enumerate() {
-        saw_event = true;
-        let expected_sequence =
-            u64::try_from(expected_sequence).map_err(|_| StreamVerifyError::SequenceOverflow)?;
-        previous = verify_output_event_continuation(
-            scheme,
-            input,
-            producer_key,
-            expected_sequence,
-            previous,
-            event,
-        )?;
-    }
-    if saw_event {
-        Ok(previous)
-    } else {
-        Err(StreamVerifyError::EmptyTranscript)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

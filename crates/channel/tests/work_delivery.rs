@@ -20,13 +20,13 @@ use hellas_channel::{
     },
     work_store::{ChannelRecord, ChannelStore, JobPhase, JobState, TerminalOutcome},
 };
+use hellas_rpc::protocol::invocation::output::SignedOutput;
 use hellas_rpc::{
-    OutputEventEnvelope,
     pb::work::{StreamResultRequest, WorkRefusalCode, WorkStreamEvent, work_stream_event::Outcome},
     protocol::invocation::{Admission, InvocationPolicy, PreparedInvocation},
     services::work::{StreamResult, WorkClientImpl, WorkHandler as _},
 };
-use hellas_wire::{StreamTransport, WireCode, WireStatus, mux::MuxTransport};
+use hellas_wire::{StreamTransport, mux::MuxTransport};
 use prost::Message as _;
 use std::{sync::Arc, time::Duration};
 mod support;
@@ -161,7 +161,7 @@ fn delivery_request(
     }
 }
 async fn scripted(
-    frames: Vec<Result<WorkStreamEvent, WireStatus>>,
+    frames: Vec<WorkStreamEvent>,
     endpoint: &mut PaidEndpoint,
     ready: &ReadyChannel,
     id: Digest,
@@ -173,7 +173,7 @@ async fn scripted(
             inbound,
             move |_| async move {
                 Ok(hellas_rpc::call::ResponseStream::new(
-                    futures::stream::iter(frames),
+                    futures::stream::iter(frames.into_iter().map(Ok)),
                 ))
             },
         )
@@ -203,7 +203,7 @@ async fn one_answer_crosses_the_wire_and_is_debited_once() {
         .unwrap();
     let events = decode_transcript(&delivered.transcript, 1 << 20).unwrap();
     assert_eq!(
-        job::paid_terminal_result(ready.channel(), &a, &work_policy(), &bundle(1), &events),
+        paid_terminal_result(ready.channel(), &a, &work_policy(), &bundle(1), &events),
         Ok(delivered.result)
     );
     assert_eq!(delivered.result.work_id, id);
@@ -216,7 +216,7 @@ async fn one_answer_crosses_the_wire_and_is_debited_once() {
     );
     assert_eq!(
         endpoint.state().job_by_id(id).unwrap().phase(),
-        JobPhase::Ready
+        JobPhase::Verified
     );
     let before = service.with_state(|s| s.clone()).await.unwrap();
     let again = fetch_result_stream(transport, &mut endpoint, &ready, id, |_| Ok(()))
@@ -227,10 +227,6 @@ async fn one_answer_crosses_the_wire_and_is_debited_once() {
         service.with_state(|s| s.clone()).await.unwrap(),
         before,
         "retry does not debit again"
-    );
-    assert!(
-        endpoint.pay(id, current()).await.is_err(),
-        "authenticated verification must be committed before payment"
     );
     serving.abort();
     let _ = serving.await;
@@ -246,19 +242,11 @@ async fn one_answer_crosses_the_wire_and_is_debited_once() {
             .transcript()
             .is_empty()
     );
-    recovered.load_retained_content(id).await.unwrap();
+    recovered.load_retained_transcript(id).await.unwrap();
     let job = recovered.state().job_by_id(id).unwrap();
-    assert_eq!(job.phase(), JobPhase::Ready);
+    assert_eq!(job.phase(), JobPhase::Verified);
     assert_eq!(job.result().map(|(r, _)| *r), Some(delivered.result));
     assert_eq!(job.transcript(), delivered.transcript);
-    let mut endpoint = fixture::endpoint(ready.clone(), recovered, client()).unwrap();
-    endpoint.verified(id, &bundle(1)).await.unwrap();
-    close_client(endpoint).await;
-    let recovered = store_at(client_root.path(), &ready, hellas_kernel::Side::A, CURSOR).await;
-    assert_eq!(
-        recovered.state().job_by_id(id).unwrap().phase(),
-        JobPhase::Verified
-    );
     let mut endpoint = fixture::endpoint(ready, recovered, client()).unwrap();
     assert!(endpoint.pay(id, current()).await.is_ok());
 }
@@ -375,7 +363,7 @@ async fn a_failed_job_returns_its_terminal_after_authentication() {
             let domain = backend.domain();
             Err(hellas_channel::work::admission::AdmissionError::Unsupported(domain).into())
         }
-        async fn execute(&self, _: Admitted) -> Result<Vec<OutputEventEnvelope>, BackendFault> {
+        async fn execute(&self, _: Admitted) -> Result<SignedOutput, BackendFault> {
             Err(BackendFault::caused_by(std::io::Error::other(
                 "fixture content unavailable",
             )))
@@ -440,7 +428,7 @@ async fn a_released_timeout_ends_the_job_and_reserves_nothing() {
     fn timed_out(
         request: &hellas_rpc::protocol::invocation::InvocationRequest,
         _: &[u32],
-    ) -> Vec<OutputEventEnvelope> {
+    ) -> SignedOutput {
         use hellas_rpc::protocol::invocation::output::{FailureReason, InvocationOutput, Outcome};
         InvocationOutput {
             outcome: Outcome::Failed(FailureReason::ExecutionTimeout),
@@ -621,37 +609,81 @@ async fn a_transport_without_an_exporter_delivers_nothing() {
 }
 
 #[tokio::test]
-async fn a_transcript_swapped_in_transit_is_not_recorded() {
-    let cr = temp();
-    let pr = temp();
-    let ready = ready();
-    let mut cs = store_at(cr.path(), &ready, hellas_kernel::Side::A, CURSOR).await;
+async fn paid_delivery_rejects_a_missing_end_a_swapped_transcript_and_a_wrong_signed_result() {
+    use hellas_channel::model::work::{PrivateRecord, WorkResult, result_digest};
+    let (pr, ready) = (temp(), ready());
     let mut ps = store_at(pr.path(), &ready, hellas_kernel::Side::B, CURSOR).await;
-    let (id, _) = accept(&work_policy(), &mut [&mut cs, &mut ps], 1).await;
+    let id = fixture::accept(&mut [&mut ps]).await;
     let service = WorkService::new(context(), endpoint(ready.clone(), ps, provider()).unwrap());
     run_to_result(&service, &ready, id).await;
-    let mut frames = collect(
+    let honest = collect(
         &service,
         delivery_request(ready.channel(), id),
         Some(EXPORTER),
     )
     .await;
-    let other = transcript_for(&invocation_request(1), &[7, 7, 7]);
-    frames[0].outcome = Some(Outcome::Prefix(
+    let other = transcript_for(&invocation_request(NONCE), &[7, 7, 7]);
+    let mut swapped = honest.clone();
+    swapped[0].outcome = Some(Outcome::Prefix(
         encode_transcript(&other[..other.len() - 1]).unwrap(),
     ));
-    let mut endpoint = fixture::endpoint(ready.clone(), cs, client()).unwrap();
-    assert!(
-        scripted(
-            frames.into_iter().map(Ok).collect(),
-            &mut endpoint,
-            &ready,
-            id
-        )
-        .await
-        .is_err()
-    );
-    assert!(endpoint.state().job_by_id(id).is_none());
+    let mut incomplete = honest.clone();
+    incomplete.pop();
+    let resign = |change: &dyn Fn(&mut WorkResult)| {
+        let mut frames = honest.clone();
+        let Some(Outcome::Terminal(end)) = &mut frames.last_mut().unwrap().outcome else {
+            unreachable!()
+        };
+        let mut result = WorkResult::decode(&end.result).unwrap();
+        change(&mut result);
+        end.result = result.encode();
+        end.provider_signature = provider()
+            .sign(signing_hash(result_digest(ready.channel(), &result)))
+            .as_bytes()
+            .to_vec();
+        frames
+    };
+    // A single wrong digest fails verification. Only the size breaches the signed terms.
+    let wrong = resign(&|r| r.canonical_output_digest = Digest::hash(b"another output"));
+    let over = resign(&|r| r.transcript_content.bytes = authorization().max_transcript_bytes + 1);
+    let cases = [
+        (incomplete, false),
+        (swapped, false),
+        (wrong, false),
+        (over, true),
+    ];
+    for (frames, violated) in cases {
+        let root = temp();
+        let mut store = store_at(root.path(), &ready, hellas_kernel::Side::A, CURSOR).await;
+        assert_eq!(fixture::accept(&mut [&mut store]).await, id);
+        let mut buyer = fixture::endpoint(ready.clone(), store, client()).unwrap();
+        assert!(scripted(frames, &mut buyer, &ready, id).await.is_err());
+        assert!(buyer.state().job_by_id(id).is_none());
+        let evidence = buyer.state().violation(hellas_kernel::Side::B);
+        assert_eq!(evidence.is_some(), violated);
+    }
+
+    // Two different answers can each pass verification. Keep the first and witness both.
+    let root = temp();
+    let mut store = store_at(root.path(), &ready, hellas_kernel::Side::A, CURSOR).await;
+    fixture::accept(&mut [&mut store]).await;
+    let input = bundle(NONCE);
+    let a = authorization();
+    let first = paid_terminal_result(ready.channel(), &a, &work_policy(), &input, &other).unwrap();
+    commit(
+        &mut store,
+        result_record(ready.channel(), &a, &input, &other, first, &provider()),
+    )
+    .await;
+    let mut buyer = fixture::endpoint(ready.clone(), store, client()).unwrap();
+    assert!(scripted(honest, &mut buyer, &ready, id).await.is_err());
+    let state = buyer.state();
+    let evidence = state.violation(hellas_kernel::Side::B).unwrap();
+    assert_eq!(state.job_by_id(id).unwrap().result().unwrap().0, first);
+    assert!(matches!(
+        evidence.kind,
+        hellas_kernel::WorkViolationKind::Equivocation(_)
+    ));
 }
 
 #[tokio::test]
@@ -704,7 +736,7 @@ async fn a_client_refuses_a_frame_over_the_bound_it_signed() {
     let actual = frame.encoded_len() as u64;
     let mut endpoint = fixture::endpoint(ready.clone(), cs, client()).unwrap();
     assert!(
-        matches!(scripted(vec![Ok(frame)],&mut endpoint,&ready,id).await,Err(DeliverError::OverFrame{actual:a,limit}) if a==actual && limit==u64::from(cap))
+        matches!(scripted(vec![frame],&mut endpoint,&ready,id).await,Err(DeliverError::OverFrame{actual:a,limit}) if a==actual && limit==u64::from(cap))
     );
     assert!(endpoint.state().job_by_id(id).is_none());
 }
@@ -721,7 +753,7 @@ async fn a_provider_signs_no_result_the_frame_would_not_carry() {
             let domain = backend.domain();
             Err(hellas_channel::work::admission::AdmissionError::Unsupported(domain).into())
         }
-        async fn execute(&self, input: Admitted) -> Result<Vec<OutputEventEnvelope>, BackendFault> {
+        async fn execute(&self, input: Admitted) -> Result<SignedOutput, BackendFault> {
             Ok(fetch_transcript(input.invocation()))
         }
     }
@@ -764,7 +796,7 @@ async fn a_signed_cancellation_on_the_result_stream_is_unpaid() {
     let mut store = store_at(root.path(), &ready, hellas_kernel::Side::A, CURSOR).await;
     let id = fixture::accept(&mut [&mut store]).await;
     let input = bundle(NONCE);
-    let mut result = job::paid_terminal_result(
+    let mut result = paid_terminal_result(
         ready.channel(),
         &authorization(),
         &work_policy(),
@@ -785,72 +817,11 @@ async fn a_signed_cancellation_on_the_result_stream_is_unpaid() {
     };
     let mut buyer = endpoint(ready.clone(), store, client()).unwrap();
     assert!(matches!(
-        scripted(vec![Ok(frame)], &mut buyer, &ready, id).await,
+        scripted(vec![frame], &mut buyer, &ready, id).await,
         Err(DeliverError::Malformed("unsolicited cancellation"))
     ));
     assert!(buyer.pay(id, current()).await.is_err());
     assert!(buyer.state().payment(id).is_none());
-}
-
-#[tokio::test]
-async fn paid_stream_checks_status_and_terminal_shape_before_recording_delivery() {
-    for (count, status) in [
-        (0, WireCode::Unavailable),
-        (1, WireCode::Unavailable),
-        (2, WireCode::Ok),
-        (1, WireCode::Ok),
-    ] {
-        let cr = temp();
-        let pr = temp();
-        let ready = ready();
-        let mut cs = store_at(cr.path(), &ready, hellas_kernel::Side::A, CURSOR).await;
-        let mut ps = store_at(pr.path(), &ready, hellas_kernel::Side::B, CURSOR).await;
-        let (id, _) = accept(&work_policy(), &mut [&mut cs, &mut ps], 1).await;
-        let service = WorkService::new(context(), endpoint(ready.clone(), ps, provider()).unwrap());
-        run_to_result(&service, &ready, id).await;
-        let honest = collect(
-            &service,
-            delivery_request(ready.channel(), id),
-            Some(EXPORTER),
-        )
-        .await;
-        let terminal = honest.last().unwrap().clone();
-        let mut frames: Vec<_> = honest[..honest.len() - 1].iter().cloned().map(Ok).collect();
-        frames.extend((0..count).map(|_| Ok(terminal.clone())));
-        if status != WireCode::Ok {
-            frames.push(Err(WireStatus::new(status, "interrupted")));
-        }
-        let mut endpoint = fixture::endpoint(ready.clone(), cs, client()).unwrap();
-        let result = scripted(frames, &mut endpoint, &ready, id).await;
-        if count == 1 && status == WireCode::Ok {
-            assert!(result.is_ok());
-            assert_eq!(
-                endpoint.state().job_by_id(id).unwrap().phase(),
-                JobPhase::Ready
-            );
-            continue;
-        }
-        assert!(result.is_err());
-        if status == WireCode::Ok {
-            assert!(endpoint.state().job_by_id(id).is_none());
-            continue;
-        }
-        assert_eq!(
-            endpoint.state().job_by_id(id).unwrap().phase(),
-            JobPhase::Accepted
-        );
-        assert!(endpoint.pay(id, current()).await.is_err());
-        assert!(
-            scripted(
-                honest.into_iter().map(Ok).collect(),
-                &mut endpoint,
-                &ready,
-                id
-            )
-            .await
-            .is_ok()
-        );
-    }
 }
 
 #[tokio::test]
@@ -873,19 +844,17 @@ async fn live_prefix_precedes_terminal_and_reserves_delivery_credit() {
         async fn execute(
             &self,
             input: Admitted,
-        ) -> Result<Vec<OutputEventEnvelope>, hellas_channel::work::BackendFault> {
+        ) -> Result<SignedOutput, hellas_channel::work::BackendFault> {
             Ok(transcript_for(&input.invocation().request, &ANSWER))
         }
         async fn execute_stream(
             &self,
             input: Admitted,
             progress: PaidProgress,
-        ) -> Result<Vec<OutputEventEnvelope>, hellas_channel::work::BackendFault> {
+        ) -> Result<SignedOutput, hellas_channel::work::BackendFault> {
             let transcript = transcript_for(&input.invocation().request, &ANSWER);
             self.release.notified().await;
             progress(transcript[0].clone())?;
-            // A backend's early terminal cannot escape before the result is durable.
-            progress(transcript.last().unwrap().clone())?;
             self.release.notified().await;
             Ok(transcript)
         }
@@ -961,7 +930,7 @@ async fn live_prefix_precedes_terminal_and_reserves_delivery_credit() {
     ));
     assert_eq!(
         endpoint.state().job_by_id(id).unwrap().phase(),
-        JobPhase::Ready
+        JobPhase::Verified
     );
     assert_eq!(
         service
@@ -985,7 +954,7 @@ async fn live_prefix_precedes_terminal_and_reserves_delivery_credit() {
             .transcript()
             .is_empty()
     );
-    recovered.load_retained_content(id).await.unwrap();
+    recovered.load_retained_transcript(id).await.unwrap();
     let job = recovered.state().job_by_id(id).unwrap();
     assert_eq!(job.phase(), JobPhase::Delivered);
     assert_eq!(job.transcript(), delivered.transcript);
@@ -1013,16 +982,9 @@ async fn cancelled_payment_is_replayed_before_another_job_is_paid() {
     let (transport, server) = transport_pair();
     let serving = serve(server, service.clone());
 
-    for (id, nonce) in [(first, 1), (second, 2)] {
+    for id in [first, second] {
         run_to_result(&service, &ready, id).await;
         fetch_result_stream(transport.clone(), &mut payer, &ready, id, |_| Ok(()))
-            .await
-            .unwrap();
-        payer
-            .client()
-            .await
-            .unwrap()
-            .verified(id, &bundle(nonce))
             .await
             .unwrap();
     }
@@ -1132,9 +1094,6 @@ async fn an_answer_waits_while_an_unpaid_one_holds_the_delivery_credit() {
         frame = held.next() => panic!("no credit is left: {frame:?}"),
         () = context().sleep(Duration::from_millis(100)) => {}
     }
-    let mut endpoint = payer.client().await.unwrap();
-    endpoint.verified(first, &bundle(1)).await.unwrap();
-    drop(endpoint);
     admit_payment(&WorkClientImpl::new(transport), &mut payer, first)
         .await
         .unwrap();
@@ -1158,7 +1117,7 @@ async fn one_channel_runs_fetch_then_compute_with_per_job_retention_and_durable_
             let domain = backend.domain();
             Err(hellas_channel::work::admission::AdmissionError::Unsupported(domain).into())
         }
-        async fn execute(&self, input: Admitted) -> Result<Vec<OutputEventEnvelope>, BackendFault> {
+        async fn execute(&self, input: Admitted) -> Result<SignedOutput, BackendFault> {
             if input.capacity_domain() == hellas_channel::work::admission::CapacityDomain::Fetch {
                 assert!(matches!(
                     input.content().0,
@@ -1249,22 +1208,6 @@ async fn one_channel_runs_fetch_then_compute_with_per_job_retention_and_durable_
             fetch_result_stream(transport.clone(), &mut client_endpoint, &ready, id, |_| {
                 Ok(())
             })
-            .await
-            .unwrap();
-        assert!(
-            client_endpoint
-                .client()
-                .await
-                .unwrap()
-                .pay(id, current())
-                .await
-                .is_err()
-        );
-        client_endpoint
-            .client()
-            .await
-            .unwrap()
-            .verified(id, &input)
             .await
             .unwrap();
         assert_eq!(

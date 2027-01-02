@@ -147,7 +147,7 @@ mod tests {
         events: &[Vec<u8>],
         reason: FailureReason,
     ) -> InvocationOutput {
-        use hellas_rpc::protocol::invocation::output::{OutputStream, verify};
+        use hellas_rpc::protocol::invocation::output::OutputStream;
         let mut framed = vec![];
         for event in events {
             framed.extend_from_slice(&(event.len() as u32).to_be_bytes());
@@ -164,8 +164,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        let (_, events) = stream.fail(reason).unwrap();
-        verify(&input.request, &key.public_key(), &events, 65_536).unwrap()
+        stream.fail(reason).unwrap().output().clone()
     }
 
     fn settle(

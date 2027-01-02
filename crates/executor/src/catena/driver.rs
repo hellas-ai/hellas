@@ -453,10 +453,7 @@ pub fn execute_signed(
     readers: &mut BTreeMap<hellas_rpc::ContentId, VerifiedReader>,
     key: &hellas_auth::ProducerSigningKey,
     publish: impl FnMut(hellas_rpc::OutputEventEnvelope) -> Result<()>,
-) -> Result<(
-    hellas_rpc::protocol::invocation::output::InvocationOutput,
-    Vec<hellas_rpc::OutputEventEnvelope>,
-)> {
+) -> Result<hellas_rpc::protocol::invocation::output::SignedOutput> {
     execute_signed_with_check(
         device,
         program,
@@ -483,10 +480,7 @@ pub(crate) fn execute_signed_with_check(
     key: &hellas_auth::ProducerSigningKey,
     check_deadline: impl Fn() -> Option<Interruption>,
     mut publish: impl FnMut(hellas_rpc::OutputEventEnvelope) -> Result<()>,
-) -> Result<(
-    hellas_rpc::protocol::invocation::output::InvocationOutput,
-    Vec<hellas_rpc::OutputEventEnvelope>,
-)> {
+) -> Result<hellas_rpc::protocol::invocation::output::SignedOutput> {
     let mut stream = hellas_rpc::protocol::invocation::output::OutputStream::new(
         &prepared.request,
         key,
@@ -497,11 +491,8 @@ pub(crate) fn execute_signed_with_check(
     let request = &prepared.request;
     use hellas_rpc::protocol::invocation::{
         Artifact,
-        output::{FailureReason, InvocationOutput, Outcome, OutputError, OutputStream},
+        output::{FailureReason, InvocationOutput, Outcome, OutputError},
     };
-    if request.runner_public_key != key.public_key() {
-        return Err("runner key mismatch".into());
-    }
     let mut offset = 0;
     let mut publish_error = None;
     let execution = execute_with_check(
@@ -549,17 +540,13 @@ pub(crate) fn execute_signed_with_check(
                 None => FailureReason::Execution,
             };
             tracing::warn!(error = %error, "compute execution failed");
-            let (output, events) = stream.fail(reason)?;
-            publish(events.last().unwrap().clone())?;
-            return Ok((output, events));
+            return Ok(stream.fail(reason)?);
         }
     };
     let cancel = completed.cancel;
     let interrupted = || cancel.interruption().or_else(&check_deadline);
     if let Some(reason) = interrupted().map(Interruption::reason) {
-        let (output, events) = stream.fail(reason)?;
-        publish(events.last().unwrap().clone())?;
-        return Ok((output, events));
+        return Ok(stream.fail(reason)?);
     }
     let metadata = RunMetadata {
         steps: completed.emitted.len() as u64,
@@ -588,26 +575,27 @@ pub(crate) fn execute_signed_with_check(
         metadata: hellas_rpc::JsonBytes(hellas_rpc::canonical_dag_cbor(&metadata)?),
     };
     if validate_output(plan, &output).is_err() {
-        let (output, events) = stream.fail(FailureReason::Execution)?;
-        publish(events.last().unwrap().clone())?;
-        return Ok((output, events));
+        return Ok(stream.fail(FailureReason::Execution)?);
     }
-    let maximum_payload_bytes = stream.maximum_payload_bytes();
-    let (output, mut events) = stream
-        .finish_or_fail_checked(output, 64 << 10, || interrupted().map(Interruption::reason))?;
-    let mut published = offset as usize / 8;
-    while published < events.len() {
-        if output.is_success()
-            && let Some(reason) = interrupted().map(Interruption::reason)
-        {
-            events.truncate(published);
-            let (output, events) =
-                OutputStream::resume(request, key, events, maximum_payload_bytes)?.fail(reason)?;
-            publish(events.last().unwrap().clone())?;
-            return Ok((output, events));
-        }
-        publish(events[published].clone())?;
-        published += 1;
+    let events = stream.finish_or_fail_checked(
+        output,
+        64 << 10,
+        || interrupted().map(Interruption::reason),
+        |event| {
+            if let Some(interruption) = interrupted() {
+                return Err(interruption.reason());
+            }
+            if event.event().body().kind() == hellas_rpc::protocol::invocation::output::TERMINAL {
+                return Ok(());
+            }
+            publish(event.clone()).map_err(|error| {
+                publish_error = Some(error);
+                FailureReason::Execution
+            })
+        },
+    );
+    if let Some(error) = publish_error {
+        return Err(error);
     }
-    Ok((output, events))
+    Ok(events?)
 }

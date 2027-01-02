@@ -2,8 +2,6 @@ use super::*;
 
 #[tokio::test]
 async fn recovered_delivery_returns_durable_status_and_signed_metadata_without_reexecution() {
-    use hellas_channel::job::WorkContext;
-
     for (step, expected_state, expected_code) in [
         (0, GrantTerminalState::Released, GrantRefusalCode::Released),
         (
@@ -74,24 +72,11 @@ async fn recovered_delivery_returns_durable_status_and_signed_metadata_without_r
                 .unwrap()
                 .sign(&input.request, &key, 1024)
                 .unwrap();
-            let result = hellas_channel::job::grant_terminal_result(
-                &WorkContext {
-                    network: network(),
-                    channel: a.channel_id.0,
-                    client: hellas_kernel::Key::from_bytes(
-                        *hellas_channel::test_support::node_key(1).as_bytes(),
-                    ),
-                    provider: hellas_kernel::Key::from_bytes(
-                        *hellas_channel::test_support::node_key(2).as_bytes(),
-                    ),
-                },
-                work,
-                &(&a).into(),
-                &store.state().policy_for(&a).unwrap().invocation_policy,
-                &input,
-                &output,
-            )
-            .unwrap();
+            let policy = &store.state().policy_for(&a).unwrap().invocation_policy;
+            let facts = policy.admit(&input, &principal(1).1.public_key()).unwrap();
+            let (verified, _) = output.check(&input, policy, facts).unwrap();
+            let result =
+                hellas_channel::job::terminal_result(work, &input, facts, &verified).unwrap();
             signed = Some(SignedResult {
                 signature: key
                     .sign_digest(result.digest(network(), a.channel_id.0))

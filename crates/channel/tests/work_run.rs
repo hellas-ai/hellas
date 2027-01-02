@@ -6,6 +6,7 @@
 //! calls, so "invoked once" is an assertion about a number rather than
 //! about a comment.
 
+use hellas_rpc::protocol::invocation::output::SignedOutput;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use support::temp;
@@ -30,7 +31,6 @@ use hellas_channel::work_store::{
     WorkStoreError,
 };
 use hellas_kernel::{Secp256k1Verifier, SigVerifier as _};
-use hellas_rpc::OutputEventEnvelope;
 use hellas_rpc::protocol::invocation::{InvocationPolicy, InvocationRequest};
 
 #[path = "work_run/fetch.rs"]
@@ -165,7 +165,7 @@ fn transcript_for(
     request: &InvocationRequest,
     chunks: &[&[u32]],
     key: &ProducerSigningKey,
-) -> Vec<OutputEventEnvelope> {
+) -> SignedOutput {
     hellas_channel::test_support::channel::transcript_chunks(
         request,
         chunks,
@@ -175,7 +175,7 @@ fn transcript_for(
     )
 }
 
-fn answer_transcript(request: &InvocationRequest) -> Vec<OutputEventEnvelope> {
+fn answer_transcript(request: &InvocationRequest) -> SignedOutput {
     transcript_for(request, &[&ANSWER[..2], &ANSWER[2..]], &provider_producer())
 }
 
@@ -232,7 +232,7 @@ impl WorkBackend for CountingBackend {
     async fn execute(
         &self,
         input: hellas_channel::work::Admitted,
-    ) -> Result<Vec<hellas_rpc::OutputEventEnvelope>, hellas_channel::work::BackendFault> {
+    ) -> Result<SignedOutput, hellas_channel::work::BackendFault> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         assert_eq!(
             input.invocation().manifest().canonical_bytes(),
@@ -299,80 +299,6 @@ fn a_providers_producer_key_is_its_party_key() {
 }
 
 // ── One accepted job, one invocation ──────────────────────────────────
-
-/// A backend may hand its progress every event it signs, as the executor
-/// does. Work run through the shared core still shows progress only the
-/// output prefix: the terminal, or the failure, arrives once, in the
-/// returned transcript.
-#[tokio::test]
-async fn admitted_progress_sees_only_the_signed_output_prefix() {
-    use hellas_channel::work::{PaidProgress, admission::WorkAdmission, run_admitted};
-    use hellas_rpc::protocol::invocation::output::{FailureReason, OutputStream};
-    struct EveryEvent(Vec<OutputEventEnvelope>);
-    impl WorkBackend for EveryEvent {
-        fn try_admit(
-            &self,
-            backend: &hellas_channel::work::admission::BackendKey,
-            _caller: hellas_auth::PublicKey,
-        ) -> Result<hellas_channel::work::admission::WorkPermit, BackendFault> {
-            let domain = backend.domain();
-            Err(hellas_channel::work::admission::AdmissionError::Unsupported(domain).into())
-        }
-        async fn execute(
-            &self,
-            _input: hellas_channel::work::Admitted,
-        ) -> Result<Vec<OutputEventEnvelope>, BackendFault> {
-            unreachable!("run_admitted streams")
-        }
-        async fn execute_stream(
-            &self,
-            _input: hellas_channel::work::Admitted,
-            progress: PaidProgress,
-        ) -> Result<Vec<OutputEventEnvelope>, BackendFault> {
-            for event in &self.0 {
-                progress(event.clone())?;
-            }
-            Ok(self.0.clone())
-        }
-    }
-    let request = bundle(1).request;
-    let (_, failed) = OutputStream::new(&request, &provider_producer(), 1 << 20)
-        .unwrap()
-        .fail(FailureReason::Compilation)
-        .unwrap();
-    for transcript in [answer_transcript(&request), failed] {
-        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let progress: PaidProgress = {
-            let seen = seen.clone();
-            Arc::new(move |event| {
-                seen.lock().unwrap().push(event);
-                Ok(())
-            })
-        };
-        let events = run_admitted(
-            &EveryEvent(transcript.clone()),
-            bundle(1),
-            &work_policy(),
-            work_policy()
-                .admit(
-                    &bundle(1),
-                    &hellas_channel::test_support::principal(1).1.public_key(),
-                )
-                .unwrap(),
-            hellas_channel::test_support::channel::program_content().await,
-            WorkAdmission::payment(
-                hellas_auth::ProducerSigningKey::from_secret_bytes([1; 32])
-                    .unwrap()
-                    .public_key(),
-            ),
-            progress,
-        )
-        .await
-        .unwrap();
-        assert_eq!(events, transcript);
-        assert_eq!(*seen.lock().unwrap(), transcript[..transcript.len() - 1]);
-    }
-}
 
 /// One accepted job reaches the backend once, across a retry and across
 /// a restart.
@@ -489,7 +415,7 @@ async fn a_marker_a_process_did_not_come_back_from_is_indeterminate() {
 
     // Nor may a result be recorded for it, however well formed.
     let transcript = answer_transcript(&invocation_request(1));
-    let refused = service.record_result(id, &transcript).await;
+    let refused = service.record_result(id, transcript.clone(), false).await;
     assert!(
         matches!(
             refused,
@@ -509,9 +435,14 @@ async fn a_marker_a_process_did_not_come_back_from_is_indeterminate() {
     let RunAdmission::Invoke(_) = expect_admission(service.begin_run(id, &ready()).await) else {
         panic!("an accepted job may run");
     };
-    if let Err(error) = service.record_result(id, &transcript).await {
-        panic!("this process's own invocation records: {error}");
-    }
+    let saved = service
+        .record_result(id, transcript.clone(), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        service.record_result(id, transcript, false).await.unwrap(),
+        saved
+    );
 }
 
 /// A second call while the first is running invokes nothing.

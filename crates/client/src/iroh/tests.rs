@@ -485,11 +485,12 @@ async fn apple_offer_pin_verifies_static_root_policy_then_open_and_result() {
         assurance: Assurance::AppleAppAttest,
         retain: false,
     };
-    let (_, events) = output::OutputStream::new(&request, &producer, 65536)
+    let events = output::OutputStream::new(&request, &producer, 65536)
         .unwrap()
         .fail(output::FailureReason::Unavailable)
         .unwrap();
-    output::verify(&request, &verified, &events, 65536).unwrap();
+    let mut stream = output::StreamVerifier::new(request, verified, 65536).unwrap();
+    assert!(stream.push(events[0].clone()).unwrap().is_none());
     assert!(
         verify_open_response(&trust, &[5; 32], &[6; 32], ALPN, ENROLLED_PEER, response)
             .await

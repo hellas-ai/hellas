@@ -14,7 +14,7 @@ pub use administration::{
 };
 #[cfg(feature = "test-support")]
 pub use client::test_support::CommitHook;
-pub use client::{GrantClientStore, GrantWorkStatus};
+pub use client::{AcceptedGrant, CheckedGrant, GrantClientStore, GrantWorkStatus};
 pub mod ledger;
 use crate::model::grant::{ChannelId, GrantJobAuthorizationV1};
 use hellas_auth::Signature;

@@ -33,7 +33,10 @@ pub(super) async fn load(
         let result: Option<SignedResult> = row.result.as_deref().map(decode).transpose()?;
         let provider_signature = row.provider_signature.map(signature).transpose()?;
         let phase = match (&provider_signature, &result) {
-            (_, Some(_)) => JobPhase::Ready,
+            (_, Some(signed)) if signed.result.outcome == WorkResultOutcome::Failed => {
+                JobPhase::Ready
+            }
+            (_, Some(_)) => JobPhase::Verified,
             (Some(_), None) => JobPhase::Accepted,
             (None, None) => JobPhase::HalfSigned,
         };

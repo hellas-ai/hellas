@@ -1,4 +1,5 @@
 use super::*;
+use hellas_rpc::protocol::invocation::output::SignedOutput;
 
 /// A vendor 5xx is free even when it reports usage, and it is not an
 /// accounting fault.
@@ -19,7 +20,7 @@ async fn a_vendor_server_error_is_free_and_does_not_fault_the_route() {
         .unwrap();
     store.define(def, UnixMillis(1000)).await.unwrap();
     let backend = Backend {
-        reply: Reply::usage(500, false),
+        reply: Reply::usage(500),
         ..Backend::default()
     };
     let (service, work_service, _) = service(dir.path(), store, backend.clone(), &secret).await;
@@ -81,7 +82,7 @@ async fn late_settlement_fails_the_job_but_keeps_verified_usage_without_faulting
         .build()
         .await;
     let backend = Backend {
-        reply: Reply::usage(200, false),
+        reply: Reply::usage(200),
         signer: Arc::new(PROVIDER.node_key()),
         ..Backend::default()
     };
@@ -180,16 +181,14 @@ async fn metered_https_health_requests_do_not_quarantine_generation() {
         async fn execute(
             &self,
             _input: hellas_channel::work::Admitted,
-        ) -> Result<Vec<hellas_rpc::OutputEventEnvelope>, hellas_channel::work::BackendFault>
-        {
+        ) -> Result<SignedOutput, hellas_channel::work::BackendFault> {
             unreachable!("grant execution always streams")
         }
         async fn execute_stream(
             &self,
             input: hellas_channel::work::Admitted,
             progress: hellas_channel::work::PaidProgress,
-        ) -> Result<Vec<hellas_rpc::OutputEventEnvelope>, hellas_channel::work::BackendFault>
-        {
+        ) -> Result<SignedOutput, hellas_channel::work::BackendFault> {
             let backend = if self.calls.fetch_add(1, Ordering::SeqCst) < 3 {
                 &self.health
             } else {
@@ -199,14 +198,14 @@ async fn metered_https_health_requests_do_not_quarantine_generation() {
         }
     }
     let backend = Backend {
-        reply: Reply::events(Reply::http(200, "application/json", r#"{"ok":true}"#)),
+        reply: Reply::Events(Reply::http(200, "application/json", r#"{"ok":true}"#)),
         finish: Completion::Immediate,
         signer: Arc::new(PROVIDER.node_key()),
         ..Backend::default()
     };
     let calls = Arc::new(AtomicUsize::new(0));
     let generation = Backend {
-        reply: Reply::usage(200, false),
+        reply: Reply::usage(200),
         ..backend.clone()
     };
     let world = node.serve(BackendByRequest {

@@ -20,6 +20,7 @@ use hellas_rpc::pb::work::{
 use hellas_rpc::protocol::invocation::compute::{
     Arg, Bind, Call, Declared, OutputKind, Plan, Step, StepArg, Stop, ValueKind,
 };
+use hellas_rpc::protocol::invocation::output::SignedOutput;
 use hellas_rpc::protocol::invocation::{Admission, Limits};
 use hellas_rpc::services::work_setup::{WorkSetup, WorkSetupServer};
 use hellas_sdk::paid_client::{SessionFundingOptions, SessionOpenMode};
@@ -97,7 +98,7 @@ impl WorkBackend for HostCompute {
     async fn execute(
         &self,
         input: hellas_channel::work::Admitted<PreparedInvocation>,
-    ) -> Result<Vec<hellas_rpc::OutputEventEnvelope>, BackendFault> {
+    ) -> Result<SignedOutput, BackendFault> {
         use hellas_executor::catena::{assets::Assets, driver, program::BoundProgram};
         let (prepared, limits, content, admission) = input.into_parts_and_admission();
         let _running = admission
@@ -156,7 +157,6 @@ impl WorkBackend for HostCompute {
                         invocation::MAX_INVOCATION_BYTES,
                     )
                     .and_then(|stream| stream.fail(invocation::output::FailureReason::Compilation))
-                    .map(|(_, events)| events)
                     .map_err(|e| e.to_string());
                 }
             };
@@ -171,7 +171,6 @@ impl WorkBackend for HostCompute {
                 &key,
                 |_| Ok(()),
             )
-            .map(|(_, events)| events)
             .map_err(|e| e.to_string())
         })
         .await
@@ -404,7 +403,7 @@ impl Provider {
             hellas_channel::test_support::backend::Backend {
                 signer: key.clone(),
                 finish: hellas_channel::test_support::backend::Completion::Immediate,
-                reply: hellas_channel::test_support::backend::Reply::events(
+                reply: hellas_channel::test_support::backend::Reply::Events(
                     hellas_channel::test_support::backend::Reply::http(
                         200,
                         "application/json",
@@ -872,13 +871,17 @@ async fn compute_and_settle_inner(
     )
     .await
     .unwrap();
-    let Some(hellas_sdk::execution::ExecutionResult::Paid(result)) = result.live else {
+    let Some(hellas_sdk::execution::ExecutionResult::Paid {
+        acceptance_signature,
+        credited_cumulative,
+    }) = result.live
+    else {
         panic!("paid result")
     };
     let first_work = result.work_id;
     assert!(hellas_kernel::SigVerifier::verify_sig(
         &hellas_kernel::Secp256k1Verifier::new(),
-        result.acceptance_signature,
+        acceptance_signature,
         session.descriptor().channel().signer(Side::B),
         session
             .descriptor()
@@ -930,7 +933,7 @@ async fn compute_and_settle_inner(
     ));
     assert_eq!(compute.calls(), 1);
     assert_eq!(
-        (result.job_price, result.credited_cumulative),
+        (result.paid.unwrap().price, credited_cumulative),
         (JOB_PRICE, JOB_PRICE)
     );
     assert_eq!(
@@ -1077,7 +1080,7 @@ async fn compute_and_settle_inner(
         })
         .unwrap();
     let calls = compute.calls();
-    let Some(hellas_sdk::execution::ExecutionResult::Paid(second_result)) = execute(
+    let second_result = execute(
         hellas_sdk::execution::ExecutionSession::Paid(&mut session),
         first_job.input().clone(),
         terms,
@@ -1086,14 +1089,17 @@ async fn compute_and_settle_inner(
         Some(&mut second),
     )
     .await
-    .unwrap()
-    .live
+    .unwrap();
+    let Some(hellas_sdk::execution::ExecutionResult::Paid {
+        credited_cumulative,
+        ..
+    }) = second_result.live
     else {
         panic!("paid result")
     };
     assert_ne!(second_result.work_id, first_work);
     assert_eq!(compute.calls(), calls + 1);
-    assert_eq!(second_result.credited_cumulative, CREDITED);
+    assert_eq!(credited_cumulative, CREDITED);
 
     // 10: the settled close pays A exactly the credited total.
     session.shutdown().await;
@@ -2090,7 +2096,7 @@ fn grant_composition<'a>(
         .unwrap();
         assert!(matches!(
             result.live,
-            Some(hellas_sdk::execution::ExecutionResult::Grant(_))
+            Some(hellas_sdk::execution::ExecutionResult::Grant { .. })
         ));
         session.shutdown().await.unwrap();
     })

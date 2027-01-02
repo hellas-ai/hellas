@@ -148,7 +148,7 @@ impl FixtureBuilder {
             first: self
                 .hold_first
                 .then(|| Completion::Permits(Arc::new(Semaphore::new(0)))),
-            reply: Reply::events(events),
+            reply: Reply::Events(events),
             inspect: self.inspect,
             stop_on_cancel: self.stop_on_cancel,
             ..Backend::default()
@@ -1127,7 +1127,7 @@ async fn single_signed_model_responses_route_refuses_stored_continuation() {
     use_http(&mut allowance.definition.policies[0], template);
     let backend = Backend {
         finish: Completion::Immediate,
-        reply: Reply::events(Reply::http(
+        reply: Reply::Events(Reply::http(
             200,
             "text/event-stream",
             "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
@@ -1235,7 +1235,7 @@ async fn the_command_executor_runs_a_grant_once_and_replays_it() {
         .with_allowance(allowance)
         .with_backend(Backend {
             finish: Completion::Immediate,
-            reply: Reply::events(Reply::http(
+            reply: Reply::Events(Reply::http(
                 200,
                 "application/json",
                 r#"{"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,

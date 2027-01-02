@@ -5,6 +5,7 @@ use crate::test_support::{BODY, PRICE, PaidFixture, signer};
 use hellas_channel::work::{Admitted, BackendFault, WorkBackend, admission::WorkPermit};
 use hellas_channel::work_close::CloseChannel as _;
 use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent, OutputEvent};
+use hellas_rpc::protocol::invocation::output::SignedOutput;
 
 /// What the buyer pays for each signed answer: nothing for a credential
 /// refusal, a rate limit, a server error or an exhausted account; the price
@@ -33,10 +34,7 @@ impl WorkBackend for Answer {
                 .unwrap(),
         ))
     }
-    async fn execute(
-        &self,
-        input: Admitted,
-    ) -> std::result::Result<Vec<hellas_rpc::OutputEventEnvelope>, BackendFault> {
+    async fn execute(&self, input: Admitted) -> std::result::Result<SignedOutput, BackendFault> {
         use base64::Engine as _;
         let backend = hellas_channel::work::admission::BackendKey::of(input.invocation())?;
         let caller = input.invocation().request.runner_public_key;
@@ -180,10 +178,7 @@ async fn a_completed_fetch_pays_only_when_its_outcome_row_pays() {
     }
 }
 
-/// A buyer that restarts after a delivery committed, before accepting it,
-/// settles from the channel's classified result: an unpayable result can
-/// never be verified for payment and is retired unpaid; a payable one is
-/// paid once.
+/// After a crash between delivery and payment, settle from the saved decision.
 #[tokio::test]
 async fn a_restarted_buyer_settles_a_delivered_fetch_by_its_outcome_row() {
     for (status, paid) in ANSWERS {
@@ -226,14 +221,15 @@ async fn a_restarted_buyer_settles_a_delivered_fetch_by_its_outcome_row() {
             .await
             .unwrap();
         serving.abort();
-        // The channel refuses to verify an unpayable result for payment.
-        let verified = client
-            .client()
+        let phase = client
+            .with_state(|state| state.job_by_id(work).unwrap().phase())
             .await
-            .unwrap()
-            .verified(work, &proposal.prepared_input)
-            .await;
-        assert_eq!(verified.is_ok(), paid.is_some(), "{status}");
+            .unwrap();
+        assert_eq!(
+            phase == hellas_channel::work_store::JobPhase::Verified,
+            paid.is_some(),
+            "{status}"
+        );
         client
             .client()
             .await

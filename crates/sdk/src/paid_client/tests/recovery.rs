@@ -4,6 +4,7 @@ use hellas_channel::work::{BackendFault, WorkBackend, run_accepted_work};
 use hellas_channel::work_close::CloseChannel as _;
 use hellas_rpc::fetch::encode_fetch_event_payload;
 use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent, OutputEvent};
+use hellas_rpc::protocol::invocation::output::SignedOutput;
 use hellas_rpc::services::work::{Work, WorkServer};
 use hellas_wire::Dispatcher;
 use std::sync::Arc;
@@ -38,7 +39,7 @@ impl WorkBackend for Backend {
     async fn execute(
         &self,
         input: hellas_channel::work::Admitted,
-    ) -> Result<Vec<hellas_rpc::OutputEventEnvelope>, hellas_channel::work::BackendFault> {
+    ) -> Result<SignedOutput, hellas_channel::work::BackendFault> {
         self.0.fetch_add(1, Ordering::SeqCst);
         let backend = hellas_channel::work::admission::BackendKey::of(input.invocation())?;
         let caller = input.invocation().request.runner_public_key;
@@ -143,13 +144,6 @@ async fn restart_pays_verified_fetch_once_and_cancels_lost_payload_jobs() {
         .await
         .unwrap();
         hellas_channel::test_support::channel::stop(serving).await;
-        client
-            .client()
-            .await
-            .unwrap()
-            .verified(delivered, &delivered_proposal.prepared_input)
-            .await
-            .unwrap();
         // Crash after verified delivery, before creating any payment certificate.
         assert!(
             client

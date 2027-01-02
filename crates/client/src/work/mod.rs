@@ -67,15 +67,8 @@ pub enum CollectResultError {
     },
 }
 
-/// Fetches and authenticates a provider's answer without mandatory
-/// independent re-execution.
-///
-/// The delivery path verifies the provider signature, rebuilds the
-/// result from the signed transcript, and commits it before returning.
-/// This function then refuses a result whose payment window the client's
-/// own certified cursor has already passed; the channel's observer keeps
-/// that cursor current. A caller may
-/// pass the returned result directly to [`payment::pay_for_result`], after it passes the invocation result checks.
+/// Authenticate and save the provider's answer, then check the payment
+/// window against the client's certified cursor.
 pub async fn collect_result<T>(
     transport: T,
     endpoint: &mut impl ClientChannel,

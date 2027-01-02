@@ -174,69 +174,59 @@ async fn an_expired_cache_is_discarded_without_a_delivery_or_mutation() {
 }
 
 #[tokio::test]
-async fn discarded_prefix_still_verifies_usage_and_rejects_a_different_signed_completion() {
-    for rewrite_prefix in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut store, secret) = setup_with_credential(dir.path()).await;
-        let mut def = store.state().grant(GrantId([1; 16])).unwrap().clone();
-        def.revision.0 += 1;
+async fn discarded_prefix_still_allows_verified_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, secret) = setup_with_credential(dir.path()).await;
+    let mut def = store.state().grant(GrantId([1; 16])).unwrap().clone();
+    def.revision.0 += 1;
 
-        use_http(&mut def.policies[0], chat_resource("https://glm.test", 8));
-        def.policies[0].revision.0 += 1;
-        store
-            .configure_resource(def.policies[0].clone(), UnixMillis(1000))
-            .await
-            .unwrap();
-        store.define(def, UnixMillis(1000)).await.unwrap();
-        let backend = Backend {
-            reply: Reply::usage(200, rewrite_prefix),
-            ..Backend::default()
-        };
-        let (service, work, credential) =
-            service(dir.path(), store, backend.clone(), &secret).await;
-        let (request, a) = request(&service, 1).await;
-        let id = accepted_id(
-            crate::test_support::accept_grant(
-                &work,
-                &request,
-                &hellas_channel::test_support::principal(1).1,
-            )
-            .await,
-        );
-        backend.started.notified().await;
-        let cache = cached(&service, id);
-        assert!(cache.bytes() > 0);
-        revoke_access(&service, &secret, &credential, AccessTarget::Credential).await;
-        discarded(&cache);
-        backend.cancelled.notified().await;
-        assert_eq!(backend.slots.available_permits(), 0);
-        backend.finish.release();
-        service.drain().await.unwrap();
-        discarded(&cache);
-        let state = snapshot(&service).await;
-        let used = state
-            .ledger()
-            .node(BudgetNode::Machine.key())
-            .unwrap()
-            .counter(Meter::OutputTokens, Window::Total)
-            .used;
-        assert_eq!(used, if rewrite_prefix { 8 } else { 2 });
-        let terminal = state
-            .channel(a.channel_id)
-            .unwrap()
-            .job_book()
-            .terminal_by_id(id)
-            .unwrap();
-        assert_eq!(
-            terminal.outcome.outcome,
-            if rewrite_prefix {
-                GrantOutcome::Failed
-            } else {
-                GrantOutcome::Finished
-            }
-        );
-        assert_eq!(terminal.outcome.result.is_some(), !rewrite_prefix);
-    }
+    use_http(&mut def.policies[0], chat_resource("https://glm.test", 8));
+    def.policies[0].revision.0 += 1;
+    store
+        .configure_resource(def.policies[0].clone(), UnixMillis(1000))
+        .await
+        .unwrap();
+    store.define(def, UnixMillis(1000)).await.unwrap();
+    let backend = Backend {
+        reply: Reply::usage(200),
+        ..Backend::default()
+    };
+    let (service, work, credential) = service(dir.path(), store, backend.clone(), &secret).await;
+    let (request, a) = request(&service, 1).await;
+    let id = accepted_id(
+        crate::test_support::accept_grant(
+            &work,
+            &request,
+            &hellas_channel::test_support::principal(1).1,
+        )
+        .await,
+    );
+    backend.started.notified().await;
+    let cache = cached(&service, id);
+    assert!(cache.bytes() > 0);
+    revoke_access(&service, &secret, &credential, AccessTarget::Credential).await;
+    discarded(&cache);
+    backend.cancelled.notified().await;
+    assert_eq!(backend.slots.available_permits(), 0);
+    backend.finish.release();
+    service.drain().await.unwrap();
+    discarded(&cache);
+    let state = snapshot(&service).await;
+    let used = state
+        .ledger()
+        .node(BudgetNode::Machine.key())
+        .unwrap()
+        .counter(Meter::OutputTokens, Window::Total)
+        .used;
+    assert_eq!(used, 2);
+    let terminal = state
+        .channel(a.channel_id)
+        .unwrap()
+        .job_book()
+        .terminal_by_id(id)
+        .unwrap();
+    assert_eq!(terminal.outcome.outcome, GrantOutcome::Finished);
+    assert!(terminal.outcome.result.is_some());
 }
 
 #[tokio::test]
