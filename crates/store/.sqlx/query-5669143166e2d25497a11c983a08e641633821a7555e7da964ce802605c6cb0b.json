@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT generation FROM head WHERE id = 1;\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "generation",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "head",
+            "name": "generation"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "5669143166e2d25497a11c983a08e641633821a7555e7da964ce802605c6cb0b"
+}

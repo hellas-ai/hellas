@@ -110,22 +110,24 @@ impl Host {
             &PROVIDER.node_key(),
         )
         .unwrap();
+        let database = hellas_storage::home::HomeDatabase::at(&StoreLocation::for_test(
+            &self.root.path().join("client"),
+        ));
         let target = UnpinnedOffer::decode(&signed.encode().unwrap(), now())
             .unwrap()
             .pin(&hellas_client::ProviderTrustAnchor::new(
                 provider.content_id(),
                 Assurance::ProducerSigned,
                 Default::default(),
-                crate::identity::assertion_counters(self.root.path()),
+                database.clone(),
             ))
             .unwrap();
-        let location = StoreLocation::for_test(&self.root.path().join("client"));
         GrantSessionOptions {
             target,
             principal: FRIEND.principal(),
             signer: Arc::new(FRIEND.node_key()),
             application: self.application.clone(),
-            database: hellas_storage::home::HomeDatabase::at(&location),
+            database,
             // Control calls stay bounded independently of the signed job limit.
             control_timeout: std::time::Duration::from_secs(5),
             context: std::sync::Arc::new(context()),

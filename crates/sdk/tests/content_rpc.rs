@@ -406,11 +406,10 @@ async fn content_daemon(
     .await
     .unwrap();
     let node = NodeCoordinator::new(store, hellas_channel::test_support::context());
-    let chain = hellas_chain::chain_dir::ChainDir::open(
+    let chain = hellas_chain::chain_dir::ChainDir::new(
         &home,
         &hellas_chain::genesis::ChainProfile::known(hellas_chain::genesis::Chain::Devnet),
-    )
-    .unwrap();
+    );
     Core::open(
         Options {
             discovery: false,

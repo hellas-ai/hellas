@@ -1022,7 +1022,7 @@ fn run(
     };
 
     // Configure tokio runtime
-    let storage_dir = crate::chain_dir::ChainDir::open(&home, &profile)?.validator();
+    let storage_dir = crate::chain_dir::ChainDir::new(&home, &profile).validator();
     let _directory_lock = crate::execution::pipeline::lock(&storage_dir)?;
     if storage_dir.to_str().is_none() {
         return Err(ValidatorError::NonUtf8StorageDirectory(

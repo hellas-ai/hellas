@@ -19,6 +19,7 @@ const ALPN: &[u8] = b"/hellas.work.v1.Work/2.0";
 const ENROLLED_PEER: PeerIdentity = PeerIdentity([3; 32]);
 const OTHER_PEER: PeerIdentity = PeerIdentity([7; 32]);
 fn signed_open_response(
+    home: &tempfile::TempDir,
     exporter: &[u8; 32],
     nonce: &[u8; 32],
 ) -> (ProviderTrustAnchor, OpenResponse) {
@@ -58,7 +59,7 @@ fn signed_open_response(
             expected_genesis,
             Assurance::ProducerSigned,
             ApplePolicy::default(),
-            Arc::new(TestCounterStore::default()),
+            database(home),
         ),
         OpenResponse {
             provider_genesis,
@@ -68,28 +69,8 @@ fn signed_open_response(
         },
     )
 }
-#[derive(Default)]
-struct TestCounterStore {
-    counters: Mutex<BTreeMap<[u8; 33], u32>>,
-}
-
-impl AssertionCounterStore for TestCounterStore {
-    fn advance(
-        &self,
-        public_key: &[u8; 33],
-        counter: u32,
-    ) -> Result<(), hellas_attestation::AttestationError> {
-        let mut counters = self
-            .counters
-            .lock()
-            .map_err(|_| hellas_attestation::AttestationError::State)?;
-        let previous = counters.get(public_key).copied().unwrap_or(0);
-        if counter <= previous {
-            return Err(hellas_attestation::AttestationError::Counter);
-        }
-        counters.insert(*public_key, counter);
-        Ok(())
-    }
+fn database(home: &tempfile::TempDir) -> HomeDatabase {
+    HomeDatabase::at(&hellas_private::StoreLocation::for_test(home.path()))
 }
 
 fn apple_assertion(
@@ -144,8 +125,8 @@ fn apple_open_response(
     exporter: &[u8; 32],
     nonce: &[u8; 32],
     counter: u32,
-    counter_store: Arc<TestCounterStore>,
-) -> (ProviderTrustAnchor, OpenResponse, [u8; 33]) {
+    database: HomeDatabase,
+) -> (ProviderTrustAnchor, OpenResponse) {
     let signing_key = P256SigningKey::from_bytes((&[7; 32]).into()).unwrap();
     let public_key = signing_key
         .verifying_key()
@@ -204,7 +185,7 @@ fn apple_open_response(
             Some([cd_hash.into()].into()),
         )
         .unwrap(),
-        counter_store,
+        database,
     );
     *trust.credential.lock().unwrap() = Some(RegisteredAppleCredential {
         id: credential_id,
@@ -225,23 +206,7 @@ fn apple_open_response(
                 ),
             )),
         },
-        public_key,
     )
-}
-
-#[test]
-fn producer_signed_open_happy_path_verifies() {
-    let exporter = [5; 32];
-    let nonce = [6; 32];
-    let (trust, response) = signed_open_response(&exporter, &nonce);
-    let expected = ProviderEnrollmentBundle::from_canonical_bytes(&response.provider_genesis)
-        .unwrap()
-        .genesis
-        .statement
-        .producer_public_key;
-    let verified =
-        verify_open_response(&trust, &exporter, &nonce, ALPN, ENROLLED_PEER, response).unwrap();
-    assert_eq!(verified, expected);
 }
 
 fn address_of(response: &OpenResponse) -> ProviderAddress {
@@ -251,65 +216,39 @@ fn address_of(response: &OpenResponse) -> ProviderAddress {
     }
 }
 
-#[test]
-fn addressed_software_provider_requires_its_enrollment_and_a_valid_open_from_its_peer() {
+#[tokio::test]
+async fn addressed_software_provider_requires_its_enrollment_and_a_valid_open_from_its_peer() {
+    let home = tempfile::tempdir().unwrap();
     let exporter = [5; 32];
     let nonce = [6; 32];
-    let (_, response) = signed_open_response(&exporter, &nonce);
+    let (_, response) = signed_open_response(&home, &exporter, &nonce);
     let address = address_of(&response);
-    let trust = address.trust(
-        Assurance::ProducerSigned,
-        ApplePolicy::default(),
-        Arc::new(TestCounterStore::default()),
-    );
-    verify_open_response(
-        &trust,
-        &exporter,
-        &nonce,
-        ALPN,
-        ENROLLED_PEER,
-        response.clone(),
-    )
-    .unwrap();
+    let verify = async |address: ProviderAddress, exporter, peer| {
+        let trust = address.trust(
+            Assurance::ProducerSigned,
+            ApplePolicy::default(),
+            database(&home),
+        );
+        verify_open_response(&trust, &exporter, &nonce, ALPN, peer, response.clone()).await
+    };
+    let bundle = ProviderEnrollmentBundle::from_canonical_bytes(&response.provider_genesis);
+    let producer = bundle.unwrap().genesis.statement.producer_public_key;
+    let verified = verify(address, exporter, ENROLLED_PEER).await.unwrap();
+    assert_eq!(verified, producer);
+    assert!(database(&home).read().await.unwrap().is_none());
+    assert!(verify(address, [0; 32], ENROLLED_PEER).await.is_err());
+    let error = verify(address, exporter, OTHER_PEER).await.unwrap_err();
     assert!(
-        verify_open_response(
-            &trust,
-            &exporter,
-            &nonce,
-            ALPN,
-            PeerIdentity([0; 32]),
-            response.clone()
-        )
-        .is_err()
-    );
-    assert!(
-        verify_open_response(
-            &trust,
-            &[0; 32],
-            &nonce,
-            ALPN,
-            ENROLLED_PEER,
-            response.clone()
-        )
-        .is_err()
+        error
+            .to_string()
+            .contains("provider transport key mismatch"),
+        "{error}"
     );
     let other = ProviderAddress {
         enrollment: ContentId::from_bytes([9; 32]),
         ..address
     };
-    let error = verify_open_response(
-        &other.trust(
-            Assurance::ProducerSigned,
-            ApplePolicy::default(),
-            Arc::new(TestCounterStore::default()),
-        ),
-        &exporter,
-        &nonce,
-        ALPN,
-        ENROLLED_PEER,
-        response,
-    )
-    .unwrap_err();
+    let error = verify(other, exporter, ENROLLED_PEER).await.unwrap_err();
     assert!(
         error.to_string().contains("genesis pin mismatch"),
         "{error}"
@@ -343,14 +282,15 @@ fn recorded_open() -> (PeerIdentity, OpenResponse, [u8; 32], [u8; 32]) {
     (peer, response, exporter, nonce)
 }
 
-fn recorded_trust(policy: ApplePolicy, counters: Arc<TestCounterStore>) -> ProviderTrustAnchor {
+fn recorded_trust(policy: ApplePolicy, counters: HomeDatabase) -> ProviderTrustAnchor {
     let address = "b714c1ab606aa40d01de47e47eb3d4d7d54c7283d02beac9d3e1d8e17e433f39@c19b5b4a27162ec685aeb6b715d4436827b8b01fe8ebecb3e9f38e7a0b247452".parse::<ProviderAddress>().unwrap();
     address.trust(Assurance::ProducerSigned, policy, counters)
 }
 
 #[test]
 fn default_policy_rejects_the_recorded_spike_app() {
-    let trust = recorded_trust(ApplePolicy::default(), Arc::default());
+    let home = tempfile::tempdir().unwrap();
+    let trust = recorded_trust(ApplePolicy::default(), database(&home));
     assert_attestation_error(
         trust.verify_enrollment(&device::enrollment()).unwrap_err(),
         hellas_attestation::AttestationError::AppleAppIdMismatch {
@@ -360,9 +300,10 @@ fn default_policy_rejects_the_recorded_spike_app() {
     );
 }
 
-#[test]
-fn different_cdhash_rejects_recorded_open_before_counter_advances() {
-    let counters = Arc::new(TestCounterStore::default());
+#[tokio::test]
+async fn different_cdhash_rejects_recorded_open_before_counter_advances() {
+    let home = tempfile::tempdir().unwrap();
+    let counters = database(&home);
     let policy = ApplePolicy::new(
         [SPIKE_APP_ID.parse().unwrap()].into(),
         Some([[0; 32].into()].into()),
@@ -371,16 +312,19 @@ fn different_cdhash_rejects_recorded_open_before_counter_advances() {
     let trust = recorded_trust(policy, counters.clone());
     let (peer, response, exporter, nonce) = recorded_open();
     assert_attestation_error(
-        verify_open_response(&trust, &exporter, &nonce, ALPN, peer, response).unwrap_err(),
+        verify_open_response(&trust, &exporter, &nonce, ALPN, peer, response)
+            .await
+            .unwrap_err(),
         hellas_attestation::AttestationError::AppleCdHashMismatch(recorded_bytes(
             "320cb97347ecf28369401a21ba85553008c8d8009ae6f3bffa159a0dede1eab6",
         )),
     );
-    assert!(counters.counters.lock().unwrap().is_empty());
+    assert!(counters.read().await.unwrap().is_none());
 }
 
-#[test]
-fn recorded_cdhash_accepts_the_connection_bound_open() {
+#[tokio::test]
+async fn recorded_cdhash_accepts_the_connection_bound_open() {
+    let home = tempfile::tempdir().unwrap();
     let (peer, response, exporter, nonce) = recorded_open();
     let bundle = device::enrollment();
     let cd_hash =
@@ -390,9 +334,9 @@ fn recorded_cdhash_accepts_the_connection_bound_open() {
         Some([cd_hash.into()].into()),
     )
     .unwrap();
-    let approved = recorded_trust(policy, Arc::default());
-    let open = |trust: &ProviderTrustAnchor| {
-        verify_open_response(trust, &exporter, &nonce, ALPN, peer, response.clone())
+    let approved = recorded_trust(policy, database(&home));
+    let open = async |trust: &ProviderTrustAnchor| {
+        verify_open_response(trust, &exporter, &nonce, ALPN, peer, response.clone()).await
     };
     // Before the accepted Open, so a broken binding cannot hide behind the counter.
     for (exporter, nonce, alpn) in [
@@ -402,16 +346,16 @@ fn recorded_cdhash_accepts_the_connection_bound_open() {
     ] {
         assert!(
             verify_open_response(&approved, &exporter, &nonce, alpn, peer, response.clone())
+                .await
                 .is_err()
         );
     }
     assert_eq!(
-        open(&approved).unwrap(),
+        open(&approved).await.unwrap(),
         bundle.genesis.statement.producer_public_key
     );
-    assert_attestation_error(
-        open(&approved).unwrap_err(),
-        hellas_attestation::AttestationError::Counter,
+    assert!(
+        matches!(open(&approved).await.unwrap_err(), ClientError::Protocol(message) if message == "assertion counter did not increase")
     );
 
     let mut changed = bundle;
@@ -422,19 +366,23 @@ fn recorded_cdhash_accepts_the_connection_bound_open() {
         provider_genesis: changed.canonical_bytes(),
         ..response
     };
-    let error = verify_open_response(&trust, &exporter, &nonce, ALPN, peer, response).unwrap_err();
+    let error = verify_open_response(&trust, &exporter, &nonce, ALPN, peer, response)
+        .await
+        .unwrap_err();
     assert_attestation_error(error, hellas_attestation::AttestationError::Credential);
 }
 
-#[test]
-fn apple_assurance_rejects_software_root_downgrade() {
+#[tokio::test]
+async fn apple_assurance_rejects_software_root_downgrade() {
+    let home = tempfile::tempdir().unwrap();
     let exporter = [5; 32];
     let nonce = [6; 32];
-    let (mut trust, response) = signed_open_response(&exporter, &nonce);
+    let (mut trust, response) = signed_open_response(&home, &exporter, &nonce);
     trust.required_assurance = Assurance::AppleAppAttest;
 
-    let error =
-        verify_open_response(&trust, &exporter, &nonce, ALPN, ENROLLED_PEER, response).unwrap_err();
+    let error = verify_open_response(&trust, &exporter, &nonce, ALPN, ENROLLED_PEER, response)
+        .await
+        .unwrap_err();
     assert!(
         error
             .to_string()
@@ -444,10 +392,11 @@ fn apple_assurance_rejects_software_root_downgrade() {
 
 #[test]
 fn apple_enrollment_is_registered_once_per_trust_anchor() {
+    let home = tempfile::tempdir().unwrap();
     let PlatformEnrollment::AppleAppAttest(enrollment) = device::enrollment().platform else {
         panic!("expected App Attest enrollment");
     };
-    let counters = Arc::new(TestCounterStore::default());
+    let counters = database(&home);
     let apple = ProviderAddress::of(&device::enrollment()).unwrap().trust(
         Assurance::AppleAppAttest,
         ApplePolicy::new([SPIKE_APP_ID.parse().unwrap()].into(), None).unwrap(),
@@ -465,64 +414,17 @@ fn apple_enrollment_is_registered_once_per_trust_anchor() {
     assert_eq!(first, second);
 }
 
-#[test]
-fn proof_for_different_exporter_is_rejected() {
-    let nonce = [6; 32];
-    let (trust, response) = signed_open_response(&[5; 32], &nonce);
-    assert!(verify_open_response(&trust, &[7; 32], &nonce, ALPN, ENROLLED_PEER, response).is_err());
-}
-
-#[test]
-fn pin_mismatch_aborts_before_prompt_send() {
-    let exporter = [5; 32];
-    let nonce = [6; 32];
-    let (mut trust, response) = signed_open_response(&exporter, &nonce);
-    trust.expected_genesis = ContentId::from_bytes([9; 32]);
-    let mut prompt_sent = false;
-
-    let result = (|| -> ClientResult<()> {
-        verify_open_response(&trust, &exporter, &nonce, ALPN, ENROLLED_PEER, response)?;
-        prompt_sent = true;
-        Ok(())
-    })();
-
-    assert!(result.is_err());
-    assert!(!prompt_sent);
-}
-
-#[test]
-fn live_peer_mismatch_aborts_before_prompt_send() {
-    let exporter = [5; 32];
-    let nonce = [6; 32];
-    let (trust, response) = signed_open_response(&exporter, &nonce);
-    let mut prompt_sent = false;
-
-    let result = (|| -> ClientResult<()> {
-        verify_open_response(&trust, &exporter, &nonce, ALPN, OTHER_PEER, response)?;
-        prompt_sent = true;
-        Ok(())
-    })();
-
-    let error = result.unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("provider transport key mismatch")
-    );
-    assert!(!prompt_sent);
-}
-
 #[cfg(feature = "grant")]
-#[test]
-fn apple_offer_pin_verifies_static_root_policy_then_open_and_result() {
+#[tokio::test]
+async fn apple_offer_pin_verifies_static_root_policy_then_open_and_result() {
+    let home = tempfile::tempdir().unwrap();
     use crate::UnpinnedOffer;
     use hellas_admission::Revision;
     use hellas_auth::authority::{GrantId, UnixMillis};
     use hellas_authority::model::grant::{records::*, *};
     use std::num::NonZeroU64;
-    let counters = Arc::new(TestCounterStore::default());
-    let (mut trust, response, public_key) =
-        apple_open_response(&[5; 32], &[6; 32], 2, counters.clone());
+    let counters = database(&home);
+    let (mut trust, response) = apple_open_response(&[5; 32], &[6; 32], 2, counters.clone());
     trust.required_assurance = Assurance::ProducerSigned;
     let bundle =
         ProviderEnrollmentBundle::from_canonical_bytes(&response.provider_genesis).unwrap();
@@ -561,7 +463,7 @@ fn apple_offer_pin_verifies_static_root_policy_then_open_and_result() {
     let pinned = import().pin(&trust).unwrap();
     import().pin(&trust).unwrap();
     assert!(
-        counters.counters.lock().unwrap().is_empty(),
+        counters.read().await.unwrap().is_none(),
         "static enrollment is reusable"
     );
     let verified = verify_open_response(
@@ -572,8 +474,8 @@ fn apple_offer_pin_verifies_static_root_policy_then_open_and_result() {
         ENROLLED_PEER,
         response.clone(),
     )
+    .await
     .unwrap();
-    assert_eq!(counters.counters.lock().unwrap().get(&public_key), Some(&2));
     use hellas_rpc::protocol::invocation::{InvocationRequest, output};
     let request = InvocationRequest {
         execution_environment: ContentId::hash(b"grant environment"),
@@ -589,6 +491,25 @@ fn apple_offer_pin_verifies_static_root_policy_then_open_and_result() {
         .unwrap();
     output::verify(&request, &verified, &events, 65536).unwrap();
     assert!(
-        verify_open_response(&trust, &[5; 32], &[6; 32], ALPN, ENROLLED_PEER, response).is_err()
+        verify_open_response(&trust, &[5; 32], &[6; 32], ALPN, ENROLLED_PEER, response)
+            .await
+            .is_err()
     );
+}
+
+#[tokio::test]
+async fn apple_open_requires_a_higher_counter_after_reopening_the_home() {
+    let home = tempfile::tempdir().unwrap();
+    for (counter, accepted) in [(2, true), (2, false), (1, false), (3, true)] {
+        let (trust, response) = apple_open_response(&[5; 32], &[6; 32], counter, database(&home));
+        let result =
+            verify_open_response(&trust, &[5; 32], &[6; 32], ALPN, ENROLLED_PEER, response).await;
+        if accepted {
+            result.unwrap();
+        } else {
+            assert!(
+                matches!(result.unwrap_err(), ClientError::Protocol(message) if message == "assertion counter did not increase")
+            );
+        }
+    }
 }

@@ -2,8 +2,7 @@
 use crate::error::ClientContext;
 use crate::{ClientError, ClientResult};
 use hellas_attestation::{
-    AnchorTime, AppleCredential, ApplePolicy, AssertionCounterStore, RegisteredAppleCredential,
-    apple_app_attest_root_ca,
+    AnchorTime, AppleCredential, ApplePolicy, RegisteredAppleCredential, apple_app_attest_root_ca,
 };
 use hellas_auth::{Digest, PublicKey};
 use hellas_rpc::pb::execute::{OpenRequest, OpenResponse, open_response};
@@ -11,6 +10,7 @@ use hellas_rpc::{
     AppleAppAttestEnrollment, Assurance, ContentId, PlatformCredential, PlatformEnrollment,
     ProviderEnrollmentBundle, RootKind, RootProof,
 };
+use hellas_storage::home::HomeDatabase;
 use hellas_wire::iroh::IrohTransport;
 use hellas_wire::iroh::swarm::{DhtBackend, MdnsBackend, PeerExchangeBackend, ServiceRegistry};
 use hellas_wire::{Metadata, MethodMarker, PeerIdentity, ServiceMarker, StreamTransport};
@@ -25,7 +25,7 @@ pub struct ProviderTrustAnchor {
     pub expected_genesis: ContentId,
     pub required_assurance: Assurance,
     policy: ApplePolicy,
-    counter_store: Arc<dyn AssertionCounterStore + Send + Sync>,
+    database: HomeDatabase,
     credential: Arc<Mutex<Option<RegisteredAppleCredential>>>,
 }
 
@@ -34,13 +34,13 @@ impl ProviderTrustAnchor {
         expected_genesis: ContentId,
         required_assurance: Assurance,
         policy: ApplePolicy,
-        counter_store: Arc<dyn AssertionCounterStore + Send + Sync>,
+        database: HomeDatabase,
     ) -> Self {
         Self {
             expected_genesis,
             required_assurance,
             policy,
-            counter_store,
+            database,
             credential: Arc::new(Mutex::new(None)),
         }
     }
@@ -60,7 +60,7 @@ impl ProviderTrustAnchor {
                 self.expected_genesis,
                 assurance,
                 policy,
-                self.counter_store.clone(),
+                self.database.clone(),
             );
             narrowed.verify_enrollment(provider)?;
             *self = narrowed;
@@ -121,7 +121,7 @@ impl PartialEq for ProviderTrustAnchor {
         self.expected_genesis == other.expected_genesis
             && self.required_assurance == other.required_assurance
             && self.policy == other.policy
-            && Arc::ptr_eq(&self.counter_store, &other.counter_store)
+            && self.database == other.database
             && Arc::ptr_eq(&self.credential, &other.credential)
     }
 }
@@ -255,6 +255,7 @@ where
         peer,
         response,
     )
+    .await
 }
 
 async fn request_open<M>(
@@ -283,7 +284,7 @@ where
     Ok((exporter, nonce, peer, response))
 }
 
-fn verify_open_response(
+async fn verify_open_response(
     trust: &ProviderTrustAnchor,
     exporter: &[u8; 32],
     nonce: &[u8; 32],
@@ -374,15 +375,22 @@ fn verify_open_response(
                         source,
                     )
                 })?;
-            trust
-                .counter_store
-                .advance(&credential.public_key, claims.counter)
-                .map_err(|source| {
-                    ClientError::source(
-                        "provider App Attest open assertion counter advancement failed",
-                        source,
-                    )
-                })
+            let advanced = hellas_authority::work_store::advance_apple_counter(
+                &trust.database,
+                &credential.public_key,
+                claims.counter,
+            )
+            .await
+            .map_err(|source| {
+                ClientError::source(
+                    "provider App Attest open assertion counter advancement failed",
+                    source,
+                )
+            })?;
+            if !advanced {
+                return Err(ClientError::protocol("assertion counter did not increase"));
+            }
+            Ok(())
         }
     }?;
     Ok(producer_key)

@@ -7,7 +7,7 @@ use hellas_channel::test_support::channel::{
 use hellas_channel::work::WorkBackend;
 use hellas_channel::work_close::TxSink;
 use hellas_channel::work_open::FinalizedSetup;
-use hellas_channel::work_store::{ChannelStore, JobPhase, SetupResources, Setups};
+use hellas_channel::work_store::{ChannelStore, JobPhase, SetupResources};
 use hellas_kernel::{EdgeId, NetworkId, PartyKeys, Secp256k1Signer, Secp256k1Verifier};
 use hellas_private::StoreLocation;
 use hellas_rpc::pb::work::{
@@ -1122,6 +1122,7 @@ fn origin() -> SetupOrigin {
 
 /// A content store beside the one the node under test opens.
 async fn seeding(home: &Path) -> hellas_store::content::DiskStore {
+    std::fs::create_dir_all(home).unwrap();
     let root = tempfile::tempdir_in(home).unwrap().keep();
     hellas_channel::test_support::channel::content_store(&root).await
 }
@@ -1928,27 +1929,32 @@ impl OfferFixture {
     async fn write_completed_setup_for(self, root: &Path, peer: PeerId) -> SetupState {
         let config = provider_config(root);
         let resources = config.setup_resources(seeding(root).await);
-        self.complete(&config.setups(), resources, peer).await
+        self.complete(&config.work, Side::B, resources, peer).await
     }
 
     /// The buyer's opening of the same channel.
     async fn write_completed_client_setup(self, config: &WorkConfig) {
         let resources = SetupResources {
             signer: self.client(),
-            content: seeding(config.chain.home().as_ref()).await,
+            content: seeding(config.database.home().as_ref()).await,
         };
-        self.complete(&config.setups(Side::A), resources, first_route_peer())
+        self.complete(config, Side::A, resources, first_route_peer())
             .await;
     }
 
     /// Signs one side's opening and shows it the live channel at `ORIGIN`.
     async fn complete(
         self,
-        setups: &Setups,
+        config: &WorkConfig,
+        side: Side,
         resources: SetupResources,
         peer: PeerId,
     ) -> SetupState {
-        let (opening, _) = setups.create(peer, self.offer(), resources).await.unwrap();
+        let (opening, _) = config
+            .setups(side)
+            .create(peer, self.offer(), resources)
+            .await
+            .unwrap();
         let signed = self.completed(self.countersigned(self.proposed()));
         hellas_channel::test_support::channel::receive_setup(&opening, signed).await;
         let live = FinalizedSetup {
@@ -2069,8 +2075,11 @@ impl OfferFixture {
     async fn seed_provider_offer(self, root: &Path, peer: PeerId) {
         let config = provider_config(root);
         let resources = config.setup_resources(seeding(root).await);
-        let created = config.setups().create(peer, self.offer(), resources).await;
-        created.unwrap();
+        config
+            .setups()
+            .create(peer, self.offer(), resources)
+            .await
+            .unwrap();
     }
 }
 
@@ -2149,7 +2158,7 @@ impl RunningPaidNode {
             open.enrollment.content_id(),
             Assurance::ProducerSigned,
             Default::default(),
-            crate::identity::assertion_counters(root),
+            HomeDatabase::at(&StoreLocation::for_test(root)),
         );
         let endpoint = match Endpoint::builder(presets::Minimal)
             .secret_key(transport_key)
@@ -2519,9 +2528,12 @@ async fn run_advertised_paid_exchange(root: &Path, client_root: &Path, contested
     let resources =
         hellas_channel::test_support::channel::setup_resources(client_root, client()).await;
     let peer = PeerId::from_bytes([0x63; 32]);
-    let setups = client_config(client_root).setups(Side::A);
-    let created = setups.create(peer, OfferFixture::first().offer(), resources);
-    let (caller, signed) = created.await.unwrap();
+    let config = client_config(client_root);
+    let setups = config.setups(Side::A);
+    let (caller, signed) = setups
+        .create(peer, OfferFixture::first().offer(), resources)
+        .await
+        .unwrap();
     let request = signed.request().unwrap();
     let lost = node.exchange_setup(request.clone()).await;
     node.wait_for_mount().await;
@@ -4192,7 +4204,7 @@ async fn offline_clients_restore_all_half_signed_obligations_before_collection()
     drop(node);
     let node = content_store(root.path()).await;
     assert_eq!(node.stats().unwrap().outstanding, 0);
-    crate::paid_client::recover_content(&config, &node)
+    crate::chain_home::recover_content(&config.setups(Side::A), &node)
         .await
         .unwrap();
     assert!(node.collect(&Scope::Owner).await.is_err());

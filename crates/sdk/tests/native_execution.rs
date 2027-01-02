@@ -436,13 +436,7 @@ fn work_policy() -> InvocationPolicy {
 }
 
 fn work_config(devnet: &Devnet, home: std::path::PathBuf) -> WorkConfig {
-    on_chain(devnet.chain_dir(&home, 0))
-}
-
-/// Paid work on `chain`, with the openings of the home it is in.
-fn on_chain(chain: hellas_chain::chain_dir::ChainDir) -> WorkConfig {
-    let database = hellas_storage::home::HomeDatabase::at(chain.home());
-    WorkConfig::from_chain_dir(chain, database).unwrap()
+    WorkConfig::for_chain(devnet.profile(0), &StoreLocation::for_test(&home)).unwrap()
 }
 
 /// The channels this client's home opened.
@@ -1390,8 +1384,14 @@ async fn paid_fixture_with<Q>(
     )
     .unwrap();
     let client_home = root.path().join("requester");
-    let client_chain = devnet.chain_dir(&client_home, 0);
-    let client_config = on_chain(client_chain.with_validators(relays.urls.clone()).unwrap());
+    let client_config = WorkConfig::for_chain(
+        devnet
+            .profile(0)
+            .with_validators(relays.urls.clone())
+            .unwrap(),
+        &StoreLocation::for_test(&client_home),
+    )
+    .unwrap();
     let provider_address =
         hellas_sdk::client::ProviderAddress::of(&provider_enrollment(&identity)).unwrap();
     let options = PaidWorkOptions {

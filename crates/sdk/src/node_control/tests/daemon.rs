@@ -452,20 +452,82 @@ async fn removing_a_backend_preserves_its_accepted_request_and_routes_the_next_o
 
 mod iroh;
 
+fn paid_backend(chain: Option<&hellas_chain::genesis::CustomChainFile>) -> serde_json::Value {
+    let provider = crate::test_support::address(SecretKey::from_bytes(&[7; 32]).public());
+    serde_json::json!({
+        "kind": "paid", "provider": provider.to_string(), "chain": chain,
+        "evaluator": hellas_client::model::evaluator(hellas_client::model::GpuDialect::Hip, "gfx1151"),
+        "max_price": 1, "max_in_flight": 2
+    })
+}
+
+async fn buyer_opening(opts: &Options) -> crate::work_config::WorkConfig {
+    let config = crate::work_config::WorkConfig {
+        chain: opts.chain.clone(),
+        database: opts.database.clone(),
+    };
+    let resources = hellas_channel::work_store::SetupResources {
+        signer: opts.settlement.clone(),
+        content: opts.content.clone(),
+    };
+    crate::test_support::PaidFixture::on_network(config.network())
+        .buyer_opening(
+            &config.setups(hellas_kernel::Side::A),
+            ROOT.principal(),
+            SecretKey::from_bytes(&[7; 32]).public(),
+            resources,
+        )
+        .await;
+    config
+}
+
+#[tokio::test]
+async fn a_restarted_buyer_uses_the_paid_backends_routes_even_when_its_model_is_missing() {
+    use tokio::net::TcpListener;
+
+    let f = fixture().await;
+    let mut opts = options(&f);
+    let old = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let current = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let route = |listener: &TcpListener| vec![format!("ws://{}/", listener.local_addr().unwrap())];
+    opts.chain = opts.chain.with_validators(route(&old)).unwrap();
+    buyer_opening(&opts).await.save_profile().await.unwrap();
+    let mut rejected = options(&f);
+    rejected.chain = rejected.chain.with_validators(route(&current)).unwrap();
+    let mut invalid = Document::default();
+    invalid
+        .listeners
+        .insert(String::new(), Listener::http(old.local_addr().unwrap()));
+    assert!(Core::open(rejected, invalid).await.is_err());
+    let saved = crate::work_config::WorkConfig::retained(&opts.database)
+        .await
+        .unwrap();
+    assert_eq!(saved[0].chain.validators(), opts.chain.validators());
+
+    let mut profile = opts.chain.to_file();
+    profile.validators = route(&current);
+    let document = serde_json::from_value(serde_json::json!({
+        "backends": {"paid": paid_backend(Some(&profile)), "shared": paid_backend(None)},
+        "routes": [{"backends": ["paid"], "kind": "model", "model": "tiny",
+            "package": f.directory.path().join("missing.gguf"), "modality": "text", "max_tokens": 1}]
+    })).unwrap();
+    let core = Core::open(opts, document).await.unwrap();
+    assert!(core.execution().backend("paid").unwrap().error().is_some());
+    tokio::select! {
+        connected = current.accept() => drop(connected.unwrap()),
+        _ = old.accept() => panic!("the observer used the saved routes"),
+    }
+    core.shutdown().await.unwrap();
+    f.node.close().await;
+    f.content.close().await;
+}
+
 #[tokio::test]
 async fn an_unbound_daemon_can_install_its_iroh_listener_after_owner_binding() {
     async {
         let f = fixture().await;
         let opts = options(&f);
-        let profile_path = opts
-            .database
-            .home()
-            .join("chains")
-            .join(
-                hellas_chain::genesis::ChainProfile::known(hellas_chain::genesis::Chain::Devnet)
-                    .state_key(),
-            )
-            .join("profile.json");
+        let profile = opts.chain.to_file();
         let enrollment = hellas_channel::test_support::enrollment(
             &hellas_auth::ProducerSigningKey::from_secret_bytes([55; 32]).unwrap(),
             &opts.signer,
@@ -478,12 +540,7 @@ async fn an_unbound_daemon_can_install_its_iroh_listener_after_owner_binding() {
         document.listeners.insert(
             "work".into(),
             Listener::Iroh {
-                chain: Some(
-                    hellas_chain::genesis::ChainProfile::known(
-                        hellas_chain::genesis::Chain::Devnet,
-                    )
-                    .to_file(),
-                ),
+                chain: Some(profile),
                 port: 0,
                 backends: vec![],
             },
@@ -492,10 +549,6 @@ async fn an_unbound_daemon_can_install_its_iroh_listener_after_owner_binding() {
             rpc.configure(request(&document, core.watch().0.revision.0))
                 .await
                 .is_err()
-        );
-        assert!(
-            !profile_path.exists(),
-            "failed preparation must not create a profile"
         );
         assert_eq!(core.watch().0.revision, Revision(0));
         rpc.bind_provider(BindProviderRequest {
@@ -513,13 +566,9 @@ async fn an_unbound_daemon_can_install_its_iroh_listener_after_owner_binding() {
             permit = committed.acquire() => permit.unwrap().forget(),
             result = &mut configured => panic!("Configure ended before commit barrier: {result:?}"),
         }
-        assert!(
-            !profile_path.exists(),
-            "profile writes belong to committed activation"
-        );
+        assert!(core.iroh_addresses().is_empty());
         resume.add_permits(1);
         assert_eq!(configured.await.unwrap().revision, 1);
-        assert!(profile_path.is_file());
         assert_eq!(core.iroh_addresses().len(), 1);
         let bound = core.iroh_endpoints().pop().unwrap();
         let mut invalid = core.watch().0.document;
@@ -566,59 +615,57 @@ async fn an_unbound_daemon_can_install_its_iroh_listener_after_owner_binding() {
 }
 
 #[tokio::test]
-async fn denied_configure_never_rewrites_a_chain_profile() {
-    rejected_profile(false).await;
-}
-#[tokio::test]
-async fn invalid_authorized_configure_never_rewrites_a_chain_profile() {
-    rejected_profile(true).await;
-}
-async fn rejected_profile(authorized: bool) {
+async fn a_paid_backends_routes_are_saved_only_when_configure_commits() {
     let f = fixture().await;
     let opts = options(&f);
-    let path = opts.chain.as_path().join("profile.json");
-    let original = std::fs::read(&path).unwrap();
     let archive = opts.database.home().join("gateway-archive");
-    let mut profile = opts.chain.to_file();
-    profile.validators = vec!["wss://changed.invalid/chain".into()];
-    let core = Core::open(opts, Document::default()).await.unwrap();
+    let original = opts.chain.to_file();
+    let mut profile = original.clone();
+    let validator = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    profile.validators = vec![format!("ws://{}/", validator.local_addr().unwrap())];
+    let core = Core::open(options(&f), Document::default()).await.unwrap();
+    buyer_opening(&opts).await;
     let (_client, _server, connection, rpc, served) = connect(&f, core.clone()).await;
-    let mut document = Document::default();
-    // A valid chain descriptor followed by invalid provider configuration:
-    // this fixture has no bound enrollment.
-    document.listeners.insert(
-        "work".into(),
-        Listener::Iroh {
-            port: 0,
-            chain: Some(profile),
-            backends: vec![],
+    // The buyer configuration is valid, but this fixture has no provider enrollment.
+    let mut document: Document = serde_json::from_value(serde_json::json!({
+        "listeners": {
+            "work": {"kind": "iroh", "port": 0, "backends": []},
+            "api": {"kind": "http", "bind": "127.0.0.1:0", "zdr": false}
         },
-    );
-    document.listeners.insert(
-        "api".into(),
-        Listener::Http {
-            bind: "127.0.0.1:0".parse().unwrap(),
-            zdr: false,
-            require_auth: true,
-        },
-    );
-    let mut candidate = request(&document, 0);
-    if !authorized {
-        candidate.authorization = vec![0xfe; 16];
+        "backends": {"paid": paid_backend(Some(&profile))}
+    }))
+    .unwrap();
+    let saved = async || {
+        let chains = crate::work_config::WorkConfig::retained(&opts.database)
+            .await
+            .unwrap();
+        chains[0].chain.to_file()
+    };
+    let mut denied = request(&document, 0);
+    denied.authorization = vec![0xfe; 16];
+    for (candidate, code) in [
+        (denied, WireCode::PermissionDenied),
+        (request(&document, 0), WireCode::FailedPrecondition),
+    ] {
+        let error = rpc.configure(candidate).await.unwrap_err();
+        assert_eq!(error.code(), code);
+        assert!(!archive.exists());
+        assert_eq!(saved().await, original);
+        assert!(f.node.configuration().await.unwrap().is_none());
     }
-    let error = rpc.configure(candidate).await.unwrap_err();
-    if !authorized {
-        assert_eq!(error.code(), WireCode::PermissionDenied);
-    }
-    assert!(
-        !archive.exists(),
-        "preparation created the archive directory"
+    document.listeners.remove("work");
+    rpc.configure(request(&document, 0)).await.unwrap();
+    assert_eq!(saved().await, profile);
+    validator.accept().await.unwrap();
+    document.backends.insert(
+        "shared".into(),
+        serde_json::from_value(paid_backend(None)).unwrap(),
     );
-    assert!(
-        std::fs::read(&path).unwrap() == original,
-        "rejected Configure changed the profile (authorized={authorized})"
-    );
-    assert!(f.node.configuration().await.unwrap().is_none());
+    rpc.configure(request(&document, 1)).await.unwrap();
+    assert_eq!(saved().await.validators, profile.validators);
+    document.backends.remove("paid");
+    rpc.configure(request(&document, 2)).await.unwrap();
+    assert_eq!(saved().await, original);
     connection.close(0u32.into(), b"done");
     let _ = served.await;
     core.shutdown().await.unwrap();

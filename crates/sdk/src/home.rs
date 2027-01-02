@@ -56,7 +56,7 @@ impl Home {
                 .map_or_else(std::sync::OnceLock::new, Into::into),
             home: home.clone(),
             database: HomeDatabase::at(home),
-            chain: hellas_chain::chain_dir::ChainDir::open(home, chain)?,
+            chain: hellas_chain::chain_dir::ChainDir::new(home, chain),
             paid_endpoint: tokio::sync::OnceCell::new(),
             grant_endpoint: tokio::sync::OnceCell::new(),
             #[cfg(feature = "compute")]
@@ -324,11 +324,7 @@ pub(crate) fn access_target(
         expected.is_none_or(|expected| provider == expected),
         "offer does not match --provider"
     );
-    let trust = provider.trust(
-        assurance,
-        apple_policy,
-        crate::identity::assertion_counters(database.home()),
-    );
+    let trust = provider.trust(assurance, apple_policy, database.clone());
     let target = UnpinnedOffer::decode(&offer.encode()?, UnixMillis(0))?.pin(&trust)?;
     Ok(Target::grant(
         policy.clone(),

@@ -177,7 +177,7 @@ impl Fixture {
                 self.enrollment.content_id(),
                 Assurance::ProducerSigned,
                 Default::default(),
-                hellas_sdk::identity::assertion_counters(self.root.path()),
+                self.database.clone(),
             ))
             .unwrap();
         GrantSessionOptions {

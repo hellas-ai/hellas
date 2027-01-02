@@ -26,7 +26,6 @@ const _: () = assert!(
 #[cfg(all(test, feature = "gateway"))]
 use hellas_authority::test_support::common_node as test_node;
 
-pub use hellas_client::FilesystemAssertionCounterStore;
 #[cfg(feature = "gateway")]
 pub mod client_chain;
 #[cfg(feature = "gateway")]

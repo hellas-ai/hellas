@@ -649,11 +649,10 @@ impl Devnet {
         home: &std::path::Path,
         validator: usize,
     ) -> crate::chain_dir::ChainDir {
-        crate::chain_dir::ChainDir::open(
+        crate::chain_dir::ChainDir::new(
             &hellas_private::StoreLocation::from_home(home, Crash),
             &self.profile(validator),
         )
-        .unwrap()
     }
 
     pub fn full_node_config(&self, home: PathBuf, validator: usize) -> crate::node::Config {

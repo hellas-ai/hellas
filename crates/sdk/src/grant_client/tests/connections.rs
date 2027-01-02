@@ -76,13 +76,14 @@ impl Pair {
         }
     }
     async fn open(&self) {
+        let home = tempfile::tempdir().unwrap();
         hellas_client::confidential_open::<Open>(
             &self.outgoing,
             &ProviderTrustAnchor::new(
                 crate::grant_client::tests::provider_enrollment(2).content_id(),
                 Assurance::ProducerSigned,
                 Default::default(),
-                std::sync::Arc::new(crate::test_support::SoftwareOnly),
+                hellas_storage::home::HomeDatabase::at(&StoreLocation::for_test(home.path())),
             ),
         )
         .await
@@ -550,7 +551,7 @@ async fn cancelling_application_authentication_closes_the_uncached_connection() 
                 crate::grant_client::tests::provider_enrollment(2).content_id(),
                 Assurance::ProducerSigned,
                 Default::default(),
-                std::sync::Arc::new(crate::test_support::SoftwareOnly),
+                f.database.clone(),
             ),
             Arc::new(hellas_channel::test_support::context()),
         )

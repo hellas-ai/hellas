@@ -90,11 +90,10 @@ impl Fixture {
         })
         .unwrap();
         let mut config = Config::for_profile(
-            crate::chain_dir::ChainDir::open(
+            crate::chain_dir::ChainDir::new(
                 &hellas_private::StoreLocation::from_home(directory, Crash),
                 &profile,
-            )
-            .unwrap(),
+            ),
             vec![],
             None,
         )
@@ -312,11 +311,10 @@ fn full_nodes_exchange_executed_state_without_a_validator() {
         apply(&seed, block.clone()).await.unwrap();
         let block2 = fixture.next().await;
         let mut config = fixture.config.clone();
-        config.chain = crate::chain_dir::ChainDir::open(
+        config.chain = crate::chain_dir::ChainDir::new(
             &hellas_private::StoreLocation::from_home(&directory.path().join("relay"), Crash),
             &config.chain,
-        )
-        .unwrap();
+        );
         config.peers = Vec::new();
         let a = FullNode::start(config).await.unwrap();
         // `a` learns its only peer after its live feed started, so the peer
@@ -334,11 +332,10 @@ fn full_nodes_exchange_executed_state_without_a_validator() {
             .unwrap();
         seed.shutdown().await.unwrap();
         let mut config = fixture.config.clone();
-        config.chain = crate::chain_dir::ChainDir::open(
+        config.chain = crate::chain_dir::ChainDir::new(
             &hellas_private::StoreLocation::from_home(&directory.path().join("b"), Crash),
             &config.chain,
-        )
-        .unwrap();
+        );
         config.peers = vec![a.endpoint_addr()];
         config.archive_blocks = NonZeroU64::new(1);
         let b = FullNode::start(config).await.unwrap();
@@ -863,7 +860,7 @@ fn corrupt_peer_is_dropped_and_marked_failed_in_the_registry() {
                 None,
             );
             let (endpoint, serving) = serve_source(server).await;
-            fixture.config.chain = crate::chain_dir::ChainDir::open(
+            fixture.config.chain = crate::chain_dir::ChainDir::new(
                 &hellas_private::StoreLocation::from_home(
                     &directory.path().join(if corrupt_certificate {
                         "bad-certificate"
@@ -873,8 +870,7 @@ fn corrupt_peer_is_dropped_and_marked_failed_in_the_registry() {
                     Crash,
                 ),
                 &fixture.config.chain,
-            )
-            .unwrap();
+            );
             fixture.config.peers = vec![endpoint.addr()];
             let node = FullNode::start(fixture.config.clone()).await.unwrap();
             // Startup's awaited floor fetch verifies and quarantines this source.
@@ -987,7 +983,7 @@ fn indexed_catch_up_preserves_evidence_across_a_network_walk_back_restart() {
         let last = history.last().unwrap();
         for restart in [false, true] {
             let mut config = fixture.config.clone();
-            config.chain = crate::chain_dir::ChainDir::open(
+            config.chain = crate::chain_dir::ChainDir::new(
                 &hellas_private::StoreLocation::from_home(
                     &directory
                         .path()
@@ -995,8 +991,7 @@ fn indexed_catch_up_preserves_evidence_across_a_network_walk_back_restart() {
                     Crash,
                 ),
                 &config.chain,
-            )
-            .unwrap();
+            );
             let gate = Arc::new(ReplayGate {
                 height: count / 2,
                 reached: Default::default(),
@@ -1378,11 +1373,10 @@ fn state_sync_blocks_bad_proofs_and_advances_its_floor_from_the_live_feed() {
             endpoints.push(endpoint);
         }
         let mut config = fixture.config.clone();
-        config.chain = crate::chain_dir::ChainDir::open(
+        config.chain = crate::chain_dir::ChainDir::new(
             &hellas_private::StoreLocation::from_home(&directory.path().join("replica"), Crash),
             &config.chain,
-        )
-        .unwrap();
+        );
         config.peers = endpoints.iter().map(|e| e.addr()).collect();
         let starting = tokio::spawn(FullNode::start(config));
         requested.requested.notified().await;
@@ -1699,11 +1693,10 @@ fn cancelled_bootstrap_releases_its_writer_and_resumes_the_certified_floor() {
         ))
         .await;
         let mut config = fixture.config.clone();
-        config.chain = crate::chain_dir::ChainDir::open(
+        config.chain = crate::chain_dir::ChainDir::new(
             &hellas_private::StoreLocation::from_home(&directory.path().join("replica"), Crash),
             &config.chain,
-        )
-        .unwrap();
+        );
         config.peers = vec![endpoint.addr()];
         let starting = tokio::spawn(FullNode::start(config.clone()));
         requested.requested.notified().await;
@@ -1878,11 +1871,10 @@ fn nonindexed_full_node_refuses_an_expiring_threshold_key() {
     })
     .unwrap();
     let home = tempfile::tempdir().unwrap();
-    let chain = crate::chain_dir::ChainDir::open(
+    let chain = crate::chain_dir::ChainDir::new(
         &hellas_private::StoreLocation::from_home(home.path(), Crash),
         &profile,
-    )
-    .unwrap();
+    );
     let error = Config::for_profile(chain, vec![], None).unwrap_err();
     assert!(error.to_string().contains("one open trusted epoch"));
 }

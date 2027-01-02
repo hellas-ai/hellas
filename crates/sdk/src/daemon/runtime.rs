@@ -1,5 +1,7 @@
 use super::Result;
-use crate::{Backend, BackendEntry, BackendState, daemon_config::BackendKind};
+use crate::{
+    Backend, BackendEntry, BackendState, daemon_config::BackendKind, work_config::WorkConfig,
+};
 use commonware_runtime::Supervisor as _;
 use hellas_attestation::ApplePolicy;
 use hellas_auth::authority::{NodeKey, PrincipalId};
@@ -39,27 +41,18 @@ pub struct Options {
 }
 
 impl Options {
-    pub(super) fn chain_dir(
-        &self,
-        profile: &Option<hellas_chain::genesis::CustomChainFile>,
-    ) -> Result<hellas_chain::chain_dir::ChainDir> {
-        match profile {
-            Some(profile) => Ok(hellas_chain::chain_dir::ChainDir::prepare(
-                self.database.home(),
-                &hellas_chain::genesis::ChainProfile::custom(profile.clone())?,
-            )?),
-            None => Ok(self.chain.clone()),
-        }
-    }
-
     pub(super) fn work_config(
         &self,
-        chain: hellas_chain::chain_dir::ChainDir,
-    ) -> Result<crate::work_config::WorkConfig> {
-        let database = self.database.clone();
-        Ok(crate::work_config::WorkConfig::from_chain_dir(
-            chain, database,
-        )?)
+        profile: Option<&hellas_chain::genesis::CustomChainFile>,
+    ) -> Result<WorkConfig> {
+        let chain = match profile {
+            Some(profile) => hellas_chain::chain_dir::ChainDir::new(
+                self.database.home(),
+                &hellas_chain::genesis::ChainProfile::custom(profile.clone())?,
+            ),
+            None => self.chain.clone(),
+        };
+        Ok(WorkConfig::from_chain_dir(chain, self.database.clone())?)
     }
 
     fn principal(&self) -> Result<PrincipalId> {
@@ -100,7 +93,7 @@ impl Options {
         Ok(crate::paid_client::PaidWorkOptions {
             // Quoting reads no content. Activation supplies the recovered client store.
             content: self.content.clone(),
-            config: self.work_config(self.chain_dir(chain)?)?,
+            config: self.work_config(chain.as_ref())?,
             provider: provider.parse()?,
             provider_addrs: addresses.clone(),
             assurance: *assurance,
@@ -121,7 +114,6 @@ impl Options {
         backend: &crate::daemon_config::Backend,
     ) -> Result<hellas_rpc::protocol::invocation::InvocationPolicy> {
         let paid = self.paid_work(&backend.kind)?;
-        paid.config.chain.persist()?;
         let endpoint = crate::paid_client::bind_paid_endpoint(self.consumer_key()).await?;
         let quote = crate::paid_client::request_paid_quote(
             &paid,
@@ -169,19 +161,6 @@ impl PreparedBackend {
     pub fn ready(entry: BackendEntry) -> Self {
         Self::Ready(Box::new(entry))
     }
-    pub fn unavailable(configured: &crate::daemon_config::Backend, reason: String) -> Self {
-        let evaluator = match &configured.kind {
-            BackendKind::Local { evaluator, .. }
-            | BackendKind::Grant { evaluator, .. }
-            | BackendKind::Paid { evaluator, .. } => evaluator.clone(),
-            BackendKind::Fetch { .. } => None,
-        };
-        Self::ready(BackendEntry {
-            backend: Backend::unavailable(reason),
-            evaluator,
-            max_in_flight: configured.max_in_flight,
-        })
-    }
     pub fn info(&self, id: &str) -> hellas_gateway::BackendInfo {
         let (evaluator, capacity) = match self {
             Self::Ready(entry) => (&entry.evaluator, entry.max_in_flight),
@@ -204,6 +183,7 @@ impl PreparedBackend {
             },
         }
     }
+
     pub async fn activate(self, runtime: &Runtime) -> Result<BackendEntry> {
         match self {
             Self::Ready(entry) => Ok(*entry),
@@ -213,7 +193,6 @@ impl PreparedBackend {
                 evaluator,
                 capacity,
             } => {
-                options.config.chain.persist()?;
                 let (owner, content) = runtime.client_resources(&options.config).await?;
                 options.content = content;
                 let backend = Backend::observed_paid(
@@ -291,55 +270,48 @@ impl Runtime {
 
     pub async fn restore_payer_channels(&self) -> Result<()> {
         let mut clients = self.clients.lock().await;
-        for chain in hellas_chain::chain_dir::ChainDir::discover(self.options.database.home())? {
-            let path = chain.as_path().to_owned();
-            let config = self.options.work_config(chain)?;
-            if config
-                .setups(hellas_kernel::Side::A)
-                .all()
-                .await?
-                .is_empty()
-            {
-                continue;
-            }
-            let principal = match self.options.owner {
-                Some(_) => self.options.principal()?,
-                None => self.options.node.owner().await?,
-            };
-            let content = crate::chain_home::open_client_content(&config).await?;
-            self.observers
-                .restore(
-                    &self.options.context,
-                    &config,
-                    &content,
-                    principal,
-                    &self.options.settlement,
-                )
-                .await?;
-            clients.insert(
-                path,
-                ClientResources {
-                    content,
-                    owner: None,
-                },
-            );
+        for config in WorkConfig::retained(&self.options.database).await? {
+            self.restore_client(&mut clients, &config).await?;
         }
         Ok(())
     }
 
-    pub async fn client_resources(
+    async fn restore_client<'a>(
         &self,
-        config: &crate::work_config::WorkConfig,
-    ) -> Result<(Arc<crate::client_owner::ClientOwner>, DiskStore)> {
-        let chain = &config.chain;
-        let mut clients = self.clients.lock().await;
-        let resources = match clients.entry(chain.as_path().to_owned()) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(ClientResources {
-                content: crate::chain_home::open_client_content(config).await?,
-                owner: None,
-            }),
+        clients: &'a mut BTreeMap<PathBuf, ClientResources>,
+        config: &WorkConfig,
+    ) -> Result<&'a mut ClientResources> {
+        use std::collections::btree_map::Entry;
+        let entry = match clients.entry(config.chain.as_path().to_owned()) {
+            Entry::Occupied(entry) => return Ok(entry.into_mut()),
+            Entry::Vacant(entry) => entry,
         };
+        let principal = match self.options.owner {
+            Some(_) => self.options.principal()?,
+            None => self.options.node.owner().await?,
+        };
+        let content = crate::chain_home::open_client_content(config).await?;
+        self.observers
+            .restore(
+                &self.options.context,
+                config,
+                &content,
+                principal,
+                &self.options.settlement,
+            )
+            .await?;
+        Ok(entry.insert(ClientResources {
+            content,
+            owner: None,
+        }))
+    }
+
+    async fn client_resources(
+        &self,
+        config: &WorkConfig,
+    ) -> Result<(Arc<crate::client_owner::ClientOwner>, DiskStore)> {
+        let mut clients = self.clients.lock().await;
+        let resources = self.restore_client(&mut clients, config).await?;
         if let Some(owner) = &resources.owner {
             return Ok((owner.clone(), resources.content.clone()));
         }

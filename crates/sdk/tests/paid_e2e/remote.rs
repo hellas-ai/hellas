@@ -692,6 +692,7 @@ pub(super) async fn paid_startup_uses_the_retained_floor(
         )
         .unwrap();
     options.timeout = Some(Duration::from_secs(30));
+    let profile = options.config.chain.to_file();
     let mut session = sealing_while(
         &mut case.devnet,
         Duration::from_millis(100),
@@ -707,6 +708,10 @@ pub(super) async fn paid_startup_uses_the_retained_floor(
     .await
     .expect("startup selects a source that serves the retained channel");
     assert_eq!(session.setup_id(), setup_id);
+    let saved = hellas_channel::work_store::Setups::profiles(&case.options.config.database)
+        .await
+        .unwrap();
+    assert_eq!(saved, [serde_json::to_string(&profile).unwrap()]);
     assert_eq!(
         stale.source.attempts.load(Ordering::SeqCst),
         0,

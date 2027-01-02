@@ -1,9 +1,9 @@
 //! The one string a buyer learns out of band to reach and trust a provider.
-use super::{ApplePolicy, AssertionCounterStore, ProviderTrustAnchor};
+use super::{ApplePolicy, ProviderTrustAnchor};
 use crate::{ClientError, ClientResult};
 use hellas_auth::PublicKey;
 use hellas_rpc::{Assurance, ContentId, ProviderEnrollmentBundle};
-use std::sync::Arc;
+use hellas_storage::home::HomeDatabase;
 use std::{fmt, str::FromStr};
 
 /// `ENROLLMENT_ID@NODE_ID`: the content id of the provider's enrollment bundle
@@ -45,9 +45,9 @@ impl ProviderAddress {
         &self,
         assurance: Assurance,
         policy: ApplePolicy,
-        counters: Arc<dyn AssertionCounterStore + Send + Sync>,
+        database: HomeDatabase,
     ) -> ProviderTrustAnchor {
-        ProviderTrustAnchor::new(self.enrollment, assurance, policy, counters)
+        ProviderTrustAnchor::new(self.enrollment, assurance, policy, database)
     }
 }
 

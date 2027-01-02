@@ -923,7 +923,7 @@ async fn options(
     .await?;
     Ok(hellas_sdk::daemon::Options {
         discovery: true,
-        chain: hellas_chain::chain_dir::ChainDir::open(database.home(), profile)?,
+        chain: hellas_chain::chain_dir::ChainDir::new(database.home(), profile),
         database,
         signer: Arc::new(identity.node_key.clone()),
         transport: identity.transport_key.clone(),

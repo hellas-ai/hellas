@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT profile FROM paid_chain\nWHERE chain IN (SELECT chain FROM paid_setup WHERE side = ?)\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "profile",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "paid_chain",
+            "name": "profile"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "388415469e25227a9254750288956387646032c506502f7d9134a7ee30d1516b"
+}

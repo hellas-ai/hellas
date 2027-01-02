@@ -28,11 +28,11 @@ fn paid_public_boundaries_reject_another_chain_before_proposal() {
             )
             .unwrap();
             let a_chain =
-                hellas_chain::chain_dir::ChainDir::open(b_chain.home(), &a_profile).unwrap();
-            assert_eq!(a_chain.network_id(), b_chain.network_id());
-            assert_ne!(a_chain.state_key(), b_chain.state_key());
+                WorkConfig::for_chain(a_profile, case.options.config.database.home()).unwrap();
+            assert_eq!(a_chain.chain.network_id(), b_chain.network_id());
+            assert_ne!(a_chain.chain.state_key(), b_chain.state_key());
             let path = hellas_sdk::transact::PaidAttemptPath::new(
-                &on_chain(a_chain),
+                &a_chain,
                 case.options.provider,
                 case.owner.principal(),
                 job.digest(),

@@ -1,5 +1,5 @@
 use super::{
-    metadata::{Head, HubFile, Read, Write},
+    metadata::{HubFile, Read, Write},
     *,
 };
 use hellas_storage::sqlite::{self, Database, Read as Reader, Write as Writer};
@@ -37,29 +37,6 @@ pub(super) async fn open(root: &StoreLocation) -> Result<Database> {
             .await?;
     }
     Ok(db)
-}
-
-struct HeadRow {
-    identity: Vec<u8>,
-    generation: Vec<u8>,
-}
-
-impl TryFrom<HeadRow> for Head {
-    type Error = Error;
-
-    fn try_from(row: HeadRow) -> Result<Self> {
-        Ok(Self {
-            identity: row
-                .identity
-                .try_into()
-                .map_err(|_| Error::Invalid("content store identity"))?,
-            generation: u64::from_be_bytes(
-                row.generation
-                    .try_into()
-                    .map_err(|_| Error::Invalid("content generation"))?,
-            ),
-        })
-    }
 }
 
 struct PinRow {
@@ -106,11 +83,15 @@ impl TryFrom<ContentRef> for ObjectKey {
 }
 
 impl Read for Reader {
-    async fn head(&mut self) -> Result<Head> {
-        sqlx::query_file_as!(HeadRow, "queries/head.sql")
+    async fn generation(&mut self) -> Result<u64> {
+        let bytes = sqlx::query_file_scalar!("queries/head.sql")
             .fetch_one(&mut **self)
-            .await?
-            .try_into()
+            .await?;
+        Ok(u64::from_be_bytes(
+            bytes
+                .try_into()
+                .map_err(|_| Error::Invalid("content generation"))?,
+        ))
     }
 
     async fn work_owned(&mut self) -> Result<bool> {

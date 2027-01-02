@@ -4,7 +4,9 @@ use std::path::PathBuf;
 #[derive(Debug, thiserror::Error)]
 pub enum WorkConfigError {
     #[error(transparent)]
-    Io(#[from] std::io::Error),
+    Store(#[from] hellas_channel::work_store::WorkStoreError),
+    #[error("failed to decode the saved chain profile: {0}")]
+    Decode(#[from] serde_json::Error),
     #[error("failed to read {}: {source}", path.display())]
     Read {
         path: PathBuf,
@@ -22,6 +24,4 @@ pub enum WorkConfigError {
         field: &'static str,
         reason: &'static str,
     },
-    #[error("chain.threshold_identity is not usable: {0}")]
-    Consensus(#[from] hellas_chain::ConsensusVerificationError),
 }

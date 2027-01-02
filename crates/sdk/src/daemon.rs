@@ -1,5 +1,5 @@
 //! One live configuration, with preparation before its commit point.
-use crate::daemon_config::{Document, Listener};
+use crate::daemon_config::{BackendKind, Document, Listener};
 use crate::{BackendEntry, ExecutorGateway};
 use arc_swap::ArcSwap;
 use axum::{Router, extract::Request, response::Response};
@@ -143,8 +143,7 @@ impl Core {
     ) -> Result<Arc<Self>> {
         let core = Self::new(options, revision).await?;
         let candidate = core.prepare(document, entries, revision).await?;
-        core.publish(candidate.activate(&core).await);
-        Ok(core)
+        core.start(candidate).await
     }
 
     async fn new(mut options: Options, revision: Revision) -> Result<Arc<Self>> {
@@ -153,6 +152,7 @@ impl Core {
         }) {
             options.prover = None;
         }
+        crate::chain_home::recover_provider_chains(&options.database, &options.content).await?;
         let limit = Arc::new(RequestLimit::default());
         let jobs = Arc::new(Jobs::new(limit.clone(), options.context.child("gateway")));
         let work = ExecutorGateway::prepare(
@@ -162,7 +162,7 @@ impl Core {
             None,
             &BTreeSet::new(),
         );
-        let core = Arc::new(Self {
+        Ok(Arc::new(Self {
             runtime: runtime::Runtime::new(options),
             snapshot: ArcSwap::from_pointee(Snapshot {
                 revision,
@@ -179,16 +179,20 @@ impl Core {
             listeners_changed: Default::default(),
             #[cfg(test)]
             after_commit: Mutex::new(None),
-        });
-        crate::chain_home::recover_provider_chains(
-            &core.runtime.options.context,
-            &core.runtime.options.database,
-            &core.runtime.options.settlement,
-            &core.runtime.options.content,
-        )
-        .await?;
-        core.runtime.restore_payer_channels().await?;
-        Ok(core)
+        }))
+    }
+
+    async fn start(self: Arc<Self>, candidate: prepared::Prepared) -> Result<Arc<Self>> {
+        candidate
+            .document
+            .save_profiles(&self.runtime.options)
+            .await?;
+        if let Err(error) = self.runtime.restore_payer_channels().await {
+            let _ = self.runtime.shutdown().await;
+            return Err(error);
+        }
+        self.publish(candidate.activate(&self).await);
+        Ok(self)
     }
 
     /// Apply an explicit process startup port as a saved edit before listening.
@@ -302,8 +306,7 @@ impl Core {
                 .reconcile_paid_policy(&caller, authorization, policy)
                 .await?;
         }
-        core.publish(candidate.activate(&core).await);
-        Ok(core)
+        core.start(candidate).await
     }
 
     pub fn node(&self) -> &NodeCoordinator {
@@ -439,7 +442,7 @@ impl Core {
         document.retain_secrets(&current.document);
         document.refuse_new_references(&current.document)?;
         let revision = expected.next().ok_or("configuration revision overflow")?;
-        let secrets = document.redacted().1;
+        let (redacted, secrets) = document.redacted();
         let candidate = self
             .prepare(document, BTreeMap::new(), revision)
             .await
@@ -447,7 +450,6 @@ impl Core {
         let configuration = candidate
             .configuration(self)
             .map_err(|error| configuration_error(error, &secrets))?;
-        let (redacted, secrets) = candidate.document.redacted();
         let stored = ConfigurationDocument {
             revision: expected,
             document: serde_json::to_string(&redacted)?,
@@ -470,36 +472,33 @@ impl Core {
                     resume.acquire().await.unwrap().forget();
                 }
             }
-            let revision = candidate.revision;
+            let mut failures = Vec::new();
+            let options = &core.runtime.options;
+            if let Err(error) = candidate.document.save_profiles(options).await {
+                failures.push(format!("chain profiles: {error}"));
+            }
             let candidate = candidate.activate(&core).await;
-            let failures: Vec<_> = candidate
-                .work
-                .backends()
-                .into_iter()
-                .filter(|backend| {
-                    !current.work.backend(&backend.id).is_some_and(|old| {
-                        std::ptr::eq(old, candidate.work.backend(&backend.id).unwrap())
-                    })
-                })
-                .filter_map(|backend| {
-                    backend
-                        .error
-                        .map(|error| format!("backend {}: {error}", backend.id))
-                })
-                .chain(candidate.listeners.iter().filter_map(|(id, listener)| {
-                    if current
+            for backend in candidate.work.backends() {
+                let id = &backend.id;
+                if let Some(error) = backend.error
+                    && !current
+                        .work
+                        .backend(id)
+                        .is_some_and(|old| std::ptr::eq(old, candidate.work.backend(id).unwrap()))
+                {
+                    failures.push(format!("backend {id}: {error}"));
+                }
+            }
+            for (id, listener) in &candidate.listeners {
+                if let Some(error) = listener.failure.get()
+                    && !current
                         .listeners
                         .get(id)
                         .is_some_and(|old| Arc::ptr_eq(old, listener))
-                    {
-                        return None;
-                    }
-                    listener
-                        .failure
-                        .get()
-                        .map(|error| format!("listener {id}: {error}"))
-                }))
-                .collect();
+                {
+                    failures.push(format!("listener {id}: {error}"));
+                }
+            }
             let previous = core.publish(candidate.clone());
             drop(publication);
             if let Err(error) = previous.work.retire(&candidate.work).await {
@@ -535,26 +534,21 @@ impl Core {
             if entries.contains_key(id) {
                 continue;
             }
-            let unchanged = old.document.backends.get(id) == Some(backend);
-            if unchanged
+            if old.document.backends.get(id) == Some(backend)
                 && old.work.backend(id).is_some_and(|backend| {
                     !matches!(backend.state, crate::BackendState::Unavailable(_))
                 })
             {
                 reuse.insert(id.clone());
             } else {
-                entries.insert(
-                    id.clone(),
-                    self.runtime
-                        .open_backend(backend, &document.execution)
-                        .await
-                        .unwrap_or_else(|error| {
-                            runtime::PreparedBackend::unavailable(
-                                backend,
-                                configuration_error(error, &document.redacted().1).to_string(),
-                            )
-                        }),
-                );
+                let entry = self
+                    .runtime
+                    .open_backend(backend, &document.execution)
+                    .await
+                    .unwrap_or_else(|error| {
+                        runtime::PreparedBackend::ready(document.unavailable(id, error))
+                    });
+                entries.insert(id.clone(), entry);
             }
         }
         let old_info = old.work.backends();
@@ -567,7 +561,7 @@ impl Core {
         for backend in &mut info {
             if matches!(
                 document.backends[&backend.id].kind,
-                crate::daemon_config::BackendKind::Local { .. }
+                BackendKind::Local { .. }
             ) && old.document.backends.get(&backend.id) == document.backends.get(&backend.id)
                 && let Some(previous) = old_info.iter().find(|old| old.id == backend.id)
             {
@@ -591,12 +585,8 @@ impl Core {
             }
         }
         for (id, error) in failures {
-            let error = configuration_error(error.into(), &document.redacted().1).to_string();
-            let configured = &document.backends[&id];
-            entries.insert(
-                id.clone(),
-                runtime::PreparedBackend::unavailable(configured, error.clone()),
-            );
+            let entry = document.unavailable(&id, error);
+            entries.insert(id.clone(), runtime::PreparedBackend::ready(entry));
             reuse.remove(&id);
             index.remove(&id);
         }
@@ -635,7 +625,7 @@ impl Core {
                     .await;
                     let failure = std::sync::OnceLock::new();
                     let bound = result.unwrap_or_else(|error| {
-                        let error = configuration_error(error, &document.redacted().1).to_string();
+                        let error = document.redacted_error(error);
                         let _ = failure.set(error);
                         Bound::Unavailable
                     });
@@ -826,10 +816,54 @@ impl Core {
 }
 use axum::response::IntoResponse;
 
+impl Document {
+    /// Saves the routes of each chain once. A paid backend's own profile
+    /// replaces the daemon's. Opening the backend reports a bad profile.
+    async fn save_profiles(&self, options: &Options) -> Result<()> {
+        let own = options.work_config(None)?;
+        let paid = self
+            .backends
+            .values()
+            .filter_map(|backend| match &backend.kind {
+                BackendKind::Paid {
+                    chain: Some(chain), ..
+                } => options.work_config(Some(chain)).ok(),
+                _ => None,
+            });
+        let profiles: BTreeMap<_, _> = std::iter::once(own)
+            .chain(paid)
+            .map(|config| (config.chain.state_key_bytes(), config))
+            .collect();
+        for config in profiles.values() {
+            config.save_profile().await?;
+        }
+        Ok(())
+    }
+
+    fn redacted_error(&self, error: impl ToString) -> String {
+        configuration_error(error, &self.redacted().1)
+    }
+
+    fn unavailable(&self, id: &str, error: impl ToString) -> BackendEntry {
+        let configured = &self.backends[id];
+        let evaluator = match &configured.kind {
+            BackendKind::Local { evaluator, .. }
+            | BackendKind::Grant { evaluator, .. }
+            | BackendKind::Paid { evaluator, .. } => evaluator.clone(),
+            BackendKind::Fetch { .. } => None,
+        };
+        BackendEntry {
+            backend: crate::Backend::unavailable(self.redacted_error(error)),
+            evaluator,
+            max_in_flight: configured.max_in_flight,
+        }
+    }
+}
+
 fn configuration_error(
-    error: Error,
+    error: impl ToString,
     secrets: &hellas_authority::model::grant::configuration::ConfigurationSecrets,
-) -> Error {
+) -> String {
     let mut message = error.to_string();
     for secret in secrets.0.values().flat_map(|values| values.values()) {
         if !secret.is_empty() {
@@ -842,7 +876,7 @@ fn configuration_error(
             }
         }
     }
-    message.into()
+    message
 }
 
 #[cfg(test)]

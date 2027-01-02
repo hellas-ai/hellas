@@ -134,8 +134,9 @@ fn delegate() -> Key {
 fn provider(n: u8) -> iroh::EndpointId {
     iroh::SecretKey::from_bytes(&[n; 32]).public()
 }
-fn config(chain: hellas_chain::chain_dir::ChainDir) -> WorkConfig {
-    let database = hellas_storage::home::HomeDatabase::at(chain.home());
+fn config(home: &std::path::Path, chain: hellas_chain::chain_dir::ChainDir) -> WorkConfig {
+    let database =
+        hellas_storage::home::HomeDatabase::at(&hellas_private::StoreLocation::for_test(home));
     WorkConfig::from_chain_dir(chain, database).unwrap()
 }
 async fn waiting(owner: &ClientOwner, n: u8) -> Option<FundingSplit> {
@@ -147,12 +148,15 @@ async fn waiting(owner: &ClientOwner, n: u8) -> Option<FundingSplit> {
 fn an_owner_funds_the_channels_of_its_own_home_and_chain() {
     let homes = [(); 2].map(|()| tempfile::tempdir().unwrap());
     let network = NetworkId::new("same-sdk-network").unwrap();
-    let [first, second, elsewhere] = [(0, 1), (0, 2), (1, 1)].map(|(home, variant)| {
-        crate::test_support::chain_dir_with_variant(homes[home].path(), network, variant)
+    let [first, second] = [1, 2].map(|variant| {
+        crate::test_support::chain_dir_with_variant(homes[0].path(), network, variant)
     });
-    let other = hellas_storage::home::HomeDatabase::at(elsewhere.home());
-    let other = WorkConfig::from_chain_dir(first.clone(), other).unwrap();
-    let configs = [config(first), config(second), other];
+    let other = config(homes[1].path(), first.clone());
+    let configs = [
+        config(homes[0].path(), first),
+        config(homes[0].path(), second),
+        other,
+    ];
     let approval = Arc::new(Approval::new());
     for (i, own) in configs.iter().enumerate() {
         let owner = ClientOwner::new(approval.clone(), delegate(), own).unwrap();
@@ -185,10 +189,10 @@ fn durable_funding_retries_one_signature_and_reserves_other_providers() {
                 },
             )
             .await;
-            let state = config(crate::test_support::chain_dir_with_genesis(
+            let state = config(
                 root.path(),
-                devnet.genesis(),
-            ));
+                crate::test_support::chain_dir_with_genesis(root.path(), devnet.genesis()),
+            );
             devnet.seal().await;
             let chain =
                 RemoteLightClient::connect(devnet.light_client_url(0), devnet.proof_verifier())
@@ -354,10 +358,10 @@ fn a_changed_quote_replaces_a_waiting_split() {
                 },
             )
             .await;
-            let state = config(crate::test_support::chain_dir_with_genesis(
+            let state = config(
                 root.path(),
-                devnet.genesis(),
-            ));
+                crate::test_support::chain_dir_with_genesis(root.path(), devnet.genesis()),
+            );
             devnet.seal().await;
             let chain =
                 RemoteLightClient::connect(devnet.light_client_url(0), devnet.proof_verifier())
@@ -469,10 +473,10 @@ fn competing_spend(taken: usize) {
                 },
             )
             .await;
-            let state = config(crate::test_support::chain_dir_with_genesis(
+            let state = config(
                 root.path(),
-                devnet.genesis(),
-            ));
+                crate::test_support::chain_dir_with_genesis(root.path(), devnet.genesis()),
+            );
             devnet.seal().await;
             let chain =
                 RemoteLightClient::connect(devnet.light_client_url(0), devnet.proof_verifier())

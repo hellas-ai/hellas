@@ -28,7 +28,11 @@ pub fn provider_enrollment(seed: u8) -> ProviderEnrollmentBundle {
     )
 }
 
-pub fn pinned_offer(grant: GrantDef, addresses: Vec<std::net::SocketAddr>) -> PinnedOffer {
+pub fn pinned_offer(
+    database: hellas_storage::home::HomeDatabase,
+    grant: GrantDef,
+    addresses: Vec<std::net::SocketAddr>,
+) -> PinnedOffer {
     let signer = principal(2).1;
     let provider = provider_enrollment(2);
     let signed = SignedOffer::sign(
@@ -50,7 +54,7 @@ pub fn pinned_offer(grant: GrantDef, addresses: Vec<std::net::SocketAddr>) -> Pi
             provider.content_id(),
             Assurance::ProducerSigned,
             Default::default(),
-            std::sync::Arc::new(crate::test_support::SoftwareOnly),
+            database,
         ))
         .unwrap()
 }
@@ -139,7 +143,7 @@ impl Fixture {
     }
     fn options(&self) -> GrantSessionOptions {
         GrantSessionOptions {
-            target: pinned_offer(self.grant.clone(), vec![]),
+            target: pinned_offer(self.database.clone(), self.grant.clone(), vec![]),
             principal: principal(1).0,
             signer: Arc::new(principal(1).1),
             application: self.application.clone(),
@@ -436,6 +440,7 @@ async fn remote_grant_session_authenticates_an_independent_client_transport() {
     });
     let mut options = f.options();
     options.target = pinned_offer(
+        options.database.clone(),
         options.target.offer().grant.clone(),
         provider.addr().ip_addrs().copied().collect(),
     );
@@ -651,6 +656,7 @@ async fn failed_open_never_discloses_standing_or_writes_to_the_home() {
         });
         let mut options = f.options();
         options.target = pinned_offer(
+            options.database.clone(),
             options.target.offer().grant.clone(),
             provider.addr().ip_addrs().copied().collect(),
         );

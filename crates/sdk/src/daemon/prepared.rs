@@ -86,34 +86,21 @@ impl Prepared {
         #[cfg(feature = "compute")]
         for (id, files) in prepared.index {
             if let Err(error) = core.runtime.index(files).await {
-                let error = configuration_error(error, &prepared.document.redacted().1).to_string();
-                prepared.entries.insert(
-                    id.clone(),
-                    runtime::PreparedBackend::unavailable(&prepared.document.backends[&id], error),
-                );
+                let entry = prepared.document.unavailable(&id, error);
                 prepared.reuse.remove(&id);
+                prepared
+                    .entries
+                    .insert(id, runtime::PreparedBackend::ready(entry));
             }
         }
         #[cfg(not(feature = "compute"))]
         let _ = prepared.index;
         let mut entries = BTreeMap::new();
         for (id, entry) in prepared.entries {
-            let entry = match entry.activate(&core.runtime).await {
-                Ok(entry) => entry,
-                Err(error) => {
-                    let error =
-                        configuration_error(error, &prepared.document.redacted().1).to_string();
-                    let runtime::PreparedBackend::Ready(entry) =
-                        runtime::PreparedBackend::unavailable(
-                            &prepared.document.backends[&id],
-                            error,
-                        )
-                    else {
-                        unreachable!()
-                    };
-                    *entry
-                }
-            };
+            let entry = entry
+                .activate(&core.runtime)
+                .await
+                .unwrap_or_else(|error| prepared.document.unavailable(&id, error));
             entries.insert(id, entry);
         }
         for listener in prepared.listeners.values() {
@@ -121,7 +108,7 @@ impl Prepared {
                 && let Bound::Iroh(bound) = &listener.bound
                 && let Err(error) = bound.activate(core).await
             {
-                let error = configuration_error(error, &prepared.document.redacted().1).to_string();
+                let error = prepared.document.redacted_error(error);
                 let _ = listener.failure.set(error);
                 bound.endpoint.close().await;
             }

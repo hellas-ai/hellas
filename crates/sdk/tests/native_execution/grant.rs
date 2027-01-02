@@ -69,13 +69,15 @@ async fn local_grant(
         &principal(2).1,
     )
     .unwrap();
+    let database =
+        hellas_storage::home::HomeDatabase::at(&StoreLocation::for_test(&root.join("client")));
     let target = UnpinnedOffer::decode(&offer.encode().unwrap(), now)
         .unwrap()
         .pin(&ProviderTrustAnchor::new(
             provider.content_id(),
             Assurance::ProducerSigned,
             Default::default(),
-            hellas_sdk::identity::assertion_counters(root),
+            database.clone(),
         ))
         .unwrap();
     let options = GrantSessionOptions {
@@ -88,9 +90,7 @@ async fn local_grant(
             credential,
             local: None,
         }),
-        database: hellas_storage::home::HomeDatabase::at(&StoreLocation::for_test(
-            &root.join("client"),
-        )),
+        database,
         // The admission window includes the attempt journal flush.
         control_timeout: AccessOptions::default().control_timeout,
         context: Arc::new(hellas_channel::test_support::context()),

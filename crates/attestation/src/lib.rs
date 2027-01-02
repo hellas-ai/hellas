@@ -7,8 +7,8 @@ use hellas_auth::Digest;
 #[cfg(feature = "apple-app-attest")]
 pub use apple::{
     AppleAppId, AppleCdHash, AppleClaims, AppleCredential, AppleCredentialIdentity, ApplePolicy,
-    AssertionCounterStore, DEFAULT_APP_ID, RegisteredAppleCredential, apple_app_attest_root_ca,
-    apple_app_id_hash, apple_client_data_hash, apple_credential_identity, register_apple,
+    DEFAULT_APP_ID, RegisteredAppleCredential, apple_app_attest_root_ca, apple_app_id_hash,
+    apple_client_data_hash, apple_credential_identity, register_apple,
     verify_apple_provider_genesis,
 };
 
@@ -56,12 +56,6 @@ pub enum AttestationError {
     Binding,
     #[error("evidence signature is invalid")]
     Signature,
-    #[cfg(feature = "apple-app-attest")]
-    #[error("assertion counter did not increase")]
-    Counter,
-    #[cfg(feature = "apple-app-attest")]
-    #[error("Apple attestation state is unavailable")]
-    State,
     #[cfg(feature = "apple-app-attest")]
     #[error(
         "the provider's app (RP-ID hash {}) is none of the required Apple app IDs: {}",

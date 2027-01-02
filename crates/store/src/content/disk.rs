@@ -41,7 +41,6 @@ pub struct DiskStore {
 }
 pub(crate) struct Disk {
     pub root: StoreLocation,
-    identity: [u8; 16],
     pub ram: Reservations,
     pub quota: Reservations,
     records: Arc<Records>,
@@ -105,7 +104,7 @@ impl Disk {
             .map_err(|_| Error::Invalid("content startup worker"))??,
         );
         let db = Metadata(sqlite::open(&root).await?);
-        let (head, work_owned, pins) = match db.load(owner_only).await {
+        let (generation, work_owned, pins) = match db.load(owner_only).await {
             Ok(state) => state,
             Err(error) => {
                 // Drain readers before the writer closes so a refused standalone
@@ -133,7 +132,6 @@ impl Disk {
         .await
         .map_err(|_| Error::Invalid("incomplete staging cleanup worker"))??;
         let disk = Arc::new(Self {
-            identity: head.identity,
             quota: Reservations::disk(root.to_path_buf(), capacity, 0),
             root,
             ram,
@@ -143,7 +141,7 @@ impl Disk {
             work_owned: AtomicBool::new(work_owned),
             ownership: Mutex::new(ownership),
         });
-        Ok((disk, head.generation, pins))
+        Ok((disk, generation, pins))
     }
     /// Power republication also flushes an object another writer published.
     fn sync_existing(&self, path: &FsPath) -> Result<()> {
@@ -646,11 +644,6 @@ impl FileObject {
     }
 }
 impl DiskStore {
-    /// Stable identity of this upper, retained across close, reopen and relocation.
-    pub fn identity(&self) -> [u8; 16] {
-        self.core.disk.as_ref().unwrap().identity
-    }
-
     pub fn durability(&self) -> Durability {
         self.core.disk.as_ref().unwrap().root.durability()
     }
