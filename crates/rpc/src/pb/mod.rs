@@ -156,15 +156,15 @@ mod id_pins {
         // AdmitCertificate distinguishes confirmed, pending, cooperative-only and settled-short receipts.
         // A grant refusal names the budget limit that did not fit, cache writes included,
         // and a stale nonce names the provider's proposal nonce high-water mark.
-        // CancelWork lets a channel's owner cancel accepted grant work.
-        assert_eq!(<Work as ServiceMarker>::SERVICE_ID, 0x25ef60f4);
+        // CancelWork lets a channel's owner cancel accepted work.
+        assert_eq!(<Work as ServiceMarker>::SERVICE_ID, 0xb0e312fa);
         assert_eq!(<Open as MethodMarker>::METHOD_ID, 0x93cb0b39);
         assert_eq!(<AgreeClose as MethodMarker>::METHOD_ID, 0xf2647db8);
         assert_eq!(<AcceptWork as MethodMarker>::METHOD_ID, 0x25a4f33b);
         assert_eq!(<GetStanding as MethodMarker>::METHOD_ID, 0x81a45feb);
         assert_eq!(<StreamResult as MethodMarker>::METHOD_ID, 0x7c559eed);
         assert_eq!(<AdmitCertificate as MethodMarker>::METHOD_ID, 0xa1316768);
-        assert_eq!(<CancelWork as MethodMarker>::METHOD_ID, 0xb9a0eda1);
+        assert_eq!(<CancelWork as MethodMarker>::METHOD_ID, 0x56bdabf4);
     }
 
     /// The handshake carrier is its own service, so its ids are its own.

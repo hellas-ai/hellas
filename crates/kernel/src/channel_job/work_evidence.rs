@@ -155,6 +155,8 @@ pub enum WorkResultOutcome {
     Finished,
     /// The invocation failed and is unpaid.
     Failed,
+    /// The payer stopped an invocation after dispatch.
+    Cancelled,
 }
 
 /// A provider's signed terminal commitment for one accepted job.
@@ -166,7 +168,7 @@ pub struct WorkResult {
     pub terminal_transcript_commitment: XetHash,
     /// Commitment to the normalized output.
     pub canonical_output_digest: XetHash,
-    /// Finished or failed.
+    /// The provider's terminal decision.
     pub outcome: WorkResultOutcome,
     /// Exact signed transcript bytes.
     pub transcript_content: WorkContentRef,
@@ -216,6 +218,7 @@ impl Encode for WorkResult {
         writer.write(&[match self.outcome {
             WorkResultOutcome::Finished => 0,
             WorkResultOutcome::Failed => 1,
+            WorkResultOutcome::Cancelled => 2,
         }]);
         self.transcript_content.id.encode_to(writer);
         self.transcript_content.bytes.encode_to(writer);
@@ -236,6 +239,7 @@ impl Decode for WorkResult {
             outcome: match decode_field::<u8>(buf, &mut offset)? {
                 0 => WorkResultOutcome::Finished,
                 1 => WorkResultOutcome::Failed,
+                2 => WorkResultOutcome::Cancelled,
                 tag => return Err(DecodeError::InvalidTag { tag }),
             },
             transcript_content: WorkContentRef {

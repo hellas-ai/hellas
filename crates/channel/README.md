@@ -151,9 +151,8 @@ recovered paid obligations wait for capacity. Grant execution and gateway tasks 
 joined at shutdown, including after a failed write. Provider and gateway
 shutdown return errors after cleanup, so callers must handle the result.
 
-A session serializes its jobs. After cancellation, resume the open job before
-admitting another. Compute step loops deliver one signed, chained event per
-step; Fetch currently returns a complete bounded response.
+A buyer signs `CancelWork` for one job on the current connection under the
+[paid cancellation rules](../../docs/paid-gateway.md#cancellation-and-recovery).
 
 Apple App Attest requires a provisioned, signed macOS host. The
 `apple-app-attest` assurance setting requires that provider root.

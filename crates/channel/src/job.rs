@@ -397,7 +397,8 @@ pub(crate) fn paid_admitted_result(
 /// Whether a verified result is paid for. The outcome classifier decides a
 /// Fetch exchange: it pays the fixed price when its row pays usage or a
 /// request fee, and nothing when the row pays zero, whatever the response
-/// status. A Compute result pays when it succeeded.
+/// status. A Compute result pays when it succeeded. A cancelled execution pays
+/// nothing here: only the reply to the buyer's `CancelWork` charges for one.
 fn payable(
     policy: &InvocationPolicy,
     facts: AdmissionFacts,
@@ -406,7 +407,11 @@ fn payable(
     use hellas_rpc::protocol::invocation::{
         CapacityDomain,
         fetch::{ending, http_events},
+        output::{FailureReason, Outcome},
     };
+    if output.outcome == Outcome::Failed(FailureReason::Cancelled) {
+        return false;
+    }
     if facts.capacity_domain == CapacityDomain::Gpu {
         return output.is_success();
     }

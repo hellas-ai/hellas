@@ -590,7 +590,7 @@ fn a_read_refused_by_a_closing_source_moves_with_its_subscription() {
 #[test]
 fn a_paid_open_at_height_two_succeeds_when_blocks_arrive() {
     run(|runtime| async move {
-        let mut case = paid_fixture_with(runtime, None, false, async |_, _, _, _| ()).await;
+        let mut case = paid_fixture_with(runtime, None, false, None, async |_, _, _, _| ()).await;
         // Seal only once setup has finished so height two is still fresh at open.
         case.devnet.seal().await;
         assert_eq!(case.devnet.height(), 2);

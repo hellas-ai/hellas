@@ -925,6 +925,21 @@ impl StreamVerifier {
     }
 }
 
+/// Whether the executor cut this transcript off because the job was cancelled.
+pub fn was_cancelled(events: &[OutputEventEnvelope]) -> bool {
+    events
+        .last()
+        .is_some_and(|event| matches!(failure_reason(event), Ok(FailureReason::Cancelled)))
+}
+
+fn failure_reason(event: &OutputEventEnvelope) -> Result<FailureReason, CanonicalDecodeError> {
+    domain_is(event.event().body().kind(), FAILURE)?;
+    bound(event.payload(), LARGEST_FAILURE.len())?;
+    let (domain, reason): (String, FailureReason) = decode_canonical_dag_cbor(event.payload())?;
+    domain_is(&domain, FAILURE)?;
+    Ok(reason)
+}
+
 /// Verify the expected provider, request, canonical event encoding, contiguous
 /// artifacts, all terminal lengths/digests, and the complete payload budget.
 pub fn verify(
@@ -975,10 +990,7 @@ pub fn verify(
                 if index + 1 != events.len() {
                     return Err(error("event after invocation failure"));
                 }
-                bound(event.payload(), LARGEST_FAILURE.len())?;
-                let (domain, reason): (String, FailureReason) =
-                    decode_canonical_dag_cbor(event.payload())?;
-                domain_is(&domain, FAILURE)?;
+                let reason = failure_reason(event)?;
                 return Ok(InvocationOutput {
                     outcome: Outcome::Failed(reason),
                     artifacts: artifacts.into_values().collect(),

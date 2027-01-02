@@ -665,17 +665,9 @@ async fn streamed_fetch_cannot_pay_without_a_complete_authenticated_terminal() {
                 client.client().await.unwrap().pay(id, now).await.is_err(),
                 "{fault} must not create payable evidence"
             );
-            assert_eq!(
-                client
-                    .client()
-                    .await
-                    .unwrap()
-                    .state()
-                    .job_by_id(id)
-                    .unwrap()
-                    .phase(),
-                JobPhase::Accepted
-            );
+            // Only a lost connection leaves the job open.
+            let buyer = client.client().await.unwrap();
+            assert_eq!(buyer.state().job_by_id(id).is_some(), fault == "status");
         }
         assert_no_bodies(client_dir.path());
     }

@@ -133,38 +133,64 @@ pub struct WorkAdmission(Authorization);
 
 #[derive(Debug)]
 enum Authorization {
-    Payment(hellas_auth::PublicKey),
+    Payment(hellas_auth::PublicKey, Cancellation),
     Reserved(AdmittedWork),
 }
 
 impl WorkAdmission {
+    /// Whether a buyer pays for the work, rather than a grant.
+    pub fn is_owed(&self) -> bool {
+        match &self.0 {
+            Authorization::Payment(..) => true,
+            Authorization::Reserved(work) => work.is_owed(),
+        }
+    }
+
     pub fn output_budget(&self, facts: AdmissionFacts) -> Result<OutputBudget, OutputError> {
-        let cache_charge: Option<fn(usize) -> usize> = match &self.0 {
-            Authorization::Reserved(work) if !work.is_owed() => Some(super::grant_event_bytes),
-            _ => None,
-        };
-        super::output_budget(facts, cache_charge)
+        let charge: fn(usize) -> usize = super::grant_event_bytes;
+        super::output_budget(facts, (!self.is_owed()).then_some(charge))
     }
 
     pub fn payment(caller: hellas_auth::PublicKey) -> Self {
-        Self(Authorization::Payment(caller))
+        Self(Authorization::Payment(caller, Cancellation::new()))
     }
 
     pub fn caller(&self) -> Option<hellas_auth::PublicKey> {
         match self.0 {
-            Authorization::Payment(caller) => Some(caller),
+            Authorization::Payment(caller, _) => Some(caller),
             Authorization::Reserved(_) => None,
         }
     }
     pub fn backend(&self) -> Option<Arc<ReservedExecution>> {
         match &self.0 {
             Authorization::Reserved(admitted) => admitted.permit.backend.clone(),
-            Authorization::Payment(_) => None,
+            Authorization::Payment(..) => None,
         }
     }
 
     pub fn reserved(permit: WorkPermit) -> Self {
-        Self(Authorization::Reserved(AdmittedWork::payment(permit)))
+        Self(Authorization::Reserved(AdmittedWork::payment(
+            permit,
+            Cancellation::new(),
+        )))
+    }
+
+    pub(super) fn cancellation(&self) -> &Cancellation {
+        match &self.0 {
+            Authorization::Payment(_, stop) => stop,
+            Authorization::Reserved(work) => &work.cancellation,
+        }
+    }
+
+    pub fn cancelled(&self) -> impl Future<Output = ()> + Send + '_ {
+        self.cancellation().cancelled()
+    }
+
+    pub(super) fn with_permit(self, permit: WorkPermit) -> Self {
+        Self(Authorization::Reserved(AdmittedWork::payment(
+            permit,
+            self.cancellation().clone(),
+        )))
     }
 
     pub fn grant(
@@ -175,9 +201,9 @@ impl WorkAdmission {
     ) -> Self {
         Self(Authorization::Reserved(AdmittedWork {
             permit,
+            cancellation,
             funding: Funding::Grant {
                 deadline,
-                cancellation,
                 dispatch: Box::pin(dispatch),
             },
         }))
@@ -191,7 +217,13 @@ impl WorkAdmission {
         payment: impl Future<Output = Result<WorkPermit, BackendFault>>,
     ) -> Result<AdmittedWork, BackendFault> {
         let admitted = match self.0 {
-            Authorization::Payment(_) => AdmittedWork::payment(payment.await?),
+            Authorization::Payment(_, cancellation) => {
+                let permit = tokio::select! {
+                    () = cancellation.cancelled() => return Err(AdmissionError::Cancelled.into()),
+                    permit = payment => permit?,
+                };
+                AdmittedWork::payment(permit, cancellation)
+            }
             Authorization::Reserved(admitted) => admitted,
         };
         if admitted.permit.domain != domain {
@@ -208,13 +240,13 @@ impl WorkAdmission {
 /// Only admitted work can be dispatched. Its permit cannot be detached.
 pub struct AdmittedWork {
     permit: WorkPermit,
+    cancellation: Cancellation,
     funding: Funding,
 }
 enum Funding {
     Payment,
     Grant {
         deadline: SystemTime,
-        cancellation: Cancellation,
         dispatch: Dispatch,
     },
 }
@@ -227,9 +259,10 @@ impl std::fmt::Debug for AdmittedWork {
     }
 }
 impl AdmittedWork {
-    pub fn payment(permit: WorkPermit) -> Self {
+    fn payment(permit: WorkPermit, cancellation: Cancellation) -> Self {
         Self {
             permit,
+            cancellation,
             funding: Funding::Payment,
         }
     }
@@ -245,22 +278,18 @@ impl AdmittedWork {
         }
     }
     pub fn cancelled(&self) -> impl Future<Output = ()> + Send + 'static {
-        let cancellation = match &self.funding {
-            Funding::Payment => None,
-            Funding::Grant { cancellation, .. } => Some(cancellation.clone()),
-        };
-        let stop = self.permit.stop.clone();
-        async move { cancelled(cancellation, stop).await }
+        cancelled(self.cancellation.clone(), self.permit.stop.clone())
     }
     /// Separate a grant's admission permit from its durable dispatch future so
     /// capacity can be released immediately if execution is ruled out while
     /// keeping sole ownership of an in-flight commit.
     pub fn prepare_dispatch(self, now: SystemTime) -> Result<PreparedDispatch, BackendFault> {
-        if self
-            .permit
-            .stop
-            .as_ref()
-            .is_some_and(Cancellation::is_cancelled)
+        if self.cancellation.is_cancelled()
+            || self
+                .permit
+                .stop
+                .as_ref()
+                .is_some_and(Cancellation::is_cancelled)
         {
             return Err(AdmissionError::Cancelled.into());
         }
@@ -268,16 +297,9 @@ impl AdmittedWork {
             Funding::Payment => Ok(PreparedDispatch::Immediate(RunningWork {
                 _permit: self.permit,
                 deadline: None,
-                cancellation: None,
+                cancellation: self.cancellation,
             })),
-            Funding::Grant {
-                deadline,
-                cancellation,
-                dispatch,
-            } => {
-                if cancellation.is_cancelled() {
-                    return Err(AdmissionError::Cancelled.into());
-                }
+            Funding::Grant { deadline, dispatch } => {
                 if now >= deadline {
                     return Err(AdmissionError::Deadline.into());
                 }
@@ -286,7 +308,7 @@ impl AdmittedWork {
                     permit: self.permit,
                     dispatch: GrantDispatch {
                         deadline,
-                        cancellation,
+                        cancellation: self.cancellation,
                         stop,
                         dispatch,
                     },
@@ -334,8 +356,7 @@ impl GrantDispatch {
         self.cancellation.clone()
     }
     pub fn cancelled(&self) -> impl Future<Output = ()> + Send + 'static {
-        let (authority, operator) = (Some(self.cancellation.clone()), self.stop.clone());
-        async move { cancelled(authority, operator).await }
+        cancelled(self.cancellation.clone(), self.stop.clone())
     }
     pub async fn commit(&mut self) -> Result<(), BackendFault> {
         (&mut self.dispatch).await
@@ -349,7 +370,7 @@ impl GrantDispatch {
         Ok(RunningWork {
             _permit: permit,
             deadline: Some(self.deadline),
-            cancellation: Some(self.cancellation),
+            cancellation: self.cancellation,
         })
     }
 }
@@ -359,22 +380,19 @@ impl GrantDispatch {
 pub struct RunningWork {
     _permit: WorkPermit,
     deadline: Option<SystemTime>,
-    cancellation: Option<Cancellation>,
+    cancellation: Cancellation,
 }
 impl RunningWork {
     pub fn deadline(&self) -> Option<SystemTime> {
         self.deadline
     }
     /// Wait for authority cancellation without releasing physical ownership.
-    /// Paid work retains its settlement duty and has no grant cancellation signal.
     pub async fn cancelled(&self) {
         cancelled(self.cancellation.clone(), self._permit.stop.clone()).await;
     }
     /// Check authority and operator cancellation without polling a future.
     pub fn is_cancelled(&self) -> bool {
-        self.cancellation
-            .as_ref()
-            .is_some_and(Cancellation::is_cancelled)
+        self.cancellation.is_cancelled()
             || self
                 ._permit
                 .stop
@@ -394,14 +412,13 @@ impl RunningWork {
     }
 }
 
-async fn cancelled(authority: Option<Cancellation>, operator: Option<Cancellation>) {
-    let wait = |cancellation: Option<Cancellation>| async move {
-        match cancellation {
-            Some(cancellation) => cancellation.cancelled().await,
-            None => std::future::pending().await,
+async fn cancelled(authority: Cancellation, operator: Option<Cancellation>) {
+    match operator {
+        Some(stop) => {
+            tokio::select! { () = authority.cancelled() => {}, () = stop.cancelled() => {} }
         }
-    };
-    tokio::select! { () = wait(authority) => {}, () = wait(operator) => {} }
+        None => authority.cancelled().await,
+    }
 }
 
 #[cfg(test)]

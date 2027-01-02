@@ -532,6 +532,11 @@ pub enum ChannelRecord {
         /// The transcript the result was derived from.
         transcript: bytes::Bytes,
     },
+    /// The provider stopped a dispatched job, or the payer received its own stop reply.
+    Cancelled {
+        work_id: Digest,
+        provider_signature: Sig,
+    },
     /// The provider is about to release the plaintext.
     PlaintextReleased {
         /// Job whose plaintext is being released.
@@ -612,6 +617,22 @@ pub struct JobState<F: Funding = PaymentFunding> {
     pub client_signature: F::Signature,
     pub stage: JobStage<F>,
     pub transcript: bytes::Bytes,
+}
+
+impl JobState {
+    pub(crate) fn cancelled_result(&self) -> WorkResult {
+        WorkResult {
+            work_id: self.work_id,
+            outcome: WorkResultOutcome::Cancelled,
+            terminal_transcript_commitment: Digest::from_bytes([0; 32]),
+            canonical_output_digest: Digest::from_bytes([0; 32]),
+            transcript_content: crate::model::work::work_content(ContentRef::for_bytes(&[])),
+            request_commitment: self.authorization.request_commitment,
+            environment_commitment: self.authorization.environment_commitment,
+            route_commitment: self.authorization.route_commitment,
+            contract_commitment: self.authorization.contract_commitment,
+        }
+    }
 }
 
 impl<F: Funding> JobState<F> {

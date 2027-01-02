@@ -4,10 +4,10 @@ use crate::daemon::Core;
 use hellas_auth::PublicKey;
 use hellas_channel::work::{
     Admitted, BackendFault, PaidProgress, WorkBackend,
-    admission::{AdmissionError, BackendKey, ReservedExecution, WorkAdmission, WorkPermit},
+    admission::{AdmissionError, BackendKey, ReservedExecution, WorkPermit},
 };
 use hellas_gateway::jobs::{Job, Origin, Outcome, Request};
-use hellas_rpc::OutputEventEnvelope;
+use hellas_rpc::{OutputEventEnvelope, protocol::invocation::output::was_cancelled};
 use std::sync::{Arc, Weak};
 
 #[derive(Clone)]
@@ -146,21 +146,19 @@ impl WorkBackend for IrohBackend {
             let key = BackendKey::of(input.invocation())?;
             let caller = input.admission().caller().ok_or(AdmissionError::Closed)?;
             let (job, inner) = self.admit(&key, caller, true)?;
-            // A payment already accepted is owed execution; it waits for its bounded worker.
-            let slot = inner
-                .slots
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|_| AdmissionError::Closed)?;
-            let permit = inner
-                .executor_handle()?
-                .reserve(&key)
-                .await?
-                .with_permit(slot)
-                .cancellable(job.cancellation());
-            let permit = permit.retaining(reserved(inner, job));
-            input.with_admission(WorkAdmission::reserved(permit))
+            let permit = tokio::select! {
+                () = input.admission().cancelled() => return Err(AdmissionError::Cancelled.into()),
+                () = job.cancelled() => return Err(AdmissionError::Cancelled.into()),
+                permit = async {
+                    let slot = inner.slots.clone().acquire_owned().await
+                        .map_err(|_| AdmissionError::Closed)?;
+                    inner.executor_handle()?.reserve(&key).await.map(|permit| permit.with_permit(slot))
+                } => permit?,
+            };
+            let permit = permit
+                .cancellable(job.cancellation())
+                .retaining(reserved(inner, job));
+            input.with_permit(permit)
         };
         let selected = input.admission().backend().ok_or(AdmissionError::Closed)?;
         (selected.execute)(input, progress).await
@@ -173,27 +171,32 @@ fn reserved(inner: Arc<Backend>, job: Arc<Job>) -> Arc<ReservedExecution> {
             let selected = selected.clone();
             Box::pin(async move {
                 let (inner, job) = &*selected;
+                let owed = input.admission().is_owed();
                 job.running(&inner.id);
                 job.accepted();
                 let result = inner
                     .executor_handle()?
                     .execute_stream(input, progress)
                     .await;
-                if job.is_cancelled() {
-                    job.stopped();
-                } else {
-                    job.finish(
-                        if result.as_ref().is_ok_and(|events| {
-                            events.last().is_some_and(|event| {
-                                event.event().body().kind()
-                                    == hellas_rpc::protocol::invocation::output::TERMINAL
-                            })
-                        }) {
-                            Outcome::Completed
-                        } else {
-                            Outcome::Failed
-                        },
-                    );
+                job.finish(
+                    if result.as_ref().is_ok_and(|events| {
+                        events.last().is_some_and(|event| {
+                            event.event().body().kind()
+                                == hellas_rpc::protocol::invocation::output::TERMINAL
+                        })
+                    }) {
+                        Outcome::Completed
+                    } else {
+                        Outcome::Failed
+                    },
+                );
+                // The buyer pays for its own cancellation only, also when both
+                // stopped the job.
+                if owed
+                    && job.is_cancelled()
+                    && result.as_ref().is_ok_and(|events| was_cancelled(events))
+                {
+                    return Err(AdmissionError::Cancelled.into());
                 }
                 result
             })

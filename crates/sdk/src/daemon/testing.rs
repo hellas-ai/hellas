@@ -74,23 +74,8 @@ pub(crate) async fn accepted_job(
     delivery
 }
 
-/// Stop the payer after acceptance.
-pub async fn interrupt_job(
-    gateway: &crate::ExecutorGateway,
-    route: &str,
-    job: &crate::job::Job,
-    signer: &hellas_auth::ProducerSigningKey,
-) {
-    let crate::BackendState::Paid(paid) = &gateway.backend(route).unwrap().state else {
-        panic!()
-    };
-    let session = paid.session.lock().unwrap().clone().unwrap();
-    let channel = session.managed_channel().unwrap();
-    let _turn = channel.proposals.lock().await;
-    accepted_job(&session, job, signer).await;
-}
-
-/// Keep a verified delivery in flight until the simulated crash.
+/// Collects one job's answer and does not pay. Nothing else pays for it while
+/// the returned value is held.
 pub async fn hold_verified_job(
     gateway: &crate::ExecutorGateway,
     route: &str,
@@ -106,7 +91,7 @@ pub async fn hold_verified_job(
     let delivery = accepted_job(&session, job, signer).await;
     let held = channel.carry(delivery.work_id).unwrap();
     drop(turn);
-    assert!(delivery.collect(None, None, None).await.unwrap().payable);
+    assert!(delivery.collect(None, None).await.unwrap().payable);
     held
 }
 

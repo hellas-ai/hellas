@@ -49,8 +49,8 @@ impl<I> Admitted<I> {
         }
     }
 
-    pub fn with_admission(mut self, admission: WorkAdmission) -> Self {
-        self.admission = admission;
+    pub fn with_permit(mut self, permit: WorkPermit) -> Self {
+        self.admission = self.admission.with_permit(permit);
         self
     }
 

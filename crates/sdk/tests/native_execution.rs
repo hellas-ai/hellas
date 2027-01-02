@@ -519,7 +519,7 @@ async fn start_provider(
     PausedFetch,
     hellas_store::content::DiskStore,
 ) {
-    start_provider_for(root, config, identity, None, None).await
+    start_provider_for(root, config, identity, None, None, None).await
 }
 
 async fn start_provider_for(
@@ -528,6 +528,7 @@ async fn start_provider_for(
     identity: &NodeIdentity,
     http: Option<hellas_sdk::daemon_config::Backend>,
     endpoint: Option<iroh::Endpoint>,
+    active: Option<usize>,
 ) -> (
     hellas_sdk::daemon::testing::Daemon,
     PausedFetch,
@@ -556,7 +557,7 @@ async fn start_provider_for(
     let mut executor = hellas_executor::ExecutorSpawnConfig::new(signer.clone(), Some(route));
     let backend = upstream(http.as_ref());
     let max_in_flight = backend.max_in_flight;
-    executor.fetch_max_in_flight = max_in_flight.get();
+    executor.fetch_max_in_flight = active.unwrap_or(max_in_flight.get());
     executor.fetch_queue_capacity = 1;
     let execution = hellas_executor::Executor::spawn_configured(
         executor,
@@ -674,6 +675,8 @@ struct PausedFetch {
     fail: Arc<std::sync::atomic::AtomicBool>,
     started: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
+    // The next stream stops after its first body chunk. Dropping it closes this sender.
+    hold_body: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
 }
 impl HttpTransport for PausedFetch {
     fn run(&self, request: CheckedHttpRequest) -> hellas_executor::FetchProviderFuture<'_> {
@@ -689,6 +692,17 @@ impl HttpTransport for PausedFetch {
                 self.started.notify_one();
                 self.release.notified().await;
             }
+            use futures::StreamExt as _;
+            let hold = self.hold_body.lock().unwrap().take();
+            let body = futures::stream::iter([Ok(b"paid-output".to_vec())]).chain(
+                futures::stream::poll_fn(move |_| {
+                    if hold.is_some() {
+                        std::task::Poll::Pending
+                    } else {
+                        std::task::Poll::Ready(None)
+                    }
+                }),
+            );
             Ok(hellas_executor::FetchProviderResponse {
                 head: hellas_executor::HttpResponseHead {
                     framing: hellas_rpc::output::HttpFraming::Length,
@@ -696,7 +710,7 @@ impl HttpTransport for PausedFetch {
                     status: 200,
                     headers: vec![],
                 },
-                stream: Box::pin(futures::stream::iter([Ok(b"paid-output".to_vec())])),
+                stream: Box::pin(body),
             })
         })
     }
@@ -1163,6 +1177,7 @@ async fn paid_fixture_for(
         runtime,
         http,
         true,
+        None,
         async move |options, endpoint, owner, approvals| {
             Box::pin(check_other_enrollment_refused(
                 options,
@@ -1207,6 +1222,7 @@ async fn paid_fixture_with<Q>(
     runtime: commonware_runtime::tokio::Context,
     http: Option<hellas_sdk::daemon_config::Backend>,
     heartbeat: bool,
+    active: Option<usize>,
     discover: impl AsyncFnOnce(
         &PaidWorkOptions,
         &iroh::Endpoint,
@@ -1283,8 +1299,15 @@ async fn paid_fixture_with<Q>(
     drop(store);
     let config = work_config(&devnet, root.path().join("provider-chain"));
     let relays = remote::Relays::start(&devnet).await;
-    let (provider, upstream, provider_content) =
-        start_provider_for(root.path(), config.clone(), &identity, http.clone(), None).await;
+    let (provider, upstream, provider_content) = start_provider_for(
+        root.path(),
+        config.clone(),
+        &identity,
+        http.clone(),
+        None,
+        active,
+    )
+    .await;
     let authority = provider.administration().unwrap().node();
     let caller = hellas_authority::test_support::session(&authority, &secret).await;
     let command = || hellas_authority::model::grant::admin::WorkControlCommand::SetPaidPolicy {

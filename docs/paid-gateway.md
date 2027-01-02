@@ -375,20 +375,30 @@ side's missed-turn penalty. A halt leaves the deadline at the same height.
 Losing validator connectivity while blocks continue can cost the watcher its
 turn.
 
+### Cancellation and recovery
+
 Keep the gateway's and the provider's homes across service restarts,
 including when the operating system's store is ephemeral. At route startup
 and when a request fails, the daemon takes up the jobs nobody waits for any more
-and keeps trying in the background, on full channels too. A channel can
-have only one unanswered proposal. Before the next one, the gateway asks for its
-answer, and it does not start a job that the provider had not accepted.
-Recovery can resume retained Compute jobs and re-send payment certificates.
-Fetch channels keep no bodies. A verified delivery recorded before a crash is
-paid from its retained evidence, even when the payload is gone. Recovery
-skips work with neither a payload nor a verified delivery. A proposal whose
-input is gone expires at its acceptance deadline, unfinished accepted work at
-its terminal deadline and work with a result at its payment deadline. Disconnecting an
-HTTP client stops a request that no provider has accepted. After acceptance,
-collection and payment continue despite disconnects.
+and keeps trying in the background, on full channels too. A channel has one
+unanswered proposal at most. Before the next one the gateway asks for its answer,
+and it does not start a job that the provider had not accepted.
+
+A disconnect stops work that no provider has accepted. After acceptance the
+gateway asks the provider to cancel. Ctrl-C does the same for a command. A queued job
+costs nothing. Once the worker takes the job, a buyer cancellation costs the
+full fixed price, even before the first output or usage report. A job that the
+provider failed or stopped itself costs nothing, and so does one whose answer
+breaks the rules. If completion won, the buyer checks the output and applies the
+usual payment rule.
+
+After a restart, the gateway sends missing payments and pays verified results.
+It cancels other accepted jobs, including Compute. Fetch keeps no bodies.
+The buyer can verify the reply to its own cancellation without a body. An
+unseen completion it can no longer verify stays unpaid. A proposal whose input
+is gone expires at its acceptance deadline, unfinished accepted work at its
+terminal deadline and work with a result at its payment deadline.
+
 Each backend bounds its running requests with `max_in_flight`. When every
 eligible backend is full, [requests wait](http-gateway.md#routing-and-sessions)
 before anything is proposed. SIGTERM and wrapped-command failures drain

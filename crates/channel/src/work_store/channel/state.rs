@@ -62,6 +62,9 @@ impl Channel<PaymentFunding> {
                 field: "result work_id",
             });
         }
+        if result.outcome == WorkResultOutcome::Cancelled && transcript.is_empty() {
+            return Ok(());
+        }
         let decoded;
         let input = match supplied {
             Some(input) => input,
@@ -580,6 +583,24 @@ impl Channel<PaymentFunding> {
                 supplied,
                 verifier,
             ),
+            ChannelRecord::Cancelled {
+                work_id,
+                provider_signature,
+            } => {
+                let job = self.book.open_job(*work_id, "recording cancellation")?;
+                let applied = self.apply_result(
+                    *work_id,
+                    (&job.cancelled_result(), *provider_signature),
+                    &bytes::Bytes::new(),
+                    None,
+                    verifier,
+                )?;
+                if job.authorization.worker == self.side {
+                    Ok(applied)
+                } else {
+                    self.book.mark_verified(*work_id)
+                }
+            }
             ChannelRecord::PlaintextReleased { work_id } => self.apply_plaintext(*work_id),
             ChannelRecord::ResultWitnessed { signed } => {
                 self.apply_result_witness(*signed, verifier)
@@ -1501,7 +1522,10 @@ impl Channel<PaymentFunding> {
         self.pending().is_some()
             && self.edge_consumed().is_none()
             && job.authorization().worker == self.side
-            && job.phase() == JobPhase::Delivered
+            && (job.phase() == JobPhase::Delivered
+                || job
+                    .result()
+                    .is_some_and(|(r, _)| r.outcome == WorkResultOutcome::Cancelled))
     }
 
     /// The local unpaid-release terminal for a job whose payment deadline a timely
@@ -1519,7 +1543,7 @@ impl Channel<PaymentFunding> {
         let (result, _) = &*answer.result;
         (self.side == job.authorization.worker
             && !self.is_closing()
-            && result.outcome == WorkResultOutcome::Finished
+            && result.outcome != WorkResultOutcome::Failed
             && !result.violates(&job.authorization))
         .then_some(TerminalOutcome::ReleasedUnpaid {
             payer: job.authorization.worker.other(),
@@ -1654,8 +1678,7 @@ impl Channel<PaymentFunding> {
         certificate_signature: Sig,
         verifier: &V,
     ) -> Result<(), ChannelStateError> {
-        // A provider credits only output it released. A client must durably
-        // verify the complete signed invocation result before issuing payment.
+        // Cancellation releases no output. The payer still verifies the signed reply.
         if job.authorization.worker.other() == self.side && self.signatures_frozen() {
             return Err(ChannelStateError::Closing {
                 step: "certifying a job",
@@ -1664,6 +1687,11 @@ impl Channel<PaymentFunding> {
         let answer = match (self.job_role(job.authorization.worker), &job.stage) {
             (Role::Provider, JobStage::Delivered(answer))
             | (Role::Client, JobStage::Verified(answer)) => answer,
+            (Role::Provider, JobStage::Ready(answer))
+                if answer.result.0.outcome == WorkResultOutcome::Cancelled =>
+            {
+                answer
+            }
             _ => return Err(job.wrong_phase("crediting a payment")),
         };
 

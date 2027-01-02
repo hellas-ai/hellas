@@ -354,11 +354,10 @@ time, the gateway collects the job until its delivery ends. Losing the shared Wo
 jobs on it, including CLI jobs. Dropping one HTTP request leaves other jobs
 on the connection alone. Once the seller hands the terminal to the stream
 and its last writer closes, the seller can discard the grant response body
-even if the client missed it. For paid jobs the daemon retains collection and
-settlement obligations, and cancellation only stops delivery. Shutdown
-drains these obligations. Fetch payloads held
-only in memory cannot be reconstructed after restart; retained signatures and
-payment evidence still support recovery without replaying the request.
+even if the client missed it.
+
+For accepted paid work, a disconnect or `CancelJob` sends `Work/CancelWork`
+under the [paid cancellation rules](paid-gateway.md#cancellation-and-recovery).
 
 A grant or paid seller that names wire formats serves every text API through
 one translated route: the gateway encodes the request in the seller's own

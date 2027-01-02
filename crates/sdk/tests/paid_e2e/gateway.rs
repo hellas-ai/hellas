@@ -1,5 +1,5 @@
 use super::*;
-use futures::TryStreamExt as _;
+use futures::{StreamExt as _, TryStreamExt as _};
 use hellas_gateway::{WorkEvent, WorkExecutionBackend as _};
 use hellas_sdk::paid_client::{SessionFundingOptions, SessionOpenMode};
 
@@ -115,6 +115,10 @@ fn fetch(
     gateway: &hellas_sdk::ExecutorGateway,
 ) -> impl Future<Output = Result<Vec<WorkEvent<OutputEvent>>, hellas_gateway::WorkGatewayError>> + use<>
 {
+    request(gateway).try_collect()
+}
+
+fn request(gateway: &hellas_sdk::ExecutorGateway) -> hellas_gateway::WorkFetchStream {
     gateway
         .fetch(
             "test",
@@ -133,7 +137,143 @@ fn fetch(
             },
         )
         .unwrap()
-        .try_collect::<Vec<_>>()
+}
+
+fn buyer_route(options: &PaidWorkOptions) -> hellas_sdk::daemon_config::Document {
+    serde_json::from_value(serde_json::json!({
+        "backends": {"test": {"kind": "paid", "max_in_flight": 1, "max_price": PRICE,
+            "provider": options.provider.to_string(), "addresses": options.provider_addrs,
+            "acceptance": {"max_deposit": CLIENT_DEPOSIT, "min_response_wait_ms": 1}}}
+    }))
+    .unwrap()
+}
+
+#[test]
+fn disconnect_pays_for_a_started_fetch_and_frees_the_only_worker() {
+    run(|runtime| Box::pin(cancel_fetch(runtime, false)));
+}
+
+#[test]
+fn restart_cancels_a_bodyless_fetch_and_pays_once() {
+    run(|runtime| Box::pin(cancel_fetch(runtime, true)));
+}
+
+async fn cancel_fetch(runtime: commonware_runtime::tokio::Context, restart: bool) {
+    use hellas_channel::work_store::channel::purchase::PurchaseState;
+    use hellas_rpc::output::{AdaptorEvent, HttpResponseEvent};
+    let mut case = paid_fixture_with(
+        runtime,
+        None,
+        true,
+        Some(1),
+        async |options, endpoint, _, _| {
+            hellas_sdk::paid_client::request_paid_quote(
+                options,
+                endpoint,
+                &client_settlement(),
+                FRIEND.principal(),
+                None,
+            )
+            .await
+            .unwrap()
+        },
+    )
+    .await;
+    let options = if restart {
+        let options = payer_daemon_options(&case).await;
+        case.endpoint.close().await;
+        case.endpoint = hellas_sdk::daemon::testing::payer_endpoint(&options).await;
+        Some(options)
+    } else {
+        None
+    };
+    let gateway = gateway(&case);
+    let (hold, mut stopped) = tokio::sync::oneshot::channel();
+    *case.upstream.hold_body.lock().unwrap() = Some(hold);
+    let mut stream = request(&gateway);
+    include_submissions(&mut case.devnet, async {
+        while let Some(event) = stream.next().await {
+            if matches!(
+                event.unwrap(),
+                WorkEvent::Output(OutputEvent::Adaptor(AdaptorEvent::Http(
+                    HttpResponseEvent::Body { .. }
+                )))
+            ) {
+                return;
+            }
+        }
+        panic!("no streamed body");
+    })
+    .await;
+    let [opened]: [_; 1] = openings(&case.options).await.try_into().unwrap();
+    let channel = opened.descriptor().channel();
+    let setups = case.options.config.setups(hellas_kernel::Side::A);
+    let purchase = async |nonce| {
+        setups
+            .bought(opened.setup_id(), nonce)
+            .await
+            .unwrap()
+            .unwrap()
+            .state
+    };
+    let completed = async |nonce| {
+        loop {
+            let state = purchase(nonce).await;
+            if state != PurchaseState::Accepted {
+                return state;
+            }
+            case.options
+                .context
+                .sleep(hellas_channel::work::OBSERVATION_SETUP_POLL)
+                .await;
+        }
+    };
+    if let Some(options) = options {
+        // Lose the transport with the consumer still listening. No Stop is sent.
+        case.endpoint.close().await;
+        assert!(stream.try_collect::<Vec<_>>().await.is_err());
+        gateway.drain().await.unwrap();
+        drop(gateway);
+        drop(case.owner);
+        assert!(matches!(
+            stopped.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(purchase(1).await, PurchaseState::Accepted);
+        let core = hellas_sdk::daemon::Core::open(options, buyer_route(&case.options))
+            .await
+            .unwrap();
+        assert!(!core.execution().backends()[0].down);
+        stopped.await.unwrap_err();
+        assert_eq!(completed(1).await, PurchaseState::Paid);
+        // The next payment leaves only after the provider has this one.
+        fetch(&core.execution()).await.unwrap();
+        core.shutdown().await.unwrap();
+    } else {
+        // The only worker is busy. The second accepted job must stop in the queue.
+        let mut queued = request(&gateway);
+        assert!(matches!(
+            queued.next().await.unwrap().unwrap(),
+            WorkEvent::Accepted(_)
+        ));
+        drop(queued);
+        assert_eq!(completed(2).await, PurchaseState::Unpaid);
+        assert_eq!(case.upstream.calls(), 1);
+        drop(stream);
+        stopped.await.unwrap_err();
+        assert_eq!(completed(1).await, PurchaseState::Paid);
+        fetch(&gateway).await.unwrap();
+        assert_eq!(purchase(3).await, PurchaseState::Paid);
+        gateway.drain().await.unwrap();
+        case.endpoint.close().await;
+    }
+    assert_eq!(case.upstream.calls(), 2);
+    assert!(case.provider.close_channel(channel.id()).await);
+    let closed = wait_for_channel(&mut case.devnet, channel.edge(), |s| s.record().is_some()).await;
+    assert_eq!(closed.record().unwrap().lanes[0], 2 * PRICE);
+    case.provider.shutdown().await.unwrap();
+    case.relays.shutdown().await;
+    case.devnet.shutdown().await;
 }
 
 #[test]
@@ -225,7 +365,7 @@ async fn turnover(runtime: commonware_runtime::tokio::Context, cap: bool) {
         }
     };
     use hellas_channel::work_store::channel::purchase::PurchaseState;
-    use hellas_sdk::daemon::testing::{hold_verified_job, interrupt_job};
+    use hellas_sdk::daemon::testing::hold_verified_job;
 
     let jobs = if cap { terms.side[0].cap / PRICE } else { 2 };
     let job = hellas_sdk::job::Job::fetch(
@@ -260,9 +400,9 @@ async fn turnover(runtime: commonware_runtime::tokio::Context, cap: bool) {
     }
     case.upstream.pause.store(false, SeqCst);
     let unpaid = if cap {
-        // Leave one accepted job on A. The next request takes it up, and both
-        // finish while the first job waits.
-        interrupt_job(&gateway, "test", &job, &signer).await;
+        // Leave one answer on A unpaid. The next request pays for it while the
+        // first job waits.
+        drop(hold_verified_job(&gateway, "test", &job, &signer).await);
         fetch(&gateway).await.unwrap();
         for nonce in jobs - 2..jobs {
             while setups
@@ -346,12 +486,7 @@ async fn turnover(runtime: commonware_runtime::tokio::Context, cap: bool) {
                 .state,
             PurchaseState::Accepted
         );
-        let document = serde_json::from_value(serde_json::json!({
-            "backends": {"buyer": {"kind": "paid", "max_in_flight": 1, "max_price": PRICE,
-                "provider": case.options.provider.to_string(), "addresses": case.options.provider_addrs,
-                "acceptance": {"max_deposit": CLIENT_DEPOSIT, "min_response_wait_ms": 1}}}
-        }))
-        .unwrap();
+        let document = buyer_route(&case.options);
         let core = hellas_sdk::daemon::Core::open(options.unwrap(), document)
             .await
             .unwrap();

@@ -124,15 +124,6 @@ pub(super) async fn serve_channel(
 
 #[tokio::test]
 async fn paid_jobs_collect_concurrently_and_pay_in_completion_order() {
-    paid_concurrency(false).await;
-}
-
-#[tokio::test]
-async fn cancelling_delivery_keeps_paid_work_and_credit_accounting() {
-    paid_concurrency(true).await;
-}
-
-async fn paid_concurrency(cancel: bool) {
     async {
         let fixture = PaidFixture::new();
         let (mut client, provider) = fixture.services().await;
@@ -185,10 +176,7 @@ async fn paid_concurrency(cancel: bool) {
         )
         .unwrap();
         let key = ProducerSigningKey::from_secret_bytes([1; 32]).unwrap();
-        let jobs = crate::test_support::jobs();
-        let mut request_jobs = Vec::new();
         let mut tasks = Vec::new();
-        let mut streams = Vec::new();
         for index in 0..2 {
             let mut delivery = session
                 .lock()
@@ -197,31 +185,13 @@ async fn paid_concurrency(cancel: bool) {
                 .await
                 .unwrap();
             delivery.propose(&job).await.unwrap();
-            let request_job = crate::test_support::request_job(&jobs);
-            request_jobs.push(request_job.clone());
-            let (requester, mut stream) = crate::gateway_work::Requester::<
-                OutputEvent,
-                hellas_gateway::WorkGatewayError,
-            >::new(request_job);
             tasks.push(tokio::spawn({
                 let session = session.clone();
                 async move {
-                    let result = delivery
-                        .collect(
-                            Some(&requester.progress()),
-                            Some(&requester.accepted()),
-                            None,
-                        )
-                        .await
-                        .unwrap();
+                    let result = delivery.collect(None, None).await.unwrap();
                     session.lock().await.pay(result).await.unwrap()
                 }
             }));
-            assert!(matches!(
-                stream.next().await.unwrap().unwrap(),
-                hellas_gateway::WorkEvent::Accepted(_)
-            ));
-            streams.push(stream);
             assert_eq!(starts.recv().await.unwrap(), index);
         }
         session
@@ -246,13 +216,6 @@ async fn paid_concurrency(cancel: bool) {
             })
             .await
             .unwrap();
-        // Cancellation and disconnect both leave collection and settlement owned.
-        let mut first_stream = streams.remove(0);
-        if cancel {
-            assert!(jobs.cancel(request_jobs[0].id()));
-            assert!(first_stream.next().await.is_none());
-        }
-        drop(first_stream);
         gates[1].add_permits(1);
         let second = tasks.pop().unwrap().await.unwrap();
         assert_eq!(second.credited_cumulative, PRICE);
@@ -272,7 +235,7 @@ async fn paid_concurrency(cancel: bool) {
         assert_eq!(starts.recv().await.unwrap(), 2);
         gates[2].add_permits(1);
         assert!(matches!(
-            delivery.collect(None, None, None).await,
+            delivery.collect(None, None).await,
             Err(PaidClientError::InvocationFailed { .. })
         ));
         session
@@ -322,7 +285,7 @@ async fn funded_capacity_refuses_before_signing_or_consuming_a_nonce() {
         .with_state(|state| state.channel().payment_terms().side[state.side().index()].cap / PRICE)
         .await
         .unwrap();
-    let content = empty_content();
+    let content = hellas_channel::test_support::channel::program_content().await;
     for nonce in 1..=limit {
         client.propose(&fixture.proposal(), &content).await.unwrap();
         let id = client

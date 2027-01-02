@@ -190,6 +190,7 @@ async fn checked_services_audit_reads_and_final_refusals_without_request_content
     // A cancellation names its decision too; with no job on the caller's
     // channel, there is nothing the caller owns to cancel.
     work.cancel(&CancelWorkRequest {
+        client_signature: Vec::new(),
         route: Some(WorkRoute::grant(authorization.channel_id.0)),
         work_id: vec![9; 32],
     })
