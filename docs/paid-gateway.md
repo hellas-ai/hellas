@@ -343,9 +343,8 @@ gateway.
 
 The provider reserves delivery credit before streaming signed output prefixes.
 The gateway verifies each prefix as it arrives, then authenticates and records
-the complete result and obtains the provider's durable payment acknowledgement
-before reporting completion. One open subscription replaces repeated result
-polls. Payment is an accumulating channel certificate. A paid Fetch result is
+the complete result before reporting completion, and then pays for it. One open
+subscription replaces repeated result polls. Payment is an accumulating channel certificate. A paid Fetch result is
 payable when its row in the outcome table (`crates/fetch/src/outcome.md`) pays
 usage or a request fee; it then pays the job's fixed price. A row that pays
 zero (a credential refusal, a 429, a 5xx, an exhausted account) retires the
@@ -358,9 +357,10 @@ use local credit checks, signatures and database commits. Channels settle throug
 the existing close protocol; nothing refills them automatically.
 
 Each channel observes finalized history independently of its requests. Jobs
-on the same channel collect output concurrently and pay one at a time.
-Proposals and payment exchanges take turns on that channel. Each job stays
-on the channel where it was proposed, including after an HTTP disconnect.
+on the same channel collect output concurrently.
+Proposals take turns on a channel, and so do payments. A payment or a result
+that gets lost on the way is sent or fetched again until the provider answers.
+Each job stays on the channel where it was proposed, including after an HTTP disconnect.
 An HTTP response that stays open after an application completion event holds
 its job until EOF. The generic HTTP route preserves those trailing bytes.
 Applying a close and crediting a certificate use the same short channel lock.
@@ -379,16 +379,16 @@ Keep the gateway's and the provider's homes across service restarts,
 including when the operating system's store is ephemeral. At route startup
 and when a request fails, the daemon takes up the jobs nobody waits for any more
 and keeps trying in the background, on full channels too. A channel can
-have only one unanswered proposal. The next request waits for that answer
-and can proceed while the old job runs.
+have only one unanswered proposal. Before the next one, the gateway asks for its
+answer, and it does not start a job that the provider had not accepted.
 Recovery can resume retained Compute jobs and re-send payment certificates.
 Fetch channels keep no bodies. A verified delivery recorded before a crash is
 paid from its retained evidence, even when the payload is gone. Recovery
 skips work with neither a payload nor a verified delivery. A proposal whose
 input is gone expires at its acceptance deadline, unfinished accepted work at
 its terminal deadline and work with a result at its payment deadline. Disconnecting an
-HTTP client cancels work that has not yet been proposed. Once a signed proposal
-may have reached a provider, collection and payment continue despite disconnects.
+HTTP client stops a request that no provider has accepted. After acceptance,
+collection and payment continue despite disconnects.
 Each backend bounds its running requests with `max_in_flight`. When every
 eligible backend is full, [requests wait](http-gateway.md#routing-and-sessions)
 before anything is proposed. SIGTERM and wrapped-command failures drain

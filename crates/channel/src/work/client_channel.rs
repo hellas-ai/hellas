@@ -53,7 +53,6 @@ impl ClientService {
             hellas_store::content::LocalStore,
             hellas_store::content::Scope,
         ),
-        proposed: Option<Arc<AtomicBool>>,
     ) -> Result<AcceptWorkRequest, ProposeError> {
         let mut endpoint = self.worker.endpoint.settled_owned().await?;
         let cancellation = admission::Cancellation::new();
@@ -63,7 +62,7 @@ impl ClientService {
         let now = self.worker.context.current();
         let result = tokio::spawn(async move {
             endpoint
-                .propose_owned(&proposal, &content, &cancellation, proposed.as_deref(), now)
+                .propose_owned(&proposal, &content, &cancellation, now)
                 .await
         })
         .await
@@ -318,7 +317,6 @@ mod proposal_tests {
                     prepared_input: input,
                 },
                 &source,
-                None,
             )
             .await
             .unwrap_err();
@@ -343,7 +341,6 @@ mod proposal_tests {
                     prepared_input: fixture::bundle(2),
                 },
                 &source,
-                None,
             )
             .await
             .unwrap();
@@ -392,7 +389,7 @@ mod proposal_tests {
         let proposal = JobProposal {
             prepared_input: fixture::bundle(1),
         };
-        let mut request = Box::pin(client.propose(&proposal, &source, None));
+        let mut request = Box::pin(client.propose(&proposal, &source));
         assert!(futures::poll!(request.as_mut()).is_pending());
         drop(request);
         let mut observed = Box::pin(observer.with_state(|state| state.jobs().count()));
@@ -412,7 +409,6 @@ mod proposal_tests {
                     prepared_input: fixture::bundle(2),
                 },
                 &source,
-                None,
             )
             .await
             .unwrap();

@@ -158,7 +158,6 @@ async fn run_one_paid_job(opened: &mut Opened) -> u64 {
         &proposal,
         &hellas_channel::test_support::channel::program_content().await,
         &Default::default(),
-        None,
     )
     .await
     .expect("the provider accepts the proposed job");

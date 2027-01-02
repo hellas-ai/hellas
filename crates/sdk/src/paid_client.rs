@@ -38,7 +38,7 @@ use hellas_channel::model::setup::{ProviderChannelPolicy, WorkChannelDescriptor}
 use hellas_channel::model::work::{WorkResultOutcome, work_content};
 use hellas_channel::work::{
     ChannelObserver, ClientChannel as _, ClientService, DeliverError, JobProposal, PaidEndpoint,
-    PaymentError, ProposeError, propose_work, resume_work_proposal,
+    PaymentError, ProposeError, look_up_acceptance, propose_work, resume_work_proposal,
 };
 use hellas_channel::work_handshake::SetupExchangeError;
 use hellas_channel::work_open::{FinalizedSetup, SetupAdvance, SetupQuery};
@@ -334,7 +334,7 @@ pub struct PaidWorkResult {
     pub input: hellas_rpc::InputCommitment,
 }
 
-/// A funded channel. Its owner serializes proposal and payment exchanges;
+/// A funded channel. Its owner sends one proposal and one payment at a time;
 /// accepted jobs collect concurrently through the shared channel.
 pub struct PaidWorkSession {
     provider_assurance: hellas_rpc::Assurance,
@@ -995,11 +995,11 @@ impl PaidWorkSession {
         Ok(true)
     }
 
-    pub(crate) async fn propose_job(
+    /// Signs a proposal for `job` and does not send it.
+    pub(crate) async fn sign_job(
         &self,
         job: &crate::job::Job,
         signer: &hellas_auth::ProducerSigningKey,
-        proposed: &Arc<AtomicBool>,
         purchase: Option<&mut crate::transact::Purchase>,
     ) -> std::result::Result<PaidDelivery, crate::transact::TransactError> {
         let quoted = self.descriptor.fixed_price();
@@ -1020,15 +1020,55 @@ impl PaidWorkSession {
             )?;
         }
         self.check_prepared(&prepared)?;
-        Ok(propose_paid_job(
+        let mut client = self.client.clone();
+        let ready = fresh_readiness(&self.args, &client).await?;
+        // An unreachable provider leaves nothing signed.
+        self.dialer.work().await.map_err(PaidClientError::from)?;
+        let proposal = JobProposal {
+            prepared_input: prepared,
+        };
+        client
+            .propose(&proposal, &job.content())
+            .await
+            .map_err(PaidClientError::from)?;
+        let work_id = client
+            .with_state(|state| state.job_book().pending_proposal())
+            .await
+            .map_err(PaidClientError::from)?
+            .ok_or(PaidClientError::MissingState("signed proposal"))?;
+        Ok(PaidDelivery::new(
             self,
-            prepared,
-            &job.content(),
-            JobLookup::New,
-            Some(proposed),
-            job.source_hints(),
-        )
-        .await?)
+            ready,
+            work_id,
+            proposal.prepared_input,
+        ))
+    }
+
+    /// Whether the provider accepted `work`. Asks it when its answer is missing.
+    pub(crate) async fn has_accepted(&self, work: Digest) -> Result<bool> {
+        self.answer_pending().await?;
+        self.with_state(|state| {
+            state
+                .job_by_id(work)
+                .is_some_and(|job| job.phase() != JobPhase::HalfSigned)
+        })
+        .await
+    }
+
+    /// Whether sending a refused or unanswered proposal again can still lead to
+    /// a job that this buyer can pay for.
+    pub(crate) async fn takes_proposal(&self, work: Digest) -> Result<bool> {
+        let open = self
+            .with_state(|state| {
+                let job = state.job_by_id(work)?;
+                let until = state.channel().deadlines(job.authorization()).ok()?;
+                Some(state.cursor().0 <= until.acceptance.get())
+            })
+            .await?;
+        let unpayable = self
+            .managed_channel()
+            .is_some_and(|channel| channel.unpayable.load(Ordering::Relaxed));
+        Ok(open == Some(true) && !unpayable)
     }
 
     fn check_prepared(&self, prepared: &PreparedInvocation) -> Result<()> {
@@ -1060,10 +1100,10 @@ impl PaidWorkSession {
         self.provider_assurance
     }
 
-    async fn pay_work(&self, work: Digest) -> Result<u64> {
+    pub(crate) async fn pay_work(&self, work: Digest) -> Result<u64> {
         let channel = self.managed_channel();
-        let _exchange = match &channel {
-            Some(channel) => Some(channel.exchanges.lock().await),
+        let _turn = match &channel {
+            Some(channel) => Some(channel.payments.lock().await),
             None => None,
         };
         let paid = pay_for_result(self.dialer.work().await?, &mut self.client.clone(), work).await;
@@ -1097,7 +1137,12 @@ impl PaidWorkSession {
         content: &(LocalStore, Scope),
         progress: Option<hellas_channel::work::PaidProgress>,
     ) -> Result<PaidWorkResult> {
-        Box::pin(self.run_prepared(prepared, content, &Default::default(), progress, None)).await
+        Box::pin(async {
+            self.answer_pending().await?;
+            self.run_prepared(prepared, content, &Default::default(), progress, None)
+                .await
+        })
+        .await
     }
 
     async fn recover_job(&self, work: Digest) -> Result<()> {
@@ -1172,8 +1217,7 @@ impl PaidWorkSession {
 
 fn unfinished(state: &Channel) -> impl Iterator<Item = &JobState> {
     state.jobs_paid_by(state.side()).filter(move |job| {
-        // A refusal leaves half-signed evidence. Only the unanswered slot
-        // may be sent again on the buyer's behalf.
+        // A refused or unanswered proposal is not a job yet.
         if job.phase() == JobPhase::HalfSigned {
             return false;
         }
@@ -1193,7 +1237,7 @@ fn unfinished(state: &Channel) -> impl Iterator<Item = &JobState> {
 
 /// Whether the same step can work later: the link failed, or the provider
 /// cannot answer yet.
-fn may_pass(error: &PaidClientError) -> bool {
+pub(crate) fn may_pass(error: &PaidClientError) -> bool {
     use hellas_client::ClientError;
     match error {
         PaidClientError::Client(ClientError::Connect { .. } | ClientError::Wire { .. })
@@ -1204,7 +1248,8 @@ fn may_pass(error: &PaidClientError) -> bool {
             PaymentError::Transport(_) | PaymentError::AwaitingConfirmation { .. },
         ) => true,
         PaidClientError::Deliver(DeliverError::Refused { refusal, .. })
-        | PaidClientError::Payment(PaymentError::Refused { refusal, .. }) => refusal.is_retryable(),
+        | PaidClientError::Payment(PaymentError::Refused { refusal, .. })
+        | PaidClientError::Propose(ProposeError::Refused { refusal, .. }) => refusal.is_retryable(),
         _ => false,
     }
 }
@@ -1212,7 +1257,6 @@ fn may_pass(error: &PaidClientError) -> bool {
 enum JobLookup {
     Retained(Digest),
     PreparedInput,
-    New,
 }
 
 async fn execute_paid_job(
@@ -1224,26 +1268,23 @@ async fn execute_paid_job(
     accepted: Option<&crate::transact::Accepted>,
     lookup: JobLookup,
 ) -> Result<PaidWorkResult> {
-    let delivery = propose_paid_job(session, prepared, content, lookup, None, hints).await?;
+    let delivery = propose_paid_job(session, prepared, content, lookup, hints).await?;
     session
         .pay(delivery.collect(progress, accepted, None).await?)
         .await
 }
 
-/// `proposed` is set before a new proposal can leave the process.
 async fn propose_paid_job(
     session: &PaidWorkSession,
     prepared: PreparedInvocation,
     content: &(LocalStore, Scope),
     lookup: JobLookup,
-    proposed: Option<&Arc<AtomicBool>>,
     hints: &hellas_store::content::SourceHints,
 ) -> Result<PaidDelivery> {
     let client = &mut session.client.clone();
     let dialer = &session.dialer;
     let ready = fresh_readiness(&session.args, client).await?;
     let existing = match lookup {
-        JobLookup::New => None,
         JobLookup::Retained(work) => Some((
             work,
             client
@@ -1304,38 +1345,13 @@ async fn propose_paid_job(
         }
         Some((work_id, _)) => (work_id, None),
         None => (
-            propose_work(
-                dialer.work().await?,
-                client,
-                &proposal,
-                content,
-                hints,
-                proposed.cloned(),
-            )
-            .await?,
+            propose_work(dialer.work().await?, client, &proposal, content, hints).await?,
             None,
         ),
     };
-    let acceptance_signature = client
-        .with_state(|state| {
-            state
-                .job_by_id(work_id)
-                .and_then(|job| job.provider_signature())
-        })
-        .await?
-        .ok_or(PaidClientError::MissingState("accepted work signature"))?;
-    Ok(PaidDelivery {
-        setup_id: session.setup_id,
-        client: client.clone(),
-        dialer: dialer.clone(),
-        chain_config: session.args.config.clone(),
-        context: session.args.context.clone(),
-        ready,
-        prepared: proposal.prepared_input,
-        work_id,
-        acceptance_signature,
-        collected,
-    })
+    let mut delivery = PaidDelivery::new(session, ready, work_id, proposal.prepared_input);
+    delivery.collected = collected;
+    Ok(delivery)
 }
 
 pub(crate) struct PaidDelivery {
@@ -1348,10 +1364,41 @@ pub(crate) struct PaidDelivery {
     ready: hellas_channel::model::setup::ReadyChannel,
     prepared: PreparedInvocation,
     pub(crate) work_id: hellas_auth::Digest,
-    acceptance_signature: hellas_kernel::Sig,
     collected: Option<Vec<u8>>,
 }
 impl PaidDelivery {
+    fn new(
+        session: &PaidWorkSession,
+        ready: hellas_channel::model::setup::ReadyChannel,
+        work_id: Digest,
+        prepared: PreparedInvocation,
+    ) -> Self {
+        Self {
+            setup_id: session.setup_id,
+            client: session.client.clone(),
+            dialer: session.dialer.clone(),
+            chain_config: session.args.config.clone(),
+            context: session.args.context.clone(),
+            ready,
+            prepared,
+            work_id,
+            collected: None,
+        }
+    }
+
+    /// Sends the signed proposal and keeps the provider's answer.
+    pub(crate) async fn propose(&mut self, job: &crate::job::Job) -> Result<()> {
+        resume_work_proposal(
+            self.dialer.work().await?,
+            &mut self.client,
+            self.work_id,
+            &job.content(),
+            job.source_hints(),
+        )
+        .await?;
+        Ok(())
+    }
+
     pub(crate) async fn collect(
         self,
         progress: Option<&hellas_channel::work::PaidProgress>,
@@ -1367,7 +1414,6 @@ impl PaidDelivery {
             ready,
             prepared,
             work_id,
-            acceptance_signature,
             collected,
         } = self;
         let client = &mut client;
@@ -1448,11 +1494,12 @@ impl PaidDelivery {
         let output = verified.output;
         // The channel checked the signed result against this transcript, so
         // its outcome is the classifier's payment decision.
-        let (payable, job_price) = client
+        let (acceptance_signature, payable, job_price) = client
             .with_state(|state| {
                 let job = state.job_by_id(work_id)?;
                 let (result, _) = job.result()?;
                 Some((
+                    job.provider_signature()?,
                     result.outcome == WorkResultOutcome::Finished,
                     job.authorization().price,
                 ))

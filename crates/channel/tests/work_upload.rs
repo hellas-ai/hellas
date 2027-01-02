@@ -56,7 +56,6 @@ async fn proposal(
                 prepared_input: input,
             },
             source,
-            None,
         )
         .await
         .unwrap();
@@ -391,6 +390,8 @@ async fn twelve_mib_compute_input_retries_accepts_reopens_and_reuses_verified_co
     drop(channel);
     node.close().await;
     drop(node);
+    // A loaded host can spend the age of the first certified read on the uploads.
+    let ready = ready_of(&descriptor_with(policy.clone()), CURSOR);
     let (service, node) = self::service(&provider_root, &ready).await;
     let RunAdmission::Invoke(admitted) = service.begin_run(work, &ready).await.unwrap() else {
         panic!("accepted retained input dispatches after restart")
@@ -419,7 +420,6 @@ async fn twelve_mib_compute_input_retries_accepts_reopens_and_reuses_verified_co
                 prepared_input: input,
             },
             &source,
-            None,
         )
         .await
         .unwrap();

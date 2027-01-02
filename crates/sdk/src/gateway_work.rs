@@ -1268,23 +1268,8 @@ impl Backend {
         error: &ExecutionError,
         pre: bool,
     ) {
-        use crate::paid_client::PaidClientError;
-        use crate::transact::TransactError;
-        use hellas_channel::work::{ProposeError, WorkRefusal};
-
         let cached = target.session.lock().unwrap();
-        if cached.as_ref().is_some_and(|s| Arc::ptr_eq(s, session))
-            && (backend_failed(error, pre)
-                || matches!(
-                    error,
-                    ExecutionError::Transaction(TransactError::Client(PaidClientError::Propose(
-                        ProposeError::Refused {
-                            refusal: WorkRefusal::NotReady,
-                            ..
-                        }
-                    )))
-                ))
-        {
+        if cached.as_ref().is_some_and(|s| Arc::ptr_eq(s, session)) && backend_failed(error, pre) {
             self.health(Some(error.to_string()));
         }
     }
@@ -1324,7 +1309,7 @@ impl Backend {
             let channel = session
                 .managed_channel()
                 .expect("gateway observes its channel");
-            let exchange = unless_stopped(stop, None, channel.exchanges.lock()).await?;
+            let turn = unless_stopped(stop, None, channel.proposals.lock()).await?;
             // Other requests can take the room while this one waits its turn. A
             // new channel has room, so only jobs can send a request back here.
             let price = session.descriptor().fixed_price();
@@ -1355,22 +1340,18 @@ impl Backend {
                 let carried = channel
                     .carry(delivery.work_id)
                     .expect("newly accepted job has one carrier");
-                drop(exchange);
-                let result = async {
-                    let result =
-                        collect_paid(delivery, context, None, &requester.observers()).await?;
-                    let paid = session.pay(result).await;
-                    paid.map_err(|e| AttemptError::Committed(Box::new(e.into())))
+                drop(turn);
+                match collect_paid(delivery, context, None, &requester.observers()).await {
+                    Ok(result) => Ok((result, carried)),
+                    Err(error) => {
+                        target.channels.finish(session.clone(), carried);
+                        Err(error)
+                    }
                 }
-                .await;
-                if result.is_err() {
-                    target.channels.finish(session.clone(), carried);
-                }
-                result
             }
             .await;
-            let result = match result {
-                Ok(result) => result,
+            let (result, carried) = match result {
+                Ok(answered) => answered,
                 Err(error) => {
                     if let AttemptError::PreProposal(cause) | AttemptError::Committed(cause) =
                         &error
@@ -1382,16 +1363,24 @@ impl Backend {
                     return Err(error);
                 }
             };
+            let owed = result.payable.then_some(result.work_id);
+            let completed = crate::execution::paid_completed(result);
+            requester.delivery()(&completed).await.map_err(|error| {
+                AttemptError::Committed(Box::new(ExecutionError::Delivery(error)))
+            })?;
+            // The client has its whole answer and waits for nothing more.
+            if let Some(work) = owed
+                && let Err(error) = session.pay_work(work).await
             {
+                tracing::warn!(%work, %error, "paying for a delivered answer");
+                self.paid_failure(target, &session, &error.into(), false);
+                target.channels.finish(session.clone(), carried);
+            } else {
                 let cached = target.session.lock().unwrap();
                 if cached.as_ref().is_some_and(|s| Arc::ptr_eq(s, &session)) {
                     self.health(None);
                 }
             }
-            let completed = crate::execution::paid_completed(result);
-            requester.delivery()(&completed).await.map_err(|error| {
-                AttemptError::Committed(Box::new(ExecutionError::Delivery(error)))
-            })?;
             return Ok(completed);
         }
     }
@@ -1488,7 +1477,7 @@ fn backend_failed(error: &ExecutionError, pre_proposal: bool) -> bool {
     use crate::grant_client::GrantClientError as G;
     use crate::paid_client::PaidClientError as P;
     use hellas_authority::model::grant::records::GrantError;
-    use hellas_channel::work::{DeliverError, ProposeError};
+    use hellas_channel::work::{DeliverError, ProposeError, WorkRefusal};
     use hellas_channel::work_store::WorkStoreError;
     use hellas_rpc::pb::work::GrantRefusalCode;
     match error {
@@ -1508,6 +1497,10 @@ fn backend_failed(error: &ExecutionError, pre_proposal: bool) -> bool {
                 | P::Propose(
                     ProposeError::Transport(_)
                         | ProposeError::Endpoint(_)
+                        | ProposeError::Refused {
+                            refusal: WorkRefusal::NotReady,
+                            ..
+                        }
                         | ProposeError::Conflict
                         | ProposeError::Store(WorkStoreError::Database(_) | WorkStoreError::Stale)
                 )

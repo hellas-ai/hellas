@@ -13,7 +13,6 @@ use hellas_kernel::NetworkId;
 use hellas_private::FileLock;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
@@ -882,7 +881,7 @@ impl ExecutionSession<'_> {
             };
             attempt.matches(input, terms).map_err(pre)?;
         }
-        let proposed = Arc::new(AtomicBool::new(false));
+        let proposed = AtomicBool::new(false);
         let context = match &self {
             Self::Paid(session) => session.context().clone(),
             Self::Grant(session) => session.context().clone(),
@@ -957,7 +956,7 @@ type RunControls<'a> = (
     Option<SystemTime>,
     &'a Stop,
     ExecutionObservers,
-    &'a Arc<AtomicBool>,
+    &'a AtomicBool,
 );
 
 async fn run_paid(
@@ -1019,8 +1018,9 @@ async fn run_paid(
     Ok(completed)
 }
 
-/// Has the provider accept one job. The gateway holds the channel's exchange
-/// lock from the nonce read until this returns.
+/// Has the provider accept one job. The gateway's requests take turns
+/// from the nonce read until this returns. A stop ends it, but not when the
+/// provider has already accepted the job.
 pub(crate) async fn propose_paid(
     session: &PaidWorkSession,
     job: &Job,
@@ -1029,50 +1029,45 @@ pub(crate) async fn propose_paid(
         &commonware_runtime::tokio::Context,
         Option<SystemTime>,
         &Stop,
-        &Arc<AtomicBool>,
+        &AtomicBool,
     ),
     purchase: Option<&mut Purchase>,
 ) -> Attempted<crate::paid_client::PaidDelivery> {
-    // The proposal nonce is committed before its signature is released.
-    let floor = session
-        .with_state(|state| state.proposal_nonce_high_water(state.side()))
-        .await
+    let signing = session.sign_job(job, signer, purchase);
+    let mut delivery = before_proposal(context, deadline, stop, None, signing)
+        .await?
         .map_err(pre)?;
-    let result = before_proposal(
-        context,
-        deadline,
-        stop,
-        Some(proposed),
-        session.propose_job(job, signer, proposed, purchase),
-    )
-    .await?;
-    match result {
-        Ok(delivery) => Ok(delivery),
-        Err(error) => {
-            let uncertain = matches!(
-                &error,
-                crate::transact::TransactError::Client(
-                    crate::paid_client::PaidClientError::Propose(
-                        hellas_channel::work::ProposeError::Store(
-                            hellas_channel::work_store::WorkStoreError::Database(_)
-                                | hellas_channel::work_store::WorkStoreError::Stale,
-                        )
-                    )
-                )
-            );
-            let after = session
-                .with_state(|state| state.proposal_nonce_high_water(state.side()))
-                .await
-                .ok();
-            Err(
-                if !proposed.load(Ordering::Acquire) && !uncertain && after == Some(floor) {
-                    pre(error)
-                } else {
-                    committed(error)
-                },
-            )
+    let work = delivery.work_id;
+    let proposal = async {
+        // A refusal or a lost connection leaves the proposal signed, and this turn
+        // still owns its nonce. The same proposal goes again while the requester waits.
+        loop {
+            proposed.store(true, Ordering::Release);
+            let Err(error) = delivery.propose(job).await else {
+                return Ok(());
+            };
+            if !crate::paid_client::may_pass(&error) {
+                return Err(committed(error));
+            }
+            context
+                .sleep(hellas_channel::work::OBSERVATION_SETUP_POLL)
+                .await;
+            let again = session.takes_proposal(work).await;
+            if !again.map_err(committed)? {
+                return Err(committed(error));
+            }
+        }
+    };
+    let sent = before_proposal(context, deadline, stop, None, proposal).await;
+    if !matches!(sent, Ok(Ok(())) | Err(RequestStopped::Deadline)) {
+        // The provider can have accepted the job all the same.
+        let accepted = within(context, deadline, session.has_accepted(work)).await?;
+        if accepted.map_err(committed)? {
+            return Ok(delivery);
         }
     }
+    sent??;
+    Ok(delivery)
 }
 
 /// Collects and checks the result of an accepted job. The caller pays.

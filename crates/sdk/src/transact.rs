@@ -149,6 +149,7 @@ async fn transact_inner(
             requested: job.price(),
         });
     }
+    session.answer_pending().await?;
     let (_, prepared) = prepare(session, job, key, !options.new_purchase, None).await?;
     let content = job.content();
     let result = session

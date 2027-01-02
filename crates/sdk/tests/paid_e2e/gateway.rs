@@ -225,7 +225,7 @@ async fn turnover(runtime: commonware_runtime::tokio::Context, cap: bool) {
         }
     };
     use hellas_channel::work_store::channel::purchase::PurchaseState;
-    use hellas_sdk::daemon::testing::{hold_verified_job, interrupt_jobs};
+    use hellas_sdk::daemon::testing::{hold_verified_job, interrupt_job};
 
     let jobs = if cap { terms.side[0].cap / PRICE } else { 2 };
     let job = hellas_sdk::job::Job::fetch(
@@ -240,7 +240,7 @@ async fn turnover(runtime: commonware_runtime::tokio::Context, cap: bool) {
     .unwrap();
     let signer = ProducerSigningKey::from_secret_bytes([0x21; 32]).unwrap();
     if cap {
-        for _ in 1..jobs - 5 {
+        for _ in 1..jobs - 4 {
             fetch(&gateway).await.unwrap();
         }
     } else {
@@ -260,11 +260,11 @@ async fn turnover(runtime: commonware_runtime::tokio::Context, cap: bool) {
     }
     case.upstream.pause.store(false, SeqCst);
     let unpaid = if cap {
-        // Leave one accepted job and one unanswered proposal on A. The next
-        // request must answer the proposal and finish while the first job waits.
-        interrupt_jobs(&gateway, "test", &job, &signer).await;
+        // Leave one accepted job on A. The next request takes it up, and both
+        // finish while the first job waits.
+        interrupt_job(&gateway, "test", &job, &signer).await;
         fetch(&gateway).await.unwrap();
-        for nonce in jobs - 3..jobs {
+        for nonce in jobs - 2..jobs {
             while setups
                 .bought(old.setup_id(), nonce)
                 .await

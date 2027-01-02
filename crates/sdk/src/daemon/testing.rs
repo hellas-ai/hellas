@@ -64,8 +64,18 @@ pub async fn configuration(
     document.configuration_for_test(&[]).await.unwrap()
 }
 
-/// Stop the payer after acceptance, with another proposal still unanswered.
-pub async fn interrupt_jobs(
+pub(crate) async fn accepted_job(
+    session: &crate::paid_client::PaidWorkSession,
+    job: &crate::job::Job,
+    signer: &hellas_auth::ProducerSigningKey,
+) -> crate::paid_client::PaidDelivery {
+    let mut delivery = session.sign_job(job, signer, None).await.unwrap();
+    delivery.propose(job).await.unwrap();
+    delivery
+}
+
+/// Stop the payer after acceptance.
+pub async fn interrupt_job(
     gateway: &crate::ExecutorGateway,
     route: &str,
     job: &crate::job::Job,
@@ -76,24 +86,8 @@ pub async fn interrupt_jobs(
     };
     let session = paid.session.lock().unwrap().clone().unwrap();
     let channel = session.managed_channel().unwrap();
-    let _exchange = channel.exchanges.lock().await;
-    session
-        .propose_job(job, signer, &Default::default(), None)
-        .await
-        .unwrap();
-    let (_, prepared_input) = crate::transact::prepare(&session, job, signer, false, None)
-        .await
-        .unwrap();
-    session
-        .worker()
-        .payer()
-        .propose(
-            &hellas_channel::work::JobProposal { prepared_input },
-            &job.content(),
-            None,
-        )
-        .await
-        .unwrap();
+    let _turn = channel.proposals.lock().await;
+    accepted_job(&session, job, signer).await;
 }
 
 /// Keep a verified delivery in flight until the simulated crash.
@@ -108,13 +102,10 @@ pub async fn hold_verified_job(
     };
     let session = paid.session.lock().unwrap().clone().unwrap();
     let channel = session.managed_channel().unwrap();
-    let exchange = channel.exchanges.lock().await;
-    let delivery = session
-        .propose_job(job, signer, &Default::default(), None)
-        .await
-        .unwrap();
+    let turn = channel.proposals.lock().await;
+    let delivery = accepted_job(&session, job, signer).await;
     let held = channel.carry(delivery.work_id).unwrap();
-    drop(exchange);
+    drop(turn);
     assert!(delivery.collect(None, None, None).await.unwrap().payable);
     held
 }

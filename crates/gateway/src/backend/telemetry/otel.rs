@@ -2,7 +2,7 @@
 //! Client observations at the gateway's model-backend boundary.
 //! Only operation metadata is recorded; model inputs and generated text stay
 //! in the execution stream. Metrics describe this caller's complete operation,
-//! including routing, inference and the payment acknowledgement.
+//! including routing and inference.
 
 use std::pin::Pin;
 use std::sync::Arc;

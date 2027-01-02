@@ -130,8 +130,8 @@ pub use stream::{
 mod content;
 use commonware_runtime::Clock as _;
 use content::content_refusal;
+use hellas_rpc::ContentRef;
 use hellas_rpc::protocol::content::{decode_reference, encode_reference};
-use hellas_rpc::{ContentId, ContentRef};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -353,9 +353,9 @@ impl From<WorkStoreError> for Refusal {
 /// and each has a test: a nested record rule, a bad client signature, a
 /// job already in flight, and a nonce this channel has already spent.
 ///
-/// `OverCredit` takes a channel's history rather than a request: it
-/// bites once open reservations plus what earlier jobs lost reach a
-/// limit. On the wire it is a decline, not a fault.
+/// `OverCredit` takes a channel's history rather than a request. Credit
+/// that open jobs hold comes back as they end, so the proposal can succeed
+/// later. Credit that earlier jobs used up does not come back.
 ///
 /// The rest belong to steps this phase does not carry — a result, a
 /// payment, a cursor, a job whose ending is already on the disk — and
@@ -363,6 +363,9 @@ impl From<WorkStoreError> for Refusal {
 /// them.
 const fn channel_refusal(error: &ChannelStateError) -> WorkRefusal {
     match error {
+        ChannelStateError::OverCredit {
+            used, price, limit, ..
+        } if *price <= limit.saturating_sub(*used) => WorkRefusal::NotReady,
         ChannelStateError::Terminated { .. } | ChannelStateError::Conflict { .. } => {
             WorkRefusal::Conflict
         }
@@ -2433,6 +2436,9 @@ impl WorkService {
             Ok(proposal) => proposal,
             Err(refusal) => return Ok(acceptance_response(Err(refusal))),
         };
+        if request.prepared_input.is_empty() {
+            return self.answer(&proposal.0, proposal.2).await;
+        }
         let mut verified = false;
         let (endpoint, ready) = loop {
             let changed = self.endpoint.changed().notified();
@@ -2532,6 +2538,32 @@ impl WorkService {
         })
         .await
         .map_err(|_| no_answer(EndpointError::Poisoned))?
+    }
+
+    /// Answers a request that names no input: it asks what became of the
+    /// proposal. One that was not accepted loses its upload here, so an
+    /// earlier request that is still being checked cannot start the job.
+    async fn answer(
+        &self,
+        authorization: &WorkAuthorization,
+        work_id: Digest,
+    ) -> Result<AcceptWorkResponse, WireStatus> {
+        let mut endpoint = self.endpoint.settled_owned().await.map_err(no_answer)?;
+        let prior = endpoint.prior_acceptance(authorization, work_id);
+        if matches!(prior, Ok(None))
+            && let Some(reservation) = endpoint.store.content_reservation(work_id)
+        {
+            endpoint
+                .store
+                .discard_unaccepted_content(work_id, reservation)
+                .await
+                .map_err(no_answer)?;
+        }
+        Ok(acceptance_response(prior.and_then(|signature| {
+            signature
+                .map(|signature| (work_id, signature))
+                .ok_or_else(|| Refusal::invalid("the proposal was not accepted"))
+        })))
     }
 
     /// Admits one accepted job for a real invocation, and commits the
@@ -2917,7 +2949,6 @@ impl PaidEndpoint {
             hellas_store::content::Scope,
         ),
         cancellation: &admission::Cancellation,
-        proposed: Option<&AtomicBool>,
         now: SystemTime,
     ) -> Result<AcceptWorkRequest, ProposeError> {
         self.observation.check(now)?;
@@ -2953,9 +2984,6 @@ impl PaidEndpoint {
         }
 
         if let Some(id) = retry {
-            if let Some(proposed) = proposed {
-                proposed.store(true, Ordering::Release);
-            }
             return self.resume_proposal(id).await;
         }
 
@@ -3020,9 +3048,6 @@ impl PaidEndpoint {
             if cancellation.is_cancelled() {
                 return Err(ProposeError::Content(hellas_store::content::Error::Denied));
             }
-            if let Some(proposed) = proposed {
-                proposed.store(true, Ordering::Release);
-            }
             let signature = self.signer.sign(
                 self.state()
                     .channel()
@@ -3033,12 +3058,12 @@ impl PaidEndpoint {
                     ChannelRecord::JobProposed {
                         authorization,
                         client_signature: signature,
-                        prepared_input: prepared_input.clone().into(),
+                        prepared_input: prepared_input.into(),
                     },
                     &Secp256k1Verifier::new(),
                 )
                 .await?;
-            Ok(wire_request(&authorization, signature, prepared_input))
+            Ok(wire_request(&authorization, signature))
         }
         .await;
         if result.is_err()
@@ -3069,7 +3094,6 @@ impl PaidEndpoint {
             proposal,
             content,
             &admission::Cancellation::new(),
-            None,
             crate::test_support::current(),
         )
         .await
@@ -3109,7 +3133,6 @@ impl PaidEndpoint {
         &mut self,
         work_id: Digest,
     ) -> Result<AcceptWorkRequest, ProposeError> {
-        self.store.load_retained_content(work_id).await?;
         let job = self
             .state()
             .job_by_id(work_id)
@@ -3117,11 +3140,7 @@ impl PaidEndpoint {
         if job.phase() != JobPhase::HalfSigned {
             return Err(ProposeError::JobInFlight { phase: job.phase() });
         }
-        let request = wire_request(
-            job.authorization(),
-            job.client_signature(),
-            job.prepared_input().to_vec(),
-        );
+        let request = wire_request(job.authorization(), job.client_signature());
         self.mark_proposal_pending(work_id).await?;
         Ok(request)
     }
@@ -3694,15 +3713,46 @@ pub async fn propose_work<T>(
         hellas_store::content::Scope,
     ),
     hints: &hellas_store::content::SourceHints,
-    proposed: Option<Arc<AtomicBool>>,
 ) -> Result<Digest, ProposeError>
 where
     T: StreamTransport + Clone + Send + Sync,
     T::Error: std::error::Error + Send + Sync + 'static,
     T::Stream: 'static,
 {
-    let request = endpoint.propose(proposal, content, proposed).await?;
+    let request = endpoint.propose(proposal, content).await?;
     content::transfer_proposal(transport, endpoint, request, content, hints).await
+}
+
+/// Ask for the answer to a retained proposal. The request names no input, so a
+/// provider that has not accepted the job refuses it.
+///
+/// # Errors
+/// Returns transport errors and errors from [`PaidEndpoint::accepted`].
+pub async fn look_up_acceptance<T>(
+    transport: T,
+    endpoint: &mut impl ClientChannel,
+    work_id: Digest,
+) -> Result<Digest, ProposeError>
+where
+    T: StreamTransport + Clone + Send + Sync,
+    T::Error: std::error::Error + Send + Sync + 'static,
+    T::Stream: 'static,
+{
+    let request = {
+        let client = endpoint.client().await?;
+        let job = client
+            .state()
+            .job_by_id(work_id)
+            .ok_or(ProposeError::NoOpenJob)?;
+        AcceptWorkRequest {
+            prepared_input: Vec::new(),
+            ..wire_request(job.authorization(), job.client_signature())
+        }
+    };
+    let response = hellas_rpc::services::work::WorkClientImpl::new(transport)
+        .accept_work(request)
+        .await?;
+    endpoint.client().await?.accepted(&response).await
 }
 
 /// Resend a retained proposal over a live transport and commit its answer.
@@ -3747,20 +3797,15 @@ fn acceptance_response(result: Result<(Digest, Sig), Refusal>) -> AcceptWorkResp
     }
 }
 
-fn wire_request(
-    authorization: &WorkAuthorization,
-    client_signature: Sig,
-    prepared_input: Vec<u8>,
-) -> AcceptWorkRequest {
+fn wire_request(authorization: &WorkAuthorization, client_signature: Sig) -> AcceptWorkRequest {
     AcceptWorkRequest {
         route: Some(hellas_rpc::pb::work::WorkRoute::payment(
             authorization.channel_id,
         )),
         authorization: authorization.encode(),
         client_signature: client_signature.as_bytes().to_vec(),
-        prepared_input: encode_reference(ContentRef::new(
-            ContentId::hash(&prepared_input),
-            prepared_input.len() as u64,
+        prepared_input: encode_reference(crate::model::work::rpc_content(
+            authorization.input_content,
         )),
     }
 }

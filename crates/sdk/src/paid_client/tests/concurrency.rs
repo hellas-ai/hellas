@@ -190,14 +190,13 @@ async fn paid_concurrency(cancel: bool) {
         let mut tasks = Vec::new();
         let mut streams = Vec::new();
         for index in 0..2 {
-            let proposed = Arc::new(AtomicBool::new(false));
-            let delivery = session
+            let mut delivery = session
                 .lock()
                 .await
-                .propose_job(&job, &key, &proposed, None)
+                .sign_job(&job, &key, None)
                 .await
                 .unwrap();
-            assert!(proposed.load(Ordering::Acquire));
+            delivery.propose(&job).await.unwrap();
             let request_job = crate::test_support::request_job(&jobs);
             request_jobs.push(request_job.clone());
             let (requester, mut stream) = crate::gateway_work::Requester::<
@@ -268,12 +267,8 @@ async fn paid_concurrency(cancel: bool) {
             .await
             .unwrap();
         // A signed execution failure terminates its own job without payment.
-        let delivery = session
-            .lock()
-            .await
-            .propose_job(&job, &key, &Arc::new(AtomicBool::new(false)), None)
-            .await
-            .unwrap();
+        let delivery =
+            crate::daemon::testing::accepted_job(&*session.lock().await, &job, &key).await;
         assert_eq!(starts.recv().await.unwrap(), 2);
         gates[2].add_permits(1);
         assert!(matches!(
@@ -329,12 +324,7 @@ async fn funded_capacity_refuses_before_signing_or_consuming_a_nonce() {
         .unwrap();
     let content = empty_content();
     for nonce in 1..=limit {
-        let proposed = Arc::new(AtomicBool::new(false));
-        client
-            .propose(&fixture.proposal(), &content, Some(proposed.clone()))
-            .await
-            .unwrap();
-        assert!(proposed.load(Ordering::Acquire));
+        client.propose(&fixture.proposal(), &content).await.unwrap();
         let id = client
             .with_state(|state| {
                 assert_eq!(
@@ -365,9 +355,8 @@ async fn funded_capacity_refuses_before_signing_or_consuming_a_nonce() {
             .await
             .unwrap();
     }
-    let proposed = Arc::new(AtomicBool::new(false));
     let error = client
-        .propose(&fixture.proposal(), &content, Some(proposed.clone()))
+        .propose(&fixture.proposal(), &content)
         .await
         .unwrap_err();
     assert!(matches!(
@@ -378,7 +367,6 @@ async fn funded_capacity_refuses_before_signing_or_consuming_a_nonce() {
             )
         )
     ));
-    assert!(!proposed.load(Ordering::Acquire));
     client
         .with_state(|state| {
             assert_eq!(
@@ -441,10 +429,87 @@ fn request(gateway: &crate::ExecutorGateway) -> hellas_gateway::WorkOutputStream
         .unwrap()
 }
 
+/// Waits for the first proposal to be refused, or to be signed.
+/// Returns the height at which its acceptance window ends.
+async fn proposed(
+    client: &ClientService,
+    refused: bool,
+    stream: &mut hellas_gateway::WorkOutputStream<OutputEvent>,
+) -> u64 {
+    loop {
+        if let Some(deadline) = client
+            .with_state(|s| {
+                let job = s.jobs().next()?;
+                let d = s.channel().deadlines(job.authorization()).unwrap();
+                (job.phase() == JobPhase::HalfSigned
+                    && s.job_book().pending_proposal().is_none() == refused)
+                    .then_some(d.acceptance.get())
+            })
+            .await
+            .unwrap()
+        {
+            return deadline;
+        }
+        tokio::select! {
+            item = stream.next() => panic!("answered before a retry: {item:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_late_provider_accepts_the_same_proposal_and_is_paid_once() {
+    use hellas_gateway::{WorkEvent, WorkExecutionBackend as _};
+    let (fixture, backend, endpoint, _validator) = cached_paid_backend().await;
+    let provider = fixture.provider().await;
+    let execution = super::recovery::Backend::default();
+    let calls = execution.0.clone();
+    let (server, dialer, serving) = serve_channel(
+        &fixture,
+        &endpoint,
+        crate::paid_provider::MountedWork::with_backend(execution),
+        &provider,
+    )
+    .await;
+    let crate::BackendState::Paid(paid) = &backend.state else {
+        unreachable!()
+    };
+    let (client, channel) = {
+        let mut cached = paid.session.lock().unwrap();
+        let session = Arc::get_mut(cached.as_mut().unwrap()).unwrap();
+        session.dialer = dialer;
+        (session.client.clone(), session.managed_channel().unwrap())
+    };
+    // With no block source mounted the provider cannot yet verify height two.
+    fixture.advance_observer(&client.observer(), 2).await;
+    let gateway = gateway(backend);
+    let mut stream = request(&gateway);
+    proposed(&client, true, &mut stream).await;
+    // The client gets the whole answer before it is paid for.
+    let unpaid = channel.payments.lock().await;
+    fixture.advance_observer(&provider, 2).await;
+    while !matches!(
+        stream.next().await.unwrap().unwrap(),
+        WorkEvent::Output(event) if event.terminal() == Some(true)
+    ) {}
+    drop(unpaid);
+    gateway.drain().await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    provider
+        .with_state(|s| {
+            assert_eq!(s.proposal_nonce_high_water(Side::A), 1);
+            assert_eq!(s.ledger(Side::A).credited_cumulative(), PRICE);
+        })
+        .await
+        .unwrap();
+    server.close().await;
+    assert!(serving.await.unwrap());
+    endpoint.close().await;
+}
+
 #[tokio::test]
 async fn a_provider_serving_another_channel_cannot_replace_the_funded_edge() {
     use crate::execution::ExecutionError;
-    use crate::transact::TransactError;
     use hellas_gateway::{WorkExecutionBackend as _, WorkGatewayError};
     let (fixture, backend, endpoint, _validator) = cached_paid_backend().await;
     let other = PaidFixture::with_funding(fixture.config.network(), [21, 22]);
@@ -458,19 +523,26 @@ async fn a_provider_serving_another_channel_cannot_replace_the_funded_edge() {
     let crate::BackendState::Paid(paid) = &backend.state else {
         unreachable!()
     };
-    Arc::get_mut(paid.session.lock().unwrap().as_mut().unwrap())
-        .unwrap()
-        .dialer = dialer;
+    let client = {
+        let mut cached = paid.session.lock().unwrap();
+        let session = Arc::get_mut(cached.as_mut().unwrap()).unwrap();
+        session.dialer = dialer;
+        session.client.clone()
+    };
     let channels = paid.channels.clone();
     let gateway = gateway(backend);
     let mut stream = request(&gateway);
+    let deadline = proposed(&client, false, &mut stream).await;
+    fixture
+        .advance_observer(&client.observer(), deadline + 1)
+        .await;
     let error = stream.next().await.unwrap().unwrap_err();
     assert!(
         matches!(&error, WorkGatewayError::Execution(cause)
         if matches!(cause.downcast_ref::<ExecutionError>(),
-            Some(ExecutionError::Transaction(TransactError::Client(PaidClientError::Propose(
+            Some(ExecutionError::Paid(PaidClientError::Propose(
                 ProposeError::Transport(status)
-            )))) if status.code() == hellas_wire::WireCode::Unavailable)),
+            ))) if status.code() == hellas_wire::WireCode::Unavailable)),
         "{error:?}"
     );
     assert!(stream.next().await.is_none());

@@ -546,15 +546,6 @@ pub(crate) fn expiry_at(
                 }
             }
             Role::Client => {
-                // A half-signed proposal whose exact bytes are gone can
-                // never be co-signed now: the client cannot even ask.
-                // One whose bytes survive keeps the acceptance window
-                // open, because the provider may have co-signed before
-                // the deadline and the client may still recover that
-                // signature; ending it would discard a signed
-                // obligation. Past the terminal deadline no result can
-                // be paid for by either party, so every unfinished
-                // phase is over then.
                 if height > deadlines.terminal.get()
                     && job.result().is_none()
                     && matches!(

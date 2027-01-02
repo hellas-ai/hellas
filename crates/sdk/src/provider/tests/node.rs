@@ -3492,7 +3492,6 @@ async fn payer_starts_the_close_after_its_last_job_drains() {
                 prepared_input: bundle(),
             },
             &program_content().await,
-            None,
         )
         .await
         .unwrap();
